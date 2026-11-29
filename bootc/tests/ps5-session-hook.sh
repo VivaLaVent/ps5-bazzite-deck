@@ -28,4 +28,14 @@ check "nothing set: the client" "$(cat "$T/out/client")" "unset"
 run /home/me/my_icd.json
 check "a user's own driver setting reaches gamescope" "$(cat "$T/out/gamescope")" "/home/me/my_icd.json"
 check "a user's own driver setting reaches the client" "$(cat "$T/out/client")" "/home/me/my_icd.json"
+C=$T/cg; U=user.slice/user-1000.slice/user@1000.service
+for d in $U $U/app.slice $U/app.slice/app-ps5.slice; do mkdir -p "$C/$d"; echo "cpu memory dmem" > "$C/$d/cgroup.controllers"; echo "cpu memory" > "$C/$d/cgroup.subtree_control"; done
+echo "0::/$U/app.slice/app-gamescope\\x2dsession\\x2dplus.slice/gamescope-session-plus@ogui-steam.service" > "$T/self"
+( set -a; . "$T/hook"; set +a; PS5_CGROUP_ROOT=$C PS5_SELF_CGROUP_FILE=$T/self ps5_dmem_on ) 2>/dev/null
+for d in $U $U/app.slice $U/app.slice/app-ps5.slice; do check "dmem switched on in ${d##*/}" "$(grep -cw dmem "$C/$d/cgroup.subtree_control")" "1"; done
+echo "cpu memory" > "$C/$U/app.slice/app-ps5.slice/cgroup.controllers"; echo "cpu memory" > "$C/$U/app.slice/app-ps5.slice/cgroup.subtree_control"
+( set -a; . "$T/hook"; set +a; PS5_CGROUP_ROOT=$C PS5_SELF_CGROUP_FILE=$T/self ps5_dmem_on ) 2>/dev/null
+check "not switched on where the controller isn't available" "$(grep -cw dmem "$C/$U/app.slice/app-ps5.slice/cgroup.subtree_control")" "0"
+echo "0::/system.slice/x.service" > "$T/self"
+( set -a; . "$T/hook"; set +a; PS5_CGROUP_ROOT=$C PS5_SELF_CGROUP_FILE=$T/self ps5_dmem_on ); check "outside a user manager: nothing, exit 0" "$?" "0"
 exit $fail

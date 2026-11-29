@@ -2,6 +2,10 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
+## [v3.2.2] – 2026-11-29
+Pre-release.
+- Game Mode VRAM budget: on the first Game Mode start after a cold boot it failed ("DMEM controller is not available in the shared game slice") and Game Mode ran without it; the next start worked (Max, v3.2.1). Nothing switched the dmem controller on below the user manager: v3.2 had removed `ps5-vram-floor self`, which did. Delta's setup waits for its own parent, the game budget doesn't. The Game Mode hook now switches dmem on in user@UID.service, app.slice and app-ps5.slice (as the user, so the files stay the user's) before his setup and again once the game slice exists; tests for it
+
 ## [v3.2.1] – 2026-11-29
 Pre-release.
 - Linux 7.3.6 (was 7.3.5). 7.3.6 renamed `btusb.c` to `btusb_main.c`, removed `BTUSB_BROKEN_EXT_SCAN` (definition and probe lines) and changed `vcn_v2_0_hw_init()` beside rmux's block, so his patch is applied without those two files and `patches/ps5-rmux-7.3.6.patch` carries his part of them, with the flag the PS5's Bluetooth entries need restored. `ps5-display.patch` and `ps5-bluetooth.patch` re-anchored, same added and removed lines; every file the patches touch compiles (29 objects, no warnings)

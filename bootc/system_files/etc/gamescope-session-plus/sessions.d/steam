@@ -6,12 +6,28 @@
 # inside the user's cgroups; the floor of the three root-owned levels above them still comes from ps5-vram-floor, as
 # in the tests (v3.0.4, v3.1).
 [ -e "$HOME/.config/ps5-dmem.conf" ] || install -D -m 600 /usr/share/ps5-bazzite-deck/ps5-dmem.conf "$HOME/.config/ps5-dmem.conf" 2>/dev/null
+# The dmem controller has to be on in each parent before a child cgroup gets dmem files. ps5-vram-floor switches it on
+# down to user@UID.service (as root); below that it's the user's to do, so the files stay the user's. Delta's setup
+# waits for its own parent, the game budget doesn't: on a cold boot app-ps5.slice didn't have it yet (Max, v3.2.1).
+ps5_dmem_on() {
+	local r=${PS5_CGROUP_ROOT:-/sys/fs/cgroup} u d
+	u=$(sed -n 's#^0::\(/user.slice/user-[0-9]*.slice/user@[0-9]*.service\).*#\1#p' "${PS5_SELF_CGROUP_FILE:-/proc/self/cgroup}")
+	[ -n "$u" ] || return 0
+	for d in "$r$u" "$r$u/app.slice" "$r$u/app.slice/app-ps5.slice"; do
+		[ -d "$d" ] || continue
+		grep -qw dmem "$d/cgroup.subtree_control" 2>/dev/null && continue
+		grep -qw dmem "$d/cgroup.controllers" 2>/dev/null && echo +dmem > "$d/cgroup.subtree_control" 2>/dev/null
+	done
+	return 0
+}
 ps5_dmem_start() {
 	local pid_file="${XDG_RUNTIME_DIR:-}/ps5-dmem-gamescope.pid"
 	[[ "${gamescope_pid:-}" =~ ^[1-9][0-9]*$ && -d "${XDG_RUNTIME_DIR:-}" ]] || return 1
 	{ printf '%s\n' "$gamescope_pid" > "$pid_file.$$" && mv -f "$pid_file.$$" "$pid_file"; } || return 1
+	ps5_dmem_on
 	systemctl --user start ps5-dmem-setup.service &&
 		systemctl --user start app-ps5-games.slice &&
+		ps5_dmem_on &&
 		/usr/libexec/ps5-dmem/ps5-dmem-games-start --apply &&
 		systemctl --user start ps5-dmem-game-monitor-shared.service && return 0
 	systemctl --user stop ps5-dmem-game-monitor-shared.service 2>/dev/null
