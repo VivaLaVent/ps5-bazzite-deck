@@ -21,7 +21,7 @@ PS5 display: the FLAVA3/VERDE stack of v1.8.9, in place of rmux's display rework
   work.
 ---
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
-index 1c958848a..3225edd0f 100644
+index 52390f05c..82baa3316 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 @@ -88,10 +88,9 @@
@@ -254,7 +254,7 @@ index 1c958848a..3225edd0f 100644
  	amdgpu_dm_ps5_usbc_stop(&adev->dm);
  #endif
  	amdgpu_dm_hpd_fini(adev);
-@@ -4190,6 +4278,12 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+@@ -4194,6 +4282,12 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
  			if (acrtc_state->freesync_vrr_info_changed)
  				bundle->stream_update.vrr_infopacket =
  					&acrtc_state->stream->vrr_infopacket;
@@ -267,7 +267,7 @@ index 1c958848a..3225edd0f 100644
  		}
  	}
  
-@@ -5055,43 +5149,29 @@ static void amdgpu_dm_update_hdcp(struct drm_atomic_commit *state)
+@@ -5059,43 +5153,29 @@ static void amdgpu_dm_update_hdcp(struct drm_atomic_commit *state)
  }
  
  #ifdef CONFIG_X86_PS5
@@ -329,7 +329,7 @@ index 1c958848a..3225edd0f 100644
  
  	for (i = 0; i < stream->audio_info.mode_count; i++) {
  		if (stream->audio_info.modes[i].channel_count > channels)
-@@ -5102,55 +5182,12 @@ static int dm_ps5_hdmi_enable(struct dc_stream_state *stream,
+@@ -5106,55 +5186,12 @@ static int dm_ps5_hdmi_enable(struct dc_stream_state *stream,
  	if (channels == 0)
  		channels = 2;
  
@@ -389,7 +389,7 @@ index 1c958848a..3225edd0f 100644
  }
  #endif
  
-@@ -5256,6 +5293,121 @@ STATIC_IFN_KUNIT void dm_enable_per_frame_crtc_master_sync(struct dc_state *cont
+@@ -5260,6 +5297,121 @@ STATIC_IFN_KUNIT void dm_enable_per_frame_crtc_master_sync(struct dc_state *cont
  }
  EXPORT_IF_KUNIT(dm_enable_per_frame_crtc_master_sync);
  
@@ -511,7 +511,7 @@ index 1c958848a..3225edd0f 100644
  /**
   * amdgpu_dm_atomic_commit_tail() - AMDgpu DM's commit tail implementation.
   * @state: The atomic state to commit
-@@ -5298,23 +5450,24 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5302,23 +5454,24 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  		    (old_crtc_state->active &&
  		    (!new_crtc_state->active ||
  		     drm_atomic_crtc_needs_modeset(new_crtc_state)))) {
@@ -550,7 +550,7 @@ index 1c958848a..3225edd0f 100644
  			}
  		}
  	}
-@@ -5335,45 +5488,24 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5339,45 +5492,24 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  		if (new_crtc_state->active &&
  		    (!old_crtc_state->active ||
  		     drm_atomic_crtc_needs_modeset(new_crtc_state))) {
@@ -611,7 +611,7 @@ index 1c958848a..3225edd0f 100644
  		}
  	}
  #endif
-@@ -5405,15 +5537,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5409,15 +5541,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  		dm_new_crtc_state = to_dm_crtc_state(new_crtc_state);
  		dm_old_crtc_state = to_dm_crtc_state(old_crtc_state);
  
@@ -627,7 +627,7 @@ index 1c958848a..3225edd0f 100644
  		scaling_changed = is_scaling_state_different(dm_new_con_state,
  							     dm_old_con_state);
  
-@@ -5445,12 +5568,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5449,12 +5572,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  				= amdgpu_dm_get_output_color_space(&dm_new_crtc_state->stream->timing, new_con_state);
  
  			stream_update.output_color_space = &dm_new_crtc_state->stream->output_color_space;
@@ -640,7 +640,7 @@ index 1c958848a..3225edd0f 100644
  		}
  
  		if (abm_changed) {
-@@ -5593,6 +5710,18 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5597,6 +5714,18 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  
  		if (dm_new_crtc_state->stream)
  			amdgpu_dm_commit_planes(state, dev, dm, crtc, wait_for_vblank);
@@ -659,7 +659,7 @@ index 1c958848a..3225edd0f 100644
  	}
  
  	/* Enable writeback */
-@@ -5798,30 +5927,6 @@ static int dm_update_crtc_state(struct amdgpu_display_manager *dm,
+@@ -5802,30 +5931,6 @@ static int dm_update_crtc_state(struct amdgpu_display_manager *dm,
  			goto fail;
  		}
  
@@ -800,7 +800,7 @@ index ab32cc453..07d3e8812 100644
 +
  #endif /* __AMDGPU_DM_H__ */
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
-index ade604fd8..49b915cfa 100644
+index 32b98290c..bf21a797c 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
 @@ -42,9 +42,6 @@
@@ -1299,9 +1299,9 @@ index ade604fd8..49b915cfa 100644
  		    !connector->state || !connector->encoder)
  			continue;
  
-@@ -4300,6 +4105,53 @@ void amdgpu_dm_update_freesync_caps(struct drm_connector *connector,
- 		}
- 	}
+@@ -4318,6 +4123,53 @@ void amdgpu_dm_update_freesync_caps(struct drm_connector *connector,
+ 	    !sink->edid_caps.freesync_vcp_code)
+ 		freesync_capable = false;
  
 +#ifdef CONFIG_X86_PS5
 +	if (ps5_dm_is_hdmi_bridge(amdgpu_dm_connector)) {
@@ -2004,7 +2004,7 @@ index 0997e697e..000000000
 -	dm_ps5_recovery_report(recovery);
 -}
 diff --git a/drivers/gpu/drm/amd/display/dc/core/dc.c b/drivers/gpu/drm/amd/display/dc/core/dc.c
-index 60b903edf..af7748661 100644
+index 2b6ed8302..08d7357e2 100644
 --- a/drivers/gpu/drm/amd/display/dc/core/dc.c
 +++ b/drivers/gpu/drm/amd/display/dc/core/dc.c
 @@ -1199,6 +1199,19 @@ static void disable_all_writeback_pipes_for_stream(
@@ -2044,7 +2044,7 @@ index 60b903edf..af7748661 100644
  		dc->hwss.interdependent_update_lock(dc, context, true);
  		dc->hwss.program_front_end_for_ctx(dc, context);
  
-@@ -4980,6 +4996,9 @@ static void commit_planes_for_stream(struct dc *dc,
+@@ -4978,6 +4994,9 @@ static void commit_planes_for_stream(struct dc *dc,
  	if (dc->hwseq->funcs.wait_for_pipe_update_if_needed)
  		dc->hwseq->funcs.wait_for_pipe_update_if_needed(dc, top_pipe_to_program, update_type < UPDATE_TYPE_FULL);
  

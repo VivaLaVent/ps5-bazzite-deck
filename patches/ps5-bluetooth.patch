@@ -12,10 +12,10 @@ PS5 Bluetooth: Pro, MediaTek and IW620 fixes, and the USB controller they sit on
   was lost until a cold start; a runtime PM reference keeps it in D0 even when userspace sets power/control
   to auto.
 ---
-diff --git a/drivers/bluetooth/btusb.c b/drivers/bluetooth/btusb.c
-index 6909f2617..4c777c8f8 100644
---- a/drivers/bluetooth/btusb.c
-+++ b/drivers/bluetooth/btusb.c
+diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
+index dfadd066c..42dba4311 100644
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
 @@ -39,10 +39,61 @@ static bool enable_autosuspend = IS_ENABLED(CONFIG_BT_HCIBTUSB_AUTOSUSPEND);
  static int ps5_tx_ep = 0x02;
  static bool enable_poll_sync = IS_ENABLED(CONFIG_BT_HCIBTUSB_POLL_SYNC);
@@ -79,7 +79,7 @@ index 6909f2617..4c777c8f8 100644
  #define BTUSB_IGNORE			BIT(0)
  #define BTUSB_DIGIANSWER		BIT(1)
  #define BTUSB_CSR			BIT(2)
-@@ -81,10 +132,6 @@ static struct usb_driver btusb_driver;
+@@ -80,10 +131,6 @@ static struct usb_driver btusb_driver;
  #define BTUSB_HCI_IFACE_RECIPIENT   BIT(34)
  
  static const struct usb_device_id btusb_table[] = {
@@ -90,7 +90,7 @@ index 6909f2617..4c777c8f8 100644
  	/*
  	 * NXP IW610 (0471:0215): the composite device reports Bluetooth
  	 * class at the whole-device level, so the generic entry below
-@@ -94,6 +141,14 @@ static const struct usb_device_id btusb_table[] = {
+@@ -93,6 +140,14 @@ static const struct usb_device_id btusb_table[] = {
  	{ USB_DEVICE_AND_INTERFACE_INFO(0x0471, 0x0215, 0xff, 0xff, 0xff),
  	  .driver_info = BTUSB_IGNORE },
  
@@ -105,7 +105,7 @@ index 6909f2617..4c777c8f8 100644
  	/* Generic Bluetooth USB device */
  	{ USB_DEVICE_INFO(0xe0, 0x01, 0x01) },
  
-@@ -1041,6 +1096,7 @@ struct btusb_data {
+@@ -1038,6 +1093,7 @@ struct btusb_data {
  	unsigned long flags;
  
  	bool poll_sync;
@@ -113,7 +113,7 @@ index 6909f2617..4c777c8f8 100644
  	int intr_interval;
  	struct work_struct  work;
  	struct work_struct  waker;
-@@ -1085,6 +1141,12 @@ struct btusb_data {
+@@ -1082,6 +1138,12 @@ struct btusb_data {
  	const struct usb_device_id *match_id;
  
  	int (*recv_event)(struct hci_dev *hdev, struct sk_buff *skb);
@@ -127,7 +127,7 @@ index 6909f2617..4c777c8f8 100644
  	int (*recv_bulk)(struct btusb_data *data, void *buffer, int count);
  
 @@ -1320,6 +1382,107 @@ static int btusb_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
- 	return data->recv_event(hdev, skb);
+ 	return err;
  }
  
 +/* PS5 IW620: extended LE connects never complete and LL privacy hides bonded devices. */
@@ -531,10 +531,10 @@ index 6909f2617..4c777c8f8 100644
 +			 ps5_iw620_linkkey ? " link key re-request" : "");
 +	}
 +
- 	if (id->driver_info & BTUSB_BROKEN_EXT_SCAN)
- 		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_SCAN);
- 
-@@ -4827,6 +4957,7 @@ static void btusb_disconnect(struct usb_interface *intf)
+ 	if (id->driver_info & BTUSB_DIGIANSWER) {
+ 		data->cmdreq_type = USB_TYPE_VENDOR;
+ 		hci_set_quirk(hdev, HCI_QUIRK_RESET_ON_CLOSE);
+@@ -4824,6 +4954,7 @@ static void btusb_disconnect(struct usb_interface *intf)
  	if (data->disconnect)
  		data->disconnect(hdev);
  
@@ -542,7 +542,7 @@ index 6909f2617..4c777c8f8 100644
  	hci_unregister_dev(hdev);
  
  	if (data->oob_wake_irq) {
-@@ -5074,9 +5205,6 @@ MODULE_PARM_DESC(ps5_tx_ep, "PS5 MediaTek BT: bulk OUT endpoint for ACL (0 = def
+@@ -5071,9 +5202,6 @@ MODULE_PARM_DESC(ps5_tx_ep, "PS5 MediaTek BT: bulk OUT endpoint for ACL (0 = def
  module_param(reset, bool, 0644);
  MODULE_PARM_DESC(reset, "Send HCI reset command on initialization");
  
@@ -553,7 +553,7 @@ index 6909f2617..4c777c8f8 100644
  MODULE_DESCRIPTION("Generic Bluetooth USB driver ver " VERSION);
  MODULE_VERSION(VERSION);
 diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
-index d06167a98..18875aecc 100644
+index 5829029cb..7dd72be41 100644
 --- a/drivers/usb/host/xhci-pci.c
 +++ b/drivers/usb/host/xhci-pci.c
 @@ -688,7 +688,9 @@ int xhci_pci_common_probe(struct pci_dev *dev, const struct pci_device_id *id)
@@ -567,7 +567,7 @@ index d06167a98..18875aecc 100644
  		pm_runtime_get(&dev->dev);
  	else if (xhci->quirks & XHCI_DEFAULT_PM_RUNTIME_ALLOW)
  		pm_runtime_allow(&dev->dev);
-@@ -752,7 +754,8 @@ void xhci_pci_remove(struct pci_dev *dev)
+@@ -755,7 +757,8 @@ void xhci_pci_remove(struct pci_dev *dev)
  
  	xhci->xhc_state |= XHCI_STATE_REMOVING;
  

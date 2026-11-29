@@ -1,5 +1,5 @@
 #!/bin/bash
-# PS5 kernel RPM: Linux 7.3.5 + rmux's shitshow + patches/series, built with ps5-linux-image's builder
+# PS5 kernel RPM: Linux 7.3.6 + rmux's shitshow + patches/series, built with ps5-linux-image's builder
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,7 +9,7 @@ REPO="${REPO:-$HOME/ps5-build-7.3}"
 OLD="${OLD:-$HOME/ps5-linux-image}"
 BUILDER_COMMIT=8a04f65
 PATCHES_BRANCH=shitshow
-KERNEL_TAG=v7.3.5
+KERNEL_TAG=v7.3.6
 MWIFIEX_COMMIT=6e87c85
 
 [ -d "$REPO" ] && { echo "$REPO already exists. Remove it (rm -rf $REPO) or change REPO at the top of this script."; exit 1; }
@@ -71,7 +71,8 @@ cfg '# CONFIG_PS5_GPUFREQ is not set'   # rmux's GPU clock driver: replaced by u
 cfg CONFIG_NF_CONNTRACK_NETBIOS_NS=m    # firewalld's samba-client service
 for o in LOGITECH_FF LOGIRUMBLEPAD2_FF LOGIG940_FF LOGIWHEELS_FF; do cfg "CONFIG_$o=y"; done   # wheel force feedback
 git clone -q --branch "$KERNEL_TAG" --depth 1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git work/linux73
-git -C work/linux73 apply --exclude=Makefile ../ps5-linux-patches/linux.patch
+# rmux's patch without the two files Linux 7.3.6 changed under it: patches/ps5-rmux-7.3.6.patch carries his part of them
+git -C work/linux73 apply --exclude=Makefile --exclude=drivers/bluetooth/btusb.c --exclude=drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c ../ps5-linux-patches/linux.patch
 grep -o '^[^# ]*\.patch' "$PATCHES/series" > work/series
 while read -r p; do git -C work/linux73 apply "$PATCHES/$p"; done < work/series
 # committed and at an annotated tag, so the release is exactly <version>-viva (no "+" or "-dirty")

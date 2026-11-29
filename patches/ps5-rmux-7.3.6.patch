@@ -1,0 +1,500 @@
+PS5: rmux's changes to btusb and vcn_v2_0, re-anchored for Linux 7.3.6
+
+Linux 7.3.6 renamed drivers/bluetooth/btusb.c to btusb_main.c and changed lines next to rmux's hunks there, and
+turned two early returns in vcn_v2_0_hw_init() into "goto error" beside the block he inserts. His patch
+(VivaLaVent/ps5-linux-patches-rmux, linux.patch) is applied without these two files; this is his change to them
+against 7.3.6. build.sh excludes the two files from his patch.
+
+7.3.6 also removed BTUSB_BROKEN_EXT_SCAN: its definition, a Realtek table entry and the two probe lines that set
+HCI_QUIRK_BROKEN_EXT_SCAN from it. The PS5's table entries use that flag (the IW620's extended scan times out), so
+the definition and the probe lines are restored here; the quirk itself is still in the Bluetooth core.
+---
+diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
+index 67b7271c9..929c5c60f 100644
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
+@@ -24,6 +24,8 @@
+ #include <net/bluetooth/hci_core.h>
+ #include <net/bluetooth/hci_drv.h>
+ 
++#include <linux/delay.h>
++#include <linux/jiffies.h>
+ #include "btintel.h"
+ #include "btbcm.h"
+ #include "btrtl.h"
+@@ -34,8 +36,10 @@
+ static bool disable_scofix;
+ static bool force_scofix;
+ static bool enable_autosuspend = IS_ENABLED(CONFIG_BT_HCIBTUSB_AUTOSUSPEND);
++static int ps5_tx_ep = 0x02;
+ static bool enable_poll_sync = IS_ENABLED(CONFIG_BT_HCIBTUSB_POLL_SYNC);
+ static bool reset = true;
++static bool ps5_ep_resync = false;
+ 
+ static struct usb_driver btusb_driver;
+ 
+@@ -68,8 +72,19 @@ static struct usb_driver btusb_driver;
+ #define BTUSB_INTEL_NO_WBS_SUPPORT	BIT(26)
+ #define BTUSB_ACTIONS_SEMI		BIT(27)
+ #define BTUSB_BARROT			BIT(28)
++#define BTUSB_BROKEN_EXT_SCAN		BIT(29)
++#define BTUSB_IFNUM_0			BIT(30)
++#define BTUSB_BROKEN_LE_DEFAULT_PHY	BIT(31)
++#define BTUSB_BROKEN_READ_LOCAL_NAME	BIT(32)
++#define BTUSB_NO_AUTOSUSPEND		BIT(33)
++#define BTUSB_BROKEN_EXT_CREATE_CONN	BIT(35)
++#define BTUSB_HCI_IFACE_RECIPIENT   BIT(34)
+ 
+ static const struct usb_device_id btusb_table[] = {
++    /* PS5 Pro Viola: MediaTek Bluetooth HCI on interface 3 */
++    { USB_DEVICE(0x0e8d, 0x3605),
++      .driver_info = BTUSB_MEDIATEK },
++
+ 	/*
+ 	 * NXP IW610 (0471:0215): the composite device reports Bluetooth
+ 	 * class at the whole-device level, so the generic entry below
+@@ -188,6 +203,21 @@ static const struct usb_device_id btusb_table[] = {
+ MODULE_DEVICE_TABLE(usb, btusb_table);
+ 
+ static const struct usb_device_id quirks_table[] = {
++
++	/* PS5 IW620 Bluetooth (Marvell-lineage). The device reports the
++	 * generic Bluetooth class, so it matches btusb_table first and the
++	 * quirks only take effect from quirks_table.
++	 */
++	{ USB_DEVICE(0x1286, 0x2059),
++	  .driver_info = BTUSB_MARVELL |
++			 BTUSB_IFNUM_0 |
++			 BTUSB_BROKEN_EXT_SCAN |
++			 BTUSB_BROKEN_EXT_CREATE_CONN |
++			 BTUSB_BROKEN_LE_DEFAULT_PHY |
++			 BTUSB_BROKEN_READ_LOCAL_NAME |
++			 BTUSB_NO_AUTOSUSPEND |
++			 BTUSB_HCI_IFACE_RECIPIENT },
++
+ 	/* CSR BlueCore devices */
+ 	{ USB_DEVICE(0x0a12, 0x0001), .driver_info = BTUSB_CSR },
+ 
+@@ -2186,7 +2216,17 @@ static struct urb *alloc_ctrl_urb(struct hci_dev *hdev, struct sk_buff *skb)
+ 
+ 	dr->bRequestType = data->cmdreq_type;
+ 	dr->bRequest     = data->cmdreq;
+-	dr->wIndex       = 0;
++
++	if (data->match_id->driver_info & BTUSB_HCI_IFACE_RECIPIENT)
++		dr->wIndex = __cpu_to_le16(
++			data->intf->cur_altsetting->desc.bInterfaceNumber);
++	else
++		/* PS5 Pro (Viola) 0e8d:3605: HCI commands go to its interface 3 (QuartConz) */
++		dr->wIndex = cpu_to_le16(
++			data->cmdreq_type == (USB_TYPE_CLASS | USB_RECIP_INTERFACE) &&
++			le16_to_cpu(data->udev->descriptor.idVendor) == 0x0e8d &&
++			le16_to_cpu(data->udev->descriptor.idProduct) == 0x3605 ? 3 : 0);
++
+ 	dr->wValue       = 0;
+ 	dr->wLength      = __cpu_to_le16(skb->len);
+ 
+@@ -3024,6 +3064,8 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+ 	struct btusb_data *data = hci_get_drvdata(hdev);
+ 	struct btmtk_data *btmtk_data = hci_get_priv(hdev);
+ 	int err;
++    bool viola = le16_to_cpu(data->udev->descriptor.idVendor) == 0x0e8d &&
++                 le16_to_cpu(data->udev->descriptor.idProduct) == 0x3605;
+ 
+ 	/* MediaTek WMT vendor cmd requiring below USB resources to
+ 	 * complete the handshake.
+@@ -3035,7 +3077,7 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+ 	btmtk_data->reset_sync = btusb_mtk_reset;
+ 
+ 	/* Claim ISO data interface and endpoint */
+-	if (!test_bit(BTMTK_ISOPKT_OVER_INTR, &btmtk_data->flags)) {
++	if (!viola && !test_bit(BTMTK_ISOPKT_OVER_INTR, &btmtk_data->flags)) {
+ 		btmtk_data->isopkt_intf = usb_ifnum_to_if(data->udev, MTK_ISO_IFNUM);
+ 		btusb_mtk_claim_iso_intf(data);
+ 	}
+@@ -3044,6 +3086,95 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+ 	if (err)
+ 		return err;
+ 
++
++
++    if (viola) {
++        static const u8 wmt_on_if3[] = {
++            0x6f, 0xfc, 0x06, 0x01, 0x06,
++            0x02, 0x00, 0x00, 0x01
++        };
++        u8 *buf;
++        int ret;
++
++        bt_dev_info(hdev, "Viola IF3 activation started");
++
++        buf = kmemdup(wmt_on_if3, sizeof(wmt_on_if3),
++                      GFP_KERNEL);
++        if (!buf)
++            return -ENOMEM;
++
++        ret = usb_control_msg(
++            data->udev,
++            usb_sndctrlpipe(data->udev, 0),
++            0,
++            USB_TYPE_CLASS | USB_RECIP_INTERFACE,
++            0, 3,
++            buf, sizeof(wmt_on_if3),
++            USB_CTRL_SET_TIMEOUT
++        );
++
++        kfree(buf);
++
++        if (ret != sizeof(wmt_on_if3)) {
++            err = ret < 0 ? ret : -EIO;
++            bt_dev_err(hdev,
++                       "Viola IF3 activation USB error: %d",
++                       err);
++            return err;
++        }
++
++        /*
++         * Viola: IF3 WMT response path is unverified.
++         * Validate activation via subsequent HCI commands.
++         */
++        data->cmdreq_type =
++            USB_TYPE_CLASS | USB_RECIP_INTERFACE;
++
++        bt_dev_info(hdev,
++                    "Viola IF3 WMT sent; HCI routed to IF3");
++    }
++
++
++	/*
++	 * PS5 Pro (0e8d:3605): btmtk_usb_setup() makes the chip reset its USB
++	 * endpoints (MTK_EP_RST_OPT) after the firmware download, while the
++	 * interrupt and bulk-in URBs submitted in btusb_open() are still
++	 * pending from before. No HCI event ever reaches the host afterwards.
++	 * Kill those URBs, resynchronise both sides of the endpoints with
++	 * CLEAR_FEATURE(ENDPOINT_HALT) and submit fresh URBs.
++	 */
++	if (ps5_ep_resync &&
++	    le16_to_cpu(data->udev->descriptor.idVendor) == 0x0e8d &&
++	    le16_to_cpu(data->udev->descriptor.idProduct) == 0x3605) {
++		bool intr = test_bit(BTUSB_INTR_RUNNING, &data->flags);
++		bool bulk = test_bit(BTUSB_BULK_RUNNING, &data->flags);
++		int r_intr = 0, r_rx = 0, r_tx = 0, s_intr = 0, s_bulk = 0;
++
++		usb_kill_anchored_urbs(&data->intr_anchor);
++		usb_kill_anchored_urbs(&data->bulk_anchor);
++
++		if (data->intr_ep)
++			r_intr = usb_clear_halt(data->udev,
++				usb_rcvintpipe(data->udev, data->intr_ep->bEndpointAddress));
++		if (data->bulk_rx_ep)
++			r_rx = usb_clear_halt(data->udev,
++				usb_rcvbulkpipe(data->udev, data->bulk_rx_ep->bEndpointAddress));
++		if (data->bulk_tx_ep)
++			r_tx = usb_clear_halt(data->udev,
++				usb_sndbulkpipe(data->udev, data->bulk_tx_ep->bEndpointAddress));
++
++		if (intr)
++			s_intr = btusb_submit_intr_urb(hdev, GFP_KERNEL);
++		if (bulk) {
++			s_bulk = btusb_submit_bulk_urb(hdev, GFP_KERNEL);
++			if (!s_bulk)
++				btusb_submit_bulk_urb(hdev, GFP_KERNEL);
++		}
++
++		bt_dev_info(hdev, "PS5: endpoint resync clear_halt intr=%d rx=%d tx=%d, resubmit intr=%d bulk=%d",
++			    r_intr, r_rx, r_tx, s_intr, s_bulk);
++	}
++
+ 	switch (btmtk_data->dev_id) {
+ 	case 0x7922:
+ 	case 0x7925:
+@@ -4194,11 +4325,18 @@ static int btusb_probe(struct usb_interface *intf,
+ 
+ 	BT_DBG("intf %p id %p", intf, id);
+ 
++	if (le16_to_cpu(interface_to_usbdev(intf)->descriptor.idVendor) == 0x0e8d &&
++	    le16_to_cpu(interface_to_usbdev(intf)->descriptor.idProduct) == 0x3605 &&
++	    intf->cur_altsetting->desc.bInterfaceNumber != 3)
++		return -ENODEV;
++
+ 	if ((id->driver_info & BTUSB_IFNUM_2) &&
+ 	    (intf->cur_altsetting->desc.bInterfaceNumber != 0) &&
+ 	    (intf->cur_altsetting->desc.bInterfaceNumber != 2))
+ 		return -ENODEV;
+ 
++
++
+ 	ifnum_base = intf->cur_altsetting->desc.bInterfaceNumber;
+ 
+ 	if (!id->driver_info) {
+@@ -4209,6 +4347,13 @@ static int btusb_probe(struct usb_interface *intf,
+ 			id = match;
+ 	}
+ 
++	/* Must run after the quirks_table lookup above: the generic class
++	 * entries match first and carry no driver_info.
++	 */
++	if ((id->driver_info & BTUSB_IFNUM_0) &&
++	    intf->cur_altsetting->desc.bInterfaceNumber != 0)
++		return -ENODEV;
++
+ 	if (id->driver_info & BTUSB_IGNORE)
+ 		return -ENODEV;
+ 
+@@ -4233,12 +4378,70 @@ static int btusb_probe(struct usb_interface *intf,
+ 	if (err)
+ 		goto err_free_data;
+ 
++	/* PS5 MediaTek (0e8d:3603): the chip only drains ACL data from the
++	 * second bulk OUT endpoint (0x02), the one paired with bulk IN 0x82.
++	 * (WizGery/ps5-mediatek-fixes 0003, ported to the 7.3 probe code.)
++	 */
++	if (le16_to_cpu(interface_to_usbdev(intf)->descriptor.idVendor) == 0x0e8d &&
++	    le16_to_cpu(interface_to_usbdev(intf)->descriptor.idProduct) == 0x3603 && ps5_tx_ep) {
++		struct usb_host_interface *alt = intf->cur_altsetting;
++		int i;
++
++		for (i = 0; i < alt->desc.bNumEndpoints; i++) {
++			struct usb_endpoint_descriptor *ep = &alt->endpoint[i].desc;
++
++			if (usb_endpoint_is_bulk_out(ep) &&
++			    ep->bEndpointAddress == ps5_tx_ep) {
++				data->bulk_tx_ep = ep;
++				dev_info(&intf->dev, "PS5: using bulk OUT 0x%02x for ACL\n",
++					 ps5_tx_ep);
++			}
++		}
++	}
++
++        /*
++         * PS5 Pro Viola 0e8d:3605
++         * v1.4 experiment: ACL Bulk-OUT endpoint 0x0d.
++         * IF3, HCI commands, firmware and RX remain unchanged.
++         */
++        if (le16_to_cpu(interface_to_usbdev(intf)->descriptor.idVendor) == 0x0e8d &&
++            le16_to_cpu(interface_to_usbdev(intf)->descriptor.idProduct) == 0x3605 &&
++            intf->cur_altsetting->desc.bInterfaceNumber == 3) {
++                struct usb_host_interface *alt = intf->cur_altsetting;
++                int i;
++
++                for (i = 0; i < alt->desc.bNumEndpoints; i++) {
++                        struct usb_endpoint_descriptor *ep =
++                                &alt->endpoint[i].desc;
++
++                        if (ep->bEndpointAddress == 0x0d &&
++                            usb_endpoint_is_bulk_out(ep)) {
++                                data->bulk_tx_ep = ep;
++                                break;
++                        }
++                }
++
++                if (i == alt->desc.bNumEndpoints) {
++                        dev_err(&intf->dev,
++                                "Viola v1.4: ACL OUT 0x0d missing\n");
++                        err = -ENODEV;
++                        goto err_free_data;
++                }
++
++                dev_info(&intf->dev,
++                         "Viola v1.4: ACL OUT 0x0d selected\n");
++        }
++
++
+ 	if (id->driver_info & BTUSB_AMP) {
+ 		data->cmdreq_type = USB_TYPE_CLASS | 0x01;
+ 		data->cmdreq = 0x2b;
+ 	} else {
+ 		data->cmdreq_type = USB_TYPE_CLASS;
+ 		data->cmdreq = 0x00;
++
++		if (id->driver_info & BTUSB_HCI_IFACE_RECIPIENT)
++			data->cmdreq_type |= USB_RECIP_INTERFACE;
+ 	}
+ 
+ 	data->udev = interface_to_usbdev(intf);
+@@ -4462,6 +4665,9 @@ static int btusb_probe(struct usb_interface *intf,
+ 		set_bit(BTUSB_USE_ALT3_FOR_WBS, &data->flags);
+ 	}
+ 
++	if (id->driver_info & BTUSB_BROKEN_EXT_SCAN)
++		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_SCAN);
++
+ 	if (id->driver_info & BTUSB_ACTIONS_SEMI) {
+ 		/* Support is advertised, but not implemented */
+ 		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_ERR_DATA_REPORTING);
+@@ -4490,6 +4696,17 @@ static int btusb_probe(struct usb_interface *intf,
+ 	if (id->driver_info & BTUSB_INVALID_LE_STATES)
+ 		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LE_STATES);
+ 
++	if (id->driver_info & BTUSB_BROKEN_LE_DEFAULT_PHY)
++		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_SET_DEFAULT_PHY);
++
++	if (id->driver_info & BTUSB_BROKEN_READ_LOCAL_NAME)
++		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_READ_LOCAL_NAME);
++
++	if (id->driver_info & BTUSB_BROKEN_EXT_CREATE_CONN) {
++		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_CREATE_CONN);
++		dev_info(&intf->dev, "PS5 btusb: legacy LE command family quirks set\n");
++	}
++
+ 	if (id->driver_info & BTUSB_DIGIANSWER) {
+ 		data->cmdreq_type = USB_TYPE_VENDOR;
+ 		hci_set_quirk(hdev, HCI_QUIRK_RESET_ON_CLOSE);
+@@ -4546,7 +4763,7 @@ static int btusb_probe(struct usb_interface *intf,
+ 			data->diag = NULL;
+ 	}
+ 
+-	if (enable_autosuspend)
++	if (enable_autosuspend && !(id->driver_info & BTUSB_NO_AUTOSUSPEND))
+ 		usb_enable_autosuspend(data->udev);
+ 
+ 	data->poll_sync = enable_poll_sync;
+@@ -4852,9 +5069,15 @@ MODULE_PARM_DESC(force_scofix, "Force fixup of wrong SCO buffers size");
+ module_param(enable_autosuspend, bool, 0644);
+ MODULE_PARM_DESC(enable_autosuspend, "Enable USB autosuspend by default");
+ 
++module_param(ps5_tx_ep, int, 0644);
++MODULE_PARM_DESC(ps5_tx_ep, "PS5 MediaTek BT: bulk OUT endpoint for ACL (0 = default)");
++
+ module_param(reset, bool, 0644);
+ MODULE_PARM_DESC(reset, "Send HCI reset command on initialization");
+ 
++module_param(ps5_ep_resync, bool, 0644);
++MODULE_PARM_DESC(ps5_ep_resync, "PS5 Pro MediaTek BT: resync endpoints after firmware setup");
++
+ MODULE_AUTHOR("Marcel Holtmann <marcel@holtmann.org>");
+ MODULE_DESCRIPTION("Generic Bluetooth USB driver ver " VERSION);
+ MODULE_VERSION(VERSION);
+diff --git a/drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c b/drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c
+index a8bead312..460784b03 100644
+--- a/drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c
+@@ -90,6 +90,20 @@ static const struct amdgpu_hwip_reg_entry vcn_reg_list_2_0[] = {
+ 	SOC15_REG_ENTRY_STR(VCN, 0, mmUVD_DPG_PAUSE)
+ };
+ 
++static void vcn_v2_0_ps5_reset(struct amdgpu_device *adev)
++{
++	WREG32_SOC15(UVD, 0, mmUVD_SOFT_RESET, 0x3ffff);
++	udelay(20);
++	WREG32_SOC15(UVD, 0, mmUVD_SOFT_RESET2, 1);
++	udelay(10);
++	WREG32_SOC15(UVD, 0, mmUVD_SOFT_RESET2, 0);
++	WREG32_SOC15(UVD, 0, mmUVD_SOFT_RESET,
++		UVD_SOFT_RESET__VCPU_SOFT_RESET_MASK);
++	udelay(20);
++	WREG32_SOC15(UVD, 0, mmUVD_SCRATCH2, 0);
++	WREG32_SOC15(UVD, 0, mmUVD_STATUS, 0);
++}
++
+ static void vcn_v2_0_set_dec_ring_funcs(struct amdgpu_device *adev);
+ static void vcn_v2_0_set_enc_ring_funcs(struct amdgpu_device *adev);
+ static void vcn_v2_0_set_irq_funcs(struct amdgpu_device *adev);
+@@ -167,7 +181,7 @@ static int vcn_v2_0_sw_init(struct amdgpu_ip_block *ip_block)
+ 
+ 	ring = &adev->vcn.inst->ring_dec;
+ 
+-	ring->use_doorbell = true;
++	ring->use_doorbell = !IS_ENABLED(CONFIG_X86_PS5);
+ 	ring->doorbell_index = adev->doorbell_index.vcn.vcn_ring0_1 << 1;
+ 	ring->vm_hub = AMDGPU_MMHUB0(0);
+ 
+@@ -199,7 +213,7 @@ static int vcn_v2_0_sw_init(struct amdgpu_ip_block *ip_block)
+ 		enum amdgpu_ring_priority_level hw_prio = amdgpu_vcn_get_enc_ring_prio(i);
+ 
+ 		ring = &adev->vcn.inst->ring_enc[i];
+-		ring->use_doorbell = true;
++		ring->use_doorbell = !IS_ENABLED(CONFIG_X86_PS5);
+ 		ring->vm_hub = AMDGPU_MMHUB0(0);
+ 		if (!amdgpu_sriov_vf(adev))
+ 			ring->doorbell_index = (adev->doorbell_index.vcn.vcn_ring0_1 << 1) + 2 + i;
+@@ -291,6 +305,12 @@ static int vcn_v2_0_hw_init(struct amdgpu_ip_block *ip_block)
+ 	if (amdgpu_sriov_vf(adev))
+ 		vcn_v2_0_start_sriov(adev);
+ 
++	if (IS_ENABLED(CONFIG_X86_PS5)) {
++		r = vcn_v2_0_set_pg_state(adev->vcn.inst, AMD_PG_STATE_UNGATE);
++		if (r)
++			return r;
++	}
++
+ 	r = amdgpu_ring_test_helper(ring);
+ 	if (r)
+ 		goto error;
+@@ -1017,7 +1037,27 @@ static int vcn_v2_0_start(struct amdgpu_vcn_inst *vinst)
+ 	if (adev->pg_flags & AMD_PG_SUPPORT_VCN_DPG)
+ 		return vcn_v2_0_start_dpg_mode(vinst, adev->vcn.inst->indirect_sram);
+ 
+-	vcn_v2_0_disable_static_power_gating(vinst);
++	if (IS_ENABLED(CONFIG_X86_PS5)) {
++		WREG32_SOC15(UVD, 0, mmUVD_POWER_STATUS,
++			RREG32_SOC15(UVD, 0, mmUVD_POWER_STATUS) & 2);
++		WREG32_P(SOC15_REG_OFFSET(UVD, 0, mmUVD_SOFT_RESET),
++			UVD_SOFT_RESET__VCPU_SOFT_RESET_MASK,
++			~UVD_SOFT_RESET__VCPU_SOFT_RESET_MASK);
++		vcn_v2_0_ps5_reset(adev);
++		WREG32_SOC15(UVD, 0, mmUVD_RBC_RB_CNTL,
++			RREG32_SOC15(UVD, 0, mmUVD_RBC_RB_CNTL) |
++			UVD_RBC_RB_CNTL__RB_NO_FETCH_MASK |
++			UVD_RBC_RB_CNTL__RB_RPTR_WR_EN_MASK);
++		WREG32_SOC15(UVD, 0, mmUVD_RBC_RB_RPTR, 0);
++		WREG32_SOC15(UVD, 0, mmUVD_RBC_RB_WPTR, 0);
++		WREG32_SOC15(UVD, 0, mmUVD_RB_RPTR, 0);
++		WREG32_SOC15(UVD, 0, mmUVD_RB_WPTR, 0);
++		WREG32_SOC15(UVD, 0, mmUVD_RB_RPTR2, 0);
++		WREG32_SOC15(UVD, 0, mmUVD_RB_WPTR2, 0);
++		WREG32_SOC15(UVD, 0, mmJPEG_SYS_INT_STATUS, 0);
++	} else {
++		vcn_v2_0_disable_static_power_gating(vinst);
++	}
+ 
+ 	/* set uvd status busy */
+ 	tmp = RREG32_SOC15(UVD, 0, mmUVD_STATUS) | UVD_STATUS__UVD_BUSY;
+@@ -1100,6 +1140,13 @@ static int vcn_v2_0_start(struct amdgpu_vcn_inst *vinst)
+ 				break;
+ 			mdelay(10);
+ 		}
++		if (IS_ENABLED(CONFIG_X86_PS5) && !(status & 2)) {
++			WREG32_P(SOC15_REG_OFFSET(UVD, 0, mmUVD_SOFT_RESET),
++				UVD_SOFT_RESET__VCPU_SOFT_RESET_MASK,
++				~UVD_SOFT_RESET__VCPU_SOFT_RESET_MASK);
++			dev_err(adev->dev, "VCN firmware did not become ready\n");
++			return -ETIMEDOUT;
++		}
+ 		r = 0;
+ 		if (status & 2)
+ 			break;
+@@ -1232,6 +1279,8 @@ static int vcn_v2_0_stop(struct amdgpu_vcn_inst *vinst)
+ 
+ 	/* wait for uvd idle */
+ 	r = SOC15_WAIT_ON_RREG(VCN, 0, mmUVD_STATUS, UVD_STATUS__IDLE, 0x7);
++	if (r && IS_ENABLED(CONFIG_X86_PS5))
++		goto ps5_reset;
+ 	if (r)
+ 		return r;
+ 
+@@ -1240,6 +1289,8 @@ static int vcn_v2_0_stop(struct amdgpu_vcn_inst *vinst)
+ 		UVD_LMI_STATUS__WRITE_CLEAN_MASK |
+ 		UVD_LMI_STATUS__WRITE_CLEAN_RAW_MASK;
+ 	r = SOC15_WAIT_ON_RREG(VCN, 0, mmUVD_LMI_STATUS, tmp, tmp);
++	if (r && IS_ENABLED(CONFIG_X86_PS5))
++		goto ps5_reset;
+ 	if (r)
+ 		return r;
+ 
+@@ -1276,6 +1327,15 @@ static int vcn_v2_0_stop(struct amdgpu_vcn_inst *vinst)
+ 	/* clear status */
+ 	WREG32_SOC15(VCN, 0, mmUVD_STATUS, 0);
+ 
++	goto clock_gating;
++
++ps5_reset:
++	dev_warn(adev->dev, "VCN did not become idle, resetting\n");
++	WREG32_P(SOC15_REG_OFFSET(UVD, 0, mmUVD_VCPU_CNTL), 0,
++		~UVD_VCPU_CNTL__CLK_EN_MASK);
++	vcn_v2_0_ps5_reset(adev);
++
++clock_gating:
+ 	vcn_v2_0_enable_clock_gating(vinst);
+ 	vcn_v2_0_enable_static_power_gating(vinst);
+ 

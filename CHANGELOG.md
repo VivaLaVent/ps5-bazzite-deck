@@ -2,6 +2,12 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
+## [v3.2.1] – 2026-11-29
+Pre-release.
+- Linux 7.3.6 (was 7.3.5). 7.3.6 renamed `btusb.c` to `btusb_main.c`, removed `BTUSB_BROKEN_EXT_SCAN` (definition and probe lines) and changed `vcn_v2_0_hw_init()` beside rmux's block, so his patch is applied without those two files and `patches/ps5-rmux-7.3.6.patch` carries his part of them, with the flag the PS5's Bluetooth entries need restored. `ps5-display.patch` and `ps5-bluetooth.patch` re-anchored, same added and removed lines; every file the patches touch compiles (29 objects, no warnings)
+- Loader: soniciso1's ps5-linux-loader at 2b6c410: on a PS5 Pro with 13.60 the DDR5 above the GDDR6 window is usable RAM (17.44 GiB instead of 15.47), and system software 8.x/9.x on the original PS5. Our initrd append is upstream there, so `loader/patches` keeps three patches
+- Checked and left: the official kernel patches' two new commits (a cpufreq driver, which we have in our own form; firmware power saving off for the MT7921, while our Slim and Pro reports show the MT7925), the image builder's version bumps, payload SDK v0.50 (no loader supports 14.xx yet)
+
 ## [v3.2] – 2026-11-29
 Pre-release.
 - Game Mode VRAM budget, by Delta (`ps5-dmem`, tested by Max: Rift Apart, Returnal, Avowed and Miles Morales without "Failed to pin framebuffer" at VRAM splits of 2 GiB, 1 GiB and 512 MiB, overlay opened repeatedly). gamescope keeps a VRAM floor of its own and every Steam game shares one budget, so a game can no longer take the VRAM gamescope needs for a new buffer. His four scripts unchanged in `/usr/libexec/ps5-dmem`, his services and drop-ins in `/usr/lib/systemd`, his settings in `~/.config/ps5-dmem.conf` (copied from `/usr/share/ps5-bazzite-deck/ps5-dmem.conf` the first time). Our Game Mode hook runs his steps; a failure is logged and Game Mode starts without the budget. `ps5-vram-floor` keeps setting the floor of the three root-owned cgroup levels above the user's, as in the tests; its session part is replaced by his setup
