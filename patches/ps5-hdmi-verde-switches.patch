@@ -1,0 +1,185 @@
+PS5: HDMI: three more VERDE switches from Slip's work (official c8fe83a), fitted to this driver
+
+The official driver and this one share the chip commands but not the code around them (VERDE support here is
+PR #74), so each piece is placed where this driver does the same job:
+
+hdmi.verde_hotplug_guard: upstream limits hotplugs for an unchanged EDID to 4 in 120 s. This driver does not
+hotplug for an unchanged EDID at all, it re-arms; the same counter (his function) now limits those re-arms.
+
+hdmi.verde_hide_hdr: without verde_infoframes VERDE cannot send HDR, but the EDID still offers it, so
+compositors turn it on. With the switch, DRM gets a copy of the EDID without the HDR static metadata block
+(verde_edid_without_hdr(), unchanged); the CRC and the driver's own parsers keep the raw EDID.
+
+hdmi.verde_vrr_msa: VERDE reports in DPCD 0x0007 that it can ignore MSA timing, FLAVA3 loses its input. DC
+cleared the bit for the HDMI chip always; with verde_vrr and this switch it stays as amdgpu sets it for VRR.
+
+Slip's FRL link check, a diagnostic, is not carried. The defaults are set in ps5-hdmi-fixes-on.patch. Both files
+compile without warnings on Linux 7.3.6; none of it has run on a console, here or upstream ("not run on hardware").
+---
+diff --git a/drivers/gpu/drm/amd/display/dc/link/link_dpms.c b/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
+index bf7f7fc4a..b99c95008 100644
+--- a/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
++++ b/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
+@@ -61,6 +61,7 @@
+ 
+ #ifdef CONFIG_X86_PS5
+ bool ps5_dm_link_is_hdmi_bridge(const struct dc_link *link);	/* amdgpu_dm.c: VRR on the HDMI chip */
++bool ps5_hdmi_keep_ignore_msa(void);					/* drivers/ps5/hdmi.c: VERDE may ignore MSA timing */
+ #endif
+ 
+ #define DC_LOGGER \
+@@ -1023,7 +1024,7 @@ static void enable_stream_features(struct pipe_ctx *pipe_ctx)
+ 				(stream->ignore_msa_timing_param) ? 1 : 0;
+ #ifdef CONFIG_X86_PS5
+ 		/* The HDMI chip drops its input lock with MSA ignored (DPCD 0x107 bit 7): keep DRR, keep MSA. */
+-		if (ps5_dm_link_is_hdmi_bridge(link))
++		if (ps5_dm_link_is_hdmi_bridge(link) && !ps5_hdmi_keep_ignore_msa())
+ 			new_downspread.bits.IGNORE_MSA_TIMING_PARAM = 0;
+ #endif
+ 
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index d27c87ec2..c974712d9 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -503,6 +503,17 @@ static void verde_send_hdcp_mode(void)
+ 	pr_info("verde: HDCP mode %d sent: %d\n", mode, ret);
+ }
+ 
++/* Three more VERDE switches from the same work (Slip, official c8fe83a), fitted to this driver. */
++static bool verde_hotplug_guard;
++module_param(verde_hotplug_guard, bool, 0644);
++MODULE_PARM_DESC(verde_hotplug_guard, "VERDE: at most 4 re-arms for an unchanged EDID in 120 s, then none until a replug (default off)");
++static bool verde_hide_hdr;
++module_param(verde_hide_hdr, bool, 0644);
++MODULE_PARM_DESC(verde_hide_hdr, "VERDE: remove the HDR block from the EDID while verde_infoframes is off, from the next EDID (default off)");
++static bool verde_vrr_msa;
++module_param(verde_vrr_msa, bool, 0444);
++MODULE_PARM_DESC(verde_vrr_msa, "VERDE: let the DP receiver ignore MSA timing while verde_vrr is on (default off)");
++
+ static void i2c_cmd_5_3(u8 unk)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+@@ -1666,6 +1677,13 @@ bool ps5_hdmi_verde_vrr(void)
+ }
+ EXPORT_SYMBOL(ps5_hdmi_verde_vrr);
+ 
++/* FLAVA3 loses its input when told to ignore MSA timing; VERDE reports in DPCD 0x0007 that it can. */
++bool ps5_hdmi_keep_ignore_msa(void)
++{
++	return ps5_hdmi_verde_vrr() && READ_ONCE(verde_vrr_msa);
++}
++EXPORT_SYMBOL(ps5_hdmi_keep_ignore_msa);
++
+ /* A VRR setup failed for the display whose EDID is the current one. */
+ static bool verde_vrr_failed_now(void)
+ {
+@@ -3266,6 +3284,74 @@ EXPORT_SYMBOL(ps5_hdmi_unregister_drm);
+ static u32 last_edid_crc;
+ static bool have_edid_crc;
+ 
++/* Re-arms for an unchanged EDID; only the notification handler uses these. */
++static unsigned int verde_same_edids;
++static unsigned long verde_same_since;
++
++/* At most 4 re-arms for an unchanged EDID in 120 s, then none until a replug or a different EDID. */
++static bool verde_hotplug_limited(bool same)
++{
++	if (hdmi_ic_type != HDMI_IC_TYPE_VERDE || !READ_ONCE(verde_hotplug_guard) || !same) {
++		verde_same_edids = 0;
++		return false;
++	}
++	if (verde_same_edids > 4)
++		return true;
++	if (!verde_same_edids || time_after(jiffies, verde_same_since + 120 * HZ)) {
++		verde_same_since = jiffies;
++		verde_same_edids = 0;
++	}
++	if (++verde_same_edids <= 4)
++		return false;
++	pr_info("verde: same EDID 5 times in 120 s; no re-arm until a replug\n");
++	return true;
++}
++
++/* Without verde_infoframes VERDE cannot send HDR, but the EDID still offers it, so compositors turn it on. */
++static const struct drm_edid *verde_edid_without_hdr(const u8 *raw, size_t size)
++{
++	const struct drm_edid *edid = NULL;
++	bool found = false;
++	size_t ext;
++	u8 *buf;
++
++	buf = kmemdup(raw, size, GFP_KERNEL);
++	if (!buf)
++		return NULL;
++	for (ext = EDID_LENGTH; ext + EDID_LENGTH <= size; ext += EDID_LENGTH) {
++		u8 *b = buf + ext;
++		u8 dtd = b[2], i = 4, len, sum = 0;
++		bool strip = false;
++
++		if (b[0] != 0x02 || dtd < 4 || dtd > EDID_LENGTH - 1)
++			continue;
++		while (i < dtd) {
++			len = (b[i] & 0x1f) + 1;
++			if (i + len > dtd)
++				break;
++			if (b[i] >> 5 == 7 && len > 1 && b[i + 1] == 6) {
++				memmove(b + i, b + i + len, EDID_LENGTH - 1 - i - len);
++				memset(b + EDID_LENGTH - 1 - len, 0, len);
++				dtd -= len;
++				strip = true;
++				continue;
++			}
++			i += len;
++		}
++		if (!strip)
++			continue;
++		b[2] = dtd;
++		for (i = 0; i < EDID_LENGTH - 1; i++)
++			sum += b[i];
++		b[EDID_LENGTH - 1] = -sum;
++		found = true;
++	}
++	if (found)
++		edid = drm_edid_alloc(buf, size);
++	kfree(buf);
++	return edid;
++}
++
+ void hdmi_notification_handler(struct icc_msg *msg)
+ {
+ 	u32 crc;
+@@ -3295,7 +3381,12 @@ void hdmi_notification_handler(struct icc_msg *msg)
+ 					verde_drop_hdr(&msg->data[4], length);
+ 				frl_note_edid(byte0, &msg->data[4], length);
+ 			}
+-			edid = drm_edid_alloc(&msg->data[4], length);
++			edid = NULL;
++			if (hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_hide_hdr) &&
++			    !READ_ONCE(verde_infoframes))
++				edid = verde_edid_without_hdr(&msg->data[4], length);
++			if (!edid)
++				edid = drm_edid_alloc(&msg->data[4], length);
+ 			/*
+ 			 * A short or broken announcement (display power changes) must not replace the EDID: the next
+ 			 * detection would get the bridge's own, a "generic display" with 1080p only.
+@@ -3341,6 +3432,8 @@ void hdmi_notification_handler(struct icc_msg *msg)
+ 			if (other && !(same_tv && READ_ONCE(rearm_changed))) {
+ 				cancel_delayed_work(&rearm_work);
+ 				pr_info("different display, re-arm skipped\n");
++			} else if (verde_hotplug_limited(!other && !first)) {
++				cancel_delayed_work(&rearm_work);
+ 			} else if (READ_ONCE(rearm)) {
+ 				if (other)
+ 					pr_info("same display, changed EDID: re-arm\n");
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 32e02ced1..cabdaad92 100755
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -135,6 +135,7 @@ void hdmi_set_frl_fallback(void (*cb)(void));
+ /* VERDE VRR (hdmi.verde_vrr): amdgpu sets the callback that withdraws VRR and sets the same mode up again */
+ void hdmi_set_vrr_fallback(void (*cb)(void));
+ bool ps5_hdmi_verde_vrr(void);
++bool ps5_hdmi_keep_ignore_msa(void);
+ int ps5_hdmi_vrr_block(void);
+ bool ps5_hdmi_verde_vrr_allowed(const struct drm_display_mode *mode);
+ bool ps5_usbc_dp_matches_link(unsigned int aux_index, unsigned int hpd_index,

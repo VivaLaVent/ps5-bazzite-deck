@@ -90,6 +90,44 @@ def write(path, text, dry):
     return True
 
 
+AUTOLOADER = "ps5_autoloader"
+OUR_LOADER = re.compile(r"^bazzite-bootc-loader(-v[0-9][0-9A-Za-z.-]*)?\.elf$")
+
+
+def autoloader(esp, root, dry):
+    """Keep ps5_autoloader/ (the PS5 webkit autoloader, #77) on the default deployment's own loader. A folder
+    whose autoloader.txt doesn't name our loader is the user's own setup and is left alone; in ours, only our line
+    changes."""
+    src = os.path.join(root, "usr/share/ps5-bazzite-deck/loader")
+    elfs = sorted(f for f in os.listdir(src) if OUR_LOADER.match(f)) if os.path.isdir(src) else []
+    if not elfs:
+        return
+    name, d = elfs[-1], os.path.join(esp, AUTOLOADER)
+    txt = os.path.join(d, "autoloader.txt")
+    if os.path.exists(txt):
+        lines = open(txt, encoding="utf-8").read().splitlines()
+        if not any(OUR_LOADER.match(l.strip()) for l in lines):
+            return
+        lines = [name if OUR_LOADER.match(l.strip()) else l for l in lines]
+    else:
+        lines = [name]
+    if not dry:
+        os.makedirs(d, exist_ok=True)
+    put(os.path.join(src, name), os.path.join(d, name), dry)
+    write(txt, "\n".join(lines) + "\n", dry)
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if OUR_LOADER.match(f) and f != name:
+            log(f"{'would remove' if dry else 'remove'} {os.path.join(d, f)}")
+            if not dry:
+                os.remove(os.path.join(d, f))
+
+
+def deployment_root(sysroot, entry):
+    arg = ostree_arg(entry.get("options", ""))
+    p = os.path.join(sysroot, arg.split("=", 1)[1].lstrip("/")) if arg else ""
+    return p if p and os.path.isdir(p) else "/"
+
+
 def merge_cmdline(current, old_bls, new_bls):
     old = set(old_bls.split())
     user = [t for t in current.split() if t not in old and t not in new_bls.split()]
@@ -114,7 +152,7 @@ def is_current(boot, esp):
             and not os.path.exists(os.path.join(esp, "path-override.txt")))
 
 
-def sync(boot, esp, dry, booted=None):
+def sync(boot, esp, dry, booted=None, sysroot="/sysroot"):
     entries = read_entries(boot)
     if not entries:
         log(f"no boot entries in {boot}/loader/entries, nothing to do")
@@ -184,6 +222,7 @@ def sync(boot, esp, dry, booted=None):
             "",
         ]
     write(os.path.join(esp, "ROLLBACK.txt"), "\n".join(lines), dry)
+    autoloader(esp, deployment_root(sysroot, default), dry)
 
     if not dry:
         write(state_file, json.dumps({"default": entry_id(default),
@@ -198,6 +237,7 @@ def main():
     ap.add_argument("--boot", default="/boot", help="ostree /boot, holds loader/entries")
     ap.add_argument("--esp", help="the FAT partition the PS5 loader reads (found by itself)")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--sysroot", default="/sysroot", help="where the deployments are (ostree= paths start here)")
     ap.add_argument("--cmdline", help="check the running deployment against this kernel command line")
     ap.add_argument("--is-current", action="store_true",
                     help="exit 0 when the boot partition already holds the default deployment; changes nothing")
@@ -214,7 +254,7 @@ def main():
             log("path-override.txt is present: a manual rollback is in progress, leaving the partition alone")
             return 0
         booted = open(a.cmdline).read() if a.cmdline and os.path.exists(a.cmdline) else None
-        return sync(a.boot, esp, a.dry_run, booted)
+        return sync(a.boot, esp, a.dry_run, booted, a.sysroot)
     finally:
         if mounted:
             subprocess.run(["umount", esp])

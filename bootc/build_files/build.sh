@@ -74,6 +74,8 @@ cd /
 install -Dm755 "$CTX/deck/tools/ps5-report.sh" /usr/bin/ps5-report
 install -Dm755 "$CTX/deck/tools/ps5-m2-install.sh" /usr/bin/ps5-m2-install
 install -Dm755 "$CTX/build_files/ps5-bt-sync" /usr/bin/ps5-bt-sync
+# the release's loader, which ps5-bootc-sync keeps in the boot partition's ps5_autoloader folder (#77)
+for f in "$CTX"/build_files/bazzite-bootc-loader-*.elf; do [ -f "$f" ] && install -Dm644 "$f" "/usr/share/ps5-bazzite-deck/loader/${f##*/}"; done
 sed -i -e 's#/usr/local/s\?bin/#/usr/bin/#g' -e 's#/usr/local/share/#/usr/share/#g' /usr/bin/ps5-report /usr/bin/ps5-m2-install /usr/bin/ps5-bt-sync
 # --- RADV with the PS5 Pro's int8 matrix instructions and compute queue (bootc/mesa); other GPUs as Bazzite's
 for d in lib64 lib; do

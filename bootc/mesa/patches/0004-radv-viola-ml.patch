@@ -1,7 +1,8 @@
-diff -ruN a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index aae6e0b..7bab67f 100644
 --- a/src/amd/common/ac_gpu_info.c
 +++ b/src/amd/common/ac_gpu_info.c
-@@ -337,6 +337,7 @@
+@@ -338,6 +338,7 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
     out->has_accelerated_dot_product =
        info->family == CHIP_VEGA20 ||
        (info->family >= CHIP_MI100 && info->family != CHIP_NAVI10 && info->family != CHIP_GFX1013);
@@ -9,7 +10,7 @@ diff -ruN a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
     /* GFX1013 is GFX10 plus ray tracing instructions */
     out->has_image_bvh_intersect_ray = info->gfx_level >= GFX10_3 || info->family == CHIP_GFX1013;
  
-@@ -483,9 +484,13 @@
+@@ -498,9 +499,13 @@ ac_fill_hw_ip_info(struct radeon_info *info, const struct drm_amdgpu_info_device
         */
        info->ip[ip_type].num_queues = 1;
     } else if (ip_info->available_rings) {
@@ -25,7 +26,7 @@ diff -ruN a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
           return false;
  
        info->ip[ip_type].num_queues = util_bitcount(ip_info->available_rings);
-@@ -1017,10 +1022,11 @@
+@@ -1037,10 +1042,11 @@ void ac_fill_bug_info(struct radeon_info *info)
  
     /* HW bug workaround with async compute dispatches when threadgroup > 4096.
      * The workaround is to change the "threadgroup" dimension mode to "thread"
@@ -39,7 +40,7 @@ diff -ruN a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
  
     /* GFX7 CP requires 32 bytes alignment for the indirect buffer arguments on
      * the compute queue.
-@@ -2114,6 +2120,7 @@
+@@ -2178,6 +2184,7 @@ void ac_print_gpu_info(FILE *f, const struct radeon_info *info, int fd)
     fprintf(f, "    has_mad32 = %i\n", info->compiler_info.has_mad32);
     fprintf(f, "    has_packed_math_16bit = %i\n", info->compiler_info.has_packed_math_16bit);
     fprintf(f, "    has_accelerated_dot_product = %i\n", info->compiler_info.has_accelerated_dot_product);
@@ -47,10 +48,11 @@ diff -ruN a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
     fprintf(f, "    has_image_bvh_intersect_ray = %i\n", info->compiler_info.has_image_bvh_intersect_ray);
     fprintf(f, "    has_ngg_passthru_no_msg = %i\n", info->compiler_info.has_ngg_passthru_no_msg);
     fprintf(f, "    local_invocation_ids_packed = %i\n", info->compiler_info.local_invocation_ids_packed);
-diff -ruN a/src/amd/common/ac_gpu_info.h b/src/amd/common/ac_gpu_info.h
+diff --git a/src/amd/common/ac_gpu_info.h b/src/amd/common/ac_gpu_info.h
+index 04aa1ab..641e337 100644
 --- a/src/amd/common/ac_gpu_info.h
 +++ b/src/amd/common/ac_gpu_info.h
-@@ -140,6 +140,10 @@
+@@ -140,6 +140,10 @@ struct ac_compiler_info {
      * instruction encoding which accumulates with the destination.
      */
     uint32_t has_accelerated_dot_product : 1;
@@ -61,7 +63,7 @@ diff -ruN a/src/amd/common/ac_gpu_info.h b/src/amd/common/ac_gpu_info.h
     /* Device supports hardware-accelerated raytracing using
      * image_bvh*_intersect_ray instructions
      */
-@@ -576,6 +580,19 @@
+@@ -594,6 +598,19 @@ uint32_t ac_gfx103_get_cu_mask_ps(const struct radeon_info *info);
   */
  #define AC_MESH_SCRATCH_ENTRY_BYTES (160 * 1024)
  
@@ -81,10 +83,11 @@ diff -ruN a/src/amd/common/ac_gpu_info.h b/src/amd/common/ac_gpu_info.h
  #ifdef __cplusplus
  }
  #endif
-diff -ruN a/src/amd/compiler/aco_assembler.cpp b/src/amd/compiler/aco_assembler.cpp
+diff --git a/src/amd/compiler/aco_assembler.cpp b/src/amd/compiler/aco_assembler.cpp
+index bdfa155..a9e76d5 100644
 --- a/src/amd/compiler/aco_assembler.cpp
 +++ b/src/amd/compiler/aco_assembler.cpp
-@@ -1226,6 +1226,49 @@
+@@ -1229,6 +1229,49 @@ emit_sdwa_instruction(asm_context& ctx, std::vector<uint32_t>& out, Instruction*
     out.push_back(encoding);
  }
  
@@ -134,7 +137,7 @@ diff -ruN a/src/amd/compiler/aco_assembler.cpp b/src/amd/compiler/aco_assembler.
  void
  emit_instruction(asm_context& ctx, std::vector<uint32_t>& out, Instruction* instr)
  {
-@@ -1289,6 +1332,16 @@
+@@ -1291,6 +1334,16 @@ emit_instruction(asm_context& ctx, std::vector<uint32_t>& out, Instruction* inst
        }
     }
  
@@ -151,10 +154,11 @@ diff -ruN a/src/amd/compiler/aco_assembler.cpp b/src/amd/compiler/aco_assembler.
     uint32_t opcode = ctx.opcode[(int)instr->opcode];
     if (opcode == (uint32_t)-1) {
        char* outmem;
-diff -ruN a/src/amd/compiler/aco_insert_NOPs.cpp b/src/amd/compiler/aco_insert_NOPs.cpp
+diff --git a/src/amd/compiler/aco_insert_NOPs.cpp b/src/amd/compiler/aco_insert_NOPs.cpp
+index d44cc4c..edc4bd3 100644
 --- a/src/amd/compiler/aco_insert_NOPs.cpp
 +++ b/src/amd/compiler/aco_insert_NOPs.cpp
-@@ -130,6 +130,7 @@
+@@ -130,6 +130,7 @@ struct NOP_ctx_gfx10 {
     bool has_NSA_MIMG = false;
     bool has_writelane = false;
     bool has_salu_exec_write = false;
@@ -162,7 +166,7 @@ diff -ruN a/src/amd/compiler/aco_insert_NOPs.cpp b/src/amd/compiler/aco_insert_N
     std::bitset<128> sgprs_read_by_VMEM;
     std::bitset<128> sgprs_read_by_VMEM_store;
     std::bitset<128> sgprs_read_by_DS;
-@@ -147,6 +148,7 @@
+@@ -147,6 +148,7 @@ struct NOP_ctx_gfx10 {
        has_NSA_MIMG |= other.has_NSA_MIMG;
        has_writelane |= other.has_writelane;
        has_salu_exec_write |= other.has_salu_exec_write;
@@ -170,7 +174,7 @@ diff -ruN a/src/amd/compiler/aco_insert_NOPs.cpp b/src/amd/compiler/aco_insert_N
        sgprs_read_by_VMEM |= other.sgprs_read_by_VMEM;
        sgprs_read_by_DS |= other.sgprs_read_by_DS;
        sgprs_read_by_VMEM_store |= other.sgprs_read_by_VMEM_store;
-@@ -160,7 +162,8 @@
+@@ -160,7 +162,8 @@ struct NOP_ctx_gfx10 {
               has_nonVALU_exec_read == other.has_nonVALU_exec_read && has_VMEM == other.has_VMEM &&
               has_branch_after_VMEM == other.has_branch_after_VMEM && has_DS == other.has_DS &&
               has_branch_after_DS == other.has_branch_after_DS &&
@@ -180,7 +184,7 @@ diff -ruN a/src/amd/compiler/aco_insert_NOPs.cpp b/src/amd/compiler/aco_insert_N
               has_salu_exec_write == other.has_salu_exec_write &&
               sgprs_read_by_VMEM == other.sgprs_read_by_VMEM &&
               sgprs_read_by_DS == other.sgprs_read_by_DS &&
-@@ -895,6 +898,33 @@
+@@ -895,6 +898,33 @@ handle_instruction_gfx10(State& state, NOP_ctx_gfx10& ctx, aco_ptr<Instruction>&
        sa_sdst = instr->salu().imm & 0x1;
     }
  
@@ -214,10 +218,11 @@ diff -ruN a/src/amd/compiler/aco_insert_NOPs.cpp b/src/amd/compiler/aco_insert_N
     /* FPAtomicToDenormModeHazard */
     if (instr->opcode == aco_opcode::s_denorm_mode && ctx.waits_since_fp_atomic < 3) {
        bld.sopp(aco_opcode::s_nop, 3 - ctx.waits_since_fp_atomic - 1);
-diff -ruN a/src/amd/compiler/aco_ir.cpp b/src/amd/compiler/aco_ir.cpp
+diff --git a/src/amd/compiler/aco_ir.cpp b/src/amd/compiler/aco_ir.cpp
+index 4b95e43..08598a8 100644
 --- a/src/amd/compiler/aco_ir.cpp
 +++ b/src/amd/compiler/aco_ir.cpp
-@@ -1679,7 +1679,8 @@
+@@ -1699,7 +1699,8 @@ get_tied_defs(Instruction* instr)
         instr->opcode == aco_opcode::v_writelane_b32_e64 ||
         instr->opcode == aco_opcode::v_dot4c_i32_i8 ||
         instr->opcode == aco_opcode::v_dot2c_f32_f16 || instr->opcode == aco_opcode::s_fmac_f32 ||
@@ -227,10 +232,11 @@ diff -ruN a/src/amd/compiler/aco_ir.cpp b/src/amd/compiler/aco_ir.cpp
        ops.push_back(2);
     } else if (instr->opcode == aco_opcode::s_addk_i32 || instr->opcode == aco_opcode::s_mulk_i32 ||
                instr->opcode == aco_opcode::s_cmovk_i32 ||
-diff -ruN a/src/amd/compiler/aco_lower_to_hw_instr.cpp b/src/amd/compiler/aco_lower_to_hw_instr.cpp
+diff --git a/src/amd/compiler/aco_lower_to_hw_instr.cpp b/src/amd/compiler/aco_lower_to_hw_instr.cpp
+index 3174c4a..c73eb20 100644
 --- a/src/amd/compiler/aco_lower_to_hw_instr.cpp
 +++ b/src/amd/compiler/aco_lower_to_hw_instr.cpp
-@@ -2330,6 +2330,12 @@
+@@ -2337,6 +2337,12 @@ lower_to_hw_instr(Program* program)
              Pseudo_instruction* pi = &instr->pseudo();
  
              switch (instr->opcode) {
@@ -243,10 +249,11 @@ diff -ruN a/src/amd/compiler/aco_lower_to_hw_instr.cpp b/src/amd/compiler/aco_lo
              case aco_opcode::p_extract_vector: {
                 PhysReg reg = instr->operands[0].physReg();
                 Definition& def = instr->definitions[0];
-diff -ruN a/src/amd/compiler/aco_opcodes.py b/src/amd/compiler/aco_opcodes.py
+diff --git a/src/amd/compiler/aco_opcodes.py b/src/amd/compiler/aco_opcodes.py
+index e8ac5c3..876e299 100644
 --- a/src/amd/compiler/aco_opcodes.py
 +++ b/src/amd/compiler/aco_opcodes.py
-@@ -472,6 +472,19 @@
+@@ -472,6 +472,19 @@ insn("p_interp_gfx11")
  # performs dual source MRTs swizzling and emits exports on GFX11
  insn("p_dual_src_export_gfx11")
  
@@ -266,10 +273,11 @@ diff -ruN a/src/amd/compiler/aco_opcodes.py b/src/amd/compiler/aco_opcodes.py
  # Let shader end with specific registers set to wanted value, used by multi part
  # shader to pass arguments to next part.
  insn("p_end_with_regs")
-diff -ruN a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.cpp
+diff --git a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.cpp
+index 3ca5f0d..e7f31e7 100644
 --- a/src/amd/compiler/aco_optimizer.cpp
 +++ b/src/amd/compiler/aco_optimizer.cpp
-@@ -1810,7 +1810,10 @@
+@@ -1827,7 +1827,10 @@ pseudo_can_accept_constant(const aco_ptr<Instruction>& instr, unsigned operand)
     case aco_opcode::p_bpermute_permlane:
     case aco_opcode::p_permlane64_shared_vgpr:
     case aco_opcode::p_interp_gfx11:
@@ -281,10 +289,11 @@ diff -ruN a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.
     default: return true;
     }
  }
-diff -ruN a/src/amd/compiler/aco_register_allocation.cpp b/src/amd/compiler/aco_register_allocation.cpp
+diff --git a/src/amd/compiler/aco_register_allocation.cpp b/src/amd/compiler/aco_register_allocation.cpp
+index b6e2e7f..85738d5 100644
 --- a/src/amd/compiler/aco_register_allocation.cpp
 +++ b/src/amd/compiler/aco_register_allocation.cpp
-@@ -268,6 +268,24 @@
+@@ -268,6 +268,24 @@ get_reg_bounds(ra_ctx& ctx, RegClass rc)
     return get_reg_bounds(ctx, rc.type(), rc.is_linear_vgpr());
  }
  
@@ -309,7 +318,7 @@ diff -ruN a/src/amd/compiler/aco_register_allocation.cpp b/src/amd/compiler/aco_
  struct DefInfo {
     PhysRegInterval bounds;
     uint8_t size;
-@@ -277,6 +295,7 @@
+@@ -277,6 +295,7 @@ struct DefInfo {
     uint8_t data_stride;
     RegClass rc;
     int operand_idx;
@@ -317,7 +326,7 @@ diff -ruN a/src/amd/compiler/aco_register_allocation.cpp b/src/amd/compiler/aco_
  
     DefInfo(ra_ctx& ctx, aco_ptr<Instruction>& instr, RegClass rc_, int operand)
         : rc(rc_), operand_idx(operand)
-@@ -287,6 +306,13 @@
+@@ -287,6 +306,13 @@ struct DefInfo {
  
        bounds = get_reg_bounds(ctx, rc);
  
@@ -331,7 +340,7 @@ diff -ruN a/src/amd/compiler/aco_register_allocation.cpp b/src/amd/compiler/aco_
        if (rc.is_subdword() && operand >= 0) {
           /* stride in bytes */
           stride = get_subdword_operand_stride(ctx.program, instr.get(), operand, rc);
-@@ -1490,8 +1516,8 @@
+@@ -1490,8 +1516,8 @@ get_reg_specified(ra_ctx& ctx, const RegisterFile& reg_file, RegClass rc,
     PhysRegInterval reg_win = {PhysReg(reg.reg()), info.rc.size()};
     PhysRegInterval vcc_win = {vcc, 2};
     /* VCC is outside the bounds */
@@ -342,7 +351,7 @@ diff -ruN a/src/amd/compiler/aco_register_allocation.cpp b/src/amd/compiler/aco_
     bool is_m0 = info.rc == s1 && reg == m0 && can_write_m0(instr.get());
     if (!info.bounds.contains(reg_win) && !is_vcc && !is_m0)
        return false;
-@@ -2251,6 +2277,11 @@
+@@ -2252,6 +2278,11 @@ operand_can_use_reg(ra_ctx& ctx, aco_ptr<Instruction>& instr, unsigned idx, Phys
                gfx_level >= GFX10); /* sdata can be vcc */
     case Format::MUBUF:
     case Format::MTBUF: return idx != 2 || gfx_level < GFX12 || reg != scc;
@@ -354,10 +363,11 @@ diff -ruN a/src/amd/compiler/aco_register_allocation.cpp b/src/amd/compiler/aco_
     case Format::SOPK:
        if (idx == 0 && reg == scc)
           return false;
-diff -ruN a/src/amd/compiler/aco_scheduler_ilp.cpp b/src/amd/compiler/aco_scheduler_ilp.cpp
+diff --git a/src/amd/compiler/aco_scheduler_ilp.cpp b/src/amd/compiler/aco_scheduler_ilp.cpp
+index 8aea9f5..d33d151 100644
 --- a/src/amd/compiler/aco_scheduler_ilp.cpp
 +++ b/src/amd/compiler/aco_scheduler_ilp.cpp
-@@ -66,6 +66,7 @@
+@@ -68,6 +68,7 @@ struct SchedILPContext {
     RegisterInfo regs[512];
     BITSET_DECLARE(reg_has_latency, 512) = { 0 };
     mask_t non_reorder_mask = 0; /* bitmask of instruction nodes which should not be reordered. */
@@ -365,7 +375,7 @@ diff -ruN a/src/amd/compiler/aco_scheduler_ilp.cpp b/src/amd/compiler/aco_schedu
     mask_t active_mask = 0;      /* bitmask of valid instruction nodes. */
     uint8_t next_non_reorderable = UINT8_MAX; /* index of next node which should not be reordered. */
     uint8_t last_non_reorderable = UINT8_MAX; /* index of last node which should not be reordered. */
-@@ -81,13 +82,19 @@
+@@ -83,13 +84,19 @@ struct SchedILPContext {
     mask_t vopd_even_mask = 0;
  };
  
@@ -386,7 +396,7 @@ diff -ruN a/src/amd/compiler/aco_scheduler_ilp.cpp b/src/amd/compiler/aco_schedu
        return true;
     if (!instr->isSALU() || instr->isSOPP())
        return false;
-@@ -478,6 +485,12 @@
+@@ -503,6 +510,12 @@ get_cycle_info_with_mem_latency(const SchedILPContext& ctx, const Instruction* c
        cycle_info.latency = 13;
     } else if (instr->isDS()) {
        cycle_info.latency = 20;
@@ -399,7 +409,7 @@ diff -ruN a/src/amd/compiler/aco_scheduler_ilp.cpp b/src/amd/compiler/aco_schedu
     }
  
     return cycle_info;
-@@ -605,6 +618,14 @@
+@@ -630,6 +643,14 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
        ctx.potential_partial_clause = false;
     }
  
@@ -414,10 +424,11 @@ diff -ruN a/src/amd/compiler/aco_scheduler_ilp.cpp b/src/amd/compiler/aco_schedu
     entry.dependency_mask |= write_dep_mask;
     entry.dependency_mask &= ~mask;
  
-diff -ruN a/src/amd/compiler/instruction_selection/aco_instruction_selection.h b/src/amd/compiler/instruction_selection/aco_instruction_selection.h
+diff --git a/src/amd/compiler/instruction_selection/aco_instruction_selection.h b/src/amd/compiler/instruction_selection/aco_instruction_selection.h
+index ebd7814..e3c7de0 100644
 --- a/src/amd/compiler/instruction_selection/aco_instruction_selection.h
 +++ b/src/amd/compiler/instruction_selection/aco_instruction_selection.h
-@@ -140,6 +140,13 @@
+@@ -140,6 +140,13 @@ struct isel_context {
     Program* program;
     nir_shader* shader;
     uint32_t constant_data_offset;
@@ -431,10 +442,11 @@ diff -ruN a/src/amd/compiler/instruction_selection/aco_instruction_selection.h b
     Block* block;
     uint32_t first_temp_id;
     std::unordered_map<unsigned, std::array<Temp, NIR_MAX_VEC_COMPONENTS>> allocated_vec;
-diff -ruN a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
+diff --git a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
+index a55dad3..022b77e 100644
 --- a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
 +++ b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
-@@ -589,6 +589,11 @@
+@@ -588,6 +588,11 @@ init_context(isel_context* ctx, nir_shader* shader)
                 case nir_intrinsic_load_vector_arg_amd:
                 case nir_intrinsic_ordered_xfb_counter_add_gfx11_amd:
                 case nir_intrinsic_cmat_muladd_amd:
@@ -446,10 +458,11 @@ diff -ruN a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp b/src/amd/
                 case nir_intrinsic_unit_test_divergent_input: type = RegType::vgpr; break;
                 case nir_intrinsic_load_shared:
                 case nir_intrinsic_load_shared2_amd:
-diff -ruN a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+index f7cc972..aecb2a2 100644
 --- a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
 +++ b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
-@@ -3666,6 +3666,176 @@
+@@ -3634,6 +3634,176 @@ get_replicated_constant(nir_def* def, unsigned stride, uint32_t* constant)
     return true;
  }
  
@@ -626,7 +639,7 @@ diff -ruN a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
  void
  visit_cmat_muladd(isel_context* ctx, nir_intrinsic_instr* instr)
  {
-@@ -5036,6 +5206,11 @@
+@@ -5025,6 +5195,11 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
        break;
     }
     case nir_intrinsic_cmat_muladd_amd: visit_cmat_muladd(ctx, instr); break;
@@ -638,10 +651,11 @@ diff -ruN a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
     case nir_intrinsic_nop_amd: bld.sopp(aco_opcode::s_nop, nir_intrinsic_base(instr)); break;
     case nir_intrinsic_sleep_amd: bld.sopp(aco_opcode::s_sleep, nir_intrinsic_base(instr)); break;
     case nir_intrinsic_unit_test_output:
-diff -ruN a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+index 0234b4e..89fb913 100644
 --- a/src/amd/vulkan/meson.build
 +++ b/src/amd/vulkan/meson.build
-@@ -114,6 +114,7 @@
+@@ -114,6 +114,7 @@ libradv_files = files(
    'nir/radv_nir_lower_vs_inputs.c',
    'nir/radv_nir_opt_fs_builtins.c',
    'nir/radv_nir_opt_tid_function.c',
@@ -649,10 +663,11 @@ diff -ruN a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
    'nir/radv_nir_remap_color_attachment.c',
    'nir/radv_nir_rt_common.c',
    'nir/radv_nir_rt_stage_common.c',
-diff -ruN a/src/amd/vulkan/nir/radv_nir.h b/src/amd/vulkan/nir/radv_nir.h
+diff --git a/src/amd/vulkan/nir/radv_nir.h b/src/amd/vulkan/nir/radv_nir.h
+index b46406a..4706158 100644
 --- a/src/amd/vulkan/nir/radv_nir.h
 +++ b/src/amd/vulkan/nir/radv_nir.h
-@@ -70,6 +70,8 @@
+@@ -69,6 +69,8 @@ bool radv_nir_lower_cooperative_matrix(nir_shader *shader, enum amd_gfx_level gf
  
  bool radv_nir_opt_cooperative_matrix(nir_shader *shader, enum amd_gfx_level gfx_level);
  
@@ -661,8 +676,10 @@ diff -ruN a/src/amd/vulkan/nir/radv_nir.h b/src/amd/vulkan/nir/radv_nir.h
  bool radv_nir_lower_draw_id_to_zero(nir_shader *shader);
  
  bool radv_nir_remap_color_attachment(nir_shader *shader, const struct radv_graphics_state_key *gfx_state);
-diff -ruN a/src/amd/vulkan/nir/radv_nir_opt_viola_int8_dot.c b/src/amd/vulkan/nir/radv_nir_opt_viola_int8_dot.c
---- a/src/amd/vulkan/nir/radv_nir_opt_viola_int8_dot.c
+diff --git a/src/amd/vulkan/nir/radv_nir_opt_viola_int8_dot.c b/src/amd/vulkan/nir/radv_nir_opt_viola_int8_dot.c
+new file mode 100644
+index 0000000..54dd03a
+--- /dev/null
 +++ b/src/amd/vulkan/nir/radv_nir_opt_viola_int8_dot.c
 @@ -0,0 +1,1091 @@
 +/*
@@ -1756,25 +1773,27 @@ diff -ruN a/src/amd/vulkan/nir/radv_nir_opt_viola_int8_dot.c b/src/amd/vulkan/ni
 +   *has_ml_ops = ctx.stats.ops > 0;
 +   return progress;
 +}
-diff -ruN a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index da2a20c..3c88998 100644
 --- a/src/amd/vulkan/radv_device.c
 +++ b/src/amd/vulkan/radv_device.c
-@@ -1244,6 +1244,11 @@
-             .force_nan_preserve_min_max = instance->drirc.debug.force_nan_preserve_min_max,
-             .nir_debug_info = !!(instance->debug_flags & RADV_DEBUG_NIR_DEBUG_INFO),
-             .force_exact_glsl_fma = instance->drirc.debug.force_exact_glsl_fma,
+@@ -1244,6 +1244,11 @@ radv_device_init_compiler_info(struct radv_device *device)
+             .mitigate_smem_oob =
+                pdev->info.compiler_info.has_smem_oob_access_bug && !RADV_DEBUG(instance, NO_SMEM_MITIGATION),
+             .mitigate_smem_with_null_prt =
 +            .viola_ml = pdev->use_viola_ml,
 +            .viola_ml_max_waves =
 +               pdev->use_viola_ml ? CLAMP(debug_get_num_option("RADV_VIOLA_ML_MAX_WAVES", 10), 0,
 +                                          pdev->info.compiler_info.max_waves_per_simd)
 +                                  : 0,
-             .force_aniso = device->force_aniso,
-             /* Use CHIP_UNKNOWN for increased compatiblity between caches. */
-             .family = pdev->use_llvm ? pdev->info.family : CHIP_UNKNOWN,
-diff -ruN a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+                pdev->info.compiler_info.has_smem_with_null_prt_bug && radv_sparse_enabled(pdev),
+             .bvh8 = radv_use_bvh8(pdev),
+             .no_rt = RADV_DEBUG(instance, NO_RT),
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 644f4d1..2f79453 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -1792,6 +1792,10 @@
+@@ -1800,6 +1800,10 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
     VkShaderStageFlags rt_stages = radv_enable_rt(pdev) ? RADV_RT_STAGE_BITS : 0;
  
     bool accel_dot = pdev->info.compiler_info.has_accelerated_dot_product;
@@ -1785,7 +1804,7 @@ diff -ruN a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical
     bool gfx11plus = pdev->info.gfx_level >= GFX11;
  
     VkExtent2D vrs_texel_extent = radv_vrs_attachment_enabled(pdev) ? (VkExtent2D){8, 8} : (VkExtent2D){0, 0};
-@@ -2031,10 +2035,10 @@
+@@ -2039,10 +2043,10 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
        .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = MAX_INLINE_UNIFORM_BLOCK_COUNT,
        .maxInlineUniformTotalSize = UINT16_MAX,
        .integerDotProduct8BitUnsignedAccelerated = accel_dot,
@@ -1798,7 +1817,7 @@ diff -ruN a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical
        .integerDotProduct4x8BitPackedMixedSignednessAccelerated = accel_dot && gfx11plus,
        .integerDotProduct16BitUnsignedAccelerated = accel_dot && !gfx11plus,
        .integerDotProduct16BitSignedAccelerated = accel_dot && !gfx11plus,
-@@ -2671,6 +2675,9 @@
+@@ -2771,6 +2775,9 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     }
  #endif
  
@@ -1808,10 +1827,11 @@ diff -ruN a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical
  #if DETECT_OS_ANDROID
     pdev->emulate_etc2 = !pdev->info.has_etc_support;
     pdev->emulate_astc = true;
-diff -ruN a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+index 00c3992..832acf7 100644
 --- a/src/amd/vulkan/radv_physical_device.h
 +++ b/src/amd/vulkan/radv_physical_device.h
-@@ -131,6 +131,11 @@
+@@ -136,6 +136,11 @@ struct radv_physical_device {
     /* Whether to use the LLVM compiler backend */
     bool use_llvm;
  
@@ -1823,10 +1843,11 @@ diff -ruN a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical
     /* Whether to emulate ETC2 image support on HW without support. */
     bool emulate_etc2;
  
-diff -ruN a/src/amd/vulkan/radv_pipeline.c b/src/amd/vulkan/radv_pipeline.c
+diff --git a/src/amd/vulkan/radv_pipeline.c b/src/amd/vulkan/radv_pipeline.c
+index 7bc63a5..2de6e4e 100644
 --- a/src/amd/vulkan/radv_pipeline.c
 +++ b/src/amd/vulkan/radv_pipeline.c
-@@ -562,6 +562,18 @@
+@@ -549,6 +549,18 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
  
     NIR_PASS(_, stage->nir, nir_opt_uub, &(nir_opt_uub_options){0});
  
@@ -1845,7 +1866,8 @@ diff -ruN a/src/amd/vulkan/radv_pipeline.c b/src/amd/vulkan/radv_pipeline.c
     radv_optimize_nir_algebraic(
        stage->nir, io_to_mem || lowered_ngg || stage->stage == MESA_SHADER_COMPUTE || stage->stage == MESA_SHADER_TASK,
        gfx_level >= GFX8, gfx_level);
-diff -ruN a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index a47775a..432d7f4 100644
 --- a/src/amd/vulkan/radv_shader.c
 +++ b/src/amd/vulkan/radv_shader.c
 @@ -52,6 +52,20 @@
@@ -1869,7 +1891,7 @@ diff -ruN a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
  static void
  get_nir_options_for_stage(struct radv_compiler_info *compiler_info, mesa_shader_stage stage)
  {
-@@ -72,6 +86,10 @@
+@@ -72,6 +86,10 @@ get_nir_options_for_stage(struct radv_compiler_info *compiler_info, mesa_shader_
     options->frag_coord_form = nir_frag_coord_xy_z_w_separate | nir_frag_coord_use_w_rcp;
     options->io_options |= nir_io_mediump_is_32bit | nir_io_radv_intrinsic_component_workaround;
     options->varying_expression_max_cost = ac_nir_varying_expression_max_cost;
@@ -1880,7 +1902,7 @@ diff -ruN a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
  }
  
  void
-@@ -398,6 +416,13 @@
+@@ -400,6 +418,13 @@ radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info,
        else
           default_wave_size = compiler_info->key.cs_wave_size;
  
@@ -1894,7 +1916,7 @@ diff -ruN a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
        /* Games don't always request full subgroups when they should, which can cause bugs if cswave32
         * is enabled. Furthermore, if cooperative matrices or subgroup info are used, we can't transparently change
         * the subgroup size.
-@@ -2274,6 +2299,18 @@
+@@ -2323,6 +2348,18 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
     }
  
     unsigned num_vgprs = MAX2(config->num_vgprs, num_input_vgprs);
@@ -1913,24 +1935,26 @@ diff -ruN a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
     /* +2 for the ring offsets, +3 for scratch wave offset and VCC */
     unsigned num_sgprs = MAX2(config->num_sgprs, args->ac.num_sgprs_used + 2 + 3);
     unsigned num_shared_vgprs = config->num_shared_vgprs;
-diff -ruN a/src/amd/vulkan/radv_shader.h b/src/amd/vulkan/radv_shader.h
+diff --git a/src/amd/vulkan/radv_shader.h b/src/amd/vulkan/radv_shader.h
+index b4e89f9..fbc0f14 100644
 --- a/src/amd/vulkan/radv_shader.h
 +++ b/src/amd/vulkan/radv_shader.h
-@@ -566,7 +566,9 @@
-       uint32_t force_nan_preserve_min_max : 1;
-       uint32_t force_exact_glsl_fma : 1;
+@@ -583,7 +583,9 @@ struct radv_compiler_info {
+       uint32_t gfx10_descriptor_alias_robust : 1;
        uint32_t nir_debug_info : 1;
--      uint32_t padding : 27;
+       uint32_t use_elf : 1;
+-      uint32_t padding : 25;
 +      uint32_t viola_ml : 1;
 +      uint32_t viola_ml_max_waves : 5;
-+      uint32_t padding : 21;
++      uint32_t padding : 19;
  
        int32_t force_aniso;
  
-diff -ruN a/src/amd/vulkan/radv_shader_info.h b/src/amd/vulkan/radv_shader_info.h
+diff --git a/src/amd/vulkan/radv_shader_info.h b/src/amd/vulkan/radv_shader_info.h
+index 33f1a9b..75490e6 100644
 --- a/src/amd/vulkan/radv_shader_info.h
 +++ b/src/amd/vulkan/radv_shader_info.h
-@@ -233,6 +233,9 @@
+@@ -234,6 +234,9 @@ struct radv_shader_info {
        bool has_query : 1; /* Task shader only */
  
        uint32_t derivative_group : 2;
@@ -1940,10 +1964,11 @@ diff -ruN a/src/amd/vulkan/radv_shader_info.h b/src/amd/vulkan/radv_shader_info.
     } cs;
     struct {
        ac_nir_tess_io_info io_info;
-diff -ruN a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
+diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
+index 3064006..f5d23c3 100644
 --- a/src/compiler/nir/nir_divergence_analysis.c
 +++ b/src/compiler/nir/nir_divergence_analysis.c
-@@ -1006,6 +1006,11 @@
+@@ -1040,6 +1040,11 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
     case nir_intrinsic_ballot_bit_count_inclusive:
     case nir_intrinsic_write_invocation_amd:
     case nir_intrinsic_mbcnt_amd:
@@ -1953,12 +1978,13 @@ diff -ruN a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_di
 +   case nir_intrinsic_dot4x2t_hi_i8_viola_amd:
 +   case nir_intrinsic_quant8x4_viola_amd:
     case nir_intrinsic_lane_permute_16_amd:
+    case nir_intrinsic_lane_permute_x16_amd:
     case nir_intrinsic_dpp16_shift_amd:
-    case nir_intrinsic_elect:
-diff -ruN a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 1c69db1..3e97e76 100644
 --- a/src/compiler/nir/nir_intrinsics.py
 +++ b/src/compiler/nir/nir_intrinsics.py
-@@ -2338,6 +2338,38 @@
+@@ -2407,6 +2407,38 @@ intrinsic("strict_wqm_coord_amd", src_comp=[0], dest_comp=0, bit_sizes=[32], ind
  intrinsic("cmat_muladd_amd", src_comp=[-1, -1, 0], dest_comp=0, bit_sizes=src2,
            indices=[SATURATE, NEG_LO_AMD, NEG_HI_AMD, SRC_BASE_TYPE, SRC_BASE_TYPE2], flags=SUBGROUP_FLAGS)
  

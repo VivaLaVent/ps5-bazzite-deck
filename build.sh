@@ -66,6 +66,8 @@ cfg CONFIG_DEBUG_INFO_BTF=y
 cfg CONFIG_USB_AUTOSUSPEND_DELAY=-1
 cfg CONFIG_LOG_BUF_SHIFT=20
 cfg CONFIG_MODULE_ALLOW_BTF_MISMATCH=y
+cfg CONFIG_RTC_HCTOSYS=y                # the system time from the console's clock at boot (patches/ps5-rtc.patch)
+cfg 'CONFIG_RTC_HCTOSYS_DEVICE="rtc0"'
 cfg CONFIG_MT7921E=m
 cfg '# CONFIG_PS5_GPUFREQ is not set'   # rmux's GPU clock driver: replaced by upstream's governor (drivers/ps5/gpufreq.c)
 cfg CONFIG_NF_CONNTRACK_NETBIOS_NS=m    # firewalld's samba-client service
@@ -81,7 +83,7 @@ git -C work/linux73 -c user.name=ps5-bazzite-deck -c user.email=ps5-bazzite-deck
 git -C work/linux73 -c user.name=ps5-bazzite-deck -c user.email=ps5-bazzite-deck@users.noreply.github.com tag -f -a "$KERNEL_TAG" -m "$KERNEL_TAG with PS5 patches"
 cp work/ps5-linux-patches/.config work/linux73/.config
 cp -r work/ps5-linux-patches work/linux73/ps5-linux-patches
-grep -E '^CONFIG_LSM=|^CONFIG_DEBUG_INFO_BTF=|^CONFIG_MT7921E=|^CONFIG_MODULE_ALLOW_BTF_MISMATCH=|^CONFIG_NF_CONNTRACK_NETBIOS_NS=' work/linux73/.config
+grep -E '^CONFIG_LSM=|^CONFIG_DEBUG_INFO_BTF=|^CONFIG_MT7921E=|^CONFIG_MODULE_ALLOW_BTF_MISMATCH=|^CONFIG_NF_CONNTRACK_NETBIOS_NS=|^CONFIG_RTC_HCTOSYS=' work/linux73/.config
 
 echo "==> 4. kernel package"
 ./build_image.sh --kernel-only --distro bazzite-deck --kernel "$PWD/work/linux73"

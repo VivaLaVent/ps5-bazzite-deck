@@ -1,13 +1,8 @@
-radv: compute queue on the base PS5 and Slim too
-
-The async compute threadgroup workaround from 0004 is what fixes GFX1013's compute queue (DryhoppedIPA,
-bc250-gfx1013-fix). AMD_PS5_COMPUTE_QUEUE=0 hides it again.
----
 diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
-index 39637cc..a35bd96 100644
+index 7bab67f..f4b29d2 100644
 --- a/src/amd/common/ac_gpu_info.c
 +++ b/src/amd/common/ac_gpu_info.c
-@@ -484,13 +484,13 @@ ac_fill_hw_ip_info(struct radeon_info *info, const struct drm_amdgpu_info_device
+@@ -499,13 +499,13 @@ ac_fill_hw_ip_info(struct radeon_info *info, const struct drm_amdgpu_info_device
         */
        info->ip[ip_type].num_queues = 1;
     } else if (ip_info->available_rings) {

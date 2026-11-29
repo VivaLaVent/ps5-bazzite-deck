@@ -177,8 +177,7 @@ G=$(vfl /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/app-ps5.
 mib() { case "$1" in ''|*[!0-9]*) echo "${1:-$2}" ;; *) echo "$(($1 / 1048576)) MiB" ;; esac; }
 echo "  Game budget (ps5-dmem): games $(mib "$G" "not running"), system floor $(mib "$(vfl /sys/fs/cgroup/user.slice/dmem.min)" "not set"); settings in ~/.config/ps5-dmem.conf"
 echo "  Memory: $(grep -o '\[[a-z]*\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) huge pages, GTT $(($(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null || echo 0) / 262144)) GiB, swap $(swapon --show=NAME,SIZE --noheadings 2>/dev/null | tr -s ' ' | tr '\n' ',' | sed 's/,$//')"
-R=$(cat /sys/module/amdgpu/parameters/ps5_scanout_reserve 2>/dev/null)
-if [ -n "$R" ]; then echo "  VRAM kept for the display (amdgpu.ps5_scanout_reserve): $R MiB"; else echo "  VRAM kept for the display: not in this kernel"; fi
+echo "  HDMI fixes: rearm_changed=$(cat /sys/module/hdmi/parameters/rearm_changed 2>/dev/null) verde_hdcp=$(cat /sys/module/hdmi/parameters/verde_hdcp 2>/dev/null) verde_hotplug_guard=$(cat /sys/module/hdmi/parameters/verde_hotplug_guard 2>/dev/null) audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null)"
 
 if [ -e /run/ostree-booted ]; then
   echo; echo "=== bootc"

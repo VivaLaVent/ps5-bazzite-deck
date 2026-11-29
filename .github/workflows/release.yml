@@ -122,7 +122,7 @@ jobs:
           python3 tools/release_notes.py "$TAG"
 
   image:
-    needs: [meta, kernel]
+    needs: [meta, kernel, loader]
     if: ${{ !inputs.resume }}
     permissions:
       contents: read
