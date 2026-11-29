@@ -13,7 +13,7 @@ has() { grep -qi "$2" <<< "$1"; }
 
 # --- identification
 if has "$PCI" '1002:13d[ac]'; then MODEL="PS5 Pro"
-elif has "$USB" '0e8d:3603' || has "$PCI" '14c3:'; then MODEL="PS5 Slim"
+elif has "$PCI" '1002:13db' || has "$USB" '0e8d:3603' || has "$PCI" '14c3:'; then MODEL="PS5 Slim"
 elif has "$USB" '1286:2059' || has "$PCI" '1b4b:2b56'; then MODEL="PS5 (original)"
 else MODEL="PS5 (unknown model)"; fi
 GPU=$(grep -o -i -m1 '1002:13d[a-c]\|1002:13f[9a-e]\|1002:143f' <<< "$PCI")

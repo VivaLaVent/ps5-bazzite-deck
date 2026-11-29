@@ -2,6 +2,12 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
+## [v3.1] – 2026-11-29
+Pre-release.
+- Kernel: `hdmi.rearm_changed=1`, a test switch, off by default (`patches/ps5-hdmi-rearm-changed.patch`). A Samsung QLED on a Pro re-announced four different EDIDs while starting; each counted as a different display, the re-arm was skipped, DP link training failed and the screen stayed white until the cable was re-plugged. With the switch, a changed EDID from the same TV (same identity bytes) is re-armed as well
+- `ps5-report` names a PS5 Slim by its GPU (1002:13db) first: early Slims have the IW620 Wi-Fi chip, so the Wi-Fi-based check called them "PS5 (original)"
+- Kernel: `hdmi.audio_channels=<2..8>`, a test switch, off by default (`patches/ps5-hdmi-audio-channels.patch`). amdgpu sets the HDMI chip's audio up once per mode set for the most channels the sink advertises (often 8), whatever is playing; silence in stereo while 7.1 works (#90), noise instead of Dolby Digital (#93), broken audio on a Pro (#79) and silent rear or side speakers fit that mismatch. The switch sets the chip up for N channels instead, to confirm the cause before the setup follows each stream
+
 ## [v3.0.4] – 2026-11-23
 Stable (promoted after the pre-release). Everything since v3.0 is in v3.0.1 to v3.0.4 below.
 - Game Mode VRAM floor: the session's own part reached nothing in v3.0.3 (`ps5-report`: `session 0 MiB`). The kernel gives the files it creates when a controller is switched on to whoever switched it on, and v3.0.3's system part switched dmem on inside the user manager as root, so `app.slice/dmem.min` was root's; the session walk stopped there. The system part now leaves that to the session, so those files are the user's, and the walk skips a level it can't write instead of stopping (the kernel passes protection on through a level whose own floor is 0). Found and traced by a tester with `sh -x`

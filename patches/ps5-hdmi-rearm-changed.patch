@@ -1,0 +1,64 @@
+PS5: HDMI: hdmi.rearm_changed, re-arm when the same TV re-announces a changed EDID (test switch, off by default)
+
+Some TVs re-announce a different EDID while they start: a Samsung QLED on a PS5 Pro (FLAVA3) announced four in a
+row, its VRR range and TMDS limit coming and going. The driver compares whole EDIDs, so each counted as a different
+display: hotplug, and the re-arm (re-training the link once the TV has settled) skipped. The compositor's mode set
+then met a TV still switching; DP link training failed ("could not get CR after 100 tries") and the screen stayed
+white until the cable was re-plugged.
+
+With hdmi.rearm_changed=1, a changed EDID with the same identity (manufacturer, product, serial, week, year; bytes
+8 to 17) still gets its hotplug and is re-armed as well. A different display is handled as before. Off by default:
+re-arming after every change could feed the announcement storm the same-sink rule prevents, on other TVs.
+Compiles without warnings; not run on a console.
+---
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 77eb285a6..7813e6930 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -131,6 +131,12 @@ static bool sink_scdc;		/* the sink's EDID has an HDMI Forum VSDB with SCDC */
+ 
+ static bool rearm = true;
+ module_param(rearm, bool, 0644);
++/* Test switch: a TV that re-announces a changed EDID while it starts (some Samsung models: VRR range and TMDS
++ * limit come and go) counts as a different display, so the re-arm is skipped and a failed link stays failed. */
++static bool rearm_changed;
++module_param(rearm_changed, bool, 0644);
++MODULE_PARM_DESC(rearm_changed, "PS5: also re-arm when the same TV re-announces a changed EDID (default off)");
++static u8 last_edid_id[10];
+ MODULE_PARM_DESC(rearm, "Set the picture up again when the same display re-announces itself (default on; test switch)");
+ static bool edid_keep = true;
+ module_param(edid_keep, bool, 0644);
+@@ -3212,7 +3218,7 @@ static bool have_edid_crc;
+ void hdmi_notification_handler(struct icc_msg *msg)
+ {
+ 	u32 crc;
+-	bool other, first;
++	bool other, first, same_tv;
+ 
+ 	/* PR #57: validate the ICC message before touching its payload */
+ 	if (msg->length < sizeof(*msg) + 4 || msg->length > ICC_MSG_MAX_SIZE)
+@@ -3263,6 +3269,10 @@ void hdmi_notification_handler(struct icc_msg *msg)
+ 			/* Same sink re-announcing: re-arm. A different one is set up by the hotplug and the compositor. */
+ 			crc = crc32_le(~0, &msg->data[4], length);
+ 			other = have_edid_crc && crc != last_edid_crc;
++			/* manufacturer, product, serial, week and year: the same TV with changed capabilities */
++			same_tv = have_edid_crc && length >= 18 && !memcmp(last_edid_id, &msg->data[4 + 8], 10);
++			if (length >= 18)
++				memcpy(last_edid_id, &msg->data[4 + 8], 10);
+ 			first = !have_edid_crc;
+ 			last_edid_crc = crc;
+ 			have_edid_crc = true;
+@@ -3277,10 +3287,12 @@ void hdmi_notification_handler(struct icc_msg *msg)
+ 					hotplug_handler(hotplug_data);
+ 				mutex_unlock(&hotplug_lock);
+ 			}
+-			if (other) {
++			if (other && !(same_tv && READ_ONCE(rearm_changed))) {
+ 				cancel_delayed_work(&rearm_work);
+ 				pr_info("different display, re-arm skipped\n");
+ 			} else if (READ_ONCE(rearm)) {
++				if (other)
++					pr_info("same display, changed EDID: re-arm\n");
+ 				rearm_announce = ktime_get();
+ 				mod_delayed_work(system_dfl_wq, &rearm_work,
+ 						 msecs_to_jiffies(REARM_SETTLE_MS));
