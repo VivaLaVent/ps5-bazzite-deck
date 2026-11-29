@@ -2,6 +2,14 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
+## [v3.2] – 2026-11-29
+Pre-release.
+- Game Mode VRAM budget, by Delta (`ps5-dmem`, tested by Max: Rift Apart, Returnal, Avowed and Miles Morales without "Failed to pin framebuffer" at VRAM splits of 2 GiB, 1 GiB and 512 MiB, overlay opened repeatedly). gamescope keeps a VRAM floor of its own and every Steam game shares one budget, so a game can no longer take the VRAM gamescope needs for a new buffer. His four scripts unchanged in `/usr/libexec/ps5-dmem`, his services and drop-ins in `/usr/lib/systemd`, his settings in `~/.config/ps5-dmem.conf` (copied from `/usr/share/ps5-bazzite-deck/ps5-dmem.conf` the first time). Our Game Mode hook runs his steps; a failure is logged and Game Mode starts without the budget. `ps5-vram-floor` keeps setting the floor of the three root-owned cgroup levels above the user's, as in the tests; its session part is replaced by his setup
+- VRAM 2 GB by default, existing installs included (once, marker `vram-2g`); 10 GiB GTT (`ttm.pages_limit=2621440`)
+- Memory: `transparent_hugepage=always`, `transparent_hugepage_shmem=within_size`, `init_on_alloc=0`, from benchmarks shared on Discord (memory set up 48 to 72% faster, GPU buffer import up to 94% faster; steady-state GPU speed unchanged)
+- A 10 GiB swap file below zram at `/var/swap/swapfile` (`ps5-swapfile`; `/swapfile` is on the read-only root with bootc), labelled `swapfile_t` for SELinux, created when 20 GiB are free; `/etc/ps5-bazzite-deck/swap-off` switches it off
+- `ps5-report` shows the game budget, huge pages, GTT and swap
+
 ## [v3.1] – 2026-11-29
 Pre-release.
 - Kernel: `hdmi.rearm_changed=1`, a test switch, off by default (`patches/ps5-hdmi-rearm-changed.patch`). A Samsung QLED on a Pro re-announced four different EDIDs while starting; each counted as a different display, the re-arm was skipped, DP link training failed and the screen stayed white until the cable was re-plugged. With the switch, a changed EDID from the same TV (same identity bytes) is re-armed as well

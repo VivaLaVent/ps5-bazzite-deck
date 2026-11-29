@@ -1,0 +1,594 @@
+#!/usr/bin/python3
+
+import argparse
+import configparser
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+GPU = "drm/0000:20:00.0/vram"
+MIB = 1024 * 1024
+MAX_CONFIG_MIB = 1024 * 1024
+
+CONFIG = Path.home() / ".config/ps5-dmem.conf"
+CAPACITY_FILE = Path("/sys/fs/cgroup/dmem.capacity")
+SLICE = "app-ps5-games.slice"
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+STATE_FILE = RUNTIME_DIR / "ps5-dmem-games-budget.state"
+
+DROPIN_DIR = Path.home() / ".config/systemd/user/app-steam-.scope.d"
+DROPIN = DROPIN_DIR / "90-ps5-shared-games.conf"
+DROPIN_CONTENT = "[Scope]\nSlice=app-ps5-games.slice\n"
+
+def log(message):
+    print(f"ps5-dmem-games-start: {message}", flush=True)
+
+def fail(message):
+    raise RuntimeError(message)
+
+def run_systemctl(*args):
+    result = subprocess.run(
+        ["systemctl", "--user", *args],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        fail(
+            f"systemctl {' '.join(args)} failed: "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+    return result.stdout.strip()
+
+def read_resource(path):
+    matches = []
+    for line in path.read_text().splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == GPU:
+            matches.append(fields[1])
+
+    if len(matches) != 1:
+        fail(f"Expected exactly one {GPU} entry in {path}")
+
+    return matches[0]
+
+def read_config():
+    if not CONFIG.is_file():
+        fail(f"Configuration missing: {CONFIG}")
+
+    permissions = stat.S_IMODE(CONFIG.stat().st_mode)
+    if permissions & 0o077:
+        fail(f"Configuration is accessible by group/others; expected mode 0600: {oct(permissions)}")
+
+    parser = configparser.ConfigParser(
+        interpolation=None,
+        strict=True,
+        empty_lines_in_values=False,
+    )
+    parser.optionxform = str
+
+    try:
+        with CONFIG.open() as handle:
+            parser.read_file(handle)
+    except (OSError, configparser.Error) as exc:
+        fail(f"Could not parse configuration: {exc}")
+
+    if not parser.has_section("budget"):
+        fail("Missing [budget] section")
+
+    required = {
+        "mode",
+        "headroom_mib",
+        "minimum_game_mib",
+        "fixed_game_mib",
+    }
+    actual = set(parser["budget"].keys())
+
+    missing = required - actual
+    unknown = actual - required
+
+    if missing:
+        fail(f"Missing budget settings: {', '.join(sorted(missing))}")
+    if unknown:
+        fail(f"Unknown budget settings: {', '.join(sorted(unknown))}")
+
+    mode = parser.get("budget", "mode").strip()
+    if mode not in ("auto", "fixed"):
+        fail(f"Invalid budget mode: {mode!r}")
+
+    values = {}
+    for key in ("headroom_mib", "minimum_game_mib", "fixed_game_mib"):
+        raw = parser.get("budget", key).strip()
+        if not re.fullmatch(r"[0-9]+", raw):
+            fail(f"{key} must be a non-negative decimal integer")
+        value = int(raw)
+
+        if value > MAX_CONFIG_MIB:
+            fail(f"{key} exceeds the safety maximum of {MAX_CONFIG_MIB} MiB")
+
+        if key != "headroom_mib" and value == 0:
+            fail(f"{key} must be greater than zero")
+
+        values[key] = value
+
+    return mode, values
+
+def calculate_budget(capacity):
+    mode, values = read_config()
+
+    headroom = values["headroom_mib"] * MIB
+    minimum = values["minimum_game_mib"] * MIB
+    fixed = values["fixed_game_mib"] * MIB
+
+    if mode == "auto":
+        budget = max(minimum, capacity - headroom)
+    else:
+        budget = fixed
+
+    budget = min(capacity, budget)
+
+    if budget <= 0:
+        fail("Calculated game budget is zero")
+
+    return mode, values, budget
+
+def inspect_slice():
+    uid = os.getuid()
+    expected_cgroup = (
+        f"/user.slice/user-{uid}.slice/user@{uid}.service/"
+        "app.slice/app-ps5.slice/app-ps5-games.slice"
+    )
+
+    actual_cgroup = run_systemctl(
+        "show", SLICE, "-p", "ControlGroup", "--value"
+    )
+
+    if actual_cgroup != expected_cgroup:
+        fail(
+            f"Unexpected {SLICE} ControlGroup: {actual_cgroup!r}; "
+            f"expected {expected_cgroup!r}"
+        )
+
+    slice_path = Path("/sys/fs/cgroup") / actual_cgroup.lstrip("/")
+
+    try:
+        resolved = slice_path.resolve(strict=True)
+    except OSError as exc:
+        fail(f"Cannot resolve shared slice cgroup: {exc}")
+
+    if resolved != slice_path:
+        fail(f"Shared slice path resolves unexpectedly: {resolved}")
+
+    if not slice_path.is_dir():
+        fail(f"Shared slice cgroup does not exist: {slice_path}")
+
+    controllers = (slice_path / "cgroup.controllers").read_text().split()
+    if "dmem" not in controllers:
+        fail("DMEM controller is not available in the shared game slice")
+
+    max_file = slice_path / "dmem.max"
+    if not max_file.is_file() or not os.access(max_file, os.W_OK):
+        fail("Shared slice dmem.max is missing or not writable")
+
+    current_max = read_resource(max_file)
+    if current_max != "max":
+        fail(
+            f"Shared slice dmem.max is not currently unlimited: "
+            f"{current_max!r}; refusing to overwrite unexpected state"
+        )
+
+    direct = (slice_path / "cgroup.procs").read_text().strip()
+    if direct:
+        fail(f"Shared slice has direct processes; refusing to proceed: {direct}")
+
+    children = []
+    with os.scandir(slice_path) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                children.append(entry.name)
+
+    if children:
+        fail(
+            "Shared slice has child cgroups; refusing to proceed: "
+            + ", ".join(sorted(children))
+        )
+
+    return slice_path, max_file
+
+def assert_empty_slice(slice_path):
+    direct = (slice_path / "cgroup.procs").read_text().strip()
+    if direct:
+        fail(f"Shared slice has direct processes: {direct}")
+
+    with os.scandir(slice_path) as entries:
+        children = [
+            entry.name for entry in entries
+            if entry.is_dir(follow_symlinks=False)
+        ]
+
+    if children:
+        fail("Shared slice has child cgroups: " + ", ".join(sorted(children)))
+
+
+def inspect_dropin():
+    if DROPIN_DIR.exists() and not DROPIN_DIR.is_dir():
+        fail(f"Drop-in directory path is not a directory: {DROPIN_DIR}")
+
+    if DROPIN_DIR.is_symlink():
+        fail(f"Refusing symlink drop-in directory: {DROPIN_DIR}")
+
+    if DROPIN.exists() or DROPIN.is_symlink():
+        fail(f"Refusing to overwrite existing drop-in: {DROPIN}")
+
+
+def inspect_session_state():
+    # Require a private runtime directory and no stale applied-budget record.
+    try:
+        runtime_stat = os.lstat(RUNTIME_DIR)
+    except OSError as exc:
+        fail(f"Cannot inspect user runtime directory {RUNTIME_DIR}: {exc}")
+
+    if not stat.S_ISDIR(runtime_stat.st_mode) or runtime_stat.st_uid != os.getuid():
+        fail(f"User runtime directory is not an owned, real directory: {RUNTIME_DIR}")
+    if stat.S_IMODE(runtime_stat.st_mode) & 0o077:
+        fail(f"User runtime directory is not private: {oct(stat.S_IMODE(runtime_stat.st_mode))}")
+    if not RUNTIME_DIR.is_absolute() or RUNTIME_DIR.resolve(strict=True) != RUNTIME_DIR:
+        fail(f"User runtime directory resolves unexpectedly: {RUNTIME_DIR}")
+
+    try:
+        os.lstat(STATE_FILE)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        fail(f"Cannot inspect previous applied-budget record: {exc}")
+    fail(f"Previous applied-budget record still exists: {STATE_FILE}; refusing a new session")
+
+
+def recover_stale_dropin(slice_path, max_file):
+    # A whole-host reboot clears /run/user and cgroupfs, but the routing
+    # drop-in under ~/.config survives. Remove only our exact drop-in when
+    # the session record is absent, the shared slice is unlimited and empty,
+    # and no Steam game scopes are active. Otherwise fail closed.
+    if not DROPIN.exists() and not DROPIN.is_symlink():
+        return
+
+    if DROPIN_DIR.is_symlink() or not DROPIN_DIR.is_dir():
+        fail(f"Cannot safely inspect stale routing drop-in directory: {DROPIN_DIR}")
+
+    try:
+        info = os.lstat(DROPIN)
+    except OSError as exc:
+        fail(f"Cannot inspect possible stale routing drop-in: {exc}")
+
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        fail("Stale routing drop-in is not a regular file owned by this user")
+    if stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1:
+        fail("Stale routing drop-in has unexpected permissions or link count")
+    try:
+        if DROPIN.read_text(encoding="utf-8") != DROPIN_CONTENT:
+            fail("Existing routing drop-in is not the exact expected PS5 configuration")
+    except OSError as exc:
+        fail(f"Cannot read possible stale routing drop-in: {exc}")
+
+    if read_resource(max_file) != "max":
+        fail("Cannot recover stale routing drop-in while shared dmem.max is restricted")
+    assert_empty_slice(slice_path)
+
+    units = run_systemctl(
+        "list-units", "--type=scope",
+        "--state=active,activating,deactivating",
+        "--plain", "--no-legend", "--no-pager",
+        "app-steam-app*.scope",
+    )
+    active = []
+    for line in units.splitlines():
+        fields = line.split()
+        if fields and re.fullmatch(r"app-steam-app[0-9]+-[0-9]+\.scope", fields[0]):
+            active.append(fields[0])
+    if active:
+        fail("Cannot recover stale routing drop-in while Steam game scopes are active: " + ", ".join(active))
+
+    # Verify the same inode and content immediately before removing it.
+    try:
+        current = os.lstat(DROPIN)
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            fail("Routing drop-in identity changed during stale-state recovery")
+        if DROPIN.read_text(encoding="utf-8") != DROPIN_CONTENT:
+            fail("Routing drop-in content changed during stale-state recovery")
+        DROPIN.unlink()
+    except OSError as exc:
+        fail(f"Could not remove verified stale routing drop-in: {exc}")
+
+    run_systemctl("daemon-reload")
+    if DROPIN.exists() or DROPIN.is_symlink():
+        fail("Stale routing drop-in still exists after removal")
+    if read_resource(max_file) != "max":
+        fail("Shared dmem.max changed during stale routing drop-in recovery")
+    assert_empty_slice(slice_path)
+    log("Recovered stale Steam scope-routing drop-in; no session record, cap, or active game scopes remained")
+
+
+def install_session_budget(value):
+    # Atomically create a mode-0600 record before applying the cgroup cap.
+    fd, temp_name = tempfile.mkstemp(prefix=".ps5-dmem-budget.", dir=RUNTIME_DIR)
+    temp_path = Path(temp_name)
+    identity = None
+    try:
+        os.fchmod(fd, 0o600)
+        content = f"PS5-DMEM-GAME-BUDGET-V1\nGPU={GPU}\nBUDGET={value}\n"
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp_stat = temp_path.stat()
+        identity = (temp_stat.st_dev, temp_stat.st_ino)
+        # Hard-link installation is atomic and refuses to replace an existing record.
+        os.link(temp_path, STATE_FILE)
+        return identity
+
+    except BaseException:
+        if identity is not None:
+            try:
+                current = os.lstat(STATE_FILE)
+                if (current.st_dev, current.st_ino) == identity:
+                    STATE_FILE.unlink()
+                else:
+                    log("CRITICAL: applied-budget record identity changed during installation; refusing to remove it")
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log(f"CRITICAL: could not remove partial applied-budget record: {exc}")
+        raise
+
+    finally:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log(f"WARNING: could not remove temporary budget file {temp_path}: {exc}")
+
+
+def remove_session_budget(identity):
+    # Remove only the exact private record inode created by this startup invocation.
+    try:
+        current = os.lstat(STATE_FILE)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(current.st_mode) or current.st_uid != os.getuid():
+        fail("Applied-budget record changed type or owner during startup rollback")
+    if stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1:
+        fail("Applied-budget record permissions or link count changed during startup rollback")
+    if identity is None or (current.st_dev, current.st_ino) != identity:
+        fail("Applied-budget record identity changed during startup rollback")
+    STATE_FILE.unlink()
+
+
+def write_limit(max_file, value):
+    with max_file.open("w") as handle:
+        handle.write(f"{GPU} {value}\n")
+
+def install_dropin():
+    DROPIN_DIR.mkdir(parents=True, exist_ok=True)
+
+    fd, temp_name = tempfile.mkstemp(
+        prefix=".ps5-dmem-games-start.",
+        dir=DROPIN_DIR,
+    )
+    temp_path = Path(temp_name)
+    identity = None
+
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(DROPIN_CONTENT)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        temp_stat = temp_path.stat()
+        identity = (temp_stat.st_dev, temp_stat.st_ino)
+
+        # Hard-link installation fails rather than replacing an existing file.
+        os.link(temp_path, DROPIN)
+        return identity
+
+    except BaseException:
+        # If installation succeeded but this function did not return,
+        # remove the destination only if it is still our exact inode.
+        if identity is not None:
+            try:
+                current = os.lstat(DROPIN)
+                current_identity = (current.st_dev, current.st_ino)
+
+                if current_identity == identity:
+                    DROPIN.unlink()
+                else:
+                    log("CRITICAL: drop-in identity changed during installation; "
+                        "refusing to remove it")
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log(f"CRITICAL: could not clean up partial drop-in: {exc}")
+
+        raise
+
+    finally:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log(f"WARNING: could not remove temporary file {temp_path}: {exc}")
+
+def main():
+    args_parser = argparse.ArgumentParser()
+    args_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply the shared budget and install the Steam scope drop-in",
+    )
+    args = args_parser.parse_args()
+
+    if not CAPACITY_FILE.is_file():
+        fail(f"Kernel DMEM capacity file missing: {CAPACITY_FILE}")
+
+    capacity_text = read_resource(CAPACITY_FILE)
+    if not re.fullmatch(r"[1-9][0-9]*", capacity_text):
+        fail(f"Invalid kernel DMEM capacity: {capacity_text!r}")
+
+    capacity = int(capacity_text)
+    if capacity > (2**63 - 1):
+        fail("Kernel DMEM capacity exceeds the supported integer range")
+
+    mode, values, budget = calculate_budget(capacity)
+    slice_path, max_file = inspect_slice()
+    inspect_session_state()
+    recover_stale_dropin(slice_path, max_file)
+    inspect_dropin()
+
+    log(f"Capacity: {capacity} bytes ({capacity // MIB} MiB)")
+    log(f"Mode: {mode}")
+    log(f"Headroom setting: {values['headroom_mib']} MiB")
+    log(f"Minimum game budget: {values['minimum_game_mib']} MiB")
+    log(f"Calculated shared game budget: {budget} bytes ({budget // MIB} MiB)")
+    log(f"Capacity outside game budget: {capacity - budget} bytes")
+    log(f"Validated shared slice: {slice_path}")
+    log(f"Validated empty slice and absent drop-in: {DROPIN}")
+
+    if not args.apply:
+        log("CHECK ONLY: no cgroup or systemd configuration was changed")
+        log("Use --apply only after the check-only results have been reviewed")
+        return
+
+    old_max = read_resource(max_file)
+    limit_changed = False
+    dropin_created = False
+    dropin_identity = None
+    state_created = False
+    state_identity = None
+    reload_attempted = False
+
+    try:
+        # Recheck immediately before making live changes.
+        assert_empty_slice(slice_path)
+
+        # Record the exact session budget first. The record is atomic,
+        # private to this user, and lets ExecStopPost clean up even if
+        # ps5-dmem.conf changes while this session is running.
+        state_identity = install_session_budget(budget)
+        state_created = True
+
+        # Apply the parent cap before routing new Steam scopes into it.
+        # Mark the attempt first so a partially successful write rolls back.
+        limit_changed = True
+        write_limit(max_file, budget)
+
+        if read_resource(max_file) != str(budget):
+            fail("Shared game budget readback mismatch")
+
+        # Do not install the routing rule if a scope appeared meanwhile.
+        assert_empty_slice(slice_path)
+
+        dropin_identity = install_dropin()
+        dropin_created = True
+
+        reload_attempted = True
+        run_systemctl("daemon-reload")
+
+        if read_resource(max_file) != str(budget):
+            fail("Shared game budget changed after daemon-reload")
+
+        if DROPIN.read_text() != DROPIN_CONTENT:
+            fail("Installed scope-prefix drop-in content verification failed")
+
+    except Exception:
+        rollback_errors = []
+
+        # Never relax the cap unless the slice is confirmed empty.
+        try:
+            assert_empty_slice(slice_path)
+            slice_is_empty = True
+        except Exception as exc:
+            slice_is_empty = False
+            rollback_errors.append(f"cannot prove slice is empty: {exc}")
+
+        # Remove only the exact drop-in inode installed by this invocation.
+        if dropin_created:
+            try:
+                current = DROPIN.stat()
+                identity = (current.st_dev, current.st_ino)
+
+                if identity != dropin_identity:
+                    rollback_errors.append(
+                        "drop-in identity changed; refusing to remove it"
+                    )
+                else:
+                    DROPIN.unlink()
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                rollback_errors.append(f"could not remove our drop-in: {exc}")
+
+        reload_ok = not reload_attempted
+        if reload_attempted:
+            try:
+                run_systemctl("daemon-reload")
+                reload_ok = True
+            except Exception as exc:
+                rollback_errors.append(f"daemon-reload rollback failed: {exc}")
+
+        # Check the actual filesystem state after attempted removal/reload.
+        try:
+            dropin_absent = not DROPIN.exists() and not DROPIN.is_symlink()
+        except OSError as exc:
+            dropin_absent = False
+            rollback_errors.append(f"could not verify drop-in state: {exc}")
+
+        if limit_changed:
+            if slice_is_empty and dropin_absent and reload_ok:
+                try:
+                    write_limit(max_file, old_max)
+                    if read_resource(max_file) != old_max:
+                        rollback_errors.append(
+                            "previous dmem.max value did not read back"
+                        )
+                except Exception as exc:
+                    rollback_errors.append(
+                        f"could not restore previous dmem.max: {exc}"
+                    )
+            else:
+                rollback_errors.append(
+                    "preserved restrictive cap because safe rollback "
+                    "conditions were not all satisfied"
+                )
+
+        if state_created and not rollback_errors:
+            try:
+                remove_session_budget(state_identity)
+            except Exception as exc:
+                rollback_errors.append(f"could not remove applied-budget record: {exc}")
+
+        if rollback_errors:
+            log("CRITICAL: rollback was incomplete:")
+            for error in rollback_errors:
+                log(f"  {error}")
+            log("Inspect the slice, dmem.max and drop-in before proceeding")
+        else:
+            log("Rollback completed; previous empty-slice state restored")
+
+        raise
+
+    log("Shared game budget applied and verified")
+    log(f"Session applied-budget record installed: {STATE_FILE}")
+    log(f"Steam scope-prefix drop-in installed: {DROPIN}")
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        log(f"ERROR: {exc}")
+        sys.exit(1)

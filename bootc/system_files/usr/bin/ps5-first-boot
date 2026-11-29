@@ -1,5 +1,6 @@
 #!/bin/bash
-# Once per install, each part with its own marker: 6 GB VRAM on every console, and Desktop Mode as the default session.
+# Once per install, each part with its own marker: 2 GB VRAM on every console (Game Mode's VRAM budget keeps games in
+# system memory; existing installs change once too), and Desktop Mode as the default session.
 # Later changes by the user are kept (Steam's Game Mode setting for the default session turns the second off again).
 # The PS5 Pro used to get an 80 °C GPU limit here, the same as the fan's target, so the GPU slowed down whenever
 # the fan held its temperature: removed once where this script had added it; the kernel's 85 °C applies, as on
@@ -15,10 +16,10 @@ if [ ! -e "$D/desktop-default" ] && [ -x /usr/libexec/bazzite-autologin ]; then
 fi
 E=; for d in /efi /boot/efi; do [ -f "$d/cmdline.txt" ] && { E=$d; break; }; done
 [ -n "$E" ] || exit 0
-if [ ! -e "$D/vram-6g" ]; then
-    echo 0x180000000 > "$E/vram.txt"
-    touch "$D/vram-6g"
-    echo "6 GB VRAM set in $E/vram.txt; used from the next start with the loader"
+if [ ! -e "$D/vram-2g" ]; then
+    echo 0x80000000 > "$E/vram.txt"
+    touch "$D/vram-2g"
+    echo "2 GB VRAM set in $E/vram.txt; used from the next start with the loader"
 fi
 if grep -qsiE '^0x13d[ac]$' /sys/bus/pci/devices/0000:20:00.0/device && [ ! -e "$D/pro-limit-85" ]; then
     if grep -qE '(^| )ps5_gpufreq\.temp_limit=80( |$)' "$E/cmdline.txt"; then

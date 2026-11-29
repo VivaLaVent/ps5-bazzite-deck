@@ -1,0 +1,22 @@
+#!/bin/sh
+# A 10 GiB swap file below zram in priority: Game Mode's VRAM budget (2 GB VRAM, 10 GiB GTT) leaves games much of
+# their memory in system RAM, and the tests behind it ran with swap (Delta, Max). Created once when twice its size
+# is free; switched on at every start. Off for good: sudo touch /etc/ps5-bazzite-deck/swap-off
+F=/var/swap/swapfile
+G=10
+[ -e /etc/ps5-bazzite-deck/swap-off ] && exit 0
+if [ ! -e "$F" ]; then
+    free=$(df --output=avail -BG /var | tail -1 | tr -dc 0-9)
+    [ "${free:-0}" -ge $((G * 2)) ] || { echo "no swap file: ${free:-0} GiB free, $((G * 2)) GiB needed"; exit 0; }
+    mkdir -p /var/swap
+    if [ "$(stat -f -c %T /var)" = btrfs ]; then
+        btrfs filesystem mkswapfile --size "${G}g" "$F" >/dev/null || { rm -f "$F"; exit 0; }
+    else
+        { fallocate -l "${G}G" "$F" && chmod 600 "$F" && mkswap -q "$F"; } || { rm -f "$F"; exit 0; }
+    fi
+    echo "created a ${G} GiB swap file at $F"
+fi
+# SELinux: a service may only switch on swap that carries this label (a manual sudo swapon works without it)
+chcon -t swapfile_t "$F" 2>/dev/null || true
+swapon --priority 10 "$F" || echo "swapon failed for $F"
+exit 0

@@ -1,7 +1,23 @@
 # PS5 Bazzite Deck. gamescope-session-plus sources this after Bazzite's own session file and before it starts gamescope.
 
-# VRAM floor for this session (ps5-vram-floor): gamescope's scanout stays in VRAM when a game fills it
-/usr/bin/ps5-vram-floor self
+# Game Mode's VRAM budget (ps5-dmem, by Delta; tested by Max): gamescope keeps a VRAM floor of its own, and every
+# Steam game shares one budget, so a game can't take the VRAM gamescope needs for a new buffer ("Failed to pin
+# framebuffer"). Settings in ~/.config/ps5-dmem.conf, copied from the image's defaults the first time. His scripts work
+# inside the user's cgroups; the floor of the three root-owned levels above them still comes from ps5-vram-floor, as
+# in the tests (v3.0.4, v3.1).
+[ -e "$HOME/.config/ps5-dmem.conf" ] || install -D -m 600 /usr/share/ps5-bazzite-deck/ps5-dmem.conf "$HOME/.config/ps5-dmem.conf" 2>/dev/null
+ps5_dmem_start() {
+	local pid_file="${XDG_RUNTIME_DIR:-}/ps5-dmem-gamescope.pid"
+	[[ "${gamescope_pid:-}" =~ ^[1-9][0-9]*$ && -d "${XDG_RUNTIME_DIR:-}" ]] || return 1
+	{ printf '%s\n' "$gamescope_pid" > "$pid_file.$$" && mv -f "$pid_file.$$" "$pid_file"; } || return 1
+	systemctl --user start ps5-dmem-setup.service &&
+		systemctl --user start app-ps5-games.slice &&
+		/usr/libexec/ps5-dmem/ps5-dmem-games-start --apply &&
+		systemctl --user start ps5-dmem-game-monitor-shared.service && return 0
+	systemctl --user stop ps5-dmem-game-monitor-shared.service 2>/dev/null
+	rm -f "$pid_file"
+	return 1
+}
 # DirectMesh is for Steam and the games, not for gamescope itself: as the compositor's driver it drew a coloured block
 # on screen in Game Mode (#78). gamescope starts without it; post_gamescope_start, which runs once gamescope is up and
 # before Steam starts, gives it back to everything started after that.
@@ -14,6 +30,7 @@ declare -F ps5_session_post_gamescope_start >/dev/null || ps5_session_post_games
 post_gamescope_start() {
 	[ -z "$PS5_DIRECTMESH" ] || export VK_DRIVER_FILES=$PS5_DIRECTMESH
 	ps5_session_post_gamescope_start
+	ps5_dmem_start || echo "ps5-dmem: VRAM budget not set up, Game Mode runs without it (journalctl --user -u ps5-dmem-setup)" >&2
 	[ -n "${gamescope_pid:-}" ] || return 0
 	(
 		set +x

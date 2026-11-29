@@ -1,0 +1,141 @@
+#!/usr/bin/bash
+set -Eeuo pipefail
+
+GPU='drm/0000:20:00.0/vram'
+LIMIT=33554432
+PID_FILE="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/ps5-dmem-gamescope.pid"
+
+log() {
+    printf 'ps5-dmem-setup: %s\n' "$*"
+}
+
+fail() {
+    log "ERROR: $*"
+    exit 1
+}
+
+# Read the current compositor PID supplied by the launcher hook.
+[[ -r "$PID_FILE" ]] || fail "PID file not found: $PID_FILE"
+read -r GAMESCOPE_PID < "$PID_FILE"
+[[ "$GAMESCOPE_PID" =~ ^[1-9][0-9]*$ ]] || fail "Invalid Gamescope PID: $GAMESCOPE_PID"
+[[ -d "/proc/$GAMESCOPE_PID" ]] || fail "Gamescope PID is no longer running: $GAMESCOPE_PID"
+[[ -r "/proc/$GAMESCOPE_PID/cgroup" ]] || fail "Cannot read cgroup for Gamescope PID $GAMESCOPE_PID"
+
+CG=$(awk -F: '$1 == "0" {print $3}' "/proc/$GAMESCOPE_PID/cgroup")
+[[ -n "$CG" ]] || fail "Could not find unified cgroup for Gamescope PID $GAMESCOPE_PID"
+
+BASE="/sys/fs/cgroup$CG"
+PARENT=$(dirname "$BASE")
+STAGING="$BASE/dmem-staging"
+LIMITED="$BASE/dmem-limited"
+GAMESCOPE="$BASE/dmem-gamescope"
+
+[[ -d "$BASE" ]] || fail "Gamescope cgroup does not exist: $BASE"
+[[ "$(basename "$BASE")" == 'gamescope-session-plus@ogui-steam.service' ]] ||
+    fail "Unexpected Gamescope cgroup: $BASE"
+[[ -d "$PARENT" ]] || fail "Gamescope parent cgroup does not exist: $PARENT"
+[[ "$(basename "$PARENT")" == 'app-gamescope\x2dsession\x2dplus.slice' ]] ||
+    fail "Unexpected Gamescope parent slice: $PARENT"
+
+log "Starting setup: PID=$GAMESCOPE_PID cgroup=$BASE"
+
+# The booster enables DMEM in the general hierarchy asynchronously.
+# Wait only for the actual kernel readiness condition, not for a guessed delay.
+if ! grep -qw dmem "$PARENT/cgroup.controllers"; then
+    log "Waiting for parent to expose dmem (maximum 60 seconds)"
+    READY=0
+    for ((i=0; i<600; i++)); do
+        if [[ -r "$PARENT/cgroup.controllers" ]] && grep -qw dmem "$PARENT/cgroup.controllers"; then
+            READY=1
+            break
+        fi
+        sleep 0.1
+    done
+    (( READY == 1 )) || fail "Parent did not expose dmem within 60 seconds: $PARENT"
+    log "Parent exposed dmem after $i polling intervals of 100 ms"
+fi
+
+# The session parent slice should never have processes directly attached.
+# Do not wait for this: an occupied parent is an unexpected hierarchy state.
+PARENT_PROCS=$(cat "$PARENT/cgroup.procs") || fail "Could not read parent cgroup.procs"
+[[ -z "$PARENT_PROCS" ]] || fail "Parent contains processes; refusing to enable dmem: $PARENT_PROCS"
+
+# Enable DMEM in the Gamescope parent slice so the service receives it.
+if ! grep -qw dmem "$PARENT/cgroup.subtree_control"; then
+    echo '+dmem' > "$PARENT/cgroup.subtree_control" || fail "Could not enable dmem at parent"
+fi
+grep -qw dmem "$PARENT/cgroup.subtree_control" || fail "dmem did not become enabled at parent"
+
+grep -qw dmem "$BASE/cgroup.controllers" || fail "Gamescope service cgroup does not expose dmem"
+
+# Validate the compositor is still directly in the service cgroup before creating anything.
+grep -qx "$GAMESCOPE_PID" "$BASE/cgroup.procs" ||
+    fail "Gamescope PID $GAMESCOPE_PID is not directly in $BASE"
+
+# Refuse to overwrite a partial or unexpected previous setup.
+for C in "$STAGING" "$LIMITED" "$GAMESCOPE"; do
+    [[ ! -e "$C" ]] || fail "Unexpected existing cgroup: $C"
+done
+
+mkdir "$STAGING" "$LIMITED" "$GAMESCOPE" || fail "Could not create child cgroups"
+
+# Move the compositor into its unrestricted child cgroup.
+echo "$GAMESCOPE_PID" > "$GAMESCOPE/cgroup.procs" ||
+    fail "Could not move Gamescope into its unrestricted group"
+
+# Stage all remaining service processes using stable cgroup.procs snapshots.
+for ((i=0; i<50; i++)); do
+    mapfile -t PIDS < "$BASE/cgroup.procs"
+    ((${#PIDS[@]})) || break
+
+    for PID in "${PIDS[@]}"; do
+        if ! echo "$PID" > "$STAGING/cgroup.procs"; then
+            [[ ! -d "/proc/$PID" ]] || fail "Could not stage process $PID"
+        fi
+    done
+done
+
+[[ -z "$(cat "$BASE/cgroup.procs")" ]] ||
+    fail "Processes remain in the service cgroup after 50 staging passes"
+
+# Enable DMEM for the final child groups.
+if ! grep -qw dmem "$BASE/cgroup.subtree_control"; then
+    echo '+dmem' > "$BASE/cgroup.subtree_control" ||
+        fail "Could not enable dmem at the Gamescope service cgroup"
+fi
+grep -qw dmem "$BASE/cgroup.subtree_control" ||
+    fail "dmem did not become enabled at the Gamescope service cgroup"
+
+# Gamescope is unrestricted; all other session processes share 32 MiB.
+echo "$GPU max" > "$GAMESCOPE/dmem.max" || fail "Could not set Gamescope dmem.max"
+echo "$GPU $LIMIT" > "$LIMITED/dmem.max" || fail "Could not set limited dmem.max"
+
+# Move staged processes into the shared limited group, again using snapshots.
+for ((i=0; i<50; i++)); do
+    mapfile -t PIDS < "$STAGING/cgroup.procs"
+    ((${#PIDS[@]})) || break
+
+    for PID in "${PIDS[@]}"; do
+        if ! echo "$PID" > "$LIMITED/cgroup.procs"; then
+            [[ ! -d "/proc/$PID" ]] || fail "Could not limit process $PID"
+        fi
+    done
+done
+
+[[ -z "$(cat "$STAGING/cgroup.procs")" ]] ||
+    fail "Processes remain in staging after 50 migration passes"
+rmdir "$STAGING" || fail "Could not remove empty staging cgroup"
+
+# Final verification.
+grep -qw dmem "$BASE/cgroup.subtree_control" || fail "DMEM is not enabled at the service cgroup"
+[[ "$(cat "$GAMESCOPE/dmem.max")" == "$GPU max" ]] || fail "Gamescope limit verification failed"
+[[ "$(cat "$LIMITED/dmem.max")" == "$GPU $LIMIT" ]] || fail "Limited-group limit verification failed"
+grep -qx "$GAMESCOPE_PID" "$GAMESCOPE/cgroup.procs" ||
+    fail "Gamescope PID is not in dmem-gamescope after migration"
+[[ -z "$(cat "$BASE/cgroup.procs")" ]] || fail "Processes unexpectedly remain in the service cgroup"
+
+rm -f -- "$PID_FILE"
+log "Setup complete"
+log "Gamescope unrestricted; other session processes share a ${LIMIT}-byte limit"
+log "Gamescope group: $GAMESCOPE"
+log "Limited group:   $LIMITED"

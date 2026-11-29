@@ -5,7 +5,7 @@ set -uo pipefail
 H=$(cd "$(dirname "$0")/.." && pwd)/system_files/etc/gamescope-session-plus/sessions.d/steam
 fail=0; check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fail=1; fi; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-sed 's#^/usr/bin/ps5-vram-floor self$#:#' "$H" > "$T/hook"
+cp "$H" "$T/hook"
 cat > "$T/session" << 'S'
 #!/bin/bash
 post_gamescope_start() { echo "bazzite's own hook ran" > "$OUT/own"; }

@@ -173,9 +173,10 @@ journalctl -b -u ps5-first-boot --no-pager -o cat 2>/dev/null | tail -3 | sed 's
 command -v ps5-perf >/dev/null && ps5-perf status | sed 's/^/  /'
 command -v ps5-directmesh >/dev/null && echo "  $(ps5-directmesh status)"
 vfl() { cat "$@" 2>/dev/null | awk '$1 == "drm/0000:20:00.0/vram" { print $2; exit }'; }
-F=$(vfl /sys/fs/cgroup/user.slice/dmem.min); G=$(vfl /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/app-gamescope*/gamescope-session-plus@*.service/dmem.min)
-mib() { if [ -n "$1" ]; then echo "$(($1 / 1048576)) MiB"; else echo "$2"; fi; }
-echo "  VRAM floor for Game Mode: system $(mib "$F" "not set"), session $(mib "$G" "not running")"
+G=$(vfl /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/app-ps5.slice/app-ps5-games.slice/dmem.max)
+mib() { case "$1" in ''|*[!0-9]*) echo "${1:-$2}" ;; *) echo "$(($1 / 1048576)) MiB" ;; esac; }
+echo "  Game budget (ps5-dmem): games $(mib "$G" "not running"), system floor $(mib "$(vfl /sys/fs/cgroup/user.slice/dmem.min)" "not set"); settings in ~/.config/ps5-dmem.conf"
+echo "  Memory: $(grep -o '\[[a-z]*\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) huge pages, GTT $(($(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null || echo 0) / 262144)) GiB, swap $(swapon --show=NAME,SIZE --noheadings 2>/dev/null | tr -s ' ' | tr '\n' ',' | sed 's/,$//')"
 R=$(cat /sys/module/amdgpu/parameters/ps5_scanout_reserve 2>/dev/null)
 if [ -n "$R" ]; then echo "  VRAM kept for the display (amdgpu.ps5_scanout_reserve): $R MiB"; else echo "  VRAM kept for the display: not in this kernel"; fi
 

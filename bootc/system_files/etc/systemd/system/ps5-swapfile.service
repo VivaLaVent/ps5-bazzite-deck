@@ -1,0 +1,12 @@
+[Unit]
+Description=PS5 Bazzite Deck: 10 GiB swap file below zram (ps5-swapfile)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/ps5-swapfile
+ExecStop=-/usr/sbin/swapoff /var/swap/swapfile
+
+[Install]
+WantedBy=multi-user.target

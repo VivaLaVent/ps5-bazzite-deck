@@ -1,0 +1,8 @@
+[Unit]
+Description=Configure DMEM cgroups for the Gamescope session
+After=graphical-session-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/ps5-dmem/ps5-dmem-setup
+TimeoutStartSec=150s
