@@ -49,7 +49,7 @@ index aae6e0b..7bab67f 100644
     fprintf(f, "    has_ngg_passthru_no_msg = %i\n", info->compiler_info.has_ngg_passthru_no_msg);
     fprintf(f, "    local_invocation_ids_packed = %i\n", info->compiler_info.local_invocation_ids_packed);
 diff --git a/src/amd/common/ac_gpu_info.h b/src/amd/common/ac_gpu_info.h
-index 04aa1ab..641e337 100644
+index 04aa1ab..299663f 100644
 --- a/src/amd/common/ac_gpu_info.h
 +++ b/src/amd/common/ac_gpu_info.h
 @@ -140,6 +140,10 @@ struct ac_compiler_info {
@@ -63,6 +63,15 @@ index 04aa1ab..641e337 100644
     /* Device supports hardware-accelerated raytracing using
      * image_bvh*_intersect_ray instructions
      */
+@@ -230,7 +234,7 @@ struct ac_compiler_info {
+    uint32_t has_smem_with_null_prt_bug : 1;
+    uint32_t has_desc_resource_level : 1;
+ 
+-   uint32_t reserved : 2;
++   uint32_t reserved : 1;
+ };
+ 
+ struct radeon_info {
 @@ -594,6 +598,19 @@ uint32_t ac_gfx103_get_cu_mask_ps(const struct radeon_info *info);
   */
  #define AC_MESH_SCRATCH_ENTRY_BYTES (160 * 1024)
@@ -1774,21 +1783,21 @@ index 0000000..54dd03a
 +   return progress;
 +}
 diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
-index da2a20c..3c88998 100644
+index da2a20c..f581ede 100644
 --- a/src/amd/vulkan/radv_device.c
 +++ b/src/amd/vulkan/radv_device.c
-@@ -1244,6 +1244,11 @@ radv_device_init_compiler_info(struct radv_device *device)
-             .mitigate_smem_oob =
+@@ -1245,6 +1245,11 @@ radv_device_init_compiler_info(struct radv_device *device)
                 pdev->info.compiler_info.has_smem_oob_access_bug && !RADV_DEBUG(instance, NO_SMEM_MITIGATION),
              .mitigate_smem_with_null_prt =
+                pdev->info.compiler_info.has_smem_with_null_prt_bug && radv_sparse_enabled(pdev),
 +            .viola_ml = pdev->use_viola_ml,
 +            .viola_ml_max_waves =
 +               pdev->use_viola_ml ? CLAMP(debug_get_num_option("RADV_VIOLA_ML_MAX_WAVES", 10), 0,
 +                                          pdev->info.compiler_info.max_waves_per_simd)
 +                                  : 0,
-                pdev->info.compiler_info.has_smem_with_null_prt_bug && radv_sparse_enabled(pdev),
              .bvh8 = radv_use_bvh8(pdev),
              .no_rt = RADV_DEBUG(instance, NO_RT),
+             .rt_cps = !!(instance->perftest_flags & RADV_PERFTEST_RT_CPS),
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
 index 644f4d1..2f79453 100644
 --- a/src/amd/vulkan/radv_physical_device.c
