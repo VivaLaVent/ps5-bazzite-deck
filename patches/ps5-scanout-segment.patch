@@ -12,39 +12,71 @@ This keeps one window of VRAM, amdgpu.ps5_scanout_segment MiB, free of anything 
    their fixed offsets) as the lowest 2 MiB-aligned window of visible VRAM with nothing unmovable in it, and never
    moves afterwards.
  - Movable buffers may live in it, and ordinary allocations are not changed: the buddy allocator fills VRAM from the
-   top, so a segment at the bottom is used last, once the rest of VRAM is full.
+   top, so a segment at the bottom is used last, once the rest of VRAM is full. Under pressure TTM evicts that data
+   like any other. Idle framebuffers wholly inside the segment are never evicted by an allocation
+   (amdgpu_vram_mgr_intersects()): they are still in the compositor's rotation, being drawn into for a coming frame.
  - Unmovable allocations (kernel BOs, pins other than framebuffers) are placed as usual and, only if they landed in
    the segment, placed again above it. A non-framebuffer pin of a buffer in the segment moves it out first.
- - A framebuffer pin (amdgpu_bo_pin_scanout(), from amdgpu_dm's prepare_fb; cursors excluded) picks one exact slot:
-   a buffer already in the segment stays where it is (every flip); otherwise a free slot; otherwise the slot that is
-   cheapest to clear (idle framebuffers count four times their size). The placement is narrowed to that exact range,
-   so the buddy allocator does no power-of-two rounding (two 4K framebuffers fit in 64 MiB) and TTM evicts only what
+ - A framebuffer pin (amdgpu_bo_pin_scanout(), from amdgpu_dm's prepare_fb; cursors excluded) goes, in this order:
+     1. where it is, if it is already contiguous in visible VRAM, inside the segment or not (every flip; a
+        framebuffer that once had to go elsewhere is not moved into the segment again on its next flip);
+     2. into a slot of the segment that is free or holds only movable data, the cheapest to clear first;
+     3. anywhere in VRAM, as without the segment.
+   Another framebuffer is never moved to make room. For 2 the placement is narrowed to that exact range, so the
+   buddy allocator does no power-of-two rounding (two 4K framebuffers fit in 64 MiB) and TTM evicts only what
    overlaps the slot, to GTT, past dmem cgroup protection for that request only
    (ttm_operation_ctx.ps5_bypass_dmem_protection); pinned BOs and eviction_valuable() still apply. While a slot is
    being cleared, new allocations are kept out of the segment.
- - TTM evicts with trylocks only here, so a slot whose occupant is busy at that moment is skipped and another (or the
-   same one ~1 ms later) is tried, up to 8 attempts; then the pin falls back to plain amdgpu_bo_pin() anywhere in
-   VRAM, as without the segment.
- - Ordinary allocations never evict segment residents (amdgpu_vram_mgr_intersects()), so an idle framebuffer is not
-   pushed to GTT by game pressure between flips.
- - debugfs amdgpu_vram_mm gains two lines: PS5_SCANOUT_SEGMENT (range; pinned, movable, kernel and fixed-reserved
-   bytes; largest free run) and PS5_SCANOUT_SEGMENT_PINS (resident / free_slot / evicted / retries / fallback /
-   unmovable_redo).
+   TTM evicts with trylocks only here, so a slot whose occupant is busy at that moment is skipped and another (or
+   the same one ~1 ms later) is tried, up to 8 attempts. If 3 fails as well the pin fails as it would without the
+   segment, with a rate-limited "PS5 scanout segment: could not pin" message.
+ - No memory is allocated under the VRAM manager's mutex: the snapshot of what occupies the segment goes into an
+   array allocated beforehand; if VRAM changed so that it no longer fits, the lock is dropped, the array grown and
+   the snapshot taken again (up to 4 times, then -EBUSY and the next stage).
+ - debugfs amdgpu_vram_mm gains three lines:
+     PS5_SCANOUT_SEGMENT: range; pinned, idle_fb, movable, kernel and fixed-reserved bytes in it; largest free run
+     PS5_SCANOUT_FRAMEBUFFERS: framebuffer bytes pinned now and at peak (to size the segment)
+     PS5_SCANOUT_SEGMENT_PINS: resident / resident_outside / free_slot / evicted / retries / outside / failed /
+                               unmovable_redo
 
 amdgpu_bo_pin() marks the buffer it places (ps5_pinning, as ps5-scanout-reserve.patch did) so that the VRAM manager
 can tell pins from other allocations. 0 (the default) leaves every path as before.
 
-Tested on a PS5 on the v3.0.4 image (Linux 7.3.5, this change on top of that series), with ps5-vram-floor at 0 and no
-ps5-dmem, in a VRAM-heavy game with the Steam overlay and Quick Access Menu opened over and over: with the segment off
-a framebuffer pin failed (-ENOMEM); with ps5_scanout_segment=256 the same session ran without one: 177,118 pins,
-6 slot evictions, 2 retries, 0 fallbacks, nothing unmovable left in the segment. At most three 4K framebuffers
-(96 MiB) were pinned at once; 160 MiB (five slots) leaves room for a new one at that peak (not yet tested). Not yet
-tested together with ps5-dmem's budget.
+Changes in v2, from a session on v1 with 160 MiB in a 512 MiB carve: the 14 fallbacks were all bursts of 4K
+framebuffers (32640 KiB) arriving while every slot held one, and each fallback framebuffer was moved back into the
+segment, evicting another, on its next flip; game data in the segment was never evicted because every resident was
+shielded. v2 pins framebuffers in place wherever they are (1), places one anywhere rather than evict another (3),
+shields only idle framebuffers, allocates nothing under mgr->lock, and counts framebuffer bytes and their peak.
+(The first v2 build, which still moved idle framebuffers as a last resort, hung gamescope's compute queue on a GPU
+page fault in a deliberately undersized 64 MiB segment: that path is gone.)
 
-This file (Linux 7.3.6, the v3.3 series) compiles without warnings (clang, also W=1) and has not run on a console.
+Tested on a PS5 on the v3.0.4 image (Linux 7.3.5, this change on top of that series), 512 MiB VRAM carve,
+ps5-vram-floor 0, no ps5-dmem, Resident Evil 4 with 8 GB textures, Steam overlay and Quick Access Menu opened over and
+over, HDR switched on and off repeatedly:
+ - v1, segment off: a framebuffer pin failed (-ENOMEM). v1, 256 MiB: 177,118 pins, 0 fallbacks.
+ - v2, 256 MiB: 36,214 flips, 6 new framebuffers all placed in the segment; game data used up to 158 MiB of it and
+   left with the game; 0 failed, 0 outside, no GPU errors.
+ - v2, 160 MiB: 18 new framebuffers (12 free slots, 6 after moving game data out), at most three 4K framebuffers
+   (96 MiB) in the segment and 64 MiB pinned at once; 0 failed, 0 outside, no GPU errors.
+ - v2.1, 160 MiB: the same session ran clean, 0 failed.
+ - v2.1, 64 MiB (deliberately too small for gamescope's three 4K framebuffers): no framebuffer was moved and there
+   was no GPU fault; when RE4 started and both slots were taken, one pin failed with -ENOMEM, as without the segment.
+Not yet tested together with ps5-dmem's budget.
+
+v2.1 compiles without warnings (clang, also W=1) on Linux 7.3.5 (v3.0.4), 7.3.6 (v3.2.2) and 7.3.6 (v3.3, this file).
 ---
+  drivers/gpu/drm/amd/amdgpu/amdgpu_object.c         | 182 ++++++-
+  drivers/gpu/drm/amd/amdgpu/amdgpu_object.h         |   9 +
+  drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.h            |  16 +
+  drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c       | 588 ++++++++++++++++++++-
+  drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.h       |  35 ++
+  .../drm/amd/display/amdgpu_dm/amdgpu_dm_plane.c    |   6 +-
+  drivers/gpu/drm/ttm/ttm_bo.c                       |  12 +
+  include/drm/ttm/ttm_bo.h                           |   7 +
+ 8 files changed, 851 insertions(+), 4 deletions(-)
+
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
-index ee366d729..943c088f0 100644
+index ee366d729..2514071e0 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
 @@ -948,6 +948,8 @@ int amdgpu_bo_pin(struct amdgpu_bo *bo, u32 domain)
@@ -101,11 +133,84 @@ index ee366d729..943c088f0 100644
  		goto error;
  	}
  
-@@ -1029,6 +1065,91 @@ int amdgpu_bo_pin(struct amdgpu_bo *bo, u32 domain)
+@@ -1029,6 +1065,144 @@ int amdgpu_bo_pin(struct amdgpu_bo *bo, u32 domain)
  	return r;
  }
  
 +#define PS5_SEG_PIN_TRIES	8
++
++static bool ps5_seg_interrupted(int r)
++{
++	return r == -ERESTARTSYS || r == -EINTR;
++}
++
++/* amdgpu_bo_pin() into [start, end); lpfn 0 means anywhere, as without the segment. */
++static int ps5_seg_pin_range(struct amdgpu_bo *bo, u32 domain, u64 start, u64 end)
++{
++	int r;
++
++	bo->ps5_seg_fpfn = start >> PAGE_SHIFT;
++	bo->ps5_seg_lpfn = end >> PAGE_SHIFT;
++	bo->ps5_seg_pinning = true;
++	r = amdgpu_bo_pin(bo, domain);
++	bo->ps5_seg_pinning = false;
++	return r;
++}
++
++/*
++ * Pin @bo where amdgpu_vram_mgr_ps5_seg_pick() says: where it already is, or a slot
++ * of the segment that is free or holds movable data only. TTM evicts with
++ * trylocks only, so a slot whose occupant is busy at that moment is skipped and
++ * another one (or the same one a moment later) is tried. *kind gets the last pick
++ * result, so the caller can tell "segment off" (-ENODEV) from "no slot".
++ */
++static int ps5_seg_pin_slots(struct amdgpu_bo *bo, int *kind)
++{
++	struct amdgpu_device *adev = amdgpu_ttm_adev(bo->tbo.bdev);
++	struct amdgpu_vram_mgr *mgr = &adev->mman.vram_mgr;
++	u64 avoid[PS5_SEG_PIN_TRIES];
++	unsigned int n_avoid = 0, tries;
++	u64 start, end;
++	int r = -ENOSPC;
++
++	for (tries = 0; tries < PS5_SEG_PIN_TRIES; tries++) {
++		*kind = amdgpu_vram_mgr_ps5_seg_pick(mgr, bo, avoid, n_avoid,
++						     &start, &end);
++		if (*kind < 0) {
++			/* Every slot already failed once: start over after a pause. */
++			if (*kind == -ENOSPC && n_avoid) {
++				n_avoid = 0;
++				usleep_range(1000, 2000);
++				continue;
++			}
++			return *kind;
++		}
++
++		r = ps5_seg_pin_range(bo, AMDGPU_GEM_DOMAIN_VRAM, start, end);
++		if (!r) {
++			static const enum amdgpu_vram_mgr_ps5_seg_stat stat[] = {
++				[PS5_SEG_KIND_FREE] = PS5_SEG_PIN_FREE_SLOT,
++				[PS5_SEG_KIND_RESIDENT] = PS5_SEG_PIN_RESIDENT,
++				[PS5_SEG_KIND_RESIDENT_OUTSIDE] = PS5_SEG_PIN_RESIDENT_OUTSIDE,
++				[PS5_SEG_KIND_EVICT] = PS5_SEG_PIN_EVICTED,
++			};
++
++			amdgpu_vram_mgr_ps5_seg_count(mgr, stat[*kind]);
++			return 0;
++		}
++		if (ps5_seg_interrupted(r))
++			return r;
++
++		amdgpu_vram_mgr_ps5_seg_count(mgr, PS5_SEG_PIN_RETRY);
++		/* Pinning in place moves nothing; if that failed, a slot is needed. */
++		if (*kind == PS5_SEG_KIND_RESIDENT || *kind == PS5_SEG_KIND_RESIDENT_OUTSIDE)
++			return r;
++		avoid[n_avoid++] = start;
++		if (*kind != PS5_SEG_KIND_FREE)
++			usleep_range(500, 1000);
++	}
++	return r;
++}
 +
 +/**
 + * amdgpu_bo_pin_scanout - pin a display framebuffer, using the PS5 scanout segment
@@ -113,11 +218,17 @@ index ee366d729..943c088f0 100644
 + * @domain: domain to be pinned to
 + *
 + * With amdgpu.ps5_scanout_segment set, a framebuffer that is not already pinned is
-+ * placed in one exact slot of the segment, evicting the movable buffers that
-+ * overlap that slot (to GTT). TTM evicts with trylocks only, so a slot whose
-+ * occupant is busy at that moment is skipped and another slot (or the same one a
-+ * moment later) is tried. If no attempt succeeds the pin falls back to the plain
-+ * amdgpu_bo_pin(), so this is never worse than without the segment.
++ * pinned, in this order:
++ *
++ *  1. where it is, if it is already contiguous in visible VRAM (every flip);
++ *  2. in a slot of the segment that is free or holds movable data only, which is
++ *     moved to GTT;
++ *  3. anywhere in VRAM, as without the segment.
++ *
++ * Another framebuffer is never moved to make room: one that is not on screen is
++ * still in the compositor's rotation and may be being drawn into for a coming
++ * frame (moving them back and forth under a 64 MiB segment hung the compositor's
++ * compute queue on a VM fault).
 + *
 + * Returns 0 for success or a negative error code on failure.
 + */
@@ -125,10 +236,7 @@ index ee366d729..943c088f0 100644
 +{
 +	struct amdgpu_device *adev = amdgpu_ttm_adev(bo->tbo.bdev);
 +	struct amdgpu_vram_mgr *mgr = &adev->mman.vram_mgr;
-+	u64 avoid[PS5_SEG_PIN_TRIES];
-+	unsigned int n_avoid = 0;
-+	u64 start, end;
-+	int r, kind = -ENODEV, tries;
++	int r, kind = -ENODEV;
 +
 +	if (!amdgpu_vram_mgr_ps5_seg_configured() || bo->tbo.pin_count ||
 +	    !(domain & AMDGPU_GEM_DOMAIN_VRAM) ||
@@ -136,68 +244,58 @@ index ee366d729..943c088f0 100644
 +	    amdgpu_ttm_tt_get_usermm(bo->tbo.ttm))
 +		return amdgpu_bo_pin(bo, domain);
 +
-+	for (tries = 0; tries < PS5_SEG_PIN_TRIES; tries++) {
-+		kind = amdgpu_vram_mgr_ps5_seg_pick(mgr, bo, avoid, n_avoid,
-+						    &start, &end);
-+		if (kind < 0) {
-+			/* Every slot already failed once: start over after a pause. */
-+			if (kind == -ENOSPC && n_avoid) {
-+				n_avoid = 0;
-+				usleep_range(1000, 2000);
-+				continue;
-+			}
-+			break;
-+		}
-+
-+		bo->ps5_seg_fpfn = start >> PAGE_SHIFT;
-+		bo->ps5_seg_lpfn = end >> PAGE_SHIFT;
-+		bo->ps5_seg_pinning = true;
-+		r = amdgpu_bo_pin(bo, AMDGPU_GEM_DOMAIN_VRAM);
-+		bo->ps5_seg_pinning = false;
-+
-+		if (!r) {
-+			amdgpu_vram_mgr_ps5_seg_count(mgr, kind == 1 ?
-+				PS5_SEG_PIN_RESIDENT : kind == 0 ?
-+				PS5_SEG_PIN_FREE_SLOT : PS5_SEG_PIN_EVICTED);
-+			return 0;
-+		}
-+		if (r == -ERESTARTSYS || r == -EINTR)
-+			return r;
-+
-+		amdgpu_vram_mgr_ps5_seg_count(mgr, PS5_SEG_PIN_RETRY);
-+		if (kind != 1)
-+			avoid[n_avoid++] = start;
-+		if (kind == 2)
-+			usleep_range(500, 1000);
-+	}
-+
++	/* 1 and 2 */
++	r = ps5_seg_pin_slots(bo, &kind);
++	if (!r)
++		goto pinned;
++	if (ps5_seg_interrupted(r))
++		return r;
 +	if (kind == -ENODEV)
 +		return amdgpu_bo_pin(bo, domain);
 +
-+	amdgpu_vram_mgr_ps5_seg_count(mgr, PS5_SEG_PIN_FALLBACK);
-+	dev_warn_ratelimited(adev->dev,
-+			     "PS5 scanout segment: no slot for a %lu KiB framebuffer, pinning anywhere\n",
-+			     amdgpu_bo_size(bo) >> 10);
++	/* 3: lpfn 0, no slot; the segment's free space is allowed as well */
++	r = ps5_seg_pin_range(bo, domain, 0, 0);
++	if (!r) {
++		amdgpu_vram_mgr_ps5_seg_count(mgr, PS5_SEG_PIN_OUTSIDE);
++		goto pinned;
++	}
++	if (ps5_seg_interrupted(r))
++		return r;
 +
-+	/* Stock behaviour: anywhere in VRAM, the segment included (lpfn 0 = no slot). */
-+	bo->ps5_seg_fpfn = 0;
-+	bo->ps5_seg_lpfn = 0;
-+	bo->ps5_seg_pinning = true;
-+	r = amdgpu_bo_pin(bo, domain);
-+	bo->ps5_seg_pinning = false;
-+	if (r && r != -ERESTARTSYS && r != -EINTR)
-+		dev_err(adev->dev, "%p pin failed\n", bo);
++	amdgpu_vram_mgr_ps5_seg_count(mgr, PS5_SEG_PIN_FAILED);
++	dev_err_ratelimited(adev->dev,
++			    "PS5 scanout segment: could not pin a %lu KiB framebuffer (%d)\n",
++			    amdgpu_bo_size(bo) >> 10, r);
 +	return r;
++
++pinned:
++	/* pin_count was 0: this pin placed it, and the last unpin takes it off again */
++	bo->ps5_seg_fb = true;
++	amdgpu_vram_mgr_ps5_seg_fb_pinned(mgr, amdgpu_bo_size(bo));
++	return 0;
 +}
 +
  /**
   * amdgpu_bo_unpin - unpin an &amdgpu_bo buffer object
   * @bo: &amdgpu_bo buffer object to be unpinned
+@@ -1047,6 +1221,12 @@ void amdgpu_bo_unpin(struct amdgpu_bo *bo)
+ 	if (bo->tbo.pin_count)
+ 		return;
+ 
++	if (bo->ps5_seg_fb) {
++		bo->ps5_seg_fb = false;
++		amdgpu_vram_mgr_ps5_seg_fb_unpinned(&adev->mman.vram_mgr,
++						    amdgpu_bo_size(bo));
++	}
++
+ 	if (drm_gem_is_imported(&bo->tbo.base))
+ 		dma_buf_unpin(bo->tbo.base.import_attach);
+ 
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
-index ff11a0903..fb6538183 100644
+index ff11a0903..20a8c166f 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
-@@ -109,6 +109,12 @@ struct amdgpu_bo {
+@@ -109,6 +109,14 @@ struct amdgpu_bo {
  	struct ttm_buffer_object	tbo;
  	struct ttm_bo_kmap_obj		kmap;
  	u64				flags;
@@ -207,10 +305,12 @@ index ff11a0903..fb6538183 100644
 +	bool				ps5_seg_pinning;
 +	unsigned long			ps5_seg_fpfn;
 +	unsigned long			ps5_seg_lpfn;
++	/* PS5: pinned by amdgpu_bo_pin_scanout(), counted in ps5_seg_fb_bytes */
++	bool				ps5_seg_fb;
  	/* per VM structure for page tables and with virtual addresses */
  	struct amdgpu_vm_bo_base	*vm_bo;
  	/* Constant after initialization */
-@@ -284,6 +290,7 @@ void amdgpu_bo_kunmap(struct amdgpu_bo *bo);
+@@ -284,6 +292,7 @@ void amdgpu_bo_kunmap(struct amdgpu_bo *bo);
  struct amdgpu_bo *amdgpu_bo_ref(struct amdgpu_bo *bo);
  void amdgpu_bo_unref(struct amdgpu_bo **bo);
  int amdgpu_bo_pin(struct amdgpu_bo *bo, u32 domain);
@@ -219,10 +319,10 @@ index ff11a0903..fb6538183 100644
  int amdgpu_bo_init(struct amdgpu_device *adev);
  void amdgpu_bo_fini(struct amdgpu_device *adev);
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.h
-index af1e7fcc7..28835458f 100644
+index af1e7fcc7..31e801c67 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.h
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.h
-@@ -173,6 +173,20 @@ int amdgpu_vram_mgr_query_page_status(struct amdgpu_vram_mgr *mgr,
+@@ -173,6 +173,22 @@ int amdgpu_vram_mgr_query_page_status(struct amdgpu_vram_mgr *mgr,
  				      uint64_t start);
  void amdgpu_vram_mgr_clear_reset_blocks(struct amdgpu_device *adev);
  
@@ -232,6 +332,8 @@ index af1e7fcc7..28835458f 100644
 +				 struct amdgpu_bo *bo,
 +				 const u64 *avoid, unsigned int n_avoid,
 +				 u64 *start, u64 *end);
++void amdgpu_vram_mgr_ps5_seg_fb_pinned(struct amdgpu_vram_mgr *mgr, u64 size);
++void amdgpu_vram_mgr_ps5_seg_fb_unpinned(struct amdgpu_vram_mgr *mgr, u64 size);
 +bool amdgpu_vram_mgr_ps5_seg_res_overlaps(struct amdgpu_vram_mgr *mgr,
 +					  struct ttm_resource *res,
 +					  u64 *seg_end);
@@ -244,7 +346,7 @@ index af1e7fcc7..28835458f 100644
  			    struct ttm_resource *res);
  
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
-index 249f07f30..f4efc3327 100644
+index 249f07f30..63e4a66ed 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
 @@ -23,6 +23,8 @@
@@ -256,7 +358,7 @@ index 249f07f30..f4efc3327 100644
  #include <linux/cgroup_dmem.h>
  #include <linux/pm_runtime.h>
  #include <drm/ttm/ttm_range_manager.h>
-@@ -431,6 +433,455 @@ int amdgpu_vram_mgr_query_address_block_info(struct amdgpu_vram_mgr *mgr,
+@@ -431,6 +433,526 @@ int amdgpu_vram_mgr_query_address_block_info(struct amdgpu_vram_mgr *mgr,
  	return ret;
  }
  
@@ -270,29 +372,35 @@ index 249f07f30..f4efc3327 100644
 + *
 + *  - Anything movable may live in it. Ordinary allocations are not changed: the
 + *    buddy allocator fills VRAM from the top, and the segment is chosen at the
-+ *    bottom, so it is used last, only when the rest of VRAM is full.
++ *    bottom, so it is used last, only when the rest of VRAM is full. Under pressure,
++ *    ordinary eviction moves such buffers out again, as anywhere else.
 + *  - Unmovable allocations (kernel BOs, non-scanout pins) are kept out of it: if
 + *    one lands there it is freed and placed again above the segment.
-+ *  - A framebuffer pin picks one exact slot in it (no power-of-two rounding, so two
-+ *    4K buffers fit in 64 MiB), narrows its placement to that slot and lets TTM
-+ *    evict only what overlaps the slot, to GTT. Unmovable things are never in a
-+ *    slot, so the eviction can always succeed.
-+ *  - Ordinary allocations never evict segment residents (see intersects()), so an
-+ *    idle framebuffer is not pushed out by game pressure between flips.
++ *  - A framebuffer that is already contiguous in VRAM is pinned where it is. One
++ *    that has to move takes an exact slot in the segment (no power-of-two rounding,
++ *    so two 4K buffers fit in 64 MiB): its placement is narrowed to that slot and
++ *    TTM evicts only what overlaps it, to GTT. Unmovable things are never in a slot,
++ *    so that eviction can always succeed. When every slot holds a framebuffer the
++ *    new one is pinned anywhere, as without the segment.
++ *  - Idle framebuffers wholly inside the segment are never evicted by an allocation
++ *    (see intersects()): they are still in the compositor's rotation. A framebuffer
++ *    is never moved to make room for another.
++ *  - mgr->lock is never held while allocating memory here: interval arrays are
++ *    allocated with the lock dropped, and the collection repeated if one was short.
 + */
 +static unsigned int ps5_scanout_segment;
 +module_param(ps5_scanout_segment, uint, 0444);
 +MODULE_PARM_DESC(ps5_scanout_segment,
 +		 "PS5: MiB of VRAM framebuffer pins may always clear for themselves; movable buffers may use it meanwhile (default 0 = off, boot time)");
 +
-+#define PS5_SEG_ALIGN	SZ_2M
++#define PS5_SEG_ALIGN		SZ_2M
++#define PS5_SEG_COLLECT_TRIES	4
 +
 +struct ps5_seg_ival {
 +	u64 start;
 +	u64 end;
 +	bool unmovable;
-+	/* eviction cost per byte: idle framebuffers are worth more than borrowers */
-+	u8 weight;
++	bool fb;	/* an idle framebuffer */
 +};
 +
 +bool amdgpu_vram_mgr_ps5_seg_configured(void)
@@ -305,15 +413,11 @@ index 249f07f30..f4efc3327 100644
 +	return a_start < b_end && b_start < a_end;
 +}
 +
-+/* An idle framebuffer (contiguous amdgpu BO): evict it only when nothing cheaper will do. */
-+static u8 ps5_seg_res_weight(struct amdgpu_vram_mgr_resource *vres)
++/* A framebuffer: a contiguous amdgpu BO (prepare_fb marks them so). */
++static bool ps5_seg_bo_is_fb(struct ttm_buffer_object *tbo)
 +{
-+	struct ttm_buffer_object *tbo = vres->base.bo;
-+
-+	if (tbo && amdgpu_bo_is_amdgpu_bo(tbo) &&
-+	    (ttm_to_amdgpu_bo(tbo)->flags & AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS))
-+		return 4;
-+	return 1;
++	return tbo && amdgpu_bo_is_amdgpu_bo(tbo) &&
++	       (ttm_to_amdgpu_bo(tbo)->flags & AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS);
 +}
 +
 +/* A resource that TTM cannot, or should not, move out of the way. */
@@ -329,100 +433,101 @@ index 249f07f30..f4efc3327 100644
 +
 +static void ps5_seg_add(struct ps5_seg_ival *iv, unsigned int *n,
 +			unsigned int cap, u64 s, u64 e, u64 bs, u64 be,
-+			bool unmovable, u8 weight)
++			bool unmovable, bool fb)
 +{
 +	if (!ps5_seg_overlaps(bs, be, s, e))
 +		return;
 +
-+	if (iv && *n < cap) {
++	if (*n < cap) {
 +		iv[*n].start = max(bs, s);
 +		iv[*n].end = min(be, e);
 +		iv[*n].unmovable = unmovable;
-+		iv[*n].weight = weight;
++		iv[*n].fb = fb;
 +	}
 +	(*n)++;
 +}
 +
 +/*
-+ * Collect everything occupying [s, e), clipped to it: allocated blocks, committed
-+ * and pending fixed reservations. @self's own blocks count as unmovable (TTM
-+ * allocates the new place before it frees the old one). Caller holds mgr->lock.
-+ * Returns the number of intervals; *out must be kvfree()d.
++ * Store in @iv (room for @cap) everything occupying [s, e), clipped to it: allocated
++ * blocks, committed and pending fixed reservations. @self's own blocks count as
++ * unmovable (TTM allocates the new place before it frees the old one). Caller holds
++ * mgr->lock. Returns how many there are: more than @cap means only @cap were stored,
++ * and the caller retries with a larger array allocated with mgr->lock dropped.
 + */
-+static int ps5_seg_collect(struct amdgpu_vram_mgr *mgr, u64 s, u64 e,
-+			   struct ttm_buffer_object *self,
-+			   struct ps5_seg_ival **out)
++static unsigned int ps5_seg_collect(struct amdgpu_vram_mgr *mgr, u64 s, u64 e,
++				    struct ttm_buffer_object *self,
++				    struct ps5_seg_ival *iv, unsigned int cap)
 +{
 +	struct amdgpu_vram_mgr_resource *vres;
 +	struct amdgpu_vram_reservation *rsv;
 +	struct gpu_buddy_block *block;
-+	struct ps5_seg_ival *iv = NULL;
-+	unsigned int n, cap = 0;
-+	int pass;
++	unsigned int n = 0;
 +
-+	for (pass = 0; pass < 2; pass++) {
-+		n = 0;
-+		list_for_each_entry(vres, &mgr->allocated_vres_list, vres_node) {
-+			bool unmovable = ps5_seg_res_unmovable(vres) ||
-+					 (self && vres->base.bo == self);
-+			u8 weight = ps5_seg_res_weight(vres);
++	list_for_each_entry(vres, &mgr->allocated_vres_list, vres_node) {
++		bool unmovable = ps5_seg_res_unmovable(vres) ||
++				 (self && vres->base.bo == self);
++		bool fb = !unmovable && ps5_seg_bo_is_fb(vres->base.bo);
 +
-+			list_for_each_entry(block, &vres->blocks, link) {
-+				u64 bs = amdgpu_vram_mgr_block_start(block);
++		list_for_each_entry(block, &vres->blocks, link) {
++			u64 bs = amdgpu_vram_mgr_block_start(block);
 +
-+				ps5_seg_add(iv, &n, cap, s, e, bs,
-+					    bs + amdgpu_vram_mgr_block_size(block),
-+					    unmovable, weight);
-+			}
-+		}
-+		list_for_each_entry(rsv, &mgr->reserved_pages, blocks)
-+			ps5_seg_add(iv, &n, cap, s, e, rsv->start,
-+				    rsv->start + rsv->size, true, 1);
-+		list_for_each_entry(rsv, &mgr->reservations_pending, blocks)
-+			ps5_seg_add(iv, &n, cap, s, e, rsv->start,
-+				    rsv->start + rsv->size, true, 1);
-+
-+		if (pass == 0) {
-+			if (!n)
-+				break;
-+			iv = kvmalloc_array(n, sizeof(*iv), GFP_KERNEL);
-+			if (!iv)
-+				return -ENOMEM;
-+			cap = n;
++			ps5_seg_add(iv, &n, cap, s, e, bs,
++				    bs + amdgpu_vram_mgr_block_size(block),
++				    unmovable, fb);
 +		}
 +	}
++	list_for_each_entry(rsv, &mgr->reserved_pages, blocks)
++		ps5_seg_add(iv, &n, cap, s, e, rsv->start,
++			    rsv->start + rsv->size, true, false);
++	list_for_each_entry(rsv, &mgr->reservations_pending, blocks)
++		ps5_seg_add(iv, &n, cap, s, e, rsv->start,
++			    rsv->start + rsv->size, true, false);
 +
-+	*out = iv;
-+	return min(n, cap);
++	return n;
++}
++
++/* Give @iv room for @need intervals and some slack. Caller does not hold mgr->lock. */
++static int ps5_seg_grow(struct ps5_seg_ival **iv, unsigned int *cap,
++			unsigned int need)
++{
++	kvfree(*iv);
++	*cap = need + need / 4 + 16;
++	*iv = kvmalloc_array(*cap, sizeof(**iv), GFP_KERNEL);
++	if (!*iv) {
++		*cap = 0;
++		return -ENOMEM;
++	}
++	return 0;
 +}
 +
 +/*
 + * Choose the segment: the lowest PS5_SEG_ALIGN-aligned window of CPU-visible VRAM
-+ * holding nothing unmovable. Called once, on the first framebuffer pin, which comes
-+ * after amdgpu_ttm_init() has placed the firmware regions at fixed offsets.
++ * holding nothing unmovable. Called on the first framebuffer pin, which comes after
++ * amdgpu_ttm_init() has placed the firmware regions at fixed offsets. Caller holds
++ * mgr->lock. Returns the number of intervals @iv must hold if @cap was too small
++ * (nothing decided yet), otherwise 0 (chosen, or failed for good).
 + */
-+static void ps5_seg_select_locked(struct amdgpu_vram_mgr *mgr)
++static unsigned int ps5_seg_select_locked(struct amdgpu_vram_mgr *mgr,
++					  struct ps5_seg_ival *iv,
++					  unsigned int cap)
 +{
 +	struct amdgpu_device *adev = to_amdgpu_device(mgr);
 +	u64 size = round_up((u64)READ_ONCE(ps5_scanout_segment) << 20, PS5_SEG_ALIGN);
 +	u64 vis_end = min_t(u64, mgr->mm.size, adev->gmc.visible_vram_size);
-+	struct ps5_seg_ival *iv = NULL;
++	unsigned int n, i;
 +	u64 s = 0;
-+	int n, i;
 +
-+	mgr->ps5_seg_failed = true;
 +	vis_end = round_down(vis_end, PS5_SEG_ALIGN);
 +	if (!size || size > vis_end / 2) {
++		mgr->ps5_seg_failed = true;
 +		dev_warn(adev->dev, "PS5 scanout segment: %llu MiB does not fit in %llu MiB of visible VRAM, disabled\n",
 +			 size >> 20, vis_end >> 20);
-+		return;
++		return 0;
 +	}
 +
-+	n = ps5_seg_collect(mgr, 0, vis_end, NULL, &iv);
-+	if (n < 0) {
-+		dev_warn(adev->dev, "PS5 scanout segment: no memory to choose a range, disabled\n");
-+		return;
-+	}
++	n = ps5_seg_collect(mgr, 0, vis_end, NULL, iv, cap);
++	if (n > cap)
++		return n;
 +
 +	while (s + size <= vis_end) {
 +		u64 next = 0;
@@ -436,21 +541,106 @@ index 249f07f30..f4efc3327 100644
 +			break;
 +		s = next;
 +	}
-+	kvfree(iv);
 +
 +	if (s + size > vis_end) {
++		mgr->ps5_seg_failed = true;
 +		dev_warn(adev->dev, "PS5 scanout segment: no %llu MiB window free of unmovable buffers, disabled\n",
 +			 size >> 20);
-+		return;
++		return 0;
 +	}
 +
 +	mgr->ps5_seg_start = s;
 +	mgr->ps5_seg_end = s + size;
-+	mgr->ps5_seg_failed = false;
 +	/* Publish last; the bounds never change afterwards. */
 +	smp_store_release(&mgr->ps5_seg_ready, true);
 +	dev_info(adev->dev, "PS5 scanout segment: %#llx-%#llx (%llu MiB)\n",
 +		 s, s + size, size >> 20);
++	return 0;
++}
++
++/* amdgpu_vram_mgr_ps5_seg_pick() with mgr->lock held; -EAGAIN and *need if @iv is short. */
++static int ps5_seg_pick_locked(struct amdgpu_vram_mgr *mgr, struct amdgpu_bo *bo,
++			       const u64 *avoid, unsigned int n_avoid,
++			       struct ps5_seg_ival *iv, unsigned int cap,
++			       u64 *start, u64 *end, unsigned int *need)
++{
++	struct amdgpu_device *adev = to_amdgpu_device(mgr);
++	struct ttm_resource *res = bo->tbo.resource;
++	u64 size = bo->tbo.base.size;
++	u64 align = max_t(u64, PS5_SEG_ALIGN,
++			  (u64)bo->tbo.page_alignment << PAGE_SHIFT);
++	u64 best = 0, best_cost = U64_MAX, s, s0, e0;
++	unsigned int n, i;
++
++	if (!mgr->ps5_seg_ready)
++		return -ENODEV;
++	s0 = mgr->ps5_seg_start;
++	e0 = mgr->ps5_seg_end;
++
++	/*
++	 * Already contiguous in visible VRAM, in the segment or not: pin it where it is.
++	 * This is every flip of an existing framebuffer, and it keeps one that once had
++	 * to go elsewhere from being moved into the segment again on its next flip.
++	 */
++	if (res && res->mem_type == TTM_PL_VRAM &&
++	    (res->placement & TTM_PL_FLAG_CONTIGUOUS)) {
++		struct amdgpu_vram_mgr_resource *vres = to_amdgpu_vram_mgr_resource(res);
++		struct gpu_buddy_block *block = amdgpu_vram_mgr_first_block(&vres->blocks);
++
++		if (block) {
++			u64 bs = amdgpu_vram_mgr_block_start(block);
++			u64 be = bs + amdgpu_vram_mgr_blocks_size(&vres->blocks);
++
++			if (be <= adev->gmc.visible_vram_size) {
++				*start = bs;
++				*end = be;
++				return (bs >= s0 && be <= e0) ? PS5_SEG_KIND_RESIDENT :
++								PS5_SEG_KIND_RESIDENT_OUTSIDE;
++			}
++		}
++	}
++
++	n = ps5_seg_collect(mgr, s0, e0, &bo->tbo, iv, cap);
++	if (n > cap) {
++		*need = n;
++		return -EAGAIN;
++	}
++
++	for (s = round_up(s0, align); s + size <= e0; s += align) {
++		bool skip = false;
++		u64 cost = 0;
++
++		for (i = 0; i < n_avoid; i++)
++			if (avoid[i] == s)
++				skip = true;
++
++		/*
++		 * Framebuffers are never moved to make room: one that is not on screen is
++		 * still in the compositor's rotation, being drawn into for a coming frame.
++		 */
++		for (i = 0; i < n && !skip; i++) {
++			if (!ps5_seg_overlaps(s, s + size, iv[i].start, iv[i].end))
++				continue;
++			if (iv[i].unmovable || iv[i].fb)
++				skip = true;
++			else
++				cost += min(iv[i].end, s + size) - max(iv[i].start, s);
++		}
++		if (skip || cost >= best_cost)
++			continue;
++
++		best = s;
++		best_cost = cost;
++		if (!cost)
++			break;
++	}
++
++	if (best_cost == U64_MAX)
++		return -ENOSPC;
++
++	*start = best;
++	*end = best + size;
++	return best_cost ? PS5_SEG_KIND_EVICT : PS5_SEG_KIND_FREE;
 +}
 +
 +/**
@@ -463,95 +653,44 @@ index 249f07f30..f4efc3327 100644
 + * @start: returned byte range start
 + * @end: returned byte range end
 + *
-+ * Returns 1 if @bo already sits contiguously in the segment (the range is where it
-+ * is), 0 for a free slot, 2 for a slot whose movable occupants must be evicted, or
-+ * a negative error if the segment is off or has no usable slot.
++ * Returns an enum amdgpu_vram_mgr_ps5_seg_kind, or a negative error: -ENODEV if the
++ * segment is off, -ENOSPC if no slot qualifies.
 + */
 +int amdgpu_vram_mgr_ps5_seg_pick(struct amdgpu_vram_mgr *mgr,
 +				 struct amdgpu_bo *bo,
 +				 const u64 *avoid, unsigned int n_avoid,
 +				 u64 *start, u64 *end)
 +{
-+	struct ttm_resource *res = bo->tbo.resource;
-+	u64 size = bo->tbo.base.size;
-+	u64 align = max_t(u64, PS5_SEG_ALIGN,
-+			  (u64)bo->tbo.page_alignment << PAGE_SHIFT);
-+	u64 best = 0, best_cost = U64_MAX, s, s0, e0;
 +	struct ps5_seg_ival *iv = NULL;
-+	int n, i, r;
++	unsigned int cap = 0, need, tries;
++	int r;
 +
 +	if (!amdgpu_vram_mgr_ps5_seg_configured())
 +		return -ENODEV;
 +
-+	mutex_lock(&mgr->lock);
-+	if (!mgr->ps5_seg_ready && !mgr->ps5_seg_failed)
-+		ps5_seg_select_locked(mgr);
-+	if (!mgr->ps5_seg_ready) {
-+		r = -ENODEV;
-+		goto out;
-+	}
-+	s0 = mgr->ps5_seg_start;
-+	e0 = mgr->ps5_seg_end;
++	r = ps5_seg_grow(&iv, &cap, 48);
++	if (r)
++		return r;
 +
-+	/* Fast path, every flip of an existing framebuffer: nothing to move. */
-+	if (res && res->mem_type == TTM_PL_VRAM &&
-+	    (res->placement & TTM_PL_FLAG_CONTIGUOUS)) {
-+		struct amdgpu_vram_mgr_resource *vres = to_amdgpu_vram_mgr_resource(res);
-+		struct gpu_buddy_block *block = amdgpu_vram_mgr_first_block(&vres->blocks);
-+		u64 bs = block ? amdgpu_vram_mgr_block_start(block) : 0;
-+		u64 be = bs + amdgpu_vram_mgr_blocks_size(&vres->blocks);
++	for (tries = 0; tries < PS5_SEG_COLLECT_TRIES; tries++) {
++		need = 0;
++		mutex_lock(&mgr->lock);
++		if (!mgr->ps5_seg_ready && !mgr->ps5_seg_failed)
++			need = ps5_seg_select_locked(mgr, iv, cap);
++		if (!need)
++			r = ps5_seg_pick_locked(mgr, bo, avoid, n_avoid,
++						iv, cap, start, end, &need);
++		mutex_unlock(&mgr->lock);
 +
-+		if (block && bs >= s0 && be <= e0) {
-+			*start = bs;
-+			*end = be;
-+			r = 1;
++		if (!need)
 +			goto out;
-+		}
++		r = ps5_seg_grow(&iv, &cap, need);
++		if (r)
++			goto out;
 +	}
-+
-+	n = ps5_seg_collect(mgr, s0, e0, &bo->tbo, &iv);
-+	if (n < 0) {
-+		r = n;
-+		goto out;
-+	}
-+
-+	for (s = round_up(s0, align); s + size <= e0; s += align) {
-+		u64 cost = 0;
-+		bool skip = false;
-+
-+		for (i = 0; i < n_avoid; i++)
-+			if (avoid[i] == s)
-+				skip = true;
-+
-+		for (i = 0; i < n && !skip; i++) {
-+			if (!ps5_seg_overlaps(s, s + size, iv[i].start, iv[i].end))
-+				continue;
-+			if (iv[i].unmovable)
-+				skip = true;
-+			else
-+				cost += (min(iv[i].end, s + size) -
-+					 max(iv[i].start, s)) * iv[i].weight;
-+		}
-+		if (skip || cost >= best_cost)
-+			continue;
-+
-+		best = s;
-+		best_cost = cost;
-+		if (!cost)
-+			break;
-+	}
-+	kvfree(iv);
-+
-+	if (best_cost == U64_MAX) {
-+		r = -ENOSPC;
-+		goto out;
-+	}
-+
-+	*start = best;
-+	*end = best + size;
-+	r = best_cost ? 2 : 0;
++	r = -EBUSY;	/* VRAM kept changing faster than it could be read */
 +out:
-+	mutex_unlock(&mgr->lock);
++	kvfree(iv);
 +	return r;
 +}
 +
@@ -601,6 +740,22 @@ index 249f07f30..f4efc3327 100644
 +	atomic_inc(&mgr->ps5_seg_stat[stat]);
 +}
 +
++/* Framebuffer bytes pinned through amdgpu_bo_pin_scanout(), and their peak. */
++void amdgpu_vram_mgr_ps5_seg_fb_pinned(struct amdgpu_vram_mgr *mgr, u64 size)
++{
++	s64 cur = atomic64_add_return(size, &mgr->ps5_seg_fb_bytes);
++	s64 peak = atomic64_read(&mgr->ps5_seg_fb_peak);
++
++	while (cur > peak &&
++	       !atomic64_try_cmpxchg(&mgr->ps5_seg_fb_peak, &peak, cur))
++		;
++}
++
++void amdgpu_vram_mgr_ps5_seg_fb_unpinned(struct amdgpu_vram_mgr *mgr, u64 size)
++{
++	atomic64_sub(size, &mgr->ps5_seg_fb_bytes);
++}
++
 +/* Whether any of @blocks lies in the segment. Caller holds mgr->lock. */
 +static bool ps5_seg_blocks_overlap(struct amdgpu_vram_mgr *mgr,
 +				   struct list_head *blocks)
@@ -626,17 +781,17 @@ index 249f07f30..f4efc3327 100644
 +	return x->start < y->start ? -1 : 1;
 +}
 +
-+/* debugfs amdgpu_vram_mm: one line describing the segment and its counters. */
++/* debugfs amdgpu_vram_mm: what is in the segment, framebuffer bytes, pin counters. */
 +static void amdgpu_vram_mgr_ps5_seg_debug(struct amdgpu_vram_mgr *mgr,
 +					  struct drm_printer *printer)
 +{
-+	u64 pinned = 0, kernel = 0, movable = 0, fixed = 0, largest = 0;
++	u64 pinned = 0, idle_fb = 0, kernel = 0, movable = 0, fixed = 0, largest = 0;
 +	struct amdgpu_vram_mgr_resource *vres;
 +	struct amdgpu_vram_reservation *rsv;
 +	struct gpu_buddy_block *block;
 +	struct ps5_seg_ival *iv = NULL;
++	unsigned int cap = 0, n = 0, tries, i;
 +	u64 s, e, cursor;
-+	int n, i;
 +
 +	if (!amdgpu_vram_mgr_ps5_seg_configured())
 +		return;
@@ -652,7 +807,20 @@ index 249f07f30..f4efc3327 100644
 +	s = mgr->ps5_seg_start;
 +	e = mgr->ps5_seg_end;
 +
-+	mutex_lock(&mgr->lock);
++	/* Allocate with mgr->lock dropped; leaves the loop with it held. */
++	for (tries = 0; ; tries++) {
++		if (tries == PS5_SEG_COLLECT_TRIES ||
++		    ps5_seg_grow(&iv, &cap, n ? n : 256)) {
++			kvfree(iv);
++			return;
++		}
++		mutex_lock(&mgr->lock);
++		n = ps5_seg_collect(mgr, s, e, NULL, iv, cap);
++		if (n <= cap)
++			break;
++		mutex_unlock(&mgr->lock);
++	}
++
 +	list_for_each_entry(vres, &mgr->allocated_vres_list, vres_node) {
 +		struct ttm_buffer_object *tbo = vres->base.bo;
 +		u64 bytes = 0;
@@ -670,6 +838,8 @@ index 249f07f30..f4efc3327 100644
 +			kernel += bytes;
 +		else if (READ_ONCE(tbo->pin_count))
 +			pinned += bytes;
++		else if (ps5_seg_bo_is_fb(tbo))
++			idle_fb += bytes;
 +		else
 +			movable += bytes;
 +	}
@@ -679,40 +849,43 @@ index 249f07f30..f4efc3327 100644
 +		if (ps5_seg_overlaps(rsv->start, re, s, e))
 +			fixed += min(re, e) - max(rsv->start, s);
 +	}
-+	n = ps5_seg_collect(mgr, s, e, NULL, &iv);
 +	mutex_unlock(&mgr->lock);
 +
-+	if (n >= 0) {
-+		if (n)
-+			sort(iv, n, sizeof(*iv), ps5_seg_ival_cmp, NULL);
-+		cursor = s;
-+		for (i = 0; i < n; i++) {
-+			if (iv[i].start > cursor)
-+				largest = max(largest, iv[i].start - cursor);
-+			cursor = max(cursor, iv[i].end);
-+		}
-+		largest = max(largest, e - cursor);
-+		kvfree(iv);
++	if (n)
++		sort(iv, n, sizeof(*iv), ps5_seg_ival_cmp, NULL);
++	cursor = s;
++	for (i = 0; i < n; i++) {
++		if (iv[i].start > cursor)
++			largest = max(largest, iv[i].start - cursor);
++		cursor = max(cursor, iv[i].end);
 +	}
++	largest = max(largest, e - cursor);
++	kvfree(iv);
 +
 +	drm_printf(printer,
-+		   "PS5_SCANOUT_SEGMENT: start=%#llx end=%#llx size_mib=%llu pinned_bytes=%llu movable_bytes=%llu kernel_bytes=%llu fixed_reserved_bytes=%llu largest_free_run_bytes=%llu closing=%d\n",
-+		   s, e, (e - s) >> 20, pinned, movable, kernel, fixed, largest,
-+		   atomic_read(&mgr->ps5_seg_closing));
++		   "PS5_SCANOUT_SEGMENT: start=%#llx end=%#llx size_mib=%llu pinned_bytes=%llu idle_fb_bytes=%llu movable_bytes=%llu kernel_bytes=%llu fixed_reserved_bytes=%llu largest_free_run_bytes=%llu closing=%d\n",
++		   s, e, (e - s) >> 20, pinned, idle_fb, movable, kernel, fixed,
++		   largest, atomic_read(&mgr->ps5_seg_closing));
 +	drm_printf(printer,
-+		   "PS5_SCANOUT_SEGMENT_PINS: resident=%d free_slot=%d evicted=%d retries=%d fallback=%d unmovable_redo=%d\n",
++		   "PS5_SCANOUT_FRAMEBUFFERS: pinned_bytes=%lld peak_bytes=%lld\n",
++		   atomic64_read(&mgr->ps5_seg_fb_bytes),
++		   atomic64_read(&mgr->ps5_seg_fb_peak));
++	drm_printf(printer,
++		   "PS5_SCANOUT_SEGMENT_PINS: resident=%d resident_outside=%d free_slot=%d evicted=%d retries=%d outside=%d failed=%d unmovable_redo=%d\n",
 +		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_RESIDENT]),
++		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_RESIDENT_OUTSIDE]),
 +		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_FREE_SLOT]),
 +		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_EVICTED]),
 +		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_RETRY]),
-+		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_FALLBACK]),
++		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_OUTSIDE]),
++		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_FAILED]),
 +		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_UNMOVABLE_REDO]));
 +}
 +
  /**
   * amdgpu_vram_mgr_new - allocate new ranges
   *
-@@ -452,6 +903,8 @@ static int amdgpu_vram_mgr_new(struct ttm_resource_manager *man,
+@@ -452,6 +974,8 @@ static int amdgpu_vram_mgr_new(struct ttm_resource_manager *man,
  	u64 vis_usage = 0, max_bytes, min_block_size;
  	struct amdgpu_vram_mgr_resource *vres;
  	u64 size, remaining_size, lpfn, fpfn;
@@ -721,7 +894,7 @@ index 249f07f30..f4efc3327 100644
  	unsigned int adjust_dcc_size = 0;
  	struct gpu_buddy *mm = &mgr->mm;
  	struct gpu_buddy_block *block;
-@@ -523,6 +976,25 @@ static int amdgpu_vram_mgr_new(struct ttm_resource_manager *man,
+@@ -523,6 +1047,25 @@ static int amdgpu_vram_mgr_new(struct ttm_resource_manager *man,
  	}
  
  	mutex_lock(&mgr->lock);
@@ -747,7 +920,7 @@ index 249f07f30..f4efc3327 100644
  	while (remaining_size) {
  		if (tbo->page_alignment)
  			min_block_size = (u64)tbo->page_alignment << PAGE_SHIFT;
-@@ -537,6 +1009,10 @@ static int amdgpu_vram_mgr_new(struct ttm_resource_manager *man,
+@@ -537,6 +1080,10 @@ static int amdgpu_vram_mgr_new(struct ttm_resource_manager *man,
  			 !(size & (((u64)pages_per_block << PAGE_SHIFT) - 1)))
  			min_block_size = (u64)pages_per_block << PAGE_SHIFT;
  
@@ -758,7 +931,7 @@ index 249f07f30..f4efc3327 100644
  		BUG_ON(min_block_size < mm->chunk_size);
  
  		r = gpu_buddy_alloc_blocks(mm, fpfn,
-@@ -564,6 +1040,17 @@ static int amdgpu_vram_mgr_new(struct ttm_resource_manager *man,
+@@ -564,6 +1111,17 @@ static int amdgpu_vram_mgr_new(struct ttm_resource_manager *man,
  			remaining_size -= size;
  	}
  
@@ -776,18 +949,20 @@ index 249f07f30..f4efc3327 100644
  	vres->task.pid = task_pid_nr(current);
  	get_task_comm(vres->task.comm, current);
  	list_add_tail(&vres->vres_node, &mgr->allocated_vres_list);
-@@ -818,7 +1305,10 @@ static bool amdgpu_vram_mgr_intersects(struct ttm_resource_manager *man,
+@@ -818,7 +1376,12 @@ static bool amdgpu_vram_mgr_intersects(struct ttm_resource_manager *man,
  				       size_t size)
  {
  	struct amdgpu_vram_mgr_resource *mgr = to_amdgpu_vram_mgr_resource(res);
 +	struct amdgpu_vram_mgr *vmgr = to_vram_mgr(man);
  	struct gpu_buddy_block *block;
-+	bool ps5_seg = smp_load_acquire(&vmgr->ps5_seg_ready);
++	/* only idle framebuffers are shielded; other residents are evicted as anywhere */
++	bool ps5_seg = smp_load_acquire(&vmgr->ps5_seg_ready) &&
++		       ps5_seg_bo_is_fb(res->bo);
 +	bool all_in_seg = ps5_seg, hit = false;
  
  	/* Check each drm buddy block individually */
  	list_for_each_entry(block, &mgr->blocks, link) {
-@@ -829,10 +1319,26 @@ static bool amdgpu_vram_mgr_intersects(struct ttm_resource_manager *man,
+@@ -829,10 +1392,24 @@ static bool amdgpu_vram_mgr_intersects(struct ttm_resource_manager *man,
  
  		if (place->fpfn < lpfn &&
  		    (!place->lpfn || place->lpfn > fpfn))
@@ -802,21 +977,19 @@ index 249f07f30..f4efc3327 100644
  
 -	return false;
 +	/*
-+	 * PS5 scanout segment: a resident wholly inside the segment is only a victim
-+	 * for a placement inside the segment (a framebuffer slot). Ordinary
-+	 * allocations under pressure go elsewhere or to GTT instead of pushing an
-+	 * idle framebuffer out between flips.
++	 * PS5 scanout segment: an idle framebuffer wholly inside the segment is never a
++	 * victim of an allocation. It is still in the compositor's rotation, being drawn
++	 * into for a coming frame, and would need a slot again on its next flip. Game
++	 * data in the segment stays evictable; evict-all (suspend) does not ask here.
 +	 */
-+	if (hit && all_in_seg &&
-+	    !(place->fpfn >= (vmgr->ps5_seg_start >> PAGE_SHIFT) && place->lpfn &&
-+	      place->lpfn <= (vmgr->ps5_seg_end >> PAGE_SHIFT)))
++	if (hit && all_in_seg)
 +		return false;
 +
 +	return hit;
  }
  
  /**
-@@ -897,6 +1403,8 @@ static void amdgpu_vram_mgr_debug(struct ttm_resource_manager *man,
+@@ -897,6 +1474,8 @@ static void amdgpu_vram_mgr_debug(struct ttm_resource_manager *man,
  		drm_printf(printer, "%#018llx-%#018llx: %llu\n",
  			rsv->start, rsv->start + rsv->size, rsv->size);
  	mutex_unlock(&mgr->lock);
@@ -825,21 +998,23 @@ index 249f07f30..f4efc3327 100644
  }
  
  static const struct ttm_resource_manager_func amdgpu_vram_mgr_func = {
-@@ -961,6 +1469,9 @@ int amdgpu_vram_mgr_init(struct amdgpu_device *adev)
+@@ -961,6 +1540,11 @@ int amdgpu_vram_mgr_init(struct amdgpu_device *adev)
  	INIT_LIST_HEAD(&mgr->reserved_pages);
  	INIT_LIST_HEAD(&mgr->allocated_vres_list);
  	mgr->default_page_size = PAGE_SIZE;
 +	mgr->ps5_seg_ready = false;
 +	mgr->ps5_seg_failed = false;
 +	atomic_set(&mgr->ps5_seg_closing, 0);
++	atomic64_set(&mgr->ps5_seg_fb_bytes, 0);
++	atomic64_set(&mgr->ps5_seg_fb_peak, 0);
  
  	man->func = &amdgpu_vram_mgr_func;
  	err = gpu_buddy_init(&mgr->mm, man->size, PAGE_SIZE);
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.h
-index e581cbf52..c7fda7dad 100644
+index e581cbf52..51ef6fac4 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.h
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.h
-@@ -39,6 +39,28 @@ struct amdgpu_vram_mgr {
+@@ -39,6 +39,41 @@ struct amdgpu_vram_mgr {
  	u64 default_page_size;
  	struct list_head allocated_vres_list;
  	struct dmem_cgroup_region *cg_region;
@@ -855,16 +1030,29 @@ index e581cbf52..c7fda7dad 100644
 +	u64 ps5_seg_end;
 +	/* >0 while a scanout pin is clearing a slot: keep newcomers out */
 +	atomic_t ps5_seg_closing;
-+	atomic_t ps5_seg_stat[6];
++	atomic_t ps5_seg_stat[8];
++	/* framebuffers pinned through amdgpu_bo_pin_scanout(), anywhere in VRAM */
++	atomic64_t ps5_seg_fb_bytes;
++	atomic64_t ps5_seg_fb_peak;
 +};
 +
 +enum amdgpu_vram_mgr_ps5_seg_stat {
-+	PS5_SEG_PIN_RESIDENT,	/* already inside the segment: no move */
-+	PS5_SEG_PIN_FREE_SLOT,	/* moved into a free slot */
-+	PS5_SEG_PIN_EVICTED,	/* moved into a slot after evicting its occupants */
-+	PS5_SEG_PIN_RETRY,	/* an attempt failed and was retried */
-+	PS5_SEG_PIN_FALLBACK,	/* gave up on the segment: plain amdgpu_bo_pin() */
-+	PS5_SEG_UNMOVABLE_REDO,	/* an unmovable allocation was moved out of the segment */
++	PS5_SEG_PIN_RESIDENT,		/* already in the segment: pinned where it was */
++	PS5_SEG_PIN_RESIDENT_OUTSIDE,	/* already contiguous elsewhere: pinned where it was */
++	PS5_SEG_PIN_FREE_SLOT,		/* moved into a free slot */
++	PS5_SEG_PIN_EVICTED,		/* moved into a slot after moving movable data to GTT */
++	PS5_SEG_PIN_RETRY,		/* an attempt failed and another was made */
++	PS5_SEG_PIN_OUTSIDE,		/* no cheap slot: pinned anywhere, as without the segment */
++	PS5_SEG_PIN_FAILED,		/* every way failed: the pin returned an error */
++	PS5_SEG_UNMOVABLE_REDO,		/* an unmovable allocation was moved out of the segment */
++};
++
++/* Where amdgpu_vram_mgr_ps5_seg_pick() wants a framebuffer pinned. */
++enum amdgpu_vram_mgr_ps5_seg_kind {
++	PS5_SEG_KIND_FREE,		/* a free slot */
++	PS5_SEG_KIND_RESIDENT,		/* where it already is, in the segment */
++	PS5_SEG_KIND_RESIDENT_OUTSIDE,	/* where it already is, outside the segment */
++	PS5_SEG_KIND_EVICT,		/* a slot holding movable data only */
  };
  
  struct amdgpu_vres_task {
