@@ -18,3 +18,4 @@ ps5-mt7921-no-fw-ps.patch      # MT7921 firmware power saving off on the PS5 (of
 ps5-hdmi-verde-switches.patch  # verde_link_check, verde_hotplug_guard, verde_hide_hdr, verde_vrr_msa (off by default; from Slip, official c8fe83a)
 ps5-hdmi-fixes-on.patch        # the fixes that were test switches, on by default (link check and VERDE VRR stay off)
 ps5-verde-4k60-tmds.patch      # VERDE 2160p60 back on TMDS so Game Mode keeps HDMI audio (FRL for it: hdmi.verde_frl_4k60)
+ps5-scanout-segment.patch      # amdgpu.ps5_scanout_segment: a VRAM window framebuffer pins can always clear for themselves (off by default; against "Failed to pin framebuffer")
