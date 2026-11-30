@@ -86,9 +86,11 @@ jobs:
           fi
           # upstream's pairing importer (into the tag's own place: files/ up to v2.16, bootc/build_files/ from v3.0)
           [ ! -f ../tools/fetch-bt-sync.sh ] || bash ../tools/fetch-bt-sync.sh
-          # the release's own loader, for the boot partition's ps5_autoloader folder (from v3.3; older tags build without)
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p "bazzite-bootc-loader-$TAG.elf" -D build_files --clobber 2>/dev/null ||
-            echo "no bazzite-bootc-loader-$TAG.elf in the release: no autoloader folder in this image"
+          # the release's own loader, for the boot partition's ps5_autoloader folder (from v3.3; older tags build without).
+          # Weekly :stable and :beta have no tag: theirs is the release their kernel comes from.
+          LOADER_TAG=${TAG:-$KERNEL_FROM}
+          gh release download "$LOADER_TAG" --repo "$GITHUB_REPOSITORY" -p "bazzite-bootc-loader-$LOADER_TAG.elf" -D build_files --clobber 2>/dev/null ||
+            echo "no bazzite-bootc-loader-$LOADER_TAG.elf in the release: no autoloader folder in this image"
           . ../loader/pins.env
           LOADER="$LOADER_REPO@${LOADER_COMMIT:0:12}+$(cat ../loader/patches/*.patch | sha256sum | cut -c1-12)"
           REF=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$IMAGE
