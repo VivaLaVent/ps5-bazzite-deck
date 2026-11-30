@@ -80,10 +80,10 @@ async() { python3 -I "$SYNC" --boot "$B" --esp "$E" --sysroot "$Y" >/dev/null; }
 async; check "no loader in the image: no autoloader folder" "$([ -e "$E/ps5_autoloader" ] && echo yes || echo no)" no
 mkdir -p "$L"; echo elf-v3.3 > "$L/bazzite-bootc-loader-v3.3.elf"; async
 check "autoloader folder created with the image's loader" "$(cat "$E/ps5_autoloader/bazzite-bootc-loader-v3.3.elf")" elf-v3.3
-check "autoloader.txt names it" "$(cat "$E/ps5_autoloader/autoloader.txt")" bazzite-bootc-loader-v3.3.elf
-rm "$L/bazzite-bootc-loader-v3.3.elf"; echo elf-v3.3.1 > "$L/bazzite-bootc-loader-v3.3.1.elf"; printf 'ftpsrv.elf\nbazzite-bootc-loader-v3.3.elf\n' > "$E/ps5_autoloader/autoloader.txt"; async
+check "autoload.txt names it" "$(cat "$E/ps5_autoloader/autoload.txt")" bazzite-bootc-loader-v3.3.elf
+rm "$L/bazzite-bootc-loader-v3.3.elf"; echo elf-v3.3.1 > "$L/bazzite-bootc-loader-v3.3.1.elf"; printf 'ftpsrv.elf\nbazzite-bootc-loader-v3.3.elf\n' > "$E/ps5_autoloader/autoload.txt"; async
 check "update: the new loader is there" "$(cat "$E/ps5_autoloader/bazzite-bootc-loader-v3.3.1.elf")" elf-v3.3.1
 check "update: the old loader is gone" "$([ -e "$E/ps5_autoloader/bazzite-bootc-loader-v3.3.elf" ] && echo yes || echo no)" no
-check "update: only our line changes, the user's other payload stays" "$(tr '\n' ' ' < "$E/ps5_autoloader/autoloader.txt")" "ftpsrv.elf bazzite-bootc-loader-v3.3.1.elf "
-printf 'ftpsrv.elf\n' > "$E/ps5_autoloader/autoloader.txt"; rm "$E/ps5_autoloader/bazzite-bootc-loader-v3.3.1.elf"; async
-check "a user's own autoloader setup without our loader is left alone" "$(cat "$E/ps5_autoloader/autoloader.txt")/$(find "$E/ps5_autoloader" -name 'bazzite-*' | wc -l)" "ftpsrv.elf/0"
+check "update: only our line changes, the user's other payload stays" "$(tr '\n' ' ' < "$E/ps5_autoloader/autoload.txt")" "ftpsrv.elf bazzite-bootc-loader-v3.3.1.elf "
+printf 'ftpsrv.elf\n' > "$E/ps5_autoloader/autoload.txt"; rm "$E/ps5_autoloader/bazzite-bootc-loader-v3.3.1.elf"; async
+check "a user's own autoloader setup without our loader is left alone" "$(cat "$E/ps5_autoloader/autoload.txt")/$(find "$E/ps5_autoloader" -name 'bazzite-*' | wc -l)" "ftpsrv.elf/0"

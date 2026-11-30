@@ -89,8 +89,11 @@ jobs:
           # the release's own loader, for the boot partition's ps5_autoloader folder (from v3.3; older tags build without).
           # Weekly :stable and :beta have no tag: theirs is the release their kernel comes from.
           LOADER_TAG=${TAG:-$KERNEL_FROM}
-          gh release download "$LOADER_TAG" --repo "$GITHUB_REPOSITORY" -p "bazzite-bootc-loader-$LOADER_TAG.elf" -D build_files --clobber 2>/dev/null ||
-            echo "no bazzite-bootc-loader-$LOADER_TAG.elf in the release: no autoloader folder in this image"
+          if gh release download "$LOADER_TAG" --repo "$GITHUB_REPOSITORY" -p "bazzite-bootc-loader-$LOADER_TAG.elf" -D build_files --clobber; then
+            ls -l "build_files/bazzite-bootc-loader-$LOADER_TAG.elf"
+          else
+            echo "::warning::no bazzite-bootc-loader-$LOADER_TAG.elf in release $LOADER_TAG: this image has no ps5_autoloader loader"
+          fi
           . ../loader/pins.env
           LOADER="$LOADER_REPO@${LOADER_COMMIT:0:12}+$(cat ../loader/patches/*.patch | sha256sum | cut -c1-12)"
           REF=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$IMAGE

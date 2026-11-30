@@ -2,6 +2,13 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
+## [v3.3.1] – 2026-11-30
+Pre-release.
+- Loader back to soniciso1's 18e3757 with our four patches, as up to v3.2: on a PS5 Pro the newer 2b6c410 crashed a minute after starting on 13.60 (Micael) and never started on 12.00 (Salmo88). With it go, until that is resolved, the Pro's extra DDR5 RAM on 13.60 and the original PS5's 8.x/9.x support
+- `ps5_autoloader` (#77): the configuration file is `autoload.txt`, as the PS5 webkit autoloader documents it. Weekly :stable and :beta builds have no tag and asked for `bazzite-bootc-loader-.elf`; they now take the loader of the release their kernel comes from, and fresh disk images run the sync against their own deployment instead of the CI runner (both ziernaht, #98). Each step of the loader's way now says what it found: the workflow shows `gh`'s error and lists the file, the image build prints the loader it installed or a warning, `ps5-bootc-sync` logs why it creates no folder (found by Max)
+- Kernel: `hdmi.verde_hotplug_guard` (on since v3.3) never reset, because this driver's notification handler had no unplug branch: after 5 unchanged EDIDs in 120 s a VERDE TV was not re-armed again, even after a replug. An unplug now clears the count, as upstream (ziernaht, #98, `patches/ps5-hdmi-verde-unplug.patch`)
+- Not adopted: `tsc=nowatchdog`. It makes high-resolution timers work (Delta measured Elden Ring from 39 to 47 fps), but it also brings black-screen boots (9 of 10 on Delta's console, Siggy's purple screen), so it stays out until that is understood
+
 ## [v3.3] – 2026-11-29
 Pre-release.
 - HDMI audio regression on VERDE (since v3.0): v3.0 switched `hdmi.verde_frl` on, and from then on every 2160p60 mode with deep colour went over FRL, whose setup (PR #74) mutes audio and sets the audio clock up for FRL. Game Mode, which starts at the TV's native 4K, had no sound on VERDE consoles while the desktop at a lower resolution had (Ignis, #90). 2160p60 is back on the TMDS path it used up to v2.16, HDR through 12-bit YCbCr 4:2:2 (`patches/ps5-verde-4k60-tmds.patch`; `hdmi.verde_frl_4k60=1` for the FRL route). 2160p100/120 keep FRL
