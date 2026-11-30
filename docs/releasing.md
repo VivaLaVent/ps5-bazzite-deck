@@ -28,3 +28,5 @@ Every X.Y release (not X.Y.Z) starts from the newest upstream loader, and from r
 The kernel is named `<version>-viva` (for example `7.3.6-viva`).
 
 Promote a tested pre-release with `bash tools/release.sh --promote vX.Y[.Z]`: it marks the release Latest and re-renders every release page, because each page names the current stable release and pre-release. Only the newest pre-release, while it is newer than the stable one, shows "Known issues" and "What to test"; every other page links to the current releases instead.
+
+The loader is only rebuilt when `loader/pins.env`, `loader/build.sh` or a file in `loader/patches/` changes; otherwise the last release's ELF is reused. A rebuild needs the pinned commit from `LOADER_REPO`, and soniciso1's repository no longer has `18e3757` (its history was rewritten in November 2026): leave those files byte-identical, comments included, until `LOADER_REPO` points at a repository that has the commit.
