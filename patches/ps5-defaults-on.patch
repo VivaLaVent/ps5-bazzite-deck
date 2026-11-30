@@ -8,12 +8,12 @@ hdmi.verde_frl_4k60 is removed together with the route it opened: 2160p60 over F
 audio away on VERDE (v3.0 to v3.2), so it stays on TMDS and there is nothing left to opt into.
 ---
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
-index f4efc3327..870115888 100644
+index 63e4a66ed..68f3f188f 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
-@@ -453,10 +453,10 @@ int amdgpu_vram_mgr_query_address_block_info(struct amdgpu_vram_mgr *mgr,
-  *  - Ordinary allocations never evict segment residents (see intersects()), so an
-  *    idle framebuffer is not pushed out by game pressure between flips.
+@@ -459,10 +459,10 @@ int amdgpu_vram_mgr_query_address_block_info(struct amdgpu_vram_mgr *mgr,
+  *  - mgr->lock is never held while allocating memory here: interval arrays are
+  *    allocated with the lock dropped, and the collection repeated if one was short.
   */
 -static unsigned int ps5_scanout_segment;
 +static unsigned int ps5_scanout_segment = 256;
@@ -22,8 +22,8 @@ index f4efc3327..870115888 100644
 -		 "PS5: MiB of VRAM framebuffer pins may always clear for themselves; movable buffers may use it meanwhile (default 0 = off, boot time)");
 +		 "PS5: MiB of VRAM framebuffer pins may always clear for themselves; movable buffers may use it meanwhile (default 256; 0 = off, boot time)");
  
- #define PS5_SEG_ALIGN	SZ_2M
- 
+ #define PS5_SEG_ALIGN		SZ_2M
+ #define PS5_SEG_COLLECT_TRIES	4
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
 index 1e3776a93..784104791 100755
 --- a/drivers/ps5/hdmi.c
