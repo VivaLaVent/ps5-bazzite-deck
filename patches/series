@@ -20,3 +20,4 @@ ps5-hdmi-fixes-on.patch        # the fixes that were test switches, on by defaul
 ps5-verde-4k60-tmds.patch      # VERDE 2160p60 back on TMDS so Game Mode keeps HDMI audio (FRL for it: hdmi.verde_frl_4k60)
 ps5-hdmi-verde-unplug.patch    # hdmi.verde_hotplug_guard: an unplug (0x01) clears the count, so a replug re-arms again (official c8fe83a)
 ps5-scanout-segment.patch      # amdgpu.ps5_scanout_segment: a VRAM window framebuffer pins can always clear for themselves (off by default; against "Failed to pin framebuffer")
+ps5-defaults-on.patch          # no opt-in switches: VERDE InfoFrames, deep colour, FRL, VRR and the scanout segment by default; 2160p60 over FRL removed

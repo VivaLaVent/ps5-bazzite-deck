@@ -2,7 +2,6 @@
 # PS5 Pro: Linux's own Bluetooth address, so a DualSense keeps one pairing for the PS5 system and one for Linux.
 # On by default on the Pro, where the pairing imported from the PS5 system doesn't connect (#73). The original PS5
 # and the Slim always share the PS5 system's pairing.
-#   ps5-bt-address on | off | status | is-on (exit status only)
 OFF=/etc/ps5-bazzite-deck/bt-address-off
 ON=/etc/ps5-bazzite-deck/bt-address-on
 pro() { lsusb 2>/dev/null | grep -q 0e8d:3605; }

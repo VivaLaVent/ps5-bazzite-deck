@@ -2,6 +2,18 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
+## [v3.4] – 2026-11-30
+Pre-release.
+- No opt-in kernel switches (`patches/ps5-defaults-on.patch`): `hdmi.verde_infoframes`, `hdmi.verde_deep_colour`, `hdmi.verde_frl` and `amdgpu.ps5_scanout_segment=256` are the kernel's own defaults instead of image kernel arguments (12 arguments left, none of them a module switch of ours), and `hdmi.verde_vrr` is on. `hdmi.verde_frl_4k60` is removed together with the 2160p60-over-FRL route it opened, which is what took Game Mode's HDMI audio away on VERDE
+- bootc only: `ps5-m2-install` loses its Legacy branch (it stops on a system that isn't bootc), `ps5-report` no longer identifies Legacy installs, `tools/update-latest.sh` (the Legacy update stub) is removed, and Legacy is gone from the changelog, the release notes and the repository's docs
+- Release pages (`tools/release_notes.py`): only the newest pre-release, while it is newer than the stable one, shows "Known issues" and "What to test"; every other page says it is superseded or not current and links to the current releases through GitHub's version-agnostic links; every page says that I currently have no PS5 to test on, with the Ko-fi link (the README too). The release workflow re-renders all pages, and `bash tools/release.sh --promote vX.Y` promotes and re-renders them
+- Code comments: 43 usage lines, restatements and section headers removed across 24 files; what remains says why something is done. `ps5-swapfile`'s explanation rewritten (it still named the VRAM budget)
+- Fresh installs set up like Bazzite Deck: the disk image no longer carries a `ps5` user with the password `ps5` (`bootc/bib/config.toml`), and Bazzite's first-run wizard (`plasma-setup`, masked until now) creates the user at the first start. `plasma-setup.service.d/10-ps5-only-without-a-user.conf` lets it run only on a system without a regular user: consoles installed before v3.4 have a user but no `/etc/plasma-setup-done`, and would otherwise get the wizard at their next start. Test for the guard
+- Removed, as not needed for the PS5: Desktop Mode as the default session (`ps5-first-boot`, and Steam's login mode in `ps5-user-defaults`). Fresh installs start as Bazzite Deck does, in Game Mode; existing installs keep the settings they have. Steam's own startup and suspend videos in place of Bazzite's stay (`ps5-user-defaults`, now only that)
+- Kernel: Delta's scanout segment (#96, `patches/ps5-scanout-segment.patch`), on by default with `amdgpu.ps5_scanout_segment=256` in the image's kernel arguments. The display can only show contiguous VRAM, so a framebuffer pin failed ("Failed to pin framebuffer: -ENOMEM", Game Mode dropping to the desktop) whenever games had fragmented VRAM, however much was free in total. The patch keeps a 256 MiB window at the bottom of VRAM where nothing unmovable stays: other buffers may use it and are moved to system memory only when a framebuffer needs the slot, so no memory is locked away. Tested by Delta on a console: 177,118 pins, 0 failures. `ps5-report` shows the segment and its counters
+- Game Mode's VRAM budget (`ps5-dmem`, v3.2) and `ps5-vram-floor` (v3.0.2) removed: the segment fixes the cause they worked around, and Delta, who designed the budget, tested the segment without them. `~/.config/ps5-dmem.conf` is left in place and no longer read
+- VRAM 1 GB by default, existing installs included once (2 GB from v3.2), as Delta advised for the segment: games keep most of their memory in system RAM, and black-screen boots he sees independently of this become more frequent below 1 GB. The 10 GiB GTT limit and the swap file stay
+
 ## [v3.3.1] – 2026-11-30
 Pre-release.
 - Loader back to soniciso1's 18e3757 with our four patches, as up to v3.2: on a PS5 Pro the newer 2b6c410 crashed a minute after starting on 13.60 (Micael) and never started on 12.00 (Salmo88). With it go, until that is resolved, the Pro's extra DDR5 RAM on 13.60 and the original PS5's 8.x/9.x support
@@ -84,7 +96,7 @@ Stable. Everything since v2.13.
 - Wi-Fi power saving: NetworkManager's `wifi.powersave=2` stays the default; the 2-minute timer, its service, the dispatcher and `ps5-perf wifi` are gone, so Steam's and the user's setting is no longer overridden
 - One run-once unit, `ps5-first-boot` (6 GB VRAM and Desktop Mode, each with its old marker), instead of `ps5-console-defaults` and `ps5-session-defaults`
 - Warm reboot: a `reboot.target.d` drop-in orders `ps5-reboot.service` before `systemd-reboot.service`, instead of a copy of systemd's `reboot.target`
-- Legacy removed: the PS5 files live at their final paths in `bootc/system_files` (no `files.list`, no `/usr/local` rewriting; the image is identical, checked file by file); `legacy-to-bootc.sh` stays reachable at v2.16.2
+- The PS5 files live at their final paths in `bootc/system_files` (no `files.list`, no `/usr/local` rewriting; the image is identical, checked file by file)
 - Release: the loader is reused from the last release with the same inputs (pins, build script, patches) instead of rebuilt; an out-of-tree driver that doesn't compile stops the image build (a missing source is still skipped with a warning)
 - Tests for `ps5-m2-install`'s boot-file rewriting
 
@@ -126,13 +138,11 @@ Pre-release. v2.14.1 and v2.14.2 were withdrawn; their changes are here.
 - DirectMesh also on GPUs reporting `1002:13db` (#62)
 - A root shell in emergency and rescue mode instead of "root account is locked"
 - `ps5-report`: a "Changed on this console" section; `/run/ps5` read with sudo; the display line reads the active CRTC
-- `legacy-to-bootc.sh`: stops on an earlier `/ostree`; puts the Legacy kernel back on any failure
 - `ps5-m2-install`: names the `--boot` step and how to prepare the M.2
 
 ## [v2.14] – 2026-11-13
 Pre-release.
 - Mesh shaders per game on the original PS5 and Slim (DirectMesh, experimental): `ps5-directmesh %command%`. The session's driver from v3.0
-- Legacy installs are no longer supported; `tools/legacy-to-bootc.sh` converts one to bootc in place
 - The kernel source comes from our mirror of rmux's repository, which was removed from GitHub
 - The image's file list is `bootc/build_files/files.list`
 
@@ -236,7 +246,7 @@ Pre-release.
 
 ## [v2.5] – 2026-11-04
 Stable.
-- bootc image next to Legacy; started by bazzite-bootc-loader
+- bootc image; started by bazzite-bootc-loader
 - Linux 7.3.1 with rmux's patches; the v1.8.9 display stack on top (4K120 over FRL, VRR, standard modes)
 - PS5 Pro: GPU firmware on a 4-byte boundary (it mostly never loaded)
 - Builds and releases from GitHub Actions

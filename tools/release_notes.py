@@ -10,14 +10,31 @@ DISCORD = "https://discord.gg/ps5linux"
 KOFI = "https://ko-fi.com/vivalavent"
 SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = "/tmp/release-notes"
+RELEASES = f"https://github.com/{REPO}/releases"
+NO_PS5 = (f"> **I currently don't have a PS5 to test on.** Every release is tested by the community before it reaches Stable. "
+          f"If PS5 Bazzite Deck is useful to you, a [donation on Ko-fi]({KOFI}) would help me get a console again. Thank you!\n")
 PROBLEMS = (f"**Found a problem?** Run `ps5-report` on the PS5 and post the file it saves in [Discord]({DISCORD}).\n"
             f"Like the project? Support it on [Ko-fi]({KOFI}).\n")
+
+
+def version(tag):
+    return tuple(int(x) for x in tag[1:].split("."))
 
 
 def tags():
     d = os.path.join(SRC, "docs/release-notes")
     t = [f[:-3] for f in os.listdir(d) if re.fullmatch(r"v\d+\.\d+(?:\.\d+)?\.md", f)]
-    return sorted(t, key=lambda t: tuple(int(x) for x in t[1:].split(".")))
+    return sorted(t, key=version)
+
+
+def release_states():
+    rows = json.loads(gh("release", "list", "--repo", REPO, "--limit", "300", "--json", "tagName,isPrerelease,isLatest,isDraft"))
+    rows = [r for r in rows if not r["isDraft"] and re.fullmatch(r"v\d+\.\d+(?:\.\d+)?", r["tagName"])]
+    stable = next((r["tagName"] for r in rows if r["isLatest"]), None)
+    pre = max((r["tagName"] for r in rows if r["isPrerelease"]), key=version, default=None)
+    if pre and stable and version(pre) < version(stable):
+        pre = None
+    return stable, pre, {r["tagName"]: r["isPrerelease"] for r in rows}
 
 
 def gh(*args):
@@ -39,8 +56,6 @@ def files_section(tag, assets):
                                             "the PS5 Pro GPU firmware, the Wi-Fi firmware and the console's Bluetooth pairings"),
         (f"bazzite-bootc-loader-{tag}.elf.sha256", "loader checksum"),
         (f"bazzite-bootc-loader-{tag}.elf.inputs", "what the loader was built from; an unchanged loader is reused by the next release"),
-        (f"ps5-bazzite-deck-{tag}-update.tar.xz", "the last in-place update for Legacy installs, which are no longer supported"),
-        (f"ps5-bazzite-deck-{tag}-update.tar.xz.sha256", "checksum"),
     ] + [(a, "PS5 Linux kernel RPM (used by the bootc image build)") for a in sorted(assets) if a.endswith(".rpm")]
     vols = sorted(a for a in assets if re.fullmatch(rf"ps5-bazzite-deck-bootc-{re.escape(tag)}\.img\.7z\.\d{{3}}", a))
     lines = [f"- `ps5-bazzite-deck-bootc-{tag}.img.7z.*` – bootc disk image, 7-Zip multi-volume (extract from `.001`)"] if vols else []
@@ -50,7 +65,16 @@ def files_section(tag, assets):
     return "## Files\n" + "\n".join(lines) + "\n"
 
 
-def render(tag, tmp):
+def status(tag, stable, pre, prerelease):
+    if tag in (stable, pre):
+        return ""
+    if prerelease.get(tag):
+        return (f"> **This pre-release has been superseded.** The current stable release is always [here]({RELEASES}/latest); "
+                f"newer pre-releases are at the top of [all releases]({RELEASES}).\n")
+    return f"> **This is not the current release.** The current stable release is always [here]({RELEASES}/latest).\n"
+
+
+def render(tag, tmp, stable=None, pre=None, prerelease=None):
     assets = [a["name"] for a in json.loads(gh("release", "view", tag, "--repo", REPO, "--json", "body,assets"))["assets"]]
     per = open(os.path.join(SRC, "docs/release-notes", f"{tag}.md"), encoding="utf-8").read()
     versions = ""
@@ -58,24 +82,27 @@ def render(tag, tmp):
         gh("release", "download", tag, "--repo", REPO, "-p", "VERSIONS.md", "-D", tmp, "--clobber")
         v = open(os.path.join(tmp, "VERSIONS.md"), encoding="utf-8").read().split("\n")
         versions = "## Versions\n" + "\n".join(l for l in v if l.startswith("|")) + "\n"
-    issues = [l for l in section(per, "Known issues").splitlines() if l.startswith("- ")]
+    testing = tag == pre
+    issues = [l for l in section(per, "Known issues").splitlines() if l.startswith("- ")] if testing else []
     known = ("## Known issues\n" + "\n".join(issues) + "\n") if issues else ""
 
     def secs(*names):
         return "".join(f"## {n}\n{body}\n" for n in names if (body := section(per, n)))
 
-    parts = ["## What's new\n" + section(per, "What's new") + "\n", secs("bootc", "Problems"), known,
-             secs("What to test", "Sharing logs"), versions, files_section(tag, assets), "---\n" + PROBLEMS]
+    parts = [status(tag, stable, pre, prerelease or {}) + NO_PS5, "## What's new\n" + section(per, "What's new") + "\n",
+             secs("bootc", "Problems"), known, secs("What to test") if testing else "", secs("Sharing logs"), versions,
+             files_section(tag, assets), "---\n" + PROBLEMS]
     return "\n".join(p for p in parts if p)
 
 
 def main():
     dry = "--dry-run" in sys.argv
     os.makedirs(OUT, exist_ok=True)
+    stable, pre, prerelease = release_states()
     for tag in [a for a in sys.argv[1:] if not a.startswith("--")] or tags():
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                notes = render(tag, tmp)
+                notes = render(tag, tmp, stable, pre, prerelease)
         except RuntimeError as e:
             print(f"skip {tag}: {e}")
             continue

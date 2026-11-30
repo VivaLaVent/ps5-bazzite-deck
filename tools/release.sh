@@ -1,11 +1,13 @@
 #!/bin/bash
-# Tag a release. .github/workflows/release.yml then builds everything and publishes a pre-release:
-# kernel RPM, bazzite-bootc-loader, bootc image and disk image.
-#   bash tools/release.sh vX.Y[.Z]
-# Promote a tested pre-release:  gh release edit vX.Y --prerelease=false --latest
 set -euo pipefail
-V=${1:?usage: release.sh vX.Y[.Z]}
+V=${1:?usage: release.sh vX.Y[.Z] | --promote vX.Y[.Z]}
 cd "$(dirname "$0")/.."
+# every release page names the current stable and pre-release, so a promotion re-renders them all
+if [ "$V" = --promote ]; then
+    P=${2:?usage: release.sh --promote vX.Y[.Z]}
+    gh release edit "$P" --repo VivaLaVent/ps5-bazzite-deck --prerelease=false --latest
+    exec python3 tools/release_notes.py
+fi
 [ -f "docs/release-notes/$V.md" ] || { echo "STOP: docs/release-notes/$V.md missing"; exit 1; }
 grep -q "^## \[$V\]" CHANGELOG.md || { echo "STOP: no CHANGELOG entry for $V"; exit 1; }
 git diff --quiet && git diff --cached --quiet || { echo "STOP: uncommitted changes"; exit 1; }

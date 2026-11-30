@@ -1,8 +1,4 @@
-[[customizations.user]]
-# same login as the deck image
-name = "ps5"
-password = "ps5"
-groups = ["wheel"]
+# No user here: Bazzite's first-run wizard (plasma-setup) creates it at the first start, as on every Bazzite install.
 
 # bootc raw images take the root size from customizations.disk (customizations.filesystem is "not
 # supported"). The 6.4 GB of layers unpack to about 25 GiB; ps5-grow-root fills the drive at first start.

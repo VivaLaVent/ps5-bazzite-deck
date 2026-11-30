@@ -1,10 +1,5 @@
 #!/bin/bash
-# Our kernel patches as a PR against a ps5-linux-patches-style repository (its kernel changes live in linux.patch).
-# rmux's, the original target, was removed from GitHub in November 2026, so --repo is required:
-#   bash tools/upstream-pr.sh "<title>" patches/a.patch [...] [--submit]       dry run without --submit
-#   --repo <owner/repo> --base (build.sh's branch) --tested "<what>" --config "<scripts/config args>"
-# Needs gh and the kernel tree build.sh made; list unmerged prerequisite patches too, in order. The kernel version is
-# upstream's (KERNEL_REF in its build.cfg), not ours. --submit needs --tested: what ran on which console, as it was seen.
+# rmux's, the original target, was removed from GitHub in November 2026, so --repo is required.
 set -euo pipefail
 TITLE=${1:?usage: upstream-pr.sh "<title>" patches/x.patch ... [--submit]}; shift
 SRC=$(cd "$(dirname "$0")/.." && pwd)

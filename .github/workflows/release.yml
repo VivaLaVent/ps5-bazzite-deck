@@ -166,7 +166,7 @@ jobs:
       - name: Release notes with every file
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 tools/release_notes.py "${{ needs.meta.outputs.tag }}"
+        run: python3 tools/release_notes.py
       # a release created with GITHUB_TOKEN starts no release-event workflows
       - name: Post to the pre-release channel
         if: ${{ !inputs.resume }}

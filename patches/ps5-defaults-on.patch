@@ -1,0 +1,109 @@
+PS5: no opt-in switches: VERDE InfoFrames, deep colour, FRL, VRR and the scanout segment are the defaults
+
+hdmi.verde_infoframes, hdmi.verde_deep_colour and hdmi.verde_frl were off here and switched on by the image's
+kernel arguments since v3.0, amdgpu.ps5_scanout_segment=256 since v3.4: the defaults are now in the kernel and the
+arguments are gone. hdmi.verde_vrr is on as well; it acts when VRR is enabled on a VERDE console.
+
+hdmi.verde_frl_4k60 is removed together with the route it opened: 2160p60 over FRL is what took Game Mode's HDMI
+audio away on VERDE (v3.0 to v3.2), so it stays on TMDS and there is nothing left to opt into.
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
+index f4efc3327..870115888 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
+@@ -453,10 +453,10 @@ int amdgpu_vram_mgr_query_address_block_info(struct amdgpu_vram_mgr *mgr,
+  *  - Ordinary allocations never evict segment residents (see intersects()), so an
+  *    idle framebuffer is not pushed out by game pressure between flips.
+  */
+-static unsigned int ps5_scanout_segment;
++static unsigned int ps5_scanout_segment = 256;
+ module_param(ps5_scanout_segment, uint, 0444);
+ MODULE_PARM_DESC(ps5_scanout_segment,
+-		 "PS5: MiB of VRAM framebuffer pins may always clear for themselves; movable buffers may use it meanwhile (default 0 = off, boot time)");
++		 "PS5: MiB of VRAM framebuffer pins may always clear for themselves; movable buffers may use it meanwhile (default 256; 0 = off, boot time)");
+ 
+ #define PS5_SEG_ALIGN	SZ_2M
+ 
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 1e3776a93..784104791 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -941,17 +941,17 @@ static bool avi_rgb;
+  * once the EDID keeps its HDR block, so switching this live needs the TV to announce itself again
+  * (reconnect it) or the parameter on the kernel command line.
+  */
+-static bool verde_infoframes;
++static bool verde_infoframes = true;
+ module_param(verde_infoframes, bool, 0644);
+-MODULE_PARM_DESC(verde_infoframes, "VERDE: send AVI colour format/colorimetry/range and HDR (DRM) InfoFrames, and offer HDR (default off; live, HDR needs the TV to re-announce)");
++MODULE_PARM_DESC(verde_infoframes, "VERDE: send AVI colour format/colorimetry/range and HDR (DRM) InfoFrames, and offer HDR (default on; live, HDR needs the TV to re-announce)");
+ /*
+  * VERDE deep colour: RGB at 10 or 12 bpc where the sink's TMDS clock allows it (ps5_hdmi_bpc_limit()), the
+  * depth goes to 0x3033 and the deep packet flag to 0x3000. Read when the module loads: it decides the
+  * connector's max bpc range in amdgpu. Off, the bridge always gets the 8 bpc setup.
+  */
+-static bool verde_deep_colour;
++static bool verde_deep_colour = true;
+ module_param(verde_deep_colour, bool, 0444);
+-MODULE_PARM_DESC(verde_deep_colour, "VERDE: 10 and 12 bpc RGB where the TMDS clock allows, and HDR as RGB instead of 4:2:2 (default off)");
++MODULE_PARM_DESC(verde_deep_colour, "VERDE: 10 and 12 bpc RGB where the TMDS clock allows, and HDR as RGB instead of 4:2:2 (default on)");
+ /* VERDE AVI content: IT content set and content type game, so TVs pick their game mode (what FLAVA3 sends). */
+ static bool verde_avi_game = true;
+ module_param(verde_avi_game, bool, 0644);
+@@ -962,9 +962,9 @@ MODULE_PARM_DESC(verde_avi_game, "VERDE: AVI with IT content and content type ga
+  * 4:2:2; the link is checked by the bridge's "picture up" notification. Read when the module loads: it decides
+  * the connector's max bpc range in amdgpu. Off, the bridge gets the TMDS setup it always got.
+  */
+-static bool verde_frl;
++static bool verde_frl = true;
+ module_param(verde_frl, bool, 0444);
+-MODULE_PARM_DESC(verde_frl, "VERDE: 2160p100/120 and 2160p60 deep colour over HDMI 2.1 FRL (default off)");
++MODULE_PARM_DESC(verde_frl, "VERDE: 2160p100/120 over HDMI 2.1 FRL (default on)");
+ 
+ /*
+  * 4K120 over FRL (Sony's 13.60 setup, mode id 211): VIC 118 gets mode index 0x0b, the chip trains
+@@ -1006,9 +1006,9 @@ EXPORT_SYMBOL(hdmi_set_frl_fallback);
+  * If a VRR setup fails the same mode is set up again at fixed refresh once, and VRR stays off for that display
+  * until its EDID changes. Off by default: nothing below runs and every bridge write is the one made without it.
+  */
+-static bool verde_vrr;
++static bool verde_vrr = true;
+ module_param(verde_vrr, bool, 0444);
+-MODULE_PARM_DESC(verde_vrr, "VERDE: HDMI VRR for sinks with HDMI VRR and a FreeSync range (default off)");
++MODULE_PARM_DESC(verde_vrr, "VERDE: HDMI VRR for sinks with HDMI VRR and a FreeSync range (default on)");
+ static bool sink_hf_vrr;			/* the sink's EDID has HDMI VRR (edid_hf_vrr()) */
+ static bool verde_vrr_want;			/* amdgpu's last sceHdmiSetVrrMode(), VERDE with verde_vrr */
+ static bool verde_vrr_bad;			/* a VRR setup failed ... */
+@@ -1190,19 +1190,12 @@ static void verde_frl_check_cancel(void)
+ }
+ 
+ /*
+- * 2160p60 RGB deeper than 8 bpc on VERDE can go over FRL. Opt-in: since v3.0 switched verde_frl on, every
+- * 2160p60 mode with deep colour took this path, and Game Mode (native 4K) lost its HDMI audio on VERDE while
+- * the desktop at a lower resolution kept it. 2160p60 stays on the TMDS path it used before (HDR through 4:2:2);
+- * 2160p100/120 still need FRL and keep it.
++ * 2160p60 never goes over FRL on VERDE: when it did (v3.0 to v3.2), Game Mode at a TV's native 4K had no HDMI
++ * audio. It uses TMDS, where HDR goes out as 12-bit YCbCr 4:2:2. 2160p100/120 need FRL and use it.
+  */
+-static bool verde_frl_4k60;
+-module_param(verde_frl_4k60, bool, 0644);
+-MODULE_PARM_DESC(verde_frl_4k60, "VERDE: 2160p60 with deep colour over FRL instead of TMDS (default off: Game Mode lost HDMI audio)");
+-
+ static bool verde_frl_deep(u8 vic, unsigned int bpc, bool yuv422)
+ {
+-	return hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_frl) && READ_ONCE(verde_frl_4k60) && vic == 97 &&
+-	       !yuv422 && bpc > 8 && frl_offer_ok();
++	return false;
+ }
+ 
+ /* Sony's 4K mode index (0x7227 / 0x7070): 0x0a = 4K100, 0x0b = 4K120 */
+@@ -2988,8 +2981,7 @@ EXPORT_SYMBOL(ps5_hdmi_verde_bpc_limited);
+ /* 2160p60 on VERDE with FRL on and offered: RGB deeper than 8 bpc goes out over FRL, not past the sink's TMDS clock. */
+ bool ps5_hdmi_verde_frl_deep(const struct drm_display_mode *mode)
+ {
+-	return hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_frl) && READ_ONCE(verde_frl_4k60) &&
+-	       drm_match_cea_mode(mode) == 97 && frl_offer_ok();
++	return false;
+ }
+ EXPORT_SYMBOL(ps5_hdmi_verde_frl_deep);
+ 

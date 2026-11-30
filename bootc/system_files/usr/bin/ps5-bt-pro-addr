@@ -1,5 +1,4 @@
 #!/bin/bash
-# Give the PS5 Pro 0e8d:3605 adapter a volatile Linux-only public address.
 # The Pro needs Bluetooth fully started before its address can be changed safely.
 set -u
 command -v btmgmt >/dev/null || { echo "btmgmt missing"; exit 0; }

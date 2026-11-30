@@ -1,7 +1,7 @@
 #!/bin/sh
-# A 10 GiB swap file below zram in priority: Game Mode's VRAM budget (2 GB VRAM, 10 GiB GTT) leaves games much of
-# their memory in system RAM, and the tests behind it ran with swap (Delta, Max). Created once when twice its size
-# is free; switched on at every start. Off for good: sudo touch /etc/ps5-bazzite-deck/swap-off
+# Games keep most of their memory in system RAM here (1 GB VRAM, 10 GiB GTT), and a heavy game can overflow zram: a
+# swap file below it in priority is the fallback that turns a crash into a slowdown (Delta). Created once when twice
+# its size is free; switched on at every start. Off for good: sudo touch /etc/ps5-bazzite-deck/swap-off
 F=/var/swap/swapfile
 G=10
 [ -e /etc/ps5-bazzite-deck/swap-off ] && exit 0

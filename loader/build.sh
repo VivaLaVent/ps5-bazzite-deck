@@ -1,6 +1,5 @@
 #!/bin/bash
 # bazzite-bootc-loader: soniciso1's ps5-linux-loader (PS5 Pro GPU firmware offsets) + loader/patches.
-#   bash loader/build.sh [TAG]
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")"/.. && pwd)"

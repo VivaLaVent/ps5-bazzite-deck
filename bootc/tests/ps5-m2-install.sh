@@ -1,5 +1,4 @@
 #!/bin/bash
-# ps5-m2-install: the functions that point the boot files at the new root, and the refusal without root.
 set -uo pipefail
 S=$(cd "$(dirname "$0")/../.." && pwd)/tools/ps5-m2-install.sh
 fail=0; check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fail=1; fi; }

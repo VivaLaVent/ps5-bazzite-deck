@@ -1,6 +1,4 @@
 #!/bin/bash
-# Read-only report for bug reports; saves ~/ps5-report-<date>.txt.
-#   bash <(curl -fsSL https://raw.githubusercontent.com/VivaLaVent/ps5-bazzite-deck/main/tools/ps5-report.sh)
 OUT=~/ps5-report-$(date +%Y%m%d-%H%M).txt
 sudo -v < /dev/tty || true
 # one source, or every line counts twice: dmesg while it still has the boot's start, else the journal
@@ -11,7 +9,6 @@ last() { sed 's/^\[ *[0-9.]*\] //' | uniq -c | sed 's/^ *1 /  /' | tail -"$1"; }
 PCI=$(lspci -n 2>/dev/null); USB=$(lsusb 2>/dev/null)
 has() { grep -qi "$2" <<< "$1"; }
 
-# --- identification
 if has "$PCI" '1002:13d[ac]'; then MODEL="PS5 Pro"
 elif has "$PCI" '1002:13db' || has "$USB" '0e8d:3603' || has "$PCI" '14c3:'; then MODEL="PS5 Slim"
 elif has "$USB" '1286:2059' || has "$PCI" '1b4b:2b56'; then MODEL="PS5 (original)"
@@ -29,7 +26,7 @@ if [ -e /run/ostree-booted ]; then
   IMGREF=$(sudo timeout 20 bootc status --format=json 2>/dev/null | python3 -c 'import json,sys; s=json.load(sys.stdin)["status"]["booted"]["image"]; print(s["image"]["image"])' 2>/dev/null)
   INSTALL="bootc ${IMGREF:-?} ($(grep -m1 '^version=' /usr/share/ps5-bazzite-bootc/VERSION 2>/dev/null | cut -d= -f2))"
 else
-  INSTALL="legacy $(cat /etc/ps5-bazzite-deck-version 2>/dev/null || echo '(version unknown)'): no longer supported, switch with wiki.ps5-linux.eu/updating/legacy"
+  INSTALL="not a bootc install: not supported"
 fi
 CON=$(for c in /sys/class/drm/card*-*; do [ "$(cat "$c/status" 2>/dev/null)" = connected ] && echo "${c##*/}" && break; done)
 DNAME=$([ -n "$CON" ] && python3 -c "
@@ -172,10 +169,9 @@ k | grep -o -m2 -e 'VRAM: [0-9]*M.*' -e 'GTT: [0-9]*M.*' | sed 's/^/  /'
 journalctl -b -u ps5-first-boot --no-pager -o cat 2>/dev/null | tail -3 | sed 's/^/  /'
 command -v ps5-perf >/dev/null && ps5-perf status | sed 's/^/  /'
 command -v ps5-directmesh >/dev/null && echo "  $(ps5-directmesh status)"
-vfl() { cat "$@" 2>/dev/null | awk '$1 == "drm/0000:20:00.0/vram" { print $2; exit }'; }
-G=$(vfl /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/app-ps5.slice/app-ps5-games.slice/dmem.max)
-mib() { case "$1" in ''|*[!0-9]*) echo "${1:-$2}" ;; *) echo "$(($1 / 1048576)) MiB" ;; esac; }
-echo "  Game budget (ps5-dmem): games $(mib "$G" "not running"), system floor $(mib "$(vfl /sys/fs/cgroup/user.slice/dmem.min)" "not set"); settings in ~/.config/ps5-dmem.conf"
+S=$(cat /sys/module/amdgpu/parameters/ps5_scanout_segment 2>/dev/null)
+echo "  Framebuffer segment (amdgpu.ps5_scanout_segment): ${S:-not in this kernel} MiB"
+grep -A1 -h '^PS5_SCANOUT_SEGMENT' /sys/kernel/debug/dri/*/amdgpu_vram_mm 2>/dev/null | sed 's/^/    /'
 echo "  Memory: $(grep -o '\[[a-z]*\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) huge pages, GTT $(($(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null || echo 0) / 262144)) GiB, swap $(swapon --show=NAME,SIZE --noheadings 2>/dev/null | tr -s ' ' | tr '\n' ',' | sed 's/,$//')"
 echo "  HDMI fixes: rearm_changed=$(cat /sys/module/hdmi/parameters/rearm_changed 2>/dev/null) verde_hdcp=$(cat /sys/module/hdmi/parameters/verde_hdcp 2>/dev/null) verde_hotplug_guard=$(cat /sys/module/hdmi/parameters/verde_hotplug_guard 2>/dev/null) audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null)"
 

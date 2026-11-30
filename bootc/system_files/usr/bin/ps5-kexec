@@ -1,5 +1,4 @@
 #!/usr/bin/python3
-# Warm reboot into Linux: load, unload or execute the boot partition kernel (kexec_file_load, no kexec-tools).
 import ctypes, os, subprocess, sys
 
 SYS_kexec_file_load = 320          # x86_64

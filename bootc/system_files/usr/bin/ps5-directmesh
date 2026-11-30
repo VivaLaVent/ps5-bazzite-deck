@@ -1,9 +1,6 @@
 #!/bin/sh
 # DirectMesh: the second RADV, with Mesh shaders, for the original PS5 and Slim. From v3.0 it is the Vulkan driver of
 # the whole session there (gamescope, Steam, games), set at login by a user environment generator.
-#   ps5-directmesh on | off | status      the default for the session (applies from the next restart)
-#   ps5-directmesh %command%              this program on DirectMesh, also with the default off
-#   ps5-directmesh --system %command%     this program on the system driver
 # 32-bit programs keep the system driver. On a PS5 Pro, whose GPU DirectMesh doesn't cover, nothing changes.
 ICD=/usr/share/directmesh/icd.d/radeon_icd.x86_64.json
 OFF=/etc/ps5-bazzite-deck/directmesh-off

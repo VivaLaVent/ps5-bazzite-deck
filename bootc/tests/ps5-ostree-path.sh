@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# ps5-ostree-path (initramfs) against fake roots: it links a missing boot.N only to the same deployment.
 set -uo pipefail
 S=$(cd "$(dirname "$0")/.." && pwd)/system_files/usr/lib/dracut/modules.d/90ps5-ostree-path/ps5-ostree-path.sh
 D=$(mktemp -d); trap 'chmod -R u+w "$D"; rm -rf "$D"' EXIT; R=$D/root
@@ -27,7 +26,7 @@ check "same checksum, another index: nothing" "$(linked boot.1)" none
 mk; bootdir boot.0.1; ln -s boot.0.1 "$R/ostree/boot.0"; mkdir -p "$R/ostree/boot.1.0/default"; ln -s boot.1.0 "$R/ostree/boot.1"; run "$C"
 check "boot.1 exists without that deployment: left alone" "$(linked boot.1)" boot.1.0
 mk; bootdir boot.0.1; ln -s boot.0.1 "$R/ostree/boot.0"; run "root=LABEL=x rw quiet"
-check "no ostree= (a Legacy start): nothing" "$(linked boot.1)" none
+check "no ostree= on the command line: nothing" "$(linked boot.1)" none
 mk; bootdir boot.0.1; ln -s boot.0.1 "$R/ostree/boot.0"; chmod a-w "$R/ostree"
 if [ "$(id -u)" = 0 ]; then echo "$C" > "$D/cmdline"; chmod -R a+rX "$D"; PS5_SYSROOT=$R PS5_CMDLINE=$D/cmdline PS5_LOG=/dev/null setpriv --reuid 65534 --regid 65534 --clear-groups sh "$S"; rc=$?; else run "$C"; rc=$?; fi
 check "a root it can't write to: exits 0, no link" "$rc $(linked boot.1)" "0 none"

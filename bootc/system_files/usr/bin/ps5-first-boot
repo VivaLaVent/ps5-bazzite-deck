@@ -1,25 +1,19 @@
 #!/bin/bash
-# Once per install, each part with its own marker: 2 GB VRAM on every console (Game Mode's VRAM budget keeps games in
-# system memory; existing installs change once too), and Desktop Mode as the default session.
-# Later changes by the user are kept (Steam's Game Mode setting for the default session turns the second off again).
+# Once per install, each part with its own marker: 1 GB VRAM on every console (the kernel's scanout segment keeps the
+# picture's buffers placeable, games keep most of their memory in system RAM; existing installs change once too).
+# The session is Bazzite Deck's own choice (Game Mode); installs from before v3.4 keep the Desktop Mode default they got.
 # The PS5 Pro used to get an 80 °C GPU limit here, the same as the fan's target, so the GPU slowed down whenever
 # the fan held its temperature: removed once where this script had added it; the kernel's 85 °C applies, as on
 # the other models. A limit the user chose is kept.
 set -eu
 D=/var/lib/ps5-bazzite-deck
 mkdir -p "$D"
-if [ ! -e "$D/desktop-default" ] && [ -x /usr/libexec/bazzite-autologin ]; then
-    mkdir -p /etc/sddm.conf.d
-    printf '[Autologin]\nSession=plasma.desktop\n' > /etc/sddm.conf.d/zz-holo-autologin.conf
-    touch "$D/desktop-default"
-    echo "Desktop Mode is the default session from now on"
-fi
 E=; for d in /efi /boot/efi; do [ -f "$d/cmdline.txt" ] && { E=$d; break; }; done
 [ -n "$E" ] || exit 0
-if [ ! -e "$D/vram-2g" ]; then
-    echo 0x80000000 > "$E/vram.txt"
-    touch "$D/vram-2g"
-    echo "2 GB VRAM set in $E/vram.txt; used from the next start with the loader"
+if [ ! -e "$D/vram-1g" ]; then
+    echo 0x40000000 > "$E/vram.txt"
+    touch "$D/vram-1g"
+    echo "1 GB VRAM set in $E/vram.txt; used from the next start with the loader"
 fi
 if grep -qsiE '^0x13d[ac]$' /sys/bus/pci/devices/0000:20:00.0/device && [ ! -e "$D/pro-limit-85" ]; then
     if grep -qE '(^| )ps5_gpufreq\.temp_limit=80( |$)' "$E/cmdline.txt"; then

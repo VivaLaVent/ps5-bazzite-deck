@@ -1,10 +1,8 @@
 [Unit]
-Description=PS5 Bazzite Deck: Desktop Mode default and Steam's own videos, once
-After=steamos-manager.service
+Description=PS5 Bazzite Deck: Steam's own startup videos, once
 
 [Service]
 Type=oneshot
-TimeoutStartSec=90
 ExecStart=/usr/bin/ps5-user-defaults
 
 [Install]

@@ -1,7 +1,4 @@
 #!/bin/bash
-# A change set as a PR against another repository (for the ones upstream-pr.sh doesn't fit: no linux.patch):
-#   bash tools/repo-pr.sh <owner/repo> "<title>" <change.patch> <body.md> --tested "<what ran where>" [--submit]
-# Dry run without --submit. The body file is the description; the tested line and the source are appended.
 set -euo pipefail
 REPO=${1:?usage: repo-pr.sh <owner/repo> "<title>" <change.patch> <body.md> --tested "..." [--submit]}; TITLE=$2
 SRC=$(cd "$(dirname "$0")/.." && pwd); CHANGE=$(readlink -f "$3"); BODYSRC=$(readlink -f "$4"); shift 4

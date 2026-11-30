@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# gpt-first-lba.py on a table laid out like bootc-image-builder's: the field changes, nothing else does.
 set -euo pipefail
 PATH=$PATH:/usr/sbin:/sbin
 T=$(cd "$(dirname "$0")/../tools" && pwd)/gpt-first-lba.py

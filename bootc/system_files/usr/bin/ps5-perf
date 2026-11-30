@@ -1,5 +1,4 @@
 #!/bin/sh
-# Settings in /etc/ps5-bazzite-deck/perf.conf: CPU_BOOST=1, PRO_BOOST=1.   ps5-perf status | on | off | apply | pro-boost on|off
 CONF=/etc/ps5-bazzite-deck/perf.conf
 [ -f "$CONF" ] && . "$CONF"
 CPU_BOOST=${CPU_BOOST:-1}; ENABLED=${ENABLED:-1}; PRO_BOOST=${PRO_BOOST:-1}

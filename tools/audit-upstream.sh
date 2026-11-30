@@ -2,7 +2,6 @@
 # Do the patches still apply to upstream's newest work? Kernel: rmux's ps5-linux-patches, from our mirror since his
 # repository was removed in November 2026 (so nothing newer to find); loader: the main branch of the loader in
 # loader/pins.env. Read-only; prints a Markdown report.
-#   bash tools/audit-upstream.sh [workdir]
 set -uo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd); W=${1:-$(mktemp -d)}; mkdir -p "$W"
 PIN=$(sed -n 's/^git -C work\/ps5-linux-patches checkout -q \([0-9a-f]*\).*/\1/p' "$SRC/build.sh")

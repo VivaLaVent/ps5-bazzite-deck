@@ -1,15 +1,9 @@
 #!/bin/bash
-# Once per user: Desktop Mode as Steam's default login mode, and Steam's own startup and suspend videos in place of
-# Bazzite's, as overrides: Steam plays an override when Game Mode starts (custom videos stay).
+# Once per user: Steam's own startup and suspend videos in place of Bazzite's, as overrides: Steam plays an override
+# when Game Mode starts. Videos the user put there stay. Retried at each login until Steam has installed its videos.
 set -u
 S=${XDG_STATE_HOME:-$HOME/.local/state}/ps5-bazzite-deck
 mkdir -p "$S"
-if [ ! -e "$S/desktop-default" ] && command -v steamosctl >/dev/null; then
-    for _ in $(seq 1 6); do
-        timeout 5 steamosctl set-default-login-mode desktop >/dev/null 2>&1 && { touch "$S/desktop-default"; break; }
-        sleep 2
-    done
-fi
 M=$HOME/.local/share/Steam/steamui/movies
 if [ ! -e "$S/steam-videos-own" ] && [ -f "$M/deck_startup.webm" ]; then
     V=$HOME/.local/share/Steam/config/uioverrides/movies

@@ -1,6 +1,4 @@
 #!/bin/sh
-# Warm reboot into Linux (restart without the PS5 system and the loader): off by default.
-#   ps5-warm-reboot on | off | status
 F=/etc/ps5-bazzite-deck/warm-reboot
 case "$1" in
     on)  sudo mkdir -p /etc/ps5-bazzite-deck && sudo touch "$F" && echo "warm reboot on: restarts go straight back into Linux"

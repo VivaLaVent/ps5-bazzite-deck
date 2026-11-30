@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# Runs ps5-bootc-sync against fake ostree boot entries: install, user edits, upgrades, rollback, --is-current.
-#   tests/ps5-bootc-sync.sh
 set -euo pipefail
 SYNC=$(cd "$(dirname "$0")/.." && pwd)/system_files/usr/bin/ps5-bootc-sync
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 B=$T/boot E=$T/esp
 mkdir -p "$B/loader/entries" "$E"
 
-# deployment <letter> <ostree version> [extra kargs]
 deployment() {
     local h; h=$(printf "$1%.0s" {1..64})
     mkdir -p "$B/ostree/default-$h"

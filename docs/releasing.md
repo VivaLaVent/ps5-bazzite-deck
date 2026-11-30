@@ -4,7 +4,6 @@
 
 Before tagging: the CHANGELOG entry and `docs/release-notes/vX.Y.md`, cumulative since the last release people actually ran. Its sections, rendered in this order by `tools/release_notes.py`: **What's new** (Discord posts this part), **bootc** with *New install* and *Updating*, **Problems** (rollback, the previous stable version), **Known issues**, **What to test**, **Sharing logs**. Written plainly, without "we" or "our".
 
-Legacy installs (from before v2.5) are no longer supported or built for, from v2.13 on: no update bundle, no Legacy section in the notes. `tools/legacy-to-bootc.sh` converts one in place; `tools/update-latest.sh`, their old update command, now points there.
 
 Releases kept on GitHub: the current stable and the previous stable as the fallback, plus open pre-releases.
 
@@ -27,3 +26,5 @@ Every X.Y release (not X.Y.Z) starts from the newest upstream loader, and from r
 3. Compile the changed files, then release as a pre-release for FLAVA3, Verde, Pro and original-PS5 testers.
 
 The kernel is named `<version>-viva` (for example `7.3.6-viva`).
+
+Promote a tested pre-release with `bash tools/release.sh --promote vX.Y[.Z]`: it marks the release Latest and re-renders every release page, because each page names the current stable release and pre-release. Only the newest pre-release, while it is newer than the stable one, shows "Known issues" and "What to test"; every other page links to the current releases instead.

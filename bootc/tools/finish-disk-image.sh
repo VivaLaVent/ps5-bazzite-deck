@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Put the kernel, initramfs and cmdline.txt on a bootc-image-builder disk's EFI partition,
 # where the PS5 loader needs them for the first start (docs/loader-contract.md).
-#   sudo tools/finish-disk-image.sh disk.raw
 set -euo pipefail
 IMG=${1:?usage: finish-disk-image.sh disk.raw}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 # bootc-image-builder writes a GPT with first usable LBA 2048, which PS5 system software 4.x can't read
-# ("unknown format", and the loader finds no bzImage): 34, as in the Legacy images
+# ("unknown format", and the loader finds no bzImage): 34
 python3 "$HERE/tools/gpt-first-lba.py" "$IMG" --apply
 LOOP=$(losetup -fP --show "$IMG")
 M=$(mktemp -d)
