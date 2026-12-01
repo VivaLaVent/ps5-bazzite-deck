@@ -76,7 +76,9 @@ L="$Y/ostree/boot.0/default/$(printf 'e%.0s' {1..64})/0/usr/share/ps5-bazzite-de
 async() { python3 -I "$SYNC" --boot "$B" --esp "$E" --sysroot "$Y" >/dev/null; }
 async; check "no loader in the image: no autoloader folder" "$([ -e "$E/ps5_autoloader" ] && echo yes || echo no)" no
 mkdir -p "$L"; echo elf-v3.3 > "$L/bazzite-bootc-loader-v3.3.elf"; async
-check "autoloader folder created with the image's loader" "$(cat "$E/ps5_autoloader/bazzite-bootc-loader-v3.3.elf")" elf-v3.3
+check "a loader in the image but no folder on the boot partition: none is created" "$([ -e "$E/ps5_autoloader" ] && echo yes || echo no)" no
+mkdir "$E/ps5_autoloader"; async
+check "an existing folder gets the image's loader" "$(cat "$E/ps5_autoloader/bazzite-bootc-loader-v3.3.elf")" elf-v3.3
 check "autoload.txt names it" "$(cat "$E/ps5_autoloader/autoload.txt")" bazzite-bootc-loader-v3.3.elf
 rm "$L/bazzite-bootc-loader-v3.3.elf"; echo elf-v3.3.1 > "$L/bazzite-bootc-loader-v3.3.1.elf"; printf 'ftpsrv.elf\nbazzite-bootc-loader-v3.3.elf\n' > "$E/ps5_autoloader/autoload.txt"; async
 check "update: the new loader is there" "$(cat "$E/ps5_autoloader/bazzite-bootc-loader-v3.3.1.elf")" elf-v3.3.1

@@ -95,15 +95,18 @@ OUR_LOADER = re.compile(r"^bazzite-bootc-loader(-v[0-9][0-9A-Za-z.-]*)?\.elf$")
 
 
 def autoloader(esp, root, dry):
-    """Keep ps5_autoloader/ (the PS5 webkit autoloader, #77) on the default deployment's own loader. A folder
-    whose autoload.txt doesn't name our loader is the user's own setup and is left alone; in ours, only our line
-    changes."""
+    """Keep ps5_autoloader/ (the PS5 webkit autoloader, #77) on the default deployment's own loader, where the
+    folder exists: creating it is the opt-in. Made by default (v3.3.1, v3.4) it started Linux on consoles whose
+    autoloader was set up for a payload menu, and came back when deleted (Siggy). A folder whose autoload.txt
+    doesn't name our loader is the user's own setup and is left alone; in ours, only our line changes."""
     src = os.path.join(root, "usr/share/ps5-bazzite-deck/loader")
     elfs = sorted(f for f in os.listdir(src) if OUR_LOADER.match(f)) if os.path.isdir(src) else []
     if not elfs:
         log(f"no loader in {src}: no {AUTOLOADER} folder")
         return
     name, d = elfs[-1], os.path.join(esp, AUTOLOADER)
+    if not os.path.isdir(d):
+        return
     txt = os.path.join(d, "autoload.txt")
     if os.path.exists(txt):
         lines = open(txt, encoding="utf-8").read().splitlines()
@@ -112,8 +115,6 @@ def autoloader(esp, root, dry):
         lines = [name if OUR_LOADER.match(l.strip()) else l for l in lines]
     else:
         lines = [name]
-    if not dry:
-        os.makedirs(d, exist_ok=True)
     put(os.path.join(src, name), os.path.join(d, name), dry)
     write(txt, "\n".join(lines) + "\n", dry)
     for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:

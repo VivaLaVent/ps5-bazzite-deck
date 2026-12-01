@@ -2,6 +2,11 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
+## [v3.4.1] – 2026-12-01
+Pre-release.
+- Kernel: Delta's scanout segment v2.1 (`patches/ps5-scanout-segment.patch`, from his review of #96). v1, on by default since v3.4, shielded every resident of the segment from ordinary eviction, so game data that landed there stayed for good; now only idle framebuffers are shielded and game data leaves with the game. v1 could also move an idle framebuffer out of its slot as a last resort, although gamescope may still be drawing into it (with an undersized segment that ended in a GPU page fault and a hung compute queue); a framebuffer is now never moved, and when every slot is taken the new one is pinned anywhere, as without the segment. Nothing is allocated under the manager's lock any more. Tested by Delta on a console at 256 and 160 MiB (every framebuffer placed, 0 failed) and at 64 MiB (no worse than without the segment); compiles without warnings with gcc here and clang there. `ps5-report` shows its three debugfs lines
+- `ps5_autoloader` is opt-in: `ps5-bootc-sync` keeps the folder on the installed release's loader only where it exists, and no longer creates it. Created on every console (v3.3.1, v3.4), it made an autoloader start Linux by itself on consoles set up for a payload menu, and it came back when deleted (Siggy). Opt in with `sudo mkdir /boot/efi/ps5_autoloader`, then restart; opt out by deleting the folder
+
 ## [v3.4] – 2026-11-30
 Pre-release.
 - Release fix: `loader/build.sh` is byte-identical to v3.3.1's again. Removing a usage comment from it changed the loader's inputs, so the release tried to rebuild the loader instead of reusing the ELF, and soniciso1's repository no longer serves the pinned `18e3757`
