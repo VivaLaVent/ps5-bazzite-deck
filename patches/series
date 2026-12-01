@@ -21,3 +21,4 @@ ps5-verde-4k60-tmds.patch      # VERDE 2160p60 back on TMDS so Game Mode keeps H
 ps5-hdmi-verde-unplug.patch    # hdmi.verde_hotplug_guard: an unplug (0x01) clears the count, so a replug re-arms again (official c8fe83a)
 ps5-scanout-segment.patch      # amdgpu.ps5_scanout_segment: a VRAM window framebuffer pins can always clear for themselves (off by default; against "Failed to pin framebuffer")
 ps5-defaults-on.patch          # no opt-in switches: VERDE InfoFrames, deep colour, FRL, VRR and the scanout segment by default; 2160p60 over FRL removed
+ps5-dynamic-gtt.patch          # drm/ttm: dynamically size default GTT limit to unified RAM (leaves max(3.5 GiB, 1/4 RAM) for OS; ttm.pages_limit= still overrides)

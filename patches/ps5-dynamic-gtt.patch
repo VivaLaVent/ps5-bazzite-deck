@@ -1,0 +1,58 @@
+PS5: drm/ttm: dynamically size default GTT limit to unified RAM
+
+When ttm.pages_limit is not explicitly overridden on the kernel command line,
+default Linux caps GTT at 50% of system RAM, which forced a static 10 GiB karg
+in 10-ps5.toml. That static limit under-utilizes unified GDDR6 with a 512 MiB
+or 1 GiB vram.txt carve and over-commits if a user raises vram.txt to 6 GiB.
+
+Under CONFIG_X86_PS5, keep ttm_pool_mgr_init() at 50% RAM while sizing
+ttm_tt_mgr_init() to total_ram - max(3.5 GiB, total_ram / 4), floored at 50%
+RAM (11.25 GiB GTT on 15 GiB RAM with 1 GiB VRAM; 6.5 GiB GTT with 6 GiB VRAM).
+Explicit ttm.pages_limit=<N> overrides continue to take precedence unchanged.
+---
+diff --git a/drivers/gpu/drm/ttm/ttm_device.c b/drivers/gpu/drm/ttm/ttm_device.c
+index d3bfb9a..59d94e6 100644
+--- a/drivers/gpu/drm/ttm/ttm_device.c
++++ b/drivers/gpu/drm/ttm/ttm_device.c
+@@ -70,7 +70,10 @@ out:
+ static int ttm_global_init(void)
+ {
+ 	struct ttm_global *glob = &ttm_glob;
+-	unsigned long num_pages, num_dma32;
++	unsigned long num_pages, num_dma32, gtt_pages;
++#ifdef CONFIG_X86_PS5
++	unsigned long total_pages, reserve_pages;
++#endif
+ 	struct sysinfo si;
+ 	int ret = 0;
+ 
+@@ -89,7 +92,20 @@ static int ttm_global_init(void)
+ 	 * system memory.
+ 	 */
+ 	num_pages = ((u64)si.totalram * si.mem_unit) >> PAGE_SHIFT;
++#ifdef CONFIG_X86_PS5
++	/* Keep the cached WC page pool at 50% of RAM, while sizing default GTT
++	 * dynamically to total_ram - max(3.5 GiB, total_ram / 4) when
++	 * ttm.pages_limit is not explicitly overridden on the kernel command line.
++	 */
++	total_pages = num_pages;
+ 	num_pages /= 2;
++	reserve_pages = max(7UL << (29 - PAGE_SHIFT), total_pages / 4);
++	gtt_pages = total_pages > reserve_pages ? total_pages - reserve_pages : num_pages;
++	gtt_pages = max(gtt_pages, num_pages);
++#else
++	num_pages /= 2;
++	gtt_pages = num_pages;
++#endif
+ 
+ 	/* But for DMA32 we limit ourself to only use 2GiB maximum. */
+ 	num_dma32 = (u64)(si.totalram - si.totalhigh) * si.mem_unit
+@@ -97,7 +113,7 @@ static int ttm_global_init(void)
+ 	num_dma32 = min(num_dma32, 2UL << (30 - PAGE_SHIFT));
+ 
+ 	ttm_pool_mgr_init(num_pages);
+-	ttm_tt_mgr_init(num_pages, num_dma32);
++	ttm_tt_mgr_init(gtt_pages, num_dma32);
+ 
+ 	glob->dummy_read_page = alloc_page(__GFP_ZERO | GFP_DMA32 |
+ 					   __GFP_NOWARN);

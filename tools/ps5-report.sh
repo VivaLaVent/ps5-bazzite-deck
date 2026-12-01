@@ -172,7 +172,9 @@ command -v ps5-directmesh >/dev/null && echo "  $(ps5-directmesh status)"
 S=$(cat /sys/module/amdgpu/parameters/ps5_scanout_segment 2>/dev/null)
 echo "  Framebuffer segment (amdgpu.ps5_scanout_segment): ${S:-not in this kernel} MiB"
 grep -h '^PS5_SCANOUT' /sys/kernel/debug/dri/*/amdgpu_vram_mm 2>/dev/null | sed 's/^/    /'
-echo "  Memory: $(grep -o '\[[a-z]*\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) huge pages, GTT $(($(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null || echo 0) / 262144)) GiB, swap $(swapon --show=NAME,SIZE --noheadings 2>/dev/null | tr -s ' ' | tr '\n' ',' | sed 's/,$//')"
+GTT_B=$(cat /sys/class/drm/card*/device/mem_info_gtt_total 2>/dev/null | head -1)
+if [[ "$GTT_B" =~ ^[0-9]+$ ]]; then GTT_STR="$((GTT_B / 1048576)) MiB"; else GTT_STR="$(($(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null || echo 0) / 262144)) GiB"; fi
+echo "  Memory: $(grep -o '\[[a-z]*\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) huge pages, GTT ${GTT_STR}, swap $(swapon --show=NAME,SIZE --noheadings 2>/dev/null | tr -s ' ' | tr '\n' ',' | sed 's/,$//')"
 echo "  HDMI fixes: rearm_changed=$(cat /sys/module/hdmi/parameters/rearm_changed 2>/dev/null) verde_hdcp=$(cat /sys/module/hdmi/parameters/verde_hdcp 2>/dev/null) verde_hotplug_guard=$(cat /sys/module/hdmi/parameters/verde_hotplug_guard 2>/dev/null) audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null)"
 
 if [ -e /run/ostree-booted ]; then
