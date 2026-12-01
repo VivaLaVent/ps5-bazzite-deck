@@ -1,0 +1,641 @@
+#!/usr/bin/python3
+"""Game-mode CPU, memory, and scheduler isolation for PS5 Bazzite Deck.
+
+While a Steam or Wine/Proton game is running:
+  - pins steamwebhelper threads to one housekeeping physical core (2 SMT threads)
+    at nice 15 and pages out idle anonymous Chromium heaps to zram via
+    process_madvise(MADV_PAGEOUT) without mutating systemd cgroups;
+  - switches cpufreq scaling_governor to performance on Original/Slim consoles
+    (skipped on PS5 Pro where ps5-cpufreq is disabled, and when ps5-perf is off);
+  - starts scx_lavd (gaming mode) when no sched_ext scheduler is active.
+
+Restores all saved settings on game exit and on SIGTERM/SIGINT.
+"""
+import ctypes, errno, fcntl, glob, json, os, platform, re, shutil, signal, subprocess, sys, threading, time
+
+CONF_PATH = os.environ.get("PS5_GAME_ISOLATE_CONF", "/etc/ps5-bazzite-deck/game-isolate.conf")
+OFF_FLAG = os.environ.get("PS5_GAME_ISOLATE_OFF", "/etc/ps5-bazzite-deck/game-isolate-off")
+PERF_CONF = os.environ.get("PS5_PERF_CONF", "/etc/ps5-bazzite-deck/perf.conf")
+PROC_ROOT = os.environ.get("PS5_PROC_ROOT", "/proc")
+SYS_ROOT = os.environ.get("PS5_SYS_ROOT", "/sys")
+STATE_FILE = os.environ.get("PS5_GAME_ISOLATE_STATE", "/run/ps5-game-isolate.state")
+LOCK_FILE = os.environ.get("PS5_GAME_ISOLATE_LOCK", "/run/ps5-game-isolate.lock")
+
+DEFAULTS = {
+    "ENABLED": "1",
+    "STEAMWEBHELPER_RECLAIM": "1",
+    "STEAMWEBHELPER_RECLAIM_MIN_RSS_MB": "384",
+    "STEAMWEBHELPER_NICE": "15",
+    "CPU_ISOLATE": "1",
+    "HOUSEKEEPING_CPUS": "auto",
+    "DYNAMIC_GOVERNOR": "1",
+    "SCX_LAVD": "1",
+    "POLL_INTERVAL": "2",
+    "EXIT_DEBOUNCE": "5",
+    "RECLAIM_INTERVAL": "45",
+}
+GAME_COMMS = {"reaper", "wine64-preloade", "wine-preloader"}
+_madvise_disabled = False
+
+
+def log(msg):
+    print(f"ps5-game-isolate: {msg}", flush=True)
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def write_text(path, value):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(str(value))
+        return True
+    except OSError:
+        return False
+
+
+def read_json(path):
+    txt = read_text(path)
+    try:
+        data = json.loads(txt) if txt else None
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        return None
+
+
+def write_json_atomic(path, payload):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        if os.path.dirname(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def load_kv(path, defaults=None):
+    cfg = dict(defaults or {})
+    for raw in (read_text(path) or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and v[0] in "\"'" and v[0] in v[1:]:
+            v = v[1 : v.index(v[0], 1)]
+        elif "#" in v:
+            v = v.split("#", 1)[0]
+        cfg[k.strip()] = v.strip()
+    return cfg
+
+
+def clamp_num(val, default, typ=int, lo=None, hi=None):
+    try:
+        n = typ(str(val).strip())
+    except (TypeError, ValueError):
+        return default
+    if lo is not None:
+        n = max(lo, n)
+    if hi is not None:
+        n = min(hi, n)
+    return n
+
+
+def is_enabled(cfg=None):
+    if os.path.exists(OFF_FLAG):
+        return False
+    return (cfg if cfg is not None else load_kv(CONF_PATH, DEFAULTS)).get("ENABLED", "1") == "1"
+
+
+def parse_cpu_list(spec):
+    cpus = set()
+    for part in str(spec or "").split(","):
+        part = part.strip()
+        try:
+            if "-" in part:
+                lo, hi = part.split("-", 1)
+                cpus.update(range(int(lo), int(hi) + 1))
+            elif part:
+                cpus.add(int(part))
+        except ValueError:
+            pass
+    return sorted(cpus)
+
+
+def format_cpu_list(cpus):
+    cpus = sorted(set(cpus))
+    if not cpus:
+        return ""
+    out, start, prev = [], cpus[0], cpus[0]
+    for c in cpus[1:]:
+        if c == prev + 1:
+            prev = c
+        else:
+            out.append(f"{start}" if start == prev else f"{start}-{prev}")
+            start = prev = c
+    out.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ",".join(out)
+
+
+def online_cpus():
+    spec = read_text(f"{SYS_ROOT}/devices/system/cpu/online")
+    if spec:
+        return spec
+    found = [int(os.path.basename(p)[3:]) for p in glob.glob(f"{SYS_ROOT}/devices/system/cpu/cpu[0-9]*") if os.path.basename(p)[3:].isdigit()]
+    return format_cpu_list(found) or "0"
+
+
+def discover_housekeeping_cpus(cfg):
+    wanted = cfg.get("HOUSEKEEPING_CPUS", "auto").strip()
+    if wanted and wanted != "auto":
+        parsed = parse_cpu_list(wanted)
+        if parsed:
+            return format_cpu_list(parsed)
+    online = parse_cpu_list(online_cpus())
+    if len(online) <= 2:
+        return format_cpu_list(online) or "0"
+    cores, seen = [], set()
+    for cpu in online:
+        if cpu in seen:
+            continue
+        topo = f"{SYS_ROOT}/devices/system/cpu/cpu{cpu}/topology"
+        sibs_str = read_text(f"{topo}/thread_siblings_list") or read_text(f"{topo}/core_cpus_list")
+        sibs = [c for c in parse_cpu_list(sibs_str) if c in online] if sibs_str else [cpu]
+        sibs = sibs or [cpu]
+        seen.update(sibs)
+        cores.append(tuple(sorted(sibs)))
+    return format_cpu_list(cores[-1] if len(cores) > 1 else online)
+
+
+def proc_status(pdir):
+    uid, rss_kb = None, 0
+    for line in (read_text(f"{pdir}/status") or "").splitlines():
+        if line.startswith("Uid:"):
+            p = line.split()
+            if len(p) >= 2 and p[1].isdigit():
+                uid = int(p[1])
+        elif line.startswith("VmRSS:"):
+            p = line.split()
+            if len(p) >= 2 and p[1].isdigit():
+                rss_kb = int(p[1])
+    return uid, rss_kb
+
+
+def scan_processes():
+    """Return (game_dict_or_None, {uid: [steamwebhelper_pids]})."""
+    game, helpers = None, {}
+    try:
+        entries = os.listdir(PROC_ROOT)
+    except OSError:
+        return None, helpers
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid, pdir = int(name), f"{PROC_ROOT}/{name}"
+        comm = read_text(f"{pdir}/comm")
+        if comm == "steamwebhelper":
+            uid, _ = proc_status(pdir)
+            if uid is not None:
+                helpers.setdefault(uid, []).append(pid)
+        elif game is None and comm in GAME_COMMS:
+            label = None
+            if comm == "reaper":
+                try:
+                    raw = open(f"{pdir}/cmdline", "rb").read(4096)
+                except OSError:
+                    continue
+                joined = " ".join(a.decode("utf-8", errors="replace") for a in raw.split(b"\x00") if a)
+                m = re.search(r"AppId=(\d+)", joined)
+                if "SteamLaunch" in joined and m:
+                    label = f"steam:{m.group(1)}"
+            else:
+                label = f"wine:{comm}"
+            if label:
+                uid, _ = proc_status(pdir)
+                if uid is not None and uid >= 1000:
+                    game = {"pid": pid, "uid": uid, "label": label}
+    return game, helpers
+
+
+def parse_reclaimable_vmas(maps_text, min_bytes=65536):
+    """Return [(start, length), ...] for private writable anonymous heap VMAs."""
+    vmas = []
+    for line in maps_text.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 5 or parts[1] != "rw-p" or parts[4] != "0":
+            continue
+        path = parts[5].strip() if len(parts) > 5 else ""
+        if path and path != "[heap]" and not path.startswith("[anon:"):
+            continue
+        try:
+            lo, hi = (int(x, 16) for x in parts[0].split("-", 1))
+        except ValueError:
+            continue
+        if hi - lo >= min_bytes:
+            vmas.append((lo, hi - lo))
+    return vmas
+
+
+def pageout_pids(pids):
+    """Page out private anonymous heaps to zram via process_madvise(MADV_PAGEOUT)."""
+    global _madvise_disabled
+    if _madvise_disabled or os.environ.get("PS5_DISABLE_PROCESS_MADVISE") == "1":
+        return 0
+    if platform.machine() != "x86_64" or PROC_ROOT != "/proc" or not pids:
+        return 0
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.syscall.restype = ctypes.c_ssize_t
+    except OSError:
+        return 0
+
+    class Iovec(ctypes.Structure):
+        _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
+
+    total = 0
+    for pid in pids:
+        pfd = int(libc.syscall(ctypes.c_long(434), ctypes.c_int(int(pid)), ctypes.c_uint(0)))  # pidfd_open
+        if pfd < 0:
+            if ctypes.get_errno() == errno.ENOSYS:
+                log("pidfd_open unavailable (ENOSYS); disabling process_madvise reclaim")
+                _madvise_disabled = True
+                return total
+            continue
+        try:
+            vmas = parse_reclaimable_vmas(read_text(f"/proc/{pid}/maps") or "")
+            iovs = [Iovec(lo, ln) for lo, ln in vmas]
+            for i in range(0, len(iovs), 64):
+                chunk = iovs[i : i + 64]
+                batch = (Iovec * len(chunk))(*chunk)
+                ret = int(libc.syscall(
+                    ctypes.c_long(440), ctypes.c_int(pfd), ctypes.byref(batch),
+                    ctypes.c_size_t(len(chunk)), ctypes.c_int(21), ctypes.c_uint(0),
+                ))
+                if ret > 0:
+                    total += ret
+                elif ret < 0:
+                    err = ctypes.get_errno()
+                    if err in (errno.ENOSYS, errno.EPERM):
+                        log(f"process_madvise unavailable (errno={err}); disabling reclaim")
+                        _madvise_disabled = True
+                        return total
+                    if err in (errno.ESRCH, errno.EBADF):
+                        break
+        finally:
+            os.close(pfd)
+    return total
+
+
+def list_tids(pid):
+    try:
+        tids = [int(t) for t in os.listdir(f"{PROC_ROOT}/{pid}/task") if t.isdigit()]
+        if tids:
+            return tids
+    except OSError:
+        pass
+    return [pid]
+
+
+def pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def acquire_lock():
+    if os.path.dirname(LOCK_FILE):
+        os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+    fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+class Isolator:
+    def __init__(self, cfg, daemon_pid=None):
+        self.cfg, self.daemon_pid = cfg, daemon_pid
+        self.active, self.active_game, self.active_uid = False, None, None
+        self.last_reclaim_ts, self.reclaim_count = 0.0, 0
+        self.saved_governors, self.saved_helpers = {}, {}
+        self.saved_scx, self.scx_proc, self.scx_pid, self.pinned_cpus = None, None, None, ""
+
+    def load_state(self):
+        st = read_json(STATE_FILE) or {}
+        self.active = bool(st.get("active", False))
+        self.active_game = st.get("game")
+        self.reclaim_count = clamp_num(st.get("reclaims", 0), 0, int, 0)
+        if isinstance(st.get("saved_governors"), dict):
+            self.saved_governors = {str(k): str(v) for k, v in st["saved_governors"].items()}
+        if st.get("saved_scx") in ("scxctl-stop", "proc"):
+            self.saved_scx = st["saved_scx"]
+        if isinstance(st.get("scx_pid"), int) and st["scx_pid"] > 0:
+            self.scx_pid = st["scx_pid"]
+        if isinstance(st.get("saved_helpers"), dict):
+            self.saved_helpers = st["saved_helpers"]
+        self.pinned_cpus = str(st.get("pinned_cpus", ""))
+
+    def _write_state(self):
+        write_json_atomic(STATE_FILE, {
+            "daemon_pid": self.daemon_pid, "active": self.active, "game": self.active_game,
+            "housekeeping_cpus": discover_housekeeping_cpus(self.cfg), "pinned_cpus": self.pinned_cpus,
+            "pinned_pids": sorted(int(p) for p in self.saved_helpers if p.isdigit()),
+            "reclaims": self.reclaim_count, "saved_governors": self.saved_governors,
+            "saved_scx": self.saved_scx, "scx_pid": self.scx_pid, "saved_helpers": self.saved_helpers,
+        })
+
+    def _apply_helpers(self, pids, do_reclaim=True, initial=False):
+        reclaim_on = self.cfg.get("STEAMWEBHELPER_RECLAIM", "1") == "1"
+        isolate_on = self.cfg.get("CPU_ISOLATE", "1") == "1"
+        if not pids or (not reclaim_on and not isolate_on):
+            return
+        if isolate_on:
+            hk_spec = discover_housekeeping_cpus(self.cfg)
+            hk_cpus = set(parse_cpu_list(hk_spec))
+            nice_val = clamp_num(self.cfg.get("STEAMWEBHELPER_NICE", "15"), 15, int, 0, 19)
+            self.pinned_cpus = hk_spec
+            for pid in pids:
+                key = str(pid)
+                if PROC_ROOT == "/proc":
+                    if key not in self.saved_helpers:
+                        try:
+                            orig_cpus = sorted(os.sched_getaffinity(pid))
+                        except OSError:
+                            orig_cpus = parse_cpu_list(online_cpus())
+                        try:
+                            orig_nice = os.getpriority(os.PRIO_PROCESS, pid)
+                        except OSError:
+                            orig_nice = 0
+                        self.saved_helpers[key] = {"cpus": orig_cpus, "nice": orig_nice}
+                    for tid in list_tids(pid):
+                        for fn in (lambda: hk_cpus and os.sched_setaffinity(tid, hk_cpus),
+                                   lambda: os.setpriority(os.PRIO_PROCESS, tid, nice_val)):
+                            try:
+                                fn()
+                            except OSError:
+                                pass
+                elif key not in self.saved_helpers:
+                    self.saved_helpers[key] = {"cpus": parse_cpu_list(online_cpus()), "nice": 0}
+        if do_reclaim and reclaim_on:
+            min_rss = 128 if initial else clamp_num(self.cfg.get("STEAMWEBHELPER_RECLAIM_MIN_RSS_MB", "384"), 384, int, 0)
+            rss_mb = sum(proc_status(f"{PROC_ROOT}/{p}")[1] for p in pids) / 1024.0
+            if PROC_ROOT != "/proc":
+                if rss_mb == 0 or rss_mb >= min_rss:
+                    self.reclaim_count += 1
+                    self.last_reclaim_ts = time.monotonic()
+            elif rss_mb >= min_rss and pageout_pids(pids) > 0:
+                self.reclaim_count += 1
+                self.last_reclaim_ts = time.monotonic()
+            else:
+                self.last_reclaim_ts = time.monotonic()
+
+    def _restore_helpers(self):
+        all_cpus = set(parse_cpu_list(online_cpus()))
+        if PROC_ROOT == "/proc":
+            for key, saved in list(self.saved_helpers.items()):
+                if not key.isdigit():
+                    continue
+                cpus = set(saved.get("cpus") or all_cpus) or all_cpus
+                nice_val = clamp_num(saved.get("nice", 0), 0, int, -20, 19)
+                for tid in list_tids(int(key)):
+                    for fn in (lambda: cpus and os.sched_setaffinity(tid, cpus),
+                               lambda: os.setpriority(os.PRIO_PROCESS, tid, nice_val)):
+                        try:
+                            fn()
+                        except OSError:
+                            pass
+        self.saved_helpers, self.pinned_cpus = {}, ""
+
+    def _apply_governor(self):
+        if self.cfg.get("DYNAMIC_GOVERNOR", "1") != "1" or load_kv(PERF_CONF, {"ENABLED": "1"}).get("ENABLED", "1") != "1":
+            return
+        self.saved_governors = {}
+        for pol in sorted(glob.glob(f"{SYS_ROOT}/devices/system/cpu/cpufreq/policy*")):
+            gp = f"{pol}/scaling_governor"
+            cur, avail = read_text(gp), (read_text(f"{pol}/scaling_available_governors") or "").split()
+            if cur and cur != "performance" and (not avail or "performance" in avail) and write_text(gp, "performance"):
+                self.saved_governors[gp] = cur
+
+    def _apply_scx(self):
+        if self.cfg.get("SCX_LAVD", "1") != "1":
+            return
+        state = read_text(f"{SYS_ROOT}/kernel/sched_ext/state")
+        if state is None:
+            return
+        scxctl = shutil.which("scxctl")
+        if scxctl:
+            try:
+                r = subprocess.run([scxctl, "get"], capture_output=True, text=True, timeout=5)
+                if r.returncode == 0:
+                    out = (r.stdout or "").strip().lower()
+                    if "no scx" in out or "none" in out:
+                        if subprocess.run([scxctl, "start", "-s", "lavd", "-m", "gaming"], capture_output=True, timeout=10).returncode == 0:
+                            self.saved_scx, self.scx_pid = "scxctl-stop", None
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
+        lavd = shutil.which("scx_lavd") if state == "disabled" else None
+        if lavd:
+            try:
+                self.scx_proc = subprocess.Popen([lavd, "--performance"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.saved_scx, self.scx_pid = "proc", self.scx_proc.pid
+            except OSError:
+                self.scx_proc = self.scx_pid = None
+
+    def _restore_scx(self):
+        mode, pid = self.saved_scx, self.scx_pid
+        self.saved_scx = self.scx_pid = None
+        if mode == "scxctl-stop" and (scxctl := shutil.which("scxctl")):
+            try:
+                subprocess.run([scxctl, "stop"], capture_output=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        elif mode == "proc":
+            if self.scx_proc is not None:
+                try:
+                    self.scx_proc.terminate()
+                    self.scx_proc.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        self.scx_proc.kill()
+                        self.scx_proc.wait(timeout=2)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                self.scx_proc = None
+            elif pid and pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+    def enter_game(self, game, helpers):
+        self.active, self.active_game, self.active_uid = True, game["label"], game["uid"]
+        log(f"game active ({self.active_game}, uid={self.active_uid}): applying isolation")
+        self._apply_governor()
+        self._apply_scx()
+        self._apply_helpers(helpers.get(self.active_uid, []), do_reclaim=True, initial=True)
+        self._write_state()
+
+    def maintain_game(self, game, helpers):
+        if not self.active or self.active_uid is None:
+            return
+        changed = bool(game and game["label"] != self.active_game)
+        if changed:
+            self.active_game, self.active_uid = game["label"], game["uid"]
+        if self.scx_proc is not None and self.scx_proc.poll() is not None:
+            self.scx_proc = self.scx_pid = None
+            if self.saved_scx == "proc":
+                self.saved_scx = None
+        due = (time.monotonic() - self.last_reclaim_ts) >= clamp_num(self.cfg.get("RECLAIM_INTERVAL", "45"), 45.0, float, 5.0)
+        before = len(self.saved_helpers)
+        self._apply_helpers(helpers.get(self.active_uid, []), do_reclaim=due, initial=False)
+        if due or changed or len(self.saved_helpers) != before:
+            self._write_state()
+
+    def exit_game(self, force=False):
+        if not self.active and not force:
+            return
+        if self.active:
+            log(f"game exited ({self.active_game}): restoring defaults")
+        self._restore_helpers()
+        self._restore_scx()
+        for gp, prev in list(self.saved_governors.items()):
+            write_text(gp, prev)
+        self.saved_governors = {}
+        self.active, self.active_game, self.active_uid = False, None, None
+        self._write_state()
+
+
+def run_daemon():
+    cfg = load_kv(CONF_PATH, DEFAULTS)
+    if not is_enabled(cfg):
+        log("disabled in configuration, exiting")
+        return 0
+    lock_fd = acquire_lock()
+    if lock_fd is None:
+        log("another instance holds the lock, exiting")
+        return 1
+    iso = Isolator(cfg, daemon_pid=os.getpid())
+    iso._write_state()
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    poll = clamp_num(cfg.get("POLL_INTERVAL", "2"), 2.0, float, 0.2)
+    debounce = clamp_num(cfg.get("EXIT_DEBOUNCE", "5"), 5.0, float, 0.0)
+    missing_since = None
+    try:
+        while not stop.is_set():
+            game, helpers = scan_processes()
+            if game is not None:
+                missing_since = None
+                iso.maintain_game(game, helpers) if iso.active else iso.enter_game(game, helpers)
+            elif iso.active:
+                now = time.monotonic()
+                if missing_since is None:
+                    missing_since = now
+                elif now - missing_since >= debounce:
+                    iso.exit_game()
+                    missing_since = None
+            stop.wait(poll)
+    finally:
+        iso.exit_game()
+        try:
+            os.remove(STATE_FILE)
+        except OSError:
+            pass
+        os.close(lock_fd)
+    return 0
+
+
+def print_status():
+    cfg = load_kv(CONF_PATH, DEFAULTS)
+    hk = discover_housekeeping_cpus(cfg)
+    pols = sorted(glob.glob(f"{SYS_ROOT}/devices/system/cpu/cpufreq/policy*/scaling_governor"))
+    gov = read_text(pols[0]) if pols else "n/a (firmware)"
+    scx = read_text(f"{SYS_ROOT}/kernel/sched_ext/state") or "n/a"
+    ops = read_text(f"{SYS_ROOT}/kernel/sched_ext/root/ops") or ""
+    st = read_json(STATE_FILE)
+    if st is None:
+        mode = "stopped"
+    elif st.get("active"):
+        mode = f"active ({st.get('game') or 'game'}, reclaims={st.get('reclaims', 0)})"
+    else:
+        dpid = st.get("daemon_pid")
+        mode = "idle" if (dpid is None or pid_alive(dpid)) else "stopped"
+    print(f"ps5-game-isolate: on ({mode})" if is_enabled(cfg) else "ps5-game-isolate: off (ps5-game-isolate on to enable)")
+    print(f"  housekeeping CPUs: {hk}, governor: {gov}, sched_ext: {f'{scx} ({ops})' if ops else scx}")
+
+
+def set_enabled(enable):
+    pfx = [] if os.geteuid() == 0 else ["sudo"]
+    if enable:
+        subprocess.run(pfx + ["rm", "-f", OFF_FLAG], check=True)
+        if load_kv(CONF_PATH, DEFAULTS).get("ENABLED", "1") != "1":
+            print(f"ps5-game-isolate: warning: ENABLED=0 in {CONF_PATH} still disables isolation", file=sys.stderr)
+            return 1
+        subprocess.run(pfx + ["systemctl", "enable", "--now", "ps5-game-isolate.service"], check=False)
+        print("ps5-game-isolate: on")
+    else:
+        subprocess.run(pfx + ["mkdir", "-p", os.path.dirname(OFF_FLAG)], check=True)
+        subprocess.run(pfx + ["touch", OFF_FLAG], check=True)
+        subprocess.run(pfx + ["systemctl", "stop", "ps5-game-isolate.service"], check=False)
+        print("ps5-game-isolate: off")
+    return 0
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "daemon":
+        return run_daemon()
+    if cmd in ("on", "off"):
+        return set_enabled(cmd == "on")
+    if cmd in ("status", "-s", "--status"):
+        print_status()
+        return 0
+    if cmd in ("apply", "restore"):
+        if PROC_ROOT == "/proc" and SYS_ROOT == "/sys" and os.geteuid() != 0:
+            print("ps5-game-isolate: must be run as root (use sudo)", file=sys.stderr)
+            return 1
+        lock_fd = acquire_lock()
+        if lock_fd is None:
+            print(f"ps5-game-isolate: daemon is running; stop ps5-game-isolate.service before manual {cmd}", file=sys.stderr)
+            return 1
+        try:
+            iso = Isolator(load_kv(CONF_PATH, DEFAULTS))
+            if cmd == "apply":
+                game, helpers = scan_processes()
+                if game is None:
+                    uid = next(iter(helpers), 1000)
+                    game = {"pid": 0, "uid": uid, "label": "manual"}
+                iso.enter_game(game, helpers)
+            else:
+                iso.load_state()
+                iso.exit_game(force=True)
+            return 0
+        finally:
+            os.close(lock_fd)
+    print("usage: ps5-game-isolate [on|off|status|apply|restore|daemon]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

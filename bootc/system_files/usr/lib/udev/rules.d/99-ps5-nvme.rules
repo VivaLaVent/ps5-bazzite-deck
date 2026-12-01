@@ -1,0 +1,4 @@
+# NVMe queue tuning for the PS5 M.2 slot: bypass software I/O scheduling overhead on
+# multi-queue NVMe and keep readahead balanced for sequential asset streaming and random shader reads.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme[0-9]n[0-9]", TEST=="queue/scheduler", ATTR{queue/scheduler}="none"
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme[0-9]n[0-9]", TEST=="queue/read_ahead_kb", ATTR{queue/read_ahead_kb}="256"

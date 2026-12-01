@@ -106,6 +106,7 @@ systemctl enable \
     ps5-bt-connectable.service ps5-bt-pro-addr.service \
     ps5-bt-revive.service ps5-bt-import.service ps5-perf.service ps5-first-boot.service \
     ps5-wifi-repair.service ps5-bootc-channel.service ps5-swapfile.service \
+    ps5-game-isolate.service \
     sshd.service
 # The Game Mode hook (/etc/gamescope-session-plus/sessions.d/steam) relies on these in Bazzite's session script
 for k in CLIENT_CONFIG_DIR_ETC post_gamescope_start gamescope_pid; do
@@ -119,6 +120,15 @@ systemctl --global enable ps5-user-defaults.service
 # Bazzite's hardware setup sets x86 kargs. Its first-run wizard (plasma-setup) stays on: it creates the user on a fresh
 # install; plasma-setup.service.d/10-ps5-only-without-a-user.conf keeps it away from consoles that already have one.
 systemctl mask bazzite-hardware-setup.service
+# trim noisy background indexers and discovery daemons (keep on-demand fwupd/cups/pcscd intact)
+for u in \
+    cups-browsed.service \
+    fwupd-refresh.timer \
+    plocate-updatedb.timer mlocate-updatedb.timer; do
+    if [ -e "/usr/lib/systemd/system/$u" ]; then
+        systemctl mask "$u"
+    fi
+done
 # no GRUB, so no greenboot; ostree-finalize-staged requires the rollback trigger, which must not be masked
 systemctl disable greenboot-healthcheck.service greenboot-set-rollback-trigger.service greenboot-success.target 2>/dev/null || true
 rm -f /etc/systemd/system/*.requires/greenboot-* /etc/systemd/system/*.wants/greenboot-* \

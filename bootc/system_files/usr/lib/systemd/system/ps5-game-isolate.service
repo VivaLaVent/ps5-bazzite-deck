@@ -1,0 +1,15 @@
+[Unit]
+Description=PS5 Bazzite Deck: game-mode CPU, memory and scheduler isolation
+After=ps5-perf.service
+ConditionPathExists=!/etc/ps5-bazzite-deck/game-isolate-off
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ps5-game-isolate daemon
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

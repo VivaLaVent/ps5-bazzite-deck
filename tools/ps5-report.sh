@@ -168,7 +168,13 @@ fi
 k | grep -o -m2 -e 'VRAM: [0-9]*M.*' -e 'GTT: [0-9]*M.*' | sed 's/^/  /'
 journalctl -b -u ps5-first-boot --no-pager -o cat 2>/dev/null | tail -3 | sed 's/^/  /'
 command -v ps5-perf >/dev/null && ps5-perf status | sed 's/^/  /'
+command -v ps5-game-isolate >/dev/null && ps5-game-isolate status | sed 's/^/  /'
 command -v ps5-directmesh >/dev/null && echo "  $(ps5-directmesh status)"
+for nvme_q in /sys/block/nvme*n*/queue; do
+    [ -r "$nvme_q/scheduler" ] || continue
+    nvme_dev=$(basename "$(dirname "$nvme_q")")
+    echo "  NVMe ($nvme_dev): scheduler $(cat "$nvme_q/scheduler"), read_ahead_kb $(cat "$nvme_q/read_ahead_kb" 2>/dev/null)"
+done
 S=$(cat /sys/module/amdgpu/parameters/ps5_scanout_segment 2>/dev/null)
 echo "  Framebuffer segment (amdgpu.ps5_scanout_segment): ${S:-not in this kernel} MiB"
 grep -h '^PS5_SCANOUT' /sys/kernel/debug/dri/*/amdgpu_vram_mm 2>/dev/null | sed 's/^/    /'
