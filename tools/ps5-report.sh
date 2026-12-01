@@ -174,6 +174,7 @@ echo "  Framebuffer segment (amdgpu.ps5_scanout_segment): ${S:-not in this kerne
 grep -h '^PS5_SCANOUT' /sys/kernel/debug/dri/*/amdgpu_vram_mm 2>/dev/null | sed 's/^/    /'
 echo "  Memory: $(grep -o '\[[a-z]*\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) huge pages, GTT $(($(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null || echo 0) / 262144)) GiB, swap $(swapon --show=NAME,SIZE --noheadings 2>/dev/null | tr -s ' ' | tr '\n' ',' | sed 's/,$//')"
 echo "  HDMI fixes: rearm_changed=$(cat /sys/module/hdmi/parameters/rearm_changed 2>/dev/null) verde_hdcp=$(cat /sys/module/hdmi/parameters/verde_hdcp 2>/dev/null) verde_hotplug_guard=$(cat /sys/module/hdmi/parameters/verde_hotplug_guard 2>/dev/null) audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null)"
+command -v ps5-stream-check >/dev/null && ps5-stream-check status | sed 's/^/  /'
 
 if [ -e /run/ostree-booted ]; then
   echo; echo "=== bootc"

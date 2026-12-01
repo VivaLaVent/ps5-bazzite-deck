@@ -1,0 +1,182 @@
+#!/usr/bin/python3
+"""Asset-streaming and shader-cache readiness check for PS5 Bazzite Deck.
+
+    ps5-stream-check [status]      report NVMe, shader cache, Vulkan compute & kernel I/O state
+    ps5-stream-check bench [DIR]   64 MiB O_DIRECT sequential read benchmark (incompressible data)
+"""
+import errno, glob, mmap, os, re, secrets, shutil, subprocess, sys, time
+
+SYS_ROOT = os.environ.get("PS5_SYS_ROOT", "/sys")
+PROC_ROOT = os.environ.get("PS5_PROC_ROOT", "/proc")
+DEV_ROOT = os.environ.get("PS5_DEV_ROOT", "/dev")
+ENV_CONF = os.environ.get("PS5_STREAMING_ENV", "/usr/lib/environment.d/20-ps5-streaming.conf")
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def configured_cache_cap():
+    txt = read_text(ENV_CONF) or ""
+    for line in txt.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = (s.strip() for s in line.split("=", 1))
+        if k == "MESA_SHADER_CACHE_MAX_SIZE":
+            v = v.strip("\"'")
+            m = re.match(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:-([^}]+)\}$", v)
+            return m.group(1) if m else v
+    return None
+
+
+def detect_nvme():
+    out = []
+    for q in sorted(glob.glob(f"{SYS_ROOT}/block/nvme*n*/queue")):
+        dev = os.path.basename(os.path.dirname(q))
+        sched = read_text(f"{q}/scheduler") or "n/a"
+        m = re.search(r"\[([^\]]+)\]", sched)
+        ra = read_text(f"{q}/read_ahead_kb") or "n/a"
+        out.append(f"{dev}(sched={m.group(1) if m else sched},ra={ra}k)")
+    return out
+
+
+def parse_vulkaninfo(out):
+    """Count hardware async-compute queues and VK_EXT_external_memory_host (ignoring CPU/lavapipe)."""
+    parts = re.split(r"(?m)^GPU\d+\s*:", out)
+    blocks = parts[1:] if len(parts) > 1 else [out]
+    hw = [b for b in blocks if not re.search(r"deviceType\s*=\s*\S*CPU", b)]
+    if not hw:
+        return "0", "no"
+
+    ext_host = "yes" if any("VK_EXT_external_memory_host" in b for b in hw) else "no"
+    async_q = 0
+    is_async = lambda f: bool(re.search(r"\bQUEUE_COMPUTE(?:_BIT)?\b", f) and not re.search(r"\bQUEUE_GRAPHICS(?:_BIT)?\b", f))
+
+    for blk in hw:
+        qbs = re.split(r"queueProperties\[\d+\]\s*:", blk)
+        if len(qbs) > 1:
+            for qb in qbs[1:]:
+                head = qb.split("\n\n", 1)[0]
+                mc, mf = re.search(r"queueCount\s*=\s*(\d+)", head), re.search(r"queueFlags\s*=\s*([^\n]+)", head)
+                if mc and mf and is_async(mf.group(1)):
+                    async_q += int(mc.group(1))
+        else:
+            cnt = flg = None
+            for line in blk.splitlines():
+                if (m := re.search(r"queueCount\s*=\s*(\d+)", line)):
+                    cnt = int(m.group(1))
+                if (m := re.search(r"queueFlags\s*=\s*([^\n]+)", line)):
+                    flg = m.group(1)
+                if cnt is not None and flg is not None:
+                    if is_async(flg):
+                        async_q += cnt
+                    cnt = flg = None
+    return str(async_q), ext_host
+
+
+def detect_vulkan():
+    vk = shutil.which("vulkaninfo")
+    if not vk:
+        return "n/a", "n/a"
+    try:
+        r = subprocess.run([vk], capture_output=True, text=True, timeout=6)
+        return parse_vulkaninfo(r.stdout) if r.returncode == 0 and r.stdout else ("n/a", "n/a")
+    except (OSError, subprocess.SubprocessError):
+        return "n/a", "n/a"
+
+
+def print_status():
+    nvme = ", ".join(detect_nvme()) or "none"
+    ntsync = "yes" if os.path.exists(f"{DEV_ROOT}/ntsync") else "no"
+    io_uring = {"0": "on", "1": "privileged-only", "2": "off"}.get(read_text(f"{PROC_ROOT}/sys/kernel/io_uring_disabled"), "n/a")
+    env_val = os.environ.get("MESA_SHADER_CACHE_MAX_SIZE")
+    conf_val = configured_cache_cap()
+    cache = env_val or (f"{conf_val} (configured)" if conf_val else "default (1G)")
+    cs = read_text(f"{SYS_ROOT}/devices/system/clocksource/clocksource0/current_clocksource") or "n/a"
+    res_ns = round(time.clock_getres(time.CLOCK_MONOTONIC) * 1e9)
+    async_q, ext_host = detect_vulkan()
+    print(f"ps5-stream-check: nvme=[{nvme}], ntsync={ntsync}, io_uring={io_uring}")
+    print(f"  shader_cache={cache}, async_compute_queues={async_q}, ext_memory_host={ext_host}, clocksource={cs} (res={res_ns}ns)")
+    return 0
+
+
+def run_bench(target_dir):
+    total, chunk = 64 * 1024 * 1024, 4 * 1024 * 1024
+    path = os.path.join(target_dir, f".ps5-stream-bench.{secrets.token_hex(8)}.tmp")
+    buf = mmap.mmap(-1, chunk)
+    seed = os.urandom(1024 * 1024)
+    for off in range(0, chunk, len(seed)):
+        buf[off : off + len(seed)] = seed
+
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    direct = getattr(os, "O_DIRECT", 0)
+    used_direct, fd, created = bool(direct), -1, False
+    try:
+        try:
+            fd, created = os.open(path, flags | direct, 0o600), True
+        except OSError as e:
+            if direct and e.errno in (errno.EINVAL, errno.EOPNOTSUPP):
+                used_direct, fd, created = False, os.open(path, flags, 0o600), True
+            else:
+                raise
+        with memoryview(buf) as mv:
+            rem = total
+            while rem > 0:
+                n_want, written = min(chunk, rem), 0
+                while written < n_want:
+                    with mv[written:n_want] as s:
+                        n = os.write(fd, s)
+                    if n <= 0:
+                        raise OSError("short write")
+                    written += n
+                rem -= written
+            os.fsync(fd)
+            os.lseek(fd, 0, os.SEEK_SET)
+            t0, got = time.monotonic(), 0
+            with os.fdopen(fd, "rb", buffering=0, closefd=False) as f:
+                while got < total:
+                    with mv[: min(chunk, total - got)] as r:
+                        n = f.readinto(r)
+                    if not n:
+                        break
+                    got += n
+            dt = max(1e-6, time.monotonic() - t0)
+        mib = got / (1024.0 * 1024.0)
+        mode = "O_DIRECT" if used_direct else "buffered fallback"
+        print(f"ps5-stream-check bench ({mode}): {mib:.1f} MiB seq read in {dt:.4f} s ({mib / dt:.1f} MiB/s)")
+        return 0
+    except OSError as e:
+        print(f"ps5-stream-check bench failed: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        buf.close()
+        if created:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or (len(args) == 1 and args[0] in ("status", "-s", "--status")):
+        return print_status()
+    if args[0] == "bench" and len(args) in (1, 2):
+        target = args[1] if len(args) == 2 else "/var/tmp"
+        if not os.path.isdir(target):
+            print(f"ps5-stream-check: not a directory: {target}", file=sys.stderr)
+            return 1
+        return run_bench(target)
+    print("usage: ps5-stream-check [status|bench [DIR]]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
