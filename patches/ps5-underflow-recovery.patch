@@ -1,0 +1,305 @@
+PS5: recover a display left black by an underflow after a modeset
+
+With tickless idle (tsc=nowatchdog), most boots come up with a valid 4K60 signal but a black picture: the
+pipe's first frames underflow and it keeps underflowing (OTG and HUBP underflow set, blank_en 0). It needs every
+CPU halted while the pipe starts (idle=poll prevents it); dcn201_update_clocks() tells the SMU nothing about the
+display, unlike dcn20, so the firmware is free to drop clocks under it. Seen at boot only: not on s2idle resume
+or DPMS off/on.
+
+Only a mode with different display clocks brings the picture back (59.94 instead of 60 Hz is enough): the
+DENTIST dividers and DPP DTOs are written only when the requested clock changes. Replugging, Game/Desktop Mode
+switches and switching the CRTC off and on with the same clocks do not.
+
+300 ms after a commit that switches a CRTC on or changes its mode, read and clear each active CRTC's OTG
+underflow flag. If it is set again 100 ms later, switch the CRTC off, forget the cached display clocks, and
+switch it on again in the same mode, so all clocks are written again. At most 3 in a row, each logged:
+  "PS5: [CRTC:..] underflowing after a modeset (black picture): switching it off and on (n/3)"
+
+amdgpu.ps5_underflow_recovery (runtime): 0 = off, 1 = underflow set again after clearing (default),
+2 = first underflow seen.
+
+Tested with tsc=nowatchdog idle=halt: 9/9 boots with a picture, 5 recovered, all on the first attempt.
+---
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 36cb182..87bd926 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -35,6 +35,10 @@
+ #include "dmub/dmub_srv.h"
+ #include "dc/inc/hw/dmcu.h"
+ #include "dc/inc/hw/abm.h"
++#ifdef CONFIG_X86_PS5
++#include "dc/inc/hw/clk_mgr.h"
++#include "dc/inc/hw/dccg.h"
++#endif
+ #include "dc/dc_dmub_srv.h"
+ #include "dc/dc_edid_parser.h"
+ #include "dc/dc_stat.h"
+@@ -467,6 +471,195 @@ static int amdgpu_dm_init_power_module(struct amdgpu_display_manager *dm)
+ }
+ 
+ #ifdef CONFIG_X86_PS5
++/* Whether @state switches a CRTC on or does a full modeset on one. */
++static bool dm_ps5_commit_enables_crtc(struct drm_atomic_commit *state)
++{
++	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
++	struct drm_crtc *crtc;
++	int i;
++
++	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i)
++		if (new_crtc_state->active &&
++		    (!old_crtc_state->active ||
++		     drm_atomic_crtc_needs_modeset(new_crtc_state)))
++			return true;
++	return false;
++}
++
++/*
++ * When the first frames after a modeset underflow, the pipe can stay black for good
++ * (valid signal, OTG underflow set, blank_en clear), mostly at boot and mostly with
++ * tickless idle. A forced commit with mode_changed does not bring it back:
++ * dm_update_crtc_state() drops it when the stream is unchanged. Switching the CRTC
++ * off and on, with its display clocks forgotten in between, does
++ * (dm_ps5_forget_display_clocks()).
++ *
++ * After each commit that switches a CRTC on, its OTG underflow flag is read after
++ * PS5_UNDERFLOW_CHECK_MS; if set it is cleared and read again after
++ * PS5_UNDERFLOW_CONFIRM_MS, and only an underflow that comes back is recovered (with
++ * ps5_underflow_recovery=2, the first one seen), at most PS5_UNDERFLOW_MAX_RECOVERIES
++ * times in a row.
++ */
++static unsigned int ps5_underflow_recovery = 1;
++module_param(ps5_underflow_recovery, uint, 0644);
++MODULE_PARM_DESC(ps5_underflow_recovery,
++		 "PS5: switch a display off and on again if it is underflowing (black picture) shortly after a modeset (0 = off, 1 = if it underflows again after the flag is cleared (default), 2 = at the first underflow seen)");
++
++#define PS5_UNDERFLOW_CHECK_MS		300
++#define PS5_UNDERFLOW_CONFIRM_MS	100
++#define PS5_UNDERFLOW_MAX_RECOVERIES	3
++
++/* Read and clear the OTG underflow flag of @acrtc. Caller holds dm->dc_lock. */
++static bool dm_ps5_otg_underflow(struct amdgpu_display_manager *dm,
++				 struct amdgpu_crtc *acrtc)
++{
++	struct resource_pool *pool = dm->dc->res_pool;
++	struct timing_generator *tg;
++
++	if (acrtc->otg_inst < 0 || acrtc->otg_inst >= pool->timing_generator_count)
++		return false;
++	tg = pool->timing_generators[acrtc->otg_inst];
++	if (!tg || !tg->funcs->is_optc_underflow_occurred ||
++	    !tg->funcs->clear_optc_underflow ||
++	    !tg->funcs->is_optc_underflow_occurred(tg))
++		return false;
++	tg->funcs->clear_optc_underflow(tg);
++	return true;
++}
++
++/*
++ * A stuck pipe comes back only when its display clocks are written again: a mode with
++ * other clocks (1080p, or 2160p59.94 instead of 60) brings the picture back, the same
++ * mode switched off and on does not. dcn201_update_clocks() writes the DENTIST
++ * dividers and the DPP DTOs only when the requested clock differs from the cached
++ * one, so forget them: the next update then writes them all. 1 kHz rather than 0,
++ * which would read the cache back from the dividers. Caller holds dm->dc_lock.
++ */
++static void dm_ps5_forget_display_clocks(struct amdgpu_display_manager *dm)
++{
++	struct dc *dc = dm->dc;
++	struct dccg *dccg = dc->res_pool->dccg;
++	int i;
++
++	if (dc->clk_mgr) {
++		dc->clk_mgr->clks.dispclk_khz = 1;
++		dc->clk_mgr->clks.dppclk_khz = 1;
++	}
++	if (dccg)
++		for (i = 0; i < MAX_PIPES; i++)
++			dccg->pipe_dppclk_khz[i] = 0;
++}
++
++/*
++ * Switch @crtc off and on again with its current state, the display clocks forgotten
++ * in between so that they are written again. Caller holds all modeset locks in @ctx.
++ */
++static int dm_ps5_cycle_crtc(struct drm_crtc *crtc,
++			     struct drm_modeset_acquire_ctx *ctx)
++{
++	struct amdgpu_display_manager *dm = &drm_to_adev(crtc->dev)->dm;
++	struct drm_crtc_state *crtc_state;
++	struct drm_atomic_commit *state;
++	int pass, ret = 0;
++
++	for (pass = 0; pass < 2 && !ret; pass++) {
++		if (pass == 1) {
++			mutex_lock(&dm->dc_lock);
++			dm_ps5_forget_display_clocks(dm);
++			mutex_unlock(&dm->dc_lock);
++		}
++
++		state = drm_atomic_commit_alloc(crtc->dev);
++		if (!state)
++			return -ENOMEM;
++		state->acquire_ctx = ctx;
++
++		crtc_state = drm_atomic_get_crtc_state(state, crtc);
++		if (IS_ERR(crtc_state)) {
++			ret = PTR_ERR(crtc_state);
++		} else {
++			crtc_state->active = pass == 1;	/* off, then on again */
++			ret = drm_atomic_commit(state);
++		}
++		drm_atomic_commit_put(state);
++	}
++	return ret;
++}
++
++void dm_ps5_underflow_work_func(struct work_struct *work)
++{
++	struct amdgpu_display_manager *dm =
++		container_of(to_delayed_work(work), struct amdgpu_display_manager,
++			     ps5_underflow_work);
++	struct amdgpu_device *adev = dm->adev;
++	struct drm_device *dev = adev_to_drm(adev);
++	struct drm_crtc *crtc;
++	u32 seen, recover;
++
++	if (!READ_ONCE(ps5_underflow_recovery))
++		return;
++	if (adev->in_suspend) {
++		/* a resume commit queued this: look once resume has finished */
++		mod_delayed_work(system_dfl_wq, &dm->ps5_underflow_work,
++				 msecs_to_jiffies(PS5_UNDERFLOW_CHECK_MS));
++		return;
++	}
++
++	/* as dm_ps5_hdmi_resetup_work_func(): every modeset lock, in mode_config.acquire_ctx */
++	drm_modeset_lock_all(dev);
++
++	seen = 0;
++	recover = 0;
++	drm_for_each_crtc(crtc, dev) {
++		bool underflow;
++
++		if (!crtc->state->active || !to_dm_crtc_state(crtc->state)->stream)
++			continue;
++
++		mutex_lock(&dm->dc_lock);
++		underflow = dm_ps5_otg_underflow(dm, to_amdgpu_crtc(crtc));
++		mutex_unlock(&dm->dc_lock);
++		if (!underflow)
++			continue;
++
++		/* set again after it was cleared: the pipe is stuck, not a one-off */
++		if (READ_ONCE(ps5_underflow_recovery) >= 2 ||
++		    (dm->ps5_underflow_pending & drm_crtc_mask(crtc)))
++			recover |= drm_crtc_mask(crtc);
++		else
++			seen |= drm_crtc_mask(crtc);
++	}
++	dm->ps5_underflow_pending = seen;
++
++	if (!seen && !recover)
++		dm->ps5_underflow_recoveries = 0;
++	if (seen)
++		mod_delayed_work(system_dfl_wq, &dm->ps5_underflow_work,
++				 msecs_to_jiffies(PS5_UNDERFLOW_CONFIRM_MS));
++
++	drm_for_each_crtc(crtc, dev) {
++		int r;
++
++		if (!(recover & drm_crtc_mask(crtc)))
++			continue;
++		if (dm->ps5_underflow_recoveries >= PS5_UNDERFLOW_MAX_RECOVERIES) {
++			drm_warn(dev, "PS5: [CRTC:%d:%s] still underflowing after %d recoveries, giving up\n",
++				 crtc->base.id, crtc->name, PS5_UNDERFLOW_MAX_RECOVERIES);
++			continue;
++		}
++		dm->ps5_underflow_recoveries++;
++		drm_warn(dev, "PS5: [CRTC:%d:%s] underflowing after a modeset (black picture): switching it off and on (%u/%d)\n",
++			 crtc->base.id, crtc->name, dm->ps5_underflow_recoveries,
++			 PS5_UNDERFLOW_MAX_RECOVERIES);
++		r = dm_ps5_cycle_crtc(crtc, dev->mode_config.acquire_ctx);
++		if (r)
++			drm_err(dev, "PS5: [CRTC:%d:%s] off/on failed: %d\n",
++				crtc->base.id, crtc->name, r);
++	}
++
++	drm_modeset_unlock_all(dev);
++}
++
+ /*
+  * amdgpu reads GPU load from the SMU, which belongs to Sony's firmware here: overlays showed 0 %.
+  * Use the GFX busy time instead, at most every 500 ms.
+@@ -1524,6 +1717,7 @@ static int dm_hw_init(struct amdgpu_ip_block *ip_block)
+ 	/* HDMI uses controller notifications; USB-C uses its physical HPD. */
+ 	INIT_DELAYED_WORK(&adev->dm.ps5_hotplug_work, dm_ps5_hotplug_work_func);
+ 	INIT_DELAYED_WORK(&adev->dm.ps5_hdmi_resetup_work, dm_ps5_hdmi_resetup_work_func);
++	INIT_DELAYED_WORK(&adev->dm.ps5_underflow_work, dm_ps5_underflow_work_func);
+ 	ps5_frl_fallback_dev = adev_to_drm(adev);
+ 	hdmi_set_frl_fallback(dm_ps5_frl_fallback_kick);
+ 	hdmi_set_vrr_fallback(dm_ps5_vrr_fallback_kick);
+@@ -1567,6 +1761,7 @@ static int dm_hw_fini(struct amdgpu_ip_block *ip_block)
+ 	WRITE_ONCE(ps5_frl_fallback_dev, NULL);	/* the kick checks it: nothing queues the setup work after this */
+ 	cancel_delayed_work_sync(&adev->dm.ps5_hotplug_work);
+ 	cancel_delayed_work_sync(&adev->dm.ps5_hdmi_resetup_work);
++	cancel_delayed_work_sync(&adev->dm.ps5_underflow_work);
+ 	hdmi_set_frl_fallback(NULL);
+ 	cancel_delayed_work_sync(&ps5_frl_fallback_work);
+ 	amdgpu_dm_ps5_usbc_stop(&adev->dm);
+@@ -1758,6 +1953,8 @@ static int dm_suspend(struct amdgpu_ip_block *ip_block)
+ 
+ #ifdef CONFIG_X86_PS5
+ 	amdgpu_dm_ps5_usbc_stop(dm);
++	/* before any modeset lock is taken here: the check takes them all */
++	cancel_delayed_work_sync(&dm->ps5_underflow_work);
+ #endif
+ 
+ 	if (amdgpu_in_reset(adev)) {
+@@ -5455,6 +5652,9 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	struct drm_connector_state *old_con_state = NULL, *new_con_state = NULL;
+ 	struct dm_crtc_state *dm_old_crtc_state, *dm_new_crtc_state;
+ 	int crtc_disable_count = 0;
++#ifdef CONFIG_X86_PS5
++	bool ps5_enables = dm_ps5_commit_enables_crtc(state);
++#endif
+ 
+ 	trace_amdgpu_dm_atomic_commit_tail_begin(state);
+ 
+@@ -5825,6 +6025,13 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 		pm_runtime_put_autosuspend(dev->dev);
+ 	pm_runtime_mark_last_busy(dev->dev);
+ 
++#ifdef CONFIG_X86_PS5
++	/* look for a pipe the first frames left underflowing: see ps5_underflow_recovery */
++	if (ps5_enables && READ_ONCE(ps5_underflow_recovery))
++		mod_delayed_work(system_dfl_wq, &dm->ps5_underflow_work,
++				 msecs_to_jiffies(PS5_UNDERFLOW_CHECK_MS));
++#endif
++
+ 	trace_amdgpu_dm_atomic_commit_tail_finish(state);
+ }
+ 
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index 07d3e88..798a5f7 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -768,6 +768,10 @@ struct amdgpu_display_manager {
+ 	struct delayed_work ps5_hdmi_resetup_work;
+ 	unsigned long ps5_hdmi_resetup_until;
+ 	bool ps5_hdmi_resetup;
++	/* amdgpu_dm.c: a pipe a modeset left underflowing is switched off and on (ps5_underflow_recovery) */
++	struct delayed_work ps5_underflow_work;
++	u32 ps5_underflow_pending;	/* drm_crtc_mask()s that underflowed at the last check */
++	unsigned int ps5_underflow_recoveries;
+ #endif
+ };
+ 
+@@ -780,6 +784,7 @@ struct amdgpu_display_manager {
+ #define PS5_HOTPLUG_BACKOFF_MAX_MS	60000
+ void dm_ps5_hotplug_work_func(struct work_struct *work);
+ void dm_ps5_hdmi_resetup_work_func(struct work_struct *work);
++void dm_ps5_underflow_work_func(struct work_struct *work);
+ /* PR #57: USB-C DisplayPort (PSVR2 and other USB-C displays), amdgpu_dm_irq.c */
+ void amdgpu_dm_ps5_usbc_init(struct amdgpu_display_manager *dm);
+ void amdgpu_dm_ps5_usbc_fini(struct amdgpu_display_manager *dm);
