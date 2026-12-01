@@ -2,6 +2,10 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
+## [v3.4.2] – 2026-12-01
+Pre-release.
+- Fresh installs can be logged into again: the disk image carries the `ps5` user (password `ps5`) again (`bootc/bib/config.toml`, as up to v3.3.1). v3.4 removed it for Bazzite's first-run wizard, but Bazzite removes `plasma-setup` from its image: its user comes from its installer, and its autologin logs in UID 1000. A flashed v3.4 or v3.4.1 image had no user and stopped at an empty login screen (Shrek.1521). The wizard drop-in and its test are removed; `bootc/tests/disk-image-user.sh` fails if the image has no usable user. Fresh installs still start in Game Mode, through Bazzite's own autologin. Installs updated from an earlier version were never affected. The v3.4 and v3.4.1 disk images are withdrawn
+
 ## [v3.4.1] – 2026-12-01
 Pre-release.
 - Kernel: Delta's scanout segment v2.1 (`patches/ps5-scanout-segment.patch`, from his review of #96). v1, on by default since v3.4, shielded every resident of the segment from ordinary eviction, so game data that landed there stayed for good; now only idle framebuffers are shielded and game data leaves with the game. v1 could also move an idle framebuffer out of its slot as a last resort, although gamescope may still be drawing into it (with an undersized segment that ended in a GPU page fault and a hung compute queue); a framebuffer is now never moved, and when every slot is taken the new one is pinned anywhere, as without the segment. Nothing is allocated under the manager's lock any more. Tested by Delta on a console at 256 and 160 MiB (every framebuffer placed, 0 failed) and at 64 MiB (no worse than without the segment); compiles without warnings with gcc here and clang there. `ps5-report` shows its three debugfs lines
