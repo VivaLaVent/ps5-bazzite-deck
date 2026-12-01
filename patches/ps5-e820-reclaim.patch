@@ -1,0 +1,106 @@
+PS5: x86/e820: opt-in ps5_reclaim_lowmem=1 to reclaim 960 MiB low GDDR6
+
+On base and Slim PS5 consoles, soniciso1's ps5-linux-loader marks
+0x01000000-0x3fffffff (1,008 MiB) as E820_TYPE_RESERVED (unlike PS5 Pro, where
+the same range is E820_TYPE_RAM).
+
+Add an opt-in early kernel parameter ps5_reclaim_lowmem=1 (off by default,
+last-option-wins via kstrtobool) applied in x86_init.oem.arch_setup() after
+e820__finish_early_params() and before e820__memblock_setup(). When the entire
+[0x04000000, 0x40000000) window (960 MiB) is E820_TYPE_RESERVED, updates both
+e820_table and e820_table_kexec to E820_TYPE_RAM while keeping [0x01000000,
+0x04000000) (48 MiB) reserved and acting as a logged no-op on PS5 Pro.
+
+Hardware-verified on Original PS5 (0x13fb): +960 MiB in ZONE_DMA32, 9.5 GiB
+(2,490,368 pages) read/write integrity test passed with 0 errors, Wi-Fi/BT/NVMe/
+HDMI/Gamescope clean. Opt-in pending community verification across firmware
+versions.
+---
+diff --git a/arch/x86/platform/ps5/ps5.c b/arch/x86/platform/ps5/ps5.c
+index acfbaf8..8f7f76d 100644
+--- a/arch/x86/platform/ps5/ps5.c
++++ b/arch/x86/platform/ps5/ps5.c
+@@ -1,14 +1,24 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
++#include <linux/init.h>
++#include <linux/kstrtox.h>
+ #include <linux/module.h>
++#include <linux/printk.h>
+ #include <linux/ps5.h>
+ 
+ #include <asm/apic.h>
++#include <asm/e820/api.h>
+ #include <asm/i8259.h>
+ #include <asm/reboot.h>
+ #include <asm/setup.h>
++#include <asm/x86_init.h>
+ 
+ #define PS5_DEFAULT_TSC_FREQ 1596300000
++#define PS5_LOWMEM_RECLAIM_START 0x04000000ULL
++#define PS5_LOWMEM_RECLAIM_END 0x40000000ULL
++#define PS5_LOWMEM_RECLAIM_SIZE (PS5_LOWMEM_RECLAIM_END - PS5_LOWMEM_RECLAIM_START)
++
++static bool ps5_reclaim_lowmem __initdata;
+ 
+ static __noreturn void ps5_power_off(void) {
+ 	icc_power_shutdown();
+@@ -37,8 +47,58 @@ static int ps5_set_wallclock(const struct timespec64 *now)
+ 	return -ENODEV;
+ }
+ 
++static int __init ps5_reclaim_lowmem_setup(char *str)
++{
++	if (!str)
++		return -EINVAL;
++
++	return kstrtobool(str, &ps5_reclaim_lowmem);
++}
++early_param("ps5_reclaim_lowmem", ps5_reclaim_lowmem_setup);
++
++/*
++ * Runs on X86_SUBARCH_PS5 via x86_init.oem.arch_setup(), after
++ * e820__finish_early_params() has sorted/sanitized e820_table and before
++ * e820__memblock_setup() hands RAM to the page allocator.
++ */
++static void __init ps5_arch_setup(void)
++{
++	if (!ps5_reclaim_lowmem)
++		return;
++
++	/*
++	 * Reclaim [0x04000000, 0x40000000) (960 MiB) only when the loader left
++	 * the entire window E820_TYPE_RESERVED (base/Slim PS5). Keep the lower
++	 * 48 MiB [0x01000000, 0x04000000) reserved and no-op on PS5 Pro, where
++	 * the loader already exposes this window as E820_TYPE_RAM. Update
++	 * e820_table_kexec in lockstep so warm kexec boots stay consistent
++	 * with iomem_resource.
++	 */
++	if (e820__mapped_all(PS5_LOWMEM_RECLAIM_START, PS5_LOWMEM_RECLAIM_END,
++			     E820_TYPE_RESERVED)) {
++		e820__range_update(PS5_LOWMEM_RECLAIM_START,
++				   PS5_LOWMEM_RECLAIM_SIZE,
++				   E820_TYPE_RESERVED, E820_TYPE_RAM);
++		e820__range_update_table(e820_table_kexec,
++					 PS5_LOWMEM_RECLAIM_START,
++					 PS5_LOWMEM_RECLAIM_SIZE,
++					 E820_TYPE_RESERVED, E820_TYPE_RAM);
++		e820__update_table_print();
++		e820__update_table(e820_table_kexec);
++		pr_info("ps5: reclaimed %llu MiB low GDDR6 (0x%llx-0x%llx)\n",
++			PS5_LOWMEM_RECLAIM_SIZE >> 20,
++			PS5_LOWMEM_RECLAIM_START,
++			PS5_LOWMEM_RECLAIM_END - 1);
++	} else {
++		pr_info("ps5: ps5_reclaim_lowmem=1 skipped (0x%llx-0x%llx not reserved)\n",
++			PS5_LOWMEM_RECLAIM_START,
++			PS5_LOWMEM_RECLAIM_END - 1);
++	}
++}
++
+ void __init x86_ps5_early_setup(void)
+ {
++	x86_init.oem.arch_setup = ps5_arch_setup;
+ 	x86_platform.calibrate_tsc = ps5_calibrate_tsc;
+ 	x86_platform.get_wallclock = ps5_get_wallclock;
+ 	x86_platform.set_wallclock = ps5_set_wallclock;

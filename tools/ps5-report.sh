@@ -185,6 +185,7 @@ if [ -e /run/ostree-booted ]; then
   echo "  base: $(rpm -q --qf '%{NAME} %{VERSION}\n' gamescope mesa-vulkan-drivers NetworkManager wpa_supplicant linux-firmware steamos-manager 2>/dev/null | grep -v 'not installed' | awk '!seen[$0]++' | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
   journalctl -b -u ps5-bootc-sync -u ps5-grow-root --no-pager -o cat 2>/dev/null | tail -4 | sed 's/^/  /'
 fi
+command -v ps5-lowmem-reclaim >/dev/null && { sudo -n ps5-lowmem-reclaim status 2>/dev/null || ps5-lowmem-reclaim status; } | sed 's/^/  /'
 
 echo; echo "=== Changed on this console"
 # what is not the image's own: it decides whether a problem is ours to find

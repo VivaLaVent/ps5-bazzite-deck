@@ -1,0 +1,230 @@
+#!/usr/bin/python3
+"""Status and memory-integrity verification tool for PS5 low-GDDR6 e820 reclaim.
+
+Usage:
+  ps5-lowmem-reclaim [status]       Report whether 0x04000000-0x3fffffff (960 MiB) is RAM or reserved
+  ps5-lowmem-reclaim verify [MIB]   Run a page-pattern read/write integrity test over free RAM
+"""
+
+import glob
+import os
+import re
+import sys
+
+PROC_ROOT = os.environ.get("PS5_PROC_ROOT", "/proc")
+SYS_ROOT = os.environ.get("PS5_SYS_ROOT", "/sys")
+RECLAIM_START = 0x04000000
+RECLAIM_END = 0x3FFFFFFF
+
+
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def parse_ram_ranges(iomem_text):
+    ranges = []
+    if not iomem_text:
+        return ranges
+    for line in iomem_text.splitlines():
+        if line.startswith(" "):
+            continue
+        m = re.match(r"^([0-9a-fA-F]+)-([0-9a-fA-F]+)\s*:\s*System RAM$", line.strip())
+        if m:
+            ranges.append((int(m.group(1), 16), int(m.group(2), 16)))
+    return ranges
+
+
+def range_covered_by_ram(ranges, start, end):
+    if not ranges:
+        return False
+    merged = []
+    for lo, hi in sorted(ranges):
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return any(lo <= start and hi >= end for lo, hi in merged)
+
+
+def meminfo_mb(field):
+    txt = read_text(os.path.join(PROC_ROOT, "meminfo")) or ""
+    for line in txt.splitlines():
+        if line.startswith(f"{field}:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) // 1024
+    return 0
+
+
+def dma32_free_pages():
+    txt = read_text(os.path.join(PROC_ROOT, "zoneinfo")) or ""
+    in_dma32 = False
+    for line in txt.splitlines():
+        if line.startswith("Node ") and "zone" in line:
+            in_dma32 = "DMA32" in line
+            continue
+        if in_dma32:
+            m = re.search(r"pages free\s+(\d+)", line)
+            if m:
+                return int(m.group(1))
+    return None
+
+
+def is_ps5_pro(ram_ranges):
+    # PS5 Pro GPU PCI IDs (Viola: 1002:13da / 1002:13dc) or DDR5 above 0x880000000
+    for vpath in glob.glob(os.path.join(SYS_ROOT, "bus/pci/devices/*/vendor")):
+        if (read_text(vpath) or "").strip().lower() == "0x1002":
+            dpath = os.path.join(os.path.dirname(vpath), "device")
+            if (read_text(dpath) or "").strip().lower() in ("0x13da", "0x13dc"):
+                return True
+    return any(lo >= 0x880000000 for lo, _ in ram_ranges)
+
+
+def parse_kstrtobool(val):
+    v = val.strip().lower()
+    if v in ("1", "y", "yes", "true", "t", "on"):
+        return True
+    if v in ("0", "n", "no", "false", "f", "off"):
+        return False
+    return None
+
+
+def parse_reclaim_cmdline(cmdline):
+    reclaim_opt = False
+    memmap_reclaim = False
+    for tok in cmdline.split():
+        if tok.startswith("ps5_reclaim_lowmem="):
+            b = parse_kstrtobool(tok.split("=", 1)[1])
+            if b is not None:
+                reclaim_opt = b
+        elif tok.startswith("memmap="):
+            # Match memmap=960M%64M-2+1 or hex equivalents covering 0x04000000..0x3fffffff
+            spec = tok.split("=", 1)[1]
+            for part in spec.split(","):
+                m = re.match(r"^(960[Mm]|0x3[cC]000000)%(64[Mm]|0x0?4000000)-2\+1$", part)
+                if m:
+                    memmap_reclaim = True
+    return reclaim_opt or memmap_reclaim
+
+
+def print_status():
+    iomem = read_text(os.path.join(PROC_ROOT, "iomem"))
+    cmdline = (read_text(os.path.join(PROC_ROOT, "cmdline")) or "").strip()
+    total_mb = meminfo_mb("MemTotal")
+
+    if iomem is None:
+        print(f"ps5-lowmem-reclaim: unknown (run with sudo to read /proc/iomem), MemTotal={total_mb} MiB")
+        return 0
+
+    ram_ranges = parse_ram_ranges(iomem)
+    if not ram_ranges or all(lo == 0 and hi == 0 for lo, hi in ram_ranges):
+        print(f"ps5-lowmem-reclaim: unknown (run with sudo to read /proc/iomem), MemTotal={total_mb} MiB")
+        return 0
+
+    covered = range_covered_by_ram(ram_ranges, RECLAIM_START, RECLAIM_END)
+    karg_active = parse_reclaim_cmdline(cmdline)
+    pro = is_ps5_pro(ram_ranges)
+
+    if covered and pro:
+        suffix = "; ps5_reclaim_lowmem is a no-op" if karg_active else ""
+        print(f"ps5-lowmem-reclaim: already RAM (PS5 Pro{suffix}, MemTotal={total_mb} MiB)")
+    elif covered and karg_active:
+        print(f"ps5-lowmem-reclaim: active (+960 MiB at 0x04000000-0x3fffffff, MemTotal={total_mb} MiB)")
+    elif covered:
+        print(f"ps5-lowmem-reclaim: already RAM (loader/PS5 Pro, MemTotal={total_mb} MiB)")
+    else:
+        print(
+            f"ps5-lowmem-reclaim: reserved (960 MiB reclaimable via ps5_reclaim_lowmem=1, MemTotal={total_mb} MiB)"
+        )
+    return 0
+
+
+def run_verify(target_mb):
+    avail_mb = meminfo_mb("MemAvailable")
+    if avail_mb <= 0:
+        print("ps5-lowmem-reclaim: cannot read MemAvailable from /proc/meminfo; refusing allocation", file=sys.stderr)
+        return 1
+
+    max_safe_mb = max(1, int(avail_mb * 0.85))
+    if target_mb <= 0:
+        target_mb = max(1, min(max_safe_mb, avail_mb // 2))
+    elif target_mb > max_safe_mb:
+        print(
+            f"ps5-lowmem-reclaim: requested {target_mb} MiB exceeds 85% of MemAvailable ({avail_mb} MiB)",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Split into 32 MiB chunks plus exact remainder so target_mb is never silently truncated.
+    chunk_sizes = [32] * (target_mb // 32)
+    if target_mb % 32:
+        chunk_sizes.append(target_mb % 32)
+
+    dma32_before = dma32_free_pages()
+    blocks = []
+    errors = 0
+    pages_checked = 0
+
+    try:
+        for b, cmb in enumerate(chunk_sizes):
+            buf = bytearray(cmb * 1024 * 1024)
+            mv = memoryview(buf).cast("Q")
+            for p in range(0, len(mv), 512):  # 1 64-bit word per 4 KiB page
+                mv[p] = ((b + 1) << 48) ^ ((p * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF)
+            blocks.append((buf, mv))
+
+        dma32_during = dma32_free_pages()
+
+        for b, (_, mv) in enumerate(blocks):
+            for p in range(0, len(mv), 512):
+                want = ((b + 1) << 48) ^ ((p * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF)
+                if mv[p] != want:
+                    errors += 1
+                pages_checked += 1
+    except MemoryError:
+        print("ps5-lowmem-reclaim: MemoryError during verification (reduce MiB size)", file=sys.stderr)
+        return 1
+    finally:
+        for _, mv in blocks:
+            mv.release()
+        blocks.clear()
+
+    dma32_note = ""
+    if dma32_before is not None and dma32_during is not None:
+        used_dma32_mb = max(0, (dma32_before - dma32_during) // 256)
+        dma32_note = f", ZONE_DMA32 exercised={used_dma32_mb} MiB"
+
+    print(
+        f"ps5-lowmem-reclaim verify: {target_mb} MiB ({pages_checked} pages) checked, errors={errors}{dma32_note}"
+    )
+    return 0 if errors == 0 else 1
+
+
+def main():
+    if len(sys.argv) == 1:
+        return print_status()
+    cmd = sys.argv[1]
+    if cmd in ("status", "-s", "--status") and len(sys.argv) == 2:
+        return print_status()
+    if cmd == "verify" and len(sys.argv) in (2, 3):
+        mb = 0
+        if len(sys.argv) == 3:
+            try:
+                mb = int(sys.argv[2])
+            except ValueError:
+                print("ps5-lowmem-reclaim: verify expects an integer MiB size", file=sys.stderr)
+                return 2
+            if mb <= 0:
+                print("ps5-lowmem-reclaim: verify MiB must be positive", file=sys.stderr)
+                return 2
+        return run_verify(mb)
+    print("usage: ps5-lowmem-reclaim [status|verify [MIB]]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

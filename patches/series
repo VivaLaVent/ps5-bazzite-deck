@@ -13,6 +13,7 @@ ps5-hdmi-manual-sync.patch   # FLAVA3: every manual timing as +H -V (75 Hz monit
 ps5-hdmi-audio-channels.patch  # hdmi.audio_channels: test switch for the audio channel count (off by default; #90, #93, #79)
 ps5-hdmi-rearm-changed.patch   # hdmi.rearm_changed: re-arm when the same TV re-announces a changed EDID (off by default)
 ps5-rtc.patch                  # the console clock (official ps5_rtc driver, wired into our Salina driver): correct time at boot (#91)
+ps5-e820-reclaim.patch         # ps5_reclaim_lowmem=1: opt-in reclaim of 960 MiB low GDDR6 (0x04000000-0x3fffffff) on base/Slim PS5
 ps5-hdmi-verde-hdcp.patch      # hdmi.verde_hdcp: the HDCP mode the PS5 OS sends on VERDE (off by default; from Slip, official c8fe83a)
 ps5-mt7921-no-fw-ps.patch      # MT7921 firmware power saving off on the PS5 (official e59a883)
 ps5-hdmi-verde-switches.patch  # verde_link_check, verde_hotplug_guard, verde_hide_hdr, verde_vrr_msa (off by default; from Slip, official c8fe83a)
