@@ -362,7 +362,7 @@ index 000000000..22955f157
 +	u64 busy = gf->busy_ns(dev->parent);
 +	ktime_t now = ktime_get();
 +
-+	stat->current_frequency = READ_ONCE(gf->mhz) * HZ_PER_MHZ;
++	ps5_gpufreq_cur_freq(dev, &stat->current_frequency);
 +	stat->busy_time = busy - gf->busy;
 +	stat->total_time = ktime_to_ns(ktime_sub(now, gf->stamp));
 +	gf->busy = busy;
