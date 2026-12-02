@@ -1,0 +1,166 @@
+PS5: HDMI: FLAVA3: HDCP off before each output start, and an HDCP failure (event 0x04) stopped and unmuted (#97)
+
+On an original PS5 with a 1440p monitor, every change of resolution or refresh rate after boot left the screen
+black until a cold start (petewins, #97): the mode was set, the desktop kept rendering, and the chip announced
+event 0x04 about 3.1 s after each mode set.
+
+rmux's base driver knows this event: FLAVA3 starts HDCP together with the output unless the 5/1 command turned it
+off, and where the display fails it the chip mutes the picture about 3 s later. The base sends "HDCP off" (5/1,
+mode 3) at HDMI init and before every setup, and on event 0x04 within 5 s of an output start it stops HDCP and
+unmutes picture and sound. This driver did neither: it read 0x04 as "picture up" and only cancelled a re-arm.
+
+Both are back, on by default:
+ - hdmi.flava3_hdcp (default 3, as the base's hdcp_mode): the mode sent at init and before each setup, the same
+   18 bytes as the base's message. -1 sends nothing and switches the recovery off (the behaviour before this).
+ - Event 0x04 within 5 s of a FLAVA3 output start: HDCP stopped, picture and sound unmuted, one line in the log
+   with the time since the start. The window closes when a mode set mutes the output or the display is
+   unplugged, so a wanted mute is never undone. The unmute is skipped while the VRR follow block still owns it,
+   and its two writes do not go through the shared i2c_ctx, which a mode set may be filling at that moment.
+
+The notify debug line now shows up to 16 bytes of an event instead of 4 (an EDID announcement keeps 4).
+
+Compiles without warnings on the full series; the three chip messages compared byte for byte with the base's
+HDCP message and this driver's own unmute calls. Not run on a console: whether it cures #97 is for its reporter
+to confirm.
+---
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 784104791..7e3cc136b 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -503,6 +503,31 @@ static void verde_send_hdcp_mode(void)
+ 	pr_info("verde: HDCP mode %d sent: %d\n", mode, ret);
+ }
+ 
++/*
++ * FLAVA3 starts HDCP with the output unless 5/1 turned it off. Where the display fails it, the chip mutes the
++ * picture about 3 s after the start and announces event 0x04: on such a display every mode change after boot
++ * ended in a black screen (#97). As rmux's base driver does: HDCP off before each start, and if it fails all
++ * the same, stopped and the output unmuted (flava3_hdcp_failed()). -1 sends nothing and recovers nothing.
++ */
++static int flava3_hdcp = 3;
++module_param(flava3_hdcp, int, 0644);
++MODULE_PARM_DESC(flava3_hdcp, "FLAVA3: HDCP mode sent before each HDMI output start, 0 to 3 as the official hdcp_mode (default 3: off, HDCP 2.2 bit set; -1: none, and no unmute after an HDCP failure)");
++
++static void flava3_send_hdcp_mode(void)
++{
++	int mode = READ_ONCE(flava3_hdcp);
++	int ret;
++
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || mode < 0 || mode > 3)
++		return;
++	i2c_init(4);
++	i2c_cmd_5_1(mode);
++	i2c_mask(0x7021, 0x00, 0xf0);
++	ret = i2c_exec();
++	if (ret)
++		pr_warn("flava3: HDCP mode %d not sent: %d\n", mode, ret);
++}
++
+ /* Three more VERDE switches from the same work (Slip, official c8fe83a), fitted to this driver. */
+ static bool verde_hotplug_guard = true;
+ module_param(verde_hotplug_guard, bool, 0644);
+@@ -670,6 +695,7 @@ void hdmiSystemResume(void)
+ 		sceSetEdidSequence(3);
+ 		sceSetWaitPllSequence();
+ 		unk_akv();
++		flava3_send_hdcp_mode();
+ 	}
+ 	sceControlHdmiEvent(1);
+ }
+@@ -2568,6 +2594,7 @@ static void sceHdmiSetAudioConfigVerde(int channels)
+ void sceHdmiInitVideoConfig(void)
+ {
+ 	verde_send_hdcp_mode();
++	flava3_send_hdcp_mode();
+ 	stopHdcpHw();
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+ 		sceDisableEncode();
+@@ -2582,6 +2609,8 @@ EXPORT_SYMBOL(sceHdmiInitVideoConfig);
+ 
+ /* when the bridge was last set up for a mode (any path); see REARM_QUIET_MS */
+ static ktime_t last_video_setup;
++/* when FLAVA3's output was last started; 0 once it is muted or unplugged again (flava3_hdcp_failed()) */
++static ktime_t flava3_started;
+ 
+ void sceHdmiSetVideoConfig(const struct drm_display_mode *mode, unsigned int bpc, bool yuv422)
+ {
+@@ -2591,6 +2620,7 @@ void sceHdmiSetVideoConfig(const struct drm_display_mode *mode, unsigned int bpc
+ 		 bpc, yuv422 ? "YCbCr 4:2:2" : "RGB");
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+ 		setHdmiVideoConfigFlava3(mode, bpc, yuv422);
++		WRITE_ONCE(flava3_started, ktime_get());
+ 	} else {
+ 		setHdmiVideoConfigVerde(mode, bpc, yuv422);
+ 	}
+@@ -2618,6 +2648,8 @@ void sceHdmiDeviceSetVideoMute(int mute)
+ 	if (mute == 1) {
+ 		cancel_delayed_work(&frl_check_work);
+ 		atomic_inc(&frl_check_seq);
++		/* a wanted mute: an event 0x04 still on its way must not undo it */
++		WRITE_ONCE(flava3_started, 0);
+ 	}
+ 	/* VRR: while the chip switches to follow mode, the follow block unmutes when done */
+ 	if (mute != 1 && READ_ONCE(vrr_follow_pending) && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
+@@ -2664,6 +2696,35 @@ void sceHdmiSetAudioMute(int mute)
+ }
+ EXPORT_SYMBOL(sceHdmiSetAudioMute);
+ 
++/* Longer than the 3.2 s an HDCP failure takes to show after an output start (rmux's base driver: 5 s). */
++#define HDCP_ABORT_MS	5000
++
++/* one mask write of one register (code, then a 2/3 command), as vrr_icc_write() */
++static int vrr_icc_mask(u8 code, u16 reg, u8 value, u8 mask)
++{
++	const u8 b[] = { code, 13, 0, 1, 0x02, 9, 0x03, 1, 1, reg >> 8, reg & 0xff, value, mask };
++
++	return vrr_icc(b, sizeof(b));
++}
++
++/* FLAVA3 event 0x04 shortly after an output start: see flava3_hdcp. */
++static void flava3_hdcp_failed(void)
++{
++	ktime_t started = READ_ONCE(flava3_started);
++	s64 ms = ktime_ms_delta(ktime_get(), started);
++	int ret;
++
++	if (READ_ONCE(flava3_hdcp) < 0 || !started || ms >= HDCP_ABORT_MS)
++		return;
++	ret = stopHdcpHw();
++	/* not through the shared i2c_ctx: a mode set on another thread may be filling it */
++	if (!READ_ONCE(vrr_follow_pending))
++		vrr_icc_write(0x04, 0x705f, (u8[]){ 0x00 }, 1);
++	vrr_icc_mask(0x04, 0x70a8, 0x00, 0x04);
++	pr_info("flava3: event 0x04 %lld ms after the output start: HDCP stopped (%d), picture and sound unmuted\n",
++		ms, ret);
++}
++
+ void sceHdmiOutputMode(void)
+ {
+ 	i2c_init(4);
+@@ -3362,7 +3423,9 @@ void hdmi_notification_handler(struct icc_msg *msg)
+ 	if (msg->length < sizeof(*msg) + 4 || msg->length > ICC_MSG_MAX_SIZE)
+ 		return;
+ 
+-	pr_debug("notify: 0x%02x (%*ph)\n", msg->data[1], 4, msg->data);
++	/* an EDID announcement is long and logged elsewhere; the other events carry a few bytes worth reading */
++	pr_debug("notify: 0x%02x (%*ph)\n", msg->data[1],
++		 msg->data[1] == 0x02 ? 4 : (int)min_t(size_t, msg->length - sizeof(*msg), 16), msg->data);
+ 
+ 		if (msg->data[1] == 0x02) {
+ 			const struct drm_edid *edid, *old;
+@@ -3445,11 +3508,14 @@ void hdmi_notification_handler(struct icc_msg *msg)
+ 		} else if (msg->data[1] == 0x01) {
+ 			/* unplug: a replug of the same TV may re-arm again (verde_hotplug_guard, as upstream) */
+ 			verde_same_edids = 0;
++			WRITE_ONCE(flava3_started, 0);
+ 		} else if (msg->data[1] == 0x03 ||
+ 			   (msg->data[1] == 0x04 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)) {
+-			/* link / picture up (Verde 0x03, FLAVA3 0x04): nothing to re-arm */
++			/* VERDE 0x03: link up. FLAVA3 0x04: HDCP gave up, the picture is there once unmuted. Nothing to re-arm */
+ 			if (msg->data[1] == 0x03)
+ 				atomic_inc(&verde_link_events);	/* verde_frl_check_fn() */
++			else
++				flava3_hdcp_failed();
+ 			if (cancel_delayed_work(&rearm_work))
+ 				pr_info("picture up (0x%02x), re-arm cancelled\n", msg->data[1]);
+ 		}

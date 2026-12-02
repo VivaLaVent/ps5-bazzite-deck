@@ -1,5 +1,5 @@
 #!/bin/bash
-# PS5 kernel RPM: Linux 7.3.6 + rmux's shitshow + patches/series, built with ps5-linux-image's builder
+# PS5 kernel RPM: Linux 7.3.7 + rmux's shitshow + patches/series, built with ps5-linux-image's builder
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,7 +9,7 @@ REPO="${REPO:-$HOME/ps5-build-7.3}"
 OLD="${OLD:-$HOME/ps5-linux-image}"
 BUILDER_COMMIT=8a04f65
 PATCHES_BRANCH=shitshow
-KERNEL_TAG=v7.3.6
+KERNEL_TAG=v7.3.7
 MWIFIEX_COMMIT=6e87c85
 
 [ -d "$REPO" ] && { echo "$REPO already exists. Remove it (rm -rf $REPO) or change REPO at the top of this script."; exit 1; }

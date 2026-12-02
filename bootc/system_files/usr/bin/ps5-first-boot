@@ -11,9 +11,12 @@ mkdir -p "$D"
 E=; for d in /efi /boot/efi; do [ -f "$d/cmdline.txt" ] && { E=$d; break; }; done
 [ -n "$E" ] || exit 0
 if [ ! -e "$D/vram-1g" ]; then
-    echo 0x40000000 > "$E/vram.txt"
+    # a disk image from v3.4.3 on already has it: nothing to change, nothing to announce
+    if [ "$(cat "$E/vram.txt" 2>/dev/null | tr -d '[:space:]')" != 0x40000000 ]; then
+        echo 0x40000000 > "$E/vram.txt"
+        echo "1 GB VRAM set in $E/vram.txt; used from the next start with the loader"
+    fi
     touch "$D/vram-1g"
-    echo "1 GB VRAM set in $E/vram.txt; used from the next start with the loader"
 fi
 if grep -qsiE '^0x13d[ac]$' /sys/bus/pci/devices/0000:20:00.0/device && [ ! -e "$D/pro-limit-85" ]; then
     if grep -qE '(^| )ps5_gpufreq\.temp_limit=80( |$)' "$E/cmdline.txt"; then

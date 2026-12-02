@@ -1,0 +1,23 @@
+PS5: rmux's L2CAP encryption check, for Linux 7.3.7
+
+Linux 7.3.7 turned a Bluetooth connection's flags into a bitmap ("Bluetooth: hci_core: Convert hci_conn flags
+to a bitmap") and changed every test_bit() on them from &hcon->flags to hcon->flags. rmux's check for a
+connection request that arrives before the encryption change (MediaTek 0e8d:3603) still passed the address, and
+the kernel no longer compiles. The same one-character change as upstream's.
+
+7.3.7 also holds L2CAP data back while the encryption key size is read (HCI_CONN_ENC_KEY_SIZE_PEND). That flag is
+set after the encryption change, so rmux's case, a request before it, still takes his path.
+---
+diff --git a/net/bluetooth/l2cap_core.c b/net/bluetooth/l2cap_core.c
+index f97c9641b..eef5c9b39 100644
+--- a/net/bluetooth/l2cap_core.c
++++ b/net/bluetooth/l2cap_core.c
+@@ -4236,7 +4236,7 @@ static void l2cap_connect(struct l2cap_conn *conn, struct l2cap_cmd_hdr *cmd,
+ 	 * channel once the link is actually encrypted.
+ 	 */
+ 	if (psm != cpu_to_le16(L2CAP_PSM_SDP) &&
+-	    !test_bit(HCI_CONN_ENCRYPT, &conn->hcon->flags) &&
++	    !test_bit(HCI_CONN_ENCRYPT, conn->hcon->flags) &&
+ 	    conn->hcon->key_type != 0xff &&
+ 	    (conn->info_state & L2CAP_INFO_FEAT_MASK_REQ_DONE)) {
+ 		BT_DBG("conn %p encryption pending, deferring psm 0x%2.2x",

@@ -24,13 +24,14 @@ release through Steam's Beta channel (or `sudo bootc upgrade`).
 | --- | --- |
 | Install | Image extracted with 7-Zip, `.img` checksum matches, flashed with balenaEtcher, first start reaches the desktop |
 | Update | Beta channel or `bootc switch` reaches the release; `sudo bootc rollback` and a power off bring the previous one back; with `ps5-warm-reboot on`, a restart after the rollback goes through the PS5 system instead of straight back into Linux |
-| Display | Desktop and Game Mode at the display's best mode; 4K120 over FRL where offered; VRR in a game; 100 Hz modes on 100 Hz displays; VERDE 1440p100/120; on FLAVA3 a non-standard EDID mode (e.g. 1080p144, ultrawide) |
+| Start | 10 cold starts, none black; `ps5-report` says high-resolution timers on, and shows whether the kernel had to switch the display off and on |
+| Display | Desktop and Game Mode at the display's best mode; on FLAVA3 a change of resolution and of refresh rate in both, and HDR on and off, with the picture back each time (#97); 4K120 over FRL where offered; VRR in a game; 100 Hz modes on 100 Hz displays; VERDE 1440p100/120; on FLAVA3 a non-standard EDID mode (e.g. 1080p144, ultrawide) |
 | GPU | A D3D12 game (Dragon's Dogma 2), a D3D9 game, a Vulkan game for 30 minutes each; `active_cu_number` 36, or 60 on a Pro; on a Pro, FSR4 INT8 through OptiScaler, with and without `RADV_VIOLA_ML=0` |
-| Memory | `vram.txt` 6 GB in the log (`VRAM: 6144M`); a browser and a game together without OOM |
+| Memory | `vram.txt` 1 GB in the log (`VRAM: 1024M`), on a fresh install from its first start; a browser and a game together without OOM |
 | Fan | Idle, game, sleep and shutdown without ramps or cycling; `pwm1_enable` 3 after boot; PS5 Hardware Control curve, full speed and Thermal Guard apply, and the mode survives sleep; the PS5 OS fan behaves as before after a Linux session |
 | Input | DualSense pairs once and reconnects after switching between the PS5 OS and Linux; sleep and wake |
 | Network | Wi-Fi connects and survives sleep; a hidden network; Ethernet; `firewall-cmd --state` says `running`; a warm reboot (`ps5-warm-reboot on`) keeps Wi-Fi and Bluetooth |
-| Session | Starts in Desktop Mode; Steam's setting switches the default to Game Mode; Switch to Desktop and back; Steam's own startup video when Game Mode starts; Steam's update check finds nothing |
+| Session | A fresh install starts in Game Mode; Switch to Desktop and back; Steam's own startup video when Game Mode starts; Steam's update check finds nothing |
 | M.2 | `ps5-m2-install`, start from the M.2, `--back` |
 
 ## Display switches
@@ -48,7 +49,7 @@ Report per switch: console, HDMI chip, TV model, and "no difference" or what bro
 
 ## VERDE switches
 
-HDR, the RGB range, deep colour, 4K above 60 Hz and VRR on consoles with the VERDE HDMI chip (`ps5-report` names the chip on its first lines), from the official ps5-linux-patches #81. Off in the kernel; from v3.0 the image switches `verde_infoframes`, `verde_deep_colour` and `verde_frl` on with kernel arguments (`=0` appended with `rpm-ostree kargs --append=` switches one off). With them off VERDE gets exactly what it got before. They go on the kernel command line (`cmdline.txt`); the two marked live can also be changed at runtime with `echo 1 | sudo tee /sys/module/hdmi/parameters/<switch>`, from the next mode set.
+HDR, the RGB range, deep colour, 4K above 60 Hz and VRR on consoles with the VERDE HDMI chip (`ps5-report` names the chip on its first lines), from the official ps5-linux-patches #81. All on in the kernel from v3.4 (`sudo rpm-ostree kargs --append=hdmi.<switch>=0` switches one off). With them off VERDE gets exactly what it got before v3.0. They go on the kernel command line (`cmdline.txt`); the two marked live can also be changed at runtime with `echo 1 | sudo tee /sys/module/hdmi/parameters/<switch>`, from the next mode set.
 
 | Switch | What it does | Test with it on |
 |---|---|---|
@@ -56,7 +57,7 @@ HDR, the RGB range, deep colour, 4K above 60 Hz and VRR on consoles with the VER
 | `verde_avi_game` (live, on by default) | IT content and content type game in the AVI, for the TV's game mode | off and on: does the TV's picture mode or colour change |
 | `verde_deep_colour` | HDR never at 8 bpc: 12 bpc YCbCr 4:2:2 over TMDS (1440p120, 2160p60 and below). SDR stays 8 bpc RGB (the display patch holds max bpc at 8) | `dmesg \| grep 'setup:'` with HDR on at 1440p120 and 2160p60 says `12 bpc YCbCr 4:2:2`; the TV says HDR; a gradient without bands |
 | `verde_frl` | 2160p100/120 over HDMI 2.1 FRL in YCbCr 4:2:2: 10 bpc with HDR, 8 bpc in SDR | 2160p120 from Steam's display settings; `dmesg` says `over VERDE FRL (VIC 118, format 2, 10-bit)` with HDR and "VERDE FRL link up"; picture and sound; a TV that can't do it falls back to 2160p60 |
-| `verde_vrr` | Experimental, do not turn on yet: VRR for TVs with HDMI VRR and a FreeSync range | on an LG C6 the TV drops the picture about 2 s after every VRR setup; over TMDS the screen stays black until Steam's VRR is off. Reports from other TVs: the mode, SDR or HDR, and `dmesg \| grep -E 'VRR\|notify: 0x0[13]'` (the notify lines need `dyndbg="file drivers/ps5/hdmi.c +p"` on the command line) |
+| `verde_vrr` | VRR for TVs with HDMI VRR and a FreeSync range; on from v3.4, not yet seen working | on an LG C6 the TV drops the picture about 2 s after every VRR setup; over TMDS the screen stays black until Steam's VRR is off. Reports from other TVs: the mode, SDR or HDR, and `dmesg \| grep -E 'VRR\|notify: 0x0[13]'` (the notify lines need `dyndbg="file drivers/ps5/hdmi.c +p"` on the command line) |
 
 Report per switch: console, TV model and its HDMI input, the mode, what the TV's signal info shows, and `ps5-report`'s SUMMARY line.
 
