@@ -1,2 +1,5 @@
 # The deck image's cmdline.txt, minus root=/rw (bootc sets it), plus the IW620 firmware path for its first load
-kargs = ["rootwait", "console=ttyTitania0", "console=tty0", "quiet", "mitigations=off", "idle=halt", "preempt=full", "firmware_class.path=/etc/firmware", "ttm.pages_limit=2621440", "transparent_hugepage=always", "transparent_hugepage_shmem=within_size", "thp_anon=16K-2M:inherit", "thp_shmem=8K-2M:inherit", "init_on_alloc=0"]
+# tsc=nowatchdog: the PS5 has no HPET or ACPI PM timer to verify the TSC against, so without it there are no
+# high-resolution timers and no tickless idle (patches/ps5-black-screen-fix.patch fixes the black screen it
+# brought at boot)
+kargs = ["rootwait", "console=ttyTitania0", "console=tty0", "quiet", "mitigations=off", "idle=halt", "preempt=full", "tsc=nowatchdog", "firmware_class.path=/etc/firmware", "ttm.pages_limit=2621440", "transparent_hugepage=always", "transparent_hugepage_shmem=within_size", "thp_anon=16K-2M:inherit", "thp_shmem=8K-2M:inherit", "init_on_alloc=0"]
