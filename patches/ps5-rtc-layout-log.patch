@@ -1,0 +1,27 @@
+PS5: RTC: log the registry header of a layout the driver doesn't know (#111)
+
+The official ps5_rtc driver accepts one registry layout and registers no clock on any other. An original PS5
+on system software 10.01 has another (jerkiz, #111): the clock starts at the build date on every boot, with the
+full fstrim and the broken Decky temp folder that brings. To support a layout its header has to be known, so
+the refusal now logs it: the first 0x28 bytes (format bytes, generation, checksum, layout id), the used count
+of the second half, and the 8 bytes where the known layout keeps the correction. No console data beyond that,
+and no change in what the driver accepts.
+---
+diff --git a/drivers/ps5/ps5_rtc.c b/drivers/ps5/ps5_rtc.c
+index 69a455223..4276a9d39 100644
+--- a/drivers/ps5/ps5_rtc.c
++++ b/drivers/ps5/ps5_rtc.c
+@@ -244,7 +244,12 @@ static int ps5_nvs_read_image(u8 *packet, u8 *image)
+ 	}
+ 	if (!ps5_reg_valid(image))
+ 		return -EBADMSG;
+-	return ps5_reg_known(image) ? 0 : -EOPNOTSUPP;
++	if (ps5_reg_known(image))
++		return 0;
++	/* another firmware's layout (10.01, #111): what a report needs to tell where its correction is */
++	pr_notice("registry layout not recognised: head %*ph, used %#x, at 0x6c %*ph\n",
++		  0x28, image, get_unaligned_le16(image + PS5_REG_USED2), 8, image + PS5_REG_CORRECTION);
++	return -EOPNOTSUPP;
+ }
+ 
+ static int ps5_rtc_read_correction(s64 *correction)

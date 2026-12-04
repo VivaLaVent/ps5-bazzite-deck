@@ -1,6 +1,6 @@
 #!/bin/bash
-# Once per install, each part with its own marker: 1 GB VRAM on every console (the kernel's scanout segment keeps the
-# picture's buffers placeable, games keep most of their memory in system RAM; existing installs change once too).
+# Once per install, each part with its own marker: 2 GB VRAM on every console. v3.4 to v3.4.3 set 1 GB, and with it
+# some games froze the whole system (lorenzovd, a Slim on v3.4.3; fine again at 2 GB): 2 GB until that is found.
 # The session is Bazzite Deck's own choice (Game Mode); installs from before v3.4 keep the Desktop Mode default they got.
 # The PS5 Pro used to get an 80 °C GPU limit here, the same as the fan's target, so the GPU slowed down whenever
 # the fan held its temperature: removed once where this script had added it; the kernel's 85 °C applies, as on
@@ -10,13 +10,14 @@ D=/var/lib/ps5-bazzite-deck
 mkdir -p "$D"
 E=; for d in /efi /boot/efi; do [ -f "$d/cmdline.txt" ] && { E=$d; break; }; done
 [ -n "$E" ] || exit 0
-if [ ! -e "$D/vram-1g" ]; then
-    # a disk image from v3.4.3 on already has it: nothing to change, nothing to announce
-    if [ "$(cat "$E/vram.txt" 2>/dev/null | tr -d '[:space:]')" != 0x40000000 ]; then
-        echo 0x40000000 > "$E/vram.txt"
-        echo "1 GB VRAM set in $E/vram.txt; used from the next start with the loader"
+if [ ! -e "$D/vram-2g" ]; then
+    V=$(cat "$E/vram.txt" 2>/dev/null | tr -d '[:space:]')
+    # an install that already had our 1 GB keeps a size its user chose since; an older one gets the default
+    if { [ ! -e "$D/vram-1g" ] || [ "$V" = 0x40000000 ]; } && [ "$V" != 0x80000000 ]; then
+        echo 0x80000000 > "$E/vram.txt"
+        echo "2 GB VRAM set in $E/vram.txt; used from the next start with the loader"
     fi
-    touch "$D/vram-1g"
+    touch "$D/vram-1g" "$D/vram-2g"
 fi
 if grep -qsiE '^0x13d[ac]$' /sys/bus/pci/devices/0000:20:00.0/device && [ ! -e "$D/pro-limit-85" ]; then
     if grep -qE '(^| )ps5_gpufreq\.temp_limit=80( |$)' "$E/cmdline.txt"; then

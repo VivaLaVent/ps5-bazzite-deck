@@ -18,4 +18,4 @@ The system is one bootc image: `sudo bootc upgrade` updates it, `sudo bootc roll
 
 ## Community
 
-[Discord](https://discord.gg/ps5linux) (help in `#bazzite-problems`) · [Ko-fi](https://ko-fi.com/vivalavent) · [Credits](https://wiki.ps5-linux.eu/credits)
+[Discord](https://discord.gg/RquF23vt7y) (help in `#bazzite-problems`) · [Ko-fi](https://ko-fi.com/vivalavent) · [Credits](https://wiki.ps5-linux.eu/credits)

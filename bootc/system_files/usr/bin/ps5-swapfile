@@ -1,5 +1,5 @@
 #!/bin/sh
-# Games keep most of their memory in system RAM here (1 GB VRAM, 10 GiB GTT), and a heavy game can overflow zram: a
+# Games keep most of their memory in system RAM here (2 GB VRAM, 10 GiB GTT), and a heavy game can overflow zram: a
 # swap file below it in priority is the fallback that turns a crash into a slowdown (Delta). Created once when twice
 # its size is free; switched on at every start. Off for good: sudo touch /etc/ps5-bazzite-deck/swap-off
 F=/var/swap/swapfile

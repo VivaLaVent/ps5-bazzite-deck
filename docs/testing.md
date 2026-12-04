@@ -27,7 +27,7 @@ release through Steam's Beta channel (or `sudo bootc upgrade`).
 | Start | 10 cold starts, none black; `ps5-report` says high-resolution timers on, and shows whether the kernel had to switch the display off and on |
 | Display | Desktop and Game Mode at the display's best mode; on FLAVA3 a change of resolution and of refresh rate in both, and HDR on and off, with the picture back each time (#97); 4K120 over FRL where offered; VRR in a game; 100 Hz modes on 100 Hz displays; VERDE 1440p100/120; on FLAVA3 a non-standard EDID mode (e.g. 1080p144, ultrawide) |
 | GPU | A D3D12 game (Dragon's Dogma 2), a D3D9 game, a Vulkan game for 30 minutes each; `active_cu_number` 36, or 60 on a Pro; on a Pro, FSR4 INT8 through OptiScaler, with and without `RADV_VIOLA_ML=0` |
-| Memory | `vram.txt` 1 GB in the log (`VRAM: 1024M`), on a fresh install from its first start; a browser and a game together without OOM |
+| Memory | `vram.txt` 2 GB in the log (`VRAM: 2048M`), on a fresh install from its first start; a browser and a game together without OOM |
 | Fan | Idle, game, sleep and shutdown without ramps or cycling; `pwm1_enable` 3 after boot; PS5 Hardware Control curve, full speed and Thermal Guard apply, and the mode survives sleep; the PS5 OS fan behaves as before after a Linux session |
 | Input | DualSense pairs once and reconnects after switching between the PS5 OS and Linux; sleep and wake |
 | Network | Wi-Fi connects and survives sleep; a hidden network; Ethernet; `firewall-cmd --state` says `running`; a warm reboot (`ps5-warm-reboot on`) keeps Wi-Fi and Bluetooth |

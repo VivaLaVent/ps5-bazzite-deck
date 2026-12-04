@@ -65,7 +65,7 @@ Run `ps5-report` in a terminal and post the file it makes, with what you did and
 
 ## Join the PS5 Linux community on Discord
 
-**[discord.gg/ps5linux](https://discord.gg/ps5linux)**: help in `#bazzite-problems`, test builds, and everything
+**[discord.gg/RquF23vt7y](https://discord.gg/RquF23vt7y)**: help in `#bazzite-problems`, test builds, and everything
 else about Linux on the PS5.
 
 ## Like this project? Donate

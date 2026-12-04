@@ -180,7 +180,7 @@ DECKVER=${DECK%%-*}; case "$DECKVER" in v[0-9]*) OSBUILD="$OSBUILD ${DECKVER#v}"
 # Bazzite's: VERSION_ID is Fedora's release, which toolbox, systemd extensions and package tools read.
 sed -i -e 's|^VARIANT_ID=.*|VARIANT_ID=ps5-bazzite-deck|' -e "s|^BUILD_ID=.*|BUILD_ID=\"${OSBUILD}\"|" \
     -e 's|^HOME_URL=.*|HOME_URL="https://wiki.ps5-linux.eu"|' -e 's|^DOCUMENTATION_URL=.*|DOCUMENTATION_URL="https://wiki.ps5-linux.eu"|' \
-    -e 's|^SUPPORT_URL=.*|SUPPORT_URL="https://discord.gg/ps5linux"|' \
+    -e 's|^SUPPORT_URL=.*|SUPPORT_URL="https://discord.gg/RquF23vt7y"|' \
     -e 's|^BUG_REPORT_URL=.*|BUG_REPORT_URL="https://github.com/VivaLaVent/ps5-bazzite-deck/issues"|' /usr/lib/os-release
 grep -qx 'VARIANT_ID=ps5-bazzite-deck' /usr/lib/os-release && grep -qx "BUILD_ID=\"${OSBUILD}\"" /usr/lib/os-release ||
     { echo 'os-release: VARIANT_ID or BUILD_ID not set'; exit 1; }

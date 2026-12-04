@@ -180,6 +180,7 @@ echo "  HDMI fixes: rearm_changed=$(cat /sys/module/hdmi/parameters/rearm_change
 echo "  Timers: clocksource $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null), high resolution $(sudo grep -m1 'hres_active' /proc/timer_list 2>/dev/null | grep -q ': *1' && echo on || echo off)"
 echo "  Boot picture: ps5_dentist_kick=$(cat /sys/module/amdgpu/parameters/ps5_dentist_kick 2>/dev/null) ps5_underflow_recovery=$(cat /sys/module/amdgpu/parameters/ps5_underflow_recovery 2>/dev/null)"
 k | grep -e 'display clock divider' -e 'underflowing' -e 'off/on failed' | last 6
+k | grep -e 'RTC' -e 'ps5_rtc' | last 3
 # a start that stayed black is reported from the next one
 PREV=$(sudo journalctl -k -b -1 --no-pager -o cat 2>/dev/null | grep -e 'underflowing' -e 'off/on failed' | tail -4)
 [ -n "$PREV" ] && { echo "  the start before this one:"; sed 's/^/    /' <<< "$PREV"; }

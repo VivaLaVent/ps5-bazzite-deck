@@ -1,0 +1,77 @@
+PS5: HDMI: list BT.2020 RGB for a display with HDR10 and BT.2020 YCC only (#110)
+
+Gamescope offers HDR only to a display whose EDID colorimetry block lists BT.2020 RGB together with PQ. A TCL
+P7K lists BT.2020 YCC alone: HDR works on it from the desktop (KWin doesn't ask for the RGB bit) and Game Mode
+says the display has no HDR (jon-torres, #110). His own EDID override couldn't stick: the driver takes the EDID
+from the bridge at every announcement.
+
+For such a display (HDR static metadata with PQ, BT.2020 YCC set, RGB not set) the driver sets the RGB bit in
+the EDID Linux sees and corrects the block's checksum. Nothing changes for any other display.
+hdmi.bt2020_rgb=0 leaves the EDID alone.
+
+The EDID function was run on six synthetic EDIDs (the TCL case, RGB already set, no PQ, no BT.2020, no
+colorimetry block, a truncated announcement). Not run on a console.
+---
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 7e3cc136b..4bfe98a1c 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -233,6 +233,49 @@ static bool edid_hf_vrr(const u8 *edid, size_t size)
+ 	}
+ 	return false;
+ }
++/*
++ * Gamescope offers HDR only to a display whose EDID lists BT.2020 RGB. Some TVs list BT.2020 YCC alone
++ * (TCL P7K, #110): HDR works on them from the desktop, which doesn't ask, and Game Mode says the display has
++ * no HDR. Such a display gets the RGB bit set in the EDID Linux sees.
++ */
++static bool bt2020_rgb = true;
++module_param(bt2020_rgb, bool, 0644);
++MODULE_PARM_DESC(bt2020_rgb, "List BT.2020 RGB in the EDID of a display with HDR10 and BT.2020 YCC only, so Game Mode offers HDR (default on; from the next EDID)");
++
++static void edid_list_bt2020_rgb(u8 *e, int len)
++{
++	int ext = len >= EDID_LENGTH ? e[0x7e] : 0, x, i;
++	u8 *col = NULL, *blk = NULL;
++	bool pq = false;
++
++	for (x = 1; x <= ext && (x + 1) * EDID_LENGTH <= len; x++) {
++		u8 *b = e + x * EDID_LENGTH;
++		u8 d = b[2];
++
++		if (b[0] != 0x02 || d < 4 || d > 127)
++			continue;
++		for (i = 4; i < d; i += (b[i] & 0x1f) + 1) {
++			int n = b[i] & 0x1f;
++
++			if (i + 1 + n > d)
++				break;
++			if (b[i] >> 5 != 7 || n < 2)
++				continue;
++			if (b[i + 1] == 0x06 && (b[i + 2] & 0x04))
++				pq = true;
++			if (b[i + 1] == 0x05 && !col) {
++				col = &b[i + 2];
++				blk = b;
++			}
++		}
++	}
++	if (!pq || !col || (*col & 0xc0) != 0x40)
++		return;
++	*col |= 0x80;
++	blk[127] -= 0x80;
++	pr_info_once("EDID lists BT.2020 YCC without RGB: RGB added so Game Mode offers HDR (hdmi.bt2020_rgb=0 leaves it)\n");
++}
++
+ static bool hdr_enabled;
+ static bool bt2020_enabled;
+ 
+@@ -3440,6 +3485,8 @@ void hdmi_notification_handler(struct icc_msg *msg)
+ 				u8 byte0 = msg->data[4];
+ 
+ 				fix_edid(&msg->data[4]);
++				if (READ_ONCE(bt2020_rgb))
++					edid_list_bt2020_rgb(&msg->data[4], length);
+ 				/* read per announcement: toggling verde_infoframes live takes effect when the TV announces again */
+ 				if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 && !READ_ONCE(verde_infoframes))
+ 					verde_drop_hdr(&msg->data[4], length);

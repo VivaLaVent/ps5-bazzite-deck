@@ -6,7 +6,7 @@
 import json, os, re, subprocess, sys, tempfile
 
 REPO = "VivaLaVent/ps5-bazzite-deck"
-DISCORD = "https://discord.gg/ps5linux"
+DISCORD = "https://discord.gg/RquF23vt7y"
 KOFI = "https://ko-fi.com/vivalavent"
 SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = "/tmp/release-notes"

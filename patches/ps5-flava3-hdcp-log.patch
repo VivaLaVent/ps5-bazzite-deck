@@ -1,0 +1,37 @@
+PS5: HDMI: FLAVA3: log each step of the event 0x04 recovery (#97)
+
+petewins triggered the recovery from ps5-flava3-hdcp.patch on v3.4.3: the log said "picture and sound unmuted"
+and the screen stayed black. The line only carried stopHdcpHw()'s result, and said "unmuted" even when the
+picture unmute was left to the VRR follow block. It now gives the result of the HDCP stop, of the picture unmute
+(or that it was left to the VRR block) and of the sound unmute. No change in what is done.
+---
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 7e3cc136b..4bfe98a1c 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -2712,17 +2755,19 @@ static void flava3_hdcp_failed(void)
+ {
+ 	ktime_t started = READ_ONCE(flava3_started);
+ 	s64 ms = ktime_ms_delta(ktime_get(), started);
+-	int ret;
++	bool follow = READ_ONCE(vrr_follow_pending);
++	int ret, video = 0, audio;
+ 
+ 	if (READ_ONCE(flava3_hdcp) < 0 || !started || ms >= HDCP_ABORT_MS)
+ 		return;
+ 	ret = stopHdcpHw();
+ 	/* not through the shared i2c_ctx: a mode set on another thread may be filling it */
+-	if (!READ_ONCE(vrr_follow_pending))
+-		vrr_icc_write(0x04, 0x705f, (u8[]){ 0x00 }, 1);
+-	vrr_icc_mask(0x04, 0x70a8, 0x00, 0x04);
+-	pr_info("flava3: event 0x04 %lld ms after the output start: HDCP stopped (%d), picture and sound unmuted\n",
+-		ms, ret);
++	if (!follow)
++		video = vrr_icc_write(0x04, 0x705f, (u8[]){ 0x00 }, 1);
++	audio = vrr_icc_mask(0x04, 0x70a8, 0x00, 0x04);
++	/* each step's result: a console reported this recovery and stayed black (#97) */
++	pr_info("flava3: event 0x04 %lld ms after the output start: HDCP stop %d, picture unmute %s%d, sound unmute %d\n",
++		ms, ret, follow ? "left to the VRR block, " : "", video, audio);
+ }
+ 
+ void sceHdmiOutputMode(void)

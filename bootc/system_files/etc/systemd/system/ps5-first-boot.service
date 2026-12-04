@@ -1,5 +1,5 @@
 [Unit]
-Description=PS5 Bazzite Deck: defaults, once (1 GB VRAM)
+Description=PS5 Bazzite Deck: defaults, once (2 GB VRAM)
 After=local-fs.target boot-efi.mount
 Before=bazzite-autologin.service display-manager.service
 
