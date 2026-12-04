@@ -50,6 +50,8 @@ def mount_esp():
     for d in ("/boot/efi", "/efi"):
         if os.path.ismount(d):
             return d, False
+    if not os.path.exists("/dev/ps5-boot"):
+        return None, False
     d = "/run/ps5-bootc-sync"
     os.makedirs(d, exist_ok=True)
     if subprocess.run(["mount", "/dev/ps5-boot", d]).returncode == 0:
@@ -154,16 +156,21 @@ def is_current(boot, esp):
             and not os.path.exists(os.path.join(esp, "path-override.txt")))
 
 
+def warn_older(entries, booted, synced=True):
+    # At boot the default should be what's running. It isn't when the shutdown after
+    # an update was cut off before this script ran, or when the boot partition was absent.
+    if booted and entries and ostree_arg(booted) != ostree_arg(entries[0].get("options", "")):
+        action = ("restart and run the loader to start it" if synced else
+                  "restart with the loader after syncing the boot partition")
+        log(f"booted an older deployment than the default ({entries[0].get('title', '')}): {action}")
+
+
 def sync(boot, esp, dry, booted=None, sysroot="/sysroot"):
     entries = read_entries(boot)
     if not entries:
         log(f"no boot entries in {boot}/loader/entries, nothing to do")
         return 0
-    # At boot the default should be what's running. It isn't when the shutdown after
-    # an update was cut off before this script ran: the loader started the old one.
-    if booted and ostree_arg(booted) != ostree_arg(entries[0].get("options", "")):
-        log(f"booted an older deployment than the default ({entries[0].get('title', '')}): "
-            "restart and run the loader to start it")
+    warn_older(entries, booted)
 
     state_file = os.path.join(esp, STATE)
     try:
@@ -245,9 +252,17 @@ def main():
                     help="exit 0 when the boot partition already holds the default deployment; changes nothing")
     a = ap.parse_args()
 
-    esp, mounted = (a.esp, False) if a.esp else mount_esp()
+    booted = open(a.cmdline).read() if a.cmdline and os.path.exists(a.cmdline) else None
+    if a.esp:
+        esp, mounted = (a.esp, False) if os.path.isdir(a.esp) else (None, False)
+    else:
+        esp, mounted = mount_esp()
     if not esp:
-        log("boot partition (/dev/ps5-boot) not found")
+        if a.is_current:
+            return 1
+        warn_older(read_entries(a.boot), booted, synced=False)
+        log(f"boot partition ({a.esp or '/dev/ps5-boot'}) not found: bzImage/initrd.img were not updated; "
+            "plug in the boot USB drive and run 'sudo ps5-bootc-sync'")
         return 1
     try:
         if a.is_current:
@@ -255,7 +270,6 @@ def main():
         if os.path.exists(os.path.join(esp, "path-override.txt")):
             log("path-override.txt is present: a manual rollback is in progress, leaving the partition alone")
             return 0
-        booted = open(a.cmdline).read() if a.cmdline and os.path.exists(a.cmdline) else None
         return sync(a.boot, esp, a.dry_run, booted, a.sysroot)
     finally:
         if mounted:

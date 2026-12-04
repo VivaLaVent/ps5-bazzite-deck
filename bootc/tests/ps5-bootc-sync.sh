@@ -86,3 +86,14 @@ check "update: the old loader is gone" "$([ -e "$E/ps5_autoloader/bazzite-bootc-
 check "update: only our line changes, the user's other payload stays" "$(tr '\n' ' ' < "$E/ps5_autoloader/autoload.txt")" "ftpsrv.elf bazzite-bootc-loader-v3.3.1.elf "
 printf 'ftpsrv.elf\n' > "$E/ps5_autoloader/autoload.txt"; rm "$E/ps5_autoloader/bazzite-bootc-loader-v3.3.1.elf"; async
 check "a user's own autoloader setup without our loader is left alone" "$(cat "$E/ps5_autoloader/autoload.txt")/$(find "$E/ps5_autoloader" -name 'bazzite-*' | wc -l)" "ftpsrv.elf/0"
+
+# missing boot partition (e.g. M.2 install with boot USB drive unplugged)
+deployment f 6
+grep -o 'ostree=[^ ]*' "$B/loader/entries/ostree-e.conf" > "$T/cmdline-old"
+OUT=$(python3 -I "$SYNC" --boot "$B" --esp "$T/missing" --cmdline "$T/cmdline-old" 2>&1 || true)
+RC=0; python3 -I "$SYNC" --boot "$B" --esp "$T/missing" >/dev/null 2>&1 || RC=$?
+check "missing boot partition exits non-zero" "$RC" 1
+check "missing boot partition tells user to plug in USB and sync" "$(grep -c 'plug in the boot USB drive' <<< "$OUT")" 1
+check "missing boot partition still warns when booted from an older entry" "$(grep -c 'older deployment' <<< "$OUT")" 1
+RC=0; OUT=$(python3 -I "$SYNC" --boot "$B" --esp "$T/missing" --is-current 2>&1) || RC=$?
+check "missing boot partition: --is-current exits non-zero quietly" "$RC/$(printf '%s' "$OUT" | wc -c)" "1/0"
