@@ -1,0 +1,54 @@
+radv,ac: GFX1013 (PS5/BC-250) 32B GDDR6 DCC, 12-param NGG culling, and local-BO CS list skip
+
+GFX1013 (PS5 / PS5 Slim / PS5 Pro / BC-250) reports as an APU (!has_dedicated_vram) even though
+it runs on 256-bit GDDR6 with 36-60 CUs and 16 RBs. Three small upstreamable RADV/ac fixes bring
+system RADV (Mesa 26.3.1, both 64- and 32-bit) up to full GFX1013 capability:
+
+- ac/descriptors: use 32B minimum DCC compressed block size on CHIP_GFX1013 (GDDR6 has 32B
+  minimum request size, matching CHIP_STRIX_HALO instead of DDR4/DDR5 DIMMs' 64B).
+- radv: raise NGG culling nggc_max_ps_params from 8 to 12 on CHIP_GFX1013 so this
+  high-throughput GDDR6 APU keeps NGG culling enabled on 9-12 varying PBR shaders.
+- radv/winsys: skip bo->base.is_local (VM_ALWAYS_VALID) buffers in radv_amdgpu_cs_add_buffer(),
+  matching radv_cs_add_buffer() so internal IB BOs aren't redundantly added to the per-submit
+  kernel BO list when RADV_PERFTEST=localbos is active.
+---
+diff --git a/src/amd/common/ac_descriptors.c b/src/amd/common/ac_descriptors.c
+index 8a78a1e..ddcc5f1 100644
+--- a/src/amd/common/ac_descriptors.c
++++ b/src/amd/common/ac_descriptors.c
+@@ -1237,7 +1237,8 @@ ac_get_dcc_min_compressed_block_size(const struct radeon_info *info)
+     * 32B minimum request size. Sometimes a different size is used depending on the data fabric,
+     * etc.
+     */
+-   return info->has_dedicated_vram || info->family == CHIP_STRIX_HALO ?
++   return info->has_dedicated_vram || info->family == CHIP_STRIX_HALO ||
++          info->family == CHIP_GFX1013 ?
+             V_028C78_MIN_BLOCK_SIZE_32B : V_028C78_MIN_BLOCK_SIZE_64B;
+ }
+ 
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index f581ede..0ee4f40 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1169,7 +1169,7 @@ radv_device_init_compiler_info(struct radv_device *device)
+       /* Shader based culling efficiency can depend on PS throughput.
+        * Estimate an upper limit for PS input param count based on GPU info.
+        */
+-      nggc_max_ps_params = pdev->info.has_dedicated_vram ? 12 : 8;
++      nggc_max_ps_params = (pdev->info.has_dedicated_vram || pdev->info.family == CHIP_GFX1013) ? 12 : 8;
+    }
+ 
+    bool image_2d_view_of_3d = device->vk.enabled_features.image2DViewOf3D;
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+index 7c01a41..09e4f0b 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -675,7 +675,7 @@ radv_amdgpu_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
+    if (cs->status != VK_SUCCESS)
+       return;
+ 
+-   if (bo->base.is_virtual)
++   if (bo->base.is_virtual || bo->base.is_local)
+       return;
+ 
+    radv_amdgpu_cs_add_buffer_internal(cs, bo->bo_handle, bo->priority);
