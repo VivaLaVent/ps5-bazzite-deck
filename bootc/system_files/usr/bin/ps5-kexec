@@ -1,23 +1,88 @@
 #!/usr/bin/python3
-import ctypes, os, subprocess, sys
+import argparse, ctypes, os, subprocess, sys
 
 SYS_kexec_file_load = 320          # x86_64
 KEXEC_FILE_UNLOAD = 0x1
 LINUX_REBOOT_CMD_KEXEC = 0x45584543
 libc = ctypes.CDLL(None, use_errno=True)
 
-def boot_dir():
+
+def has_esp_files(d):
+    return (os.path.isfile(f"{d}/bzImage") and
+            os.path.isfile(f"{d}/initrd.img") and
+            os.path.isfile(f"{d}/cmdline.txt"))
+
+
+def boot_dir(esp=None):
+    if esp is not None:
+        return (esp, False) if has_esp_files(esp) else (None, False)
     for d in ("/efi", "/boot/efi"):
-        if os.path.isfile(f"{d}/bzImage") and os.path.isfile(f"{d}/cmdline.txt"):
+        if has_esp_files(d):
             return d, False
     d = "/run/ps5-boot"
-    os.makedirs(d, exist_ok=True)
-    if subprocess.run(["mount", "-o", "ro", "LABEL=boot", d], capture_output=True).returncode == 0 \
-       and os.path.isfile(f"{d}/bzImage"):
-        return d, True
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        return None, False
+    if subprocess.run(["mount", "-o", "ro", "LABEL=boot", d], capture_output=True).returncode == 0:
+        if has_esp_files(d):
+            return d, True
+        subprocess.run(["umount", d], capture_output=True)
     return None, False
 
+
+def bls_path(boot, p):
+    p = p.lstrip("/")
+    return os.path.join(boot, p[len("boot/"):] if p.startswith("boot/") else p)
+
+
+def bls_version(entry):
+    try:
+        return int(entry.get("version", 0))
+    except ValueError:
+        return 0
+
+
+def bls_target(boot="/boot"):
+    """Fall back to the default ostree BLS entry on /boot (highest version) so
+    M.2-only installs can warm-reboot without the boot USB drive plugged in."""
+    d = os.path.join(boot, "loader", "entries")
+    entries = []
+    for name in os.listdir(d) if os.path.isdir(d) else []:
+        if not name.endswith(".conf"):
+            continue
+        e = {"file": name}
+        with open(os.path.join(d, name), encoding="utf-8") as f:
+            for line in f:
+                k, _, v = line.strip().partition(" ")
+                if k and not k.startswith("#"):
+                    e[k] = v.strip()
+        if "linux" in e and "initrd" in e and "options" in e:
+            entries.append(e)
+    entries.sort(key=bls_version, reverse=True)
+    for e in entries:
+        kernel = bls_path(boot, e["linux"])
+        initrd = bls_path(boot, e["initrd"])
+        if os.path.isfile(kernel) and os.path.isfile(initrd):
+            return kernel, initrd, e["options"], os.path.join(d, e["file"])
+    return None
+
+
+def resolve_target(esp=None, boot="/boot"):
+    d, mounted = boot_dir(esp)
+    if d:
+        with open(f"{d}/cmdline.txt", encoding="utf-8") as f:
+            cmdline = f.read().strip()
+        return f"{d}/bzImage", f"{d}/initrd.img", cmdline, f"{d}/cmdline.txt", (d if mounted else None)
+    bls = bls_target(boot)
+    if bls:
+        kernel, initrd, cmdline, src = bls
+        return kernel, initrd, cmdline, src, None
+    return None
+
+
 GPU_FW = ("ce", "me", "mec", "mec2", "pfp", "rlc", "sdma", "sdma1")
+
 
 def with_pro_firmware(ifd):
     # The loader appends the PS5 Pro GPU firmware to the initrd it starts, and ps5-dumps keeps a copy in /run/ps5. A warm
@@ -43,41 +108,54 @@ def with_pro_firmware(ifd):
     os.lseek(out, 0, os.SEEK_SET)
     return out
 
-def load():
-    if os.path.exists("/run/ps5-reboot-to-ps5"):
+
+def load(args):
+    if os.path.exists(args.reboot_flag):
         print("reboot to the PS5 system requested: not loading a kernel")
         return 0
-    d, mounted = boot_dir()
-    if not d:
-        print("boot partition not found: normal reboot")
+    target = resolve_target(esp=args.esp, boot=args.boot)
+    if not target:
+        print("boot partition not found and no BLS entry on /boot: normal reboot")
         return 0
+    kernel, initrd, cmdline_str, cmdline_src, mount_point = target
+    kfd = ifd = -1
     try:
-        cmdline = open(f"{d}/cmdline.txt").read().strip().encode() + b"\0"
-        kfd = os.open(f"{d}/bzImage", os.O_RDONLY)
-        ifd = with_pro_firmware(os.open(f"{d}/initrd.img", os.O_RDONLY))
+        if args.dry_run:
+            print(f"would load: {kernel} + {initrd}, cmdline from {cmdline_src}")
+            print(f"cmdline: {cmdline_str}")
+            return 0
+        cmdline = cmdline_str.encode() + b"\0"
+        kfd = os.open(kernel, os.O_RDONLY)
+        ifd = with_pro_firmware(os.open(initrd, os.O_RDONLY))
         r = libc.syscall(SYS_kexec_file_load, ctypes.c_int(kfd), ctypes.c_int(ifd),
                          ctypes.c_ulong(len(cmdline)), ctypes.c_char_p(cmdline), ctypes.c_ulong(0))
         if r != 0:
             e = ctypes.get_errno()
             print(f"kexec_file_load failed: {os.strerror(e)} (errno {e}); normal reboot")
             return 0
-        print(f"warm reboot ready: {d}/bzImage + initrd.img, cmdline from {d}/cmdline.txt")
+        print(f"warm reboot ready: {kernel} + {initrd}, cmdline from {cmdline_src}")
         try:   # tells ps5-wifi-repair at the next boot that it was a warm one
             os.makedirs("/var/lib/ps5-bazzite-deck", exist_ok=True)
             open("/var/lib/ps5-bazzite-deck/warm-boot", "w").close()
         except OSError:
             pass
     finally:
-        if mounted:
-            subprocess.run(["umount", d], capture_output=True)
+        if kfd >= 0:
+            os.close(kfd)
+        if ifd >= 0:
+            os.close(ifd)
+        if mount_point:
+            subprocess.run(["umount", mount_point], capture_output=True)
     return 0
 
-def unload():
+
+def unload(_args):
     libc.syscall(SYS_kexec_file_load, ctypes.c_int(-1), ctypes.c_int(-1), ctypes.c_ulong(0),
                  ctypes.c_char_p(None), ctypes.c_ulong(KEXEC_FILE_UNLOAD))
     return 0
 
-def execute():
+
+def execute(_args):
     if open("/sys/kernel/kexec_loaded").read().strip() != "1":
         print("no kernel loaded")
         return 1
@@ -86,5 +164,20 @@ def execute():
     print(f"kexec reboot failed: {os.strerror(ctypes.get_errno())}")
     return 1
 
-cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-sys.exit({"load": load, "unload": unload, "exec": execute}.get(cmd, lambda: (print("usage: ps5-kexec load|unload|exec"), 2)[1])())
+
+def main():
+    p = argparse.ArgumentParser(prog="ps5-kexec")
+    p.add_argument("cmd", nargs="?", choices=("load", "unload", "exec"))
+    p.add_argument("--boot", default="/boot", help="path to /boot for BLS fallback")
+    p.add_argument("--esp", default=None, help="override ESP boot directory")
+    p.add_argument("--reboot-flag", default="/run/ps5-reboot-to-ps5", help=argparse.SUPPRESS)
+    p.add_argument("--dry-run", action="store_true", help="resolve boot target without calling kexec_file_load")
+    args = p.parse_args()
+    if not args.cmd:
+        print("usage: ps5-kexec load|unload|exec")
+        return 2
+    return {"load": load, "unload": unload, "exec": execute}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
