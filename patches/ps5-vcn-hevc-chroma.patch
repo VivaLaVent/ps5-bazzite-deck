@@ -1,0 +1,119 @@
+PS5: VCN 2.0.3: fix HEVC P-frame chroma corruption (pink frames, #115)
+
+On PS5 Original/Slim (Oberon, VCN 2.0.3), hardware HEVC encoding via both
+VA-API (WiVRn, ffmpeg hevc_vaapi) and Vulkan Video (Steam Link VR, ffmpeg
+hevc_vulkan) produces pink/magenta frames starting on the first P-frame,
+while HEVC I-frames and H.264 I/P frames encode cleanly.
+
+Root cause: PS5 runs Navi 10 VCN 2.0 firmware (ps5_vcn.bin) whose internal
+IP-version helper reads the hardware VCN_VERSION_ID register (0x00020003 on
+Oberon) and only recognizes minor == 0 (0x00020000, Navi 10) or minor == 2
+(0x00020002, Renoir), returning 0 for minor == 3. Every VCN 2.0.2 check in
+the firmware (47 call sites, including HEVC reference SRAM base/slot setup
+0x3000 / slots 96-98 vs Navi 10's 0x2000 / slots 64-66, as well as dynamic
+clock gating) then falls into the VCN 2.0.0 path. As a result, HEVC P-frame
+chroma inter-prediction uses Navi 10's smaller reference SRAM layout and
+reads reference luma two CTUs ahead instead of reference chroma.
+
+Patch the single Xtensa instruction `beqi a2, 2, +11` (0x26 0x22 0x07) to
+`bgei a2, 2, +11` (0xe6 0x22 0x07) in the writable VCPU firmware buffer in
+amdgpu_vcn_resume(), gated on CONFIG_X86_PS5 and IP_VERSION(2, 0, 3) so
+PS5 Pro (Viola) and other GPUs are untouched. The 25-byte signature matches
+uniquely in both built-in rev 9 (ps5_vcn.bin) and upstream rev 18
+(navi10_vcn.bin), logs a warning once if a future firmware stops matching,
+and is preserved across suspend/resume by amdgpu_vcn_suspend()'s saved_bo
+copy (checked by code inspection; s2idle encode not live-tested).
+
+Tested live on PS5 (Oberon, VCN 2.0.3, 7.3.7-viva):
+- Built-in ps5_vcn.bin rev 9:
+  - hevc_vaapi / hevc_vulkan (8-bit NV12 and 10-bit P010, 512x512 I+P):
+    pixel-exact across all frames; h264_vaapi / h264_vulkan: pixel-exact
+  - WiVRn Vulkan->VA-API 1080p reproducer (System RADV + DirectMesh,
+    H.264 & HEVC): pixel-exact across all frames
+  - Moving-square 5-frame (hevc_vaapi NV12 & P010): MAE = 0.000;
+    30-frame 720p testsrc2 (GOP=60): hevc_vaapi/hevc_vulkan f29 MAE <= 0.20
+  - VA-API hardware decode regression check (SW vs HW): H.264, HEVC 8-bit,
+    and VP9 max_diff = 0; HEVC 10-bit max_diff = 1
+- Upstream navi10_vcn.bin rev 18 (same 1-byte patch):
+  - 3664x1920 VR encode (hevc_vaapi, hevc_vulkan, h264_vaapi, 90 fps):
+    MAE <= 0.01
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c
+index 0bb828504..f1980ffe7 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c
+@@ -373,6 +373,61 @@ int amdgpu_vcn_suspend(struct amdgpu_device *adev, int i)
+ 	return amdgpu_vcn_save_vcpu_bo_inst(adev, i);
+ }
+ 
++#ifdef CONFIG_X86_PS5
++/*
++ * PS5 Oberon (VCN 2.0.3) runs Navi 10 (VCN 2.0) firmware whose internal
++ * IP-version helper reads VCN_VERSION_ID (major=2, minor=3) and only checks
++ * minor == 0 (VCN 2.0.0) or minor == 2 (VCN 2.0.2, Renoir), returning 0 for
++ * minor == 3. Every VCN 2.0.2 branch then falls back to VCN 2.0.0's smaller
++ * 0x2000 / slot-64 reference SRAM layout instead of VCN 2.0.2/2.0.3's
++ * 0x3000 / slot-96 layout, causing HEVC P-frame chroma inter-prediction to
++ * read reference luma two CTUs ahead (producing pink/magenta frames).
++ *
++ * Patch the single Xtensa instruction `beqi a2, 2, +11` (0x26 0x22 0x07) to
++ * `bgei a2, 2, +11` (0xe6 0x22 0x07) so VCN 2.0.3 takes the VCN 2.0.2 path.
++ */
++static void amdgpu_vcn_ps5_patch_ucode(struct amdgpu_device *adev,
++				       const u8 *src, void *dst,
++				       unsigned int ucode_size)
++{
++	static const u8 sig[] = {
++		0x22, 0x22, 0xc9,	/* l32i   a2, a2, 804 */
++		0x20, 0x30, 0xf5,	/* extui  a3, a2, 16, 16 */
++		0x66, 0x23, 0x07,	/* bnei   a3, 2, +11 */
++		0x20, 0x20, 0xf4,	/* extui  a2, a2, 0, 16 */
++		0x9c, 0x02,		/* beqz.n a2, +16 */
++		0x26, 0x22, 0x07,	/* beqi   a2, 2, +11 (patch 0x26 -> 0xe6) */
++		0x0c, 0x02,		/* movi.n a2, 0 */
++		0x29, 0x04,		/* s32i.n a2, a4, 0 */
++		0x1d, 0xf0,		/* retw.n */
++		0x1d, 0xf0,		/* retw.n */
++	};
++	const unsigned int op_off = 14;
++	static const u8 bgei_op = 0xe6;
++	unsigned int pos;
++
++	if (amdgpu_ip_version(adev, UVD_HWIP, 0) != IP_VERSION(2, 0, 3))
++		return;
++
++	if (ucode_size < sizeof(sig))
++		return;
++
++	for (pos = 0; pos <= ucode_size - sizeof(sig); pos++) {
++		if (src[pos] == sig[0] &&
++		    !memcmp(src + pos, sig, sizeof(sig))) {
++			memcpy_toio(dst + pos + op_off, &bgei_op, 1);
++			dev_info_once(adev->dev,
++				      "VCN 2.0.3: patched firmware IP-version check at +0x%x\n",
++				      pos + op_off);
++			return;
++		}
++	}
++
++	dev_warn_once(adev->dev,
++		      "VCN 2.0.3: firmware IP-version check signature not found\n");
++}
++#endif
++
+ int amdgpu_vcn_resume(struct amdgpu_device *adev, int i)
+ {
+ 	unsigned int size;
+@@ -405,6 +460,12 @@ int amdgpu_vcn_resume(struct amdgpu_device *adev, int i)
+ 				memcpy_toio(adev->vcn.inst[i].cpu_addr,
+ 					    adev->vcn.inst[i].fw->data + offset,
+ 					    le32_to_cpu(hdr->ucode_size_bytes));
++#ifdef CONFIG_X86_PS5
++				amdgpu_vcn_ps5_patch_ucode(adev,
++					adev->vcn.inst[i].fw->data + offset,
++					adev->vcn.inst[i].cpu_addr,
++					le32_to_cpu(hdr->ucode_size_bytes));
++#endif
+ 				drm_dev_exit(idx);
+ 			}
+ 			size -= le32_to_cpu(hdr->ucode_size_bytes);
