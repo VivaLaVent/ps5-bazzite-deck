@@ -1,0 +1,336 @@
+PS5 Bluetooth controller wake from s2idle (DualSense PS-button wake)
+
+Salina xHCI (104d:9108) keeps the internal Bluetooth port in U0 during
+s2idle because putting it into U3 drops the Bluetooth chip until a cold
+boot. Because the USB link never enters U3, Bluetooth wakeup events
+arrive as ordinary HCI events on the Interrupt IN endpoint rather than
+USB remote-wakeup RESUME signaling:
+
+- drivers/bluetooth/btusb_main.c: mark PS5 Salina Bluetooth devices
+  wakeup-enabled, keep the interrupt URB armed across s2idle instead of
+  killing intr_anchor, report a wakeup event on completion without
+  resubmitting while the root hub is still suspended, and avoid
+  submitting a duplicate URB on resume when the armed URB stayed idle.
+- drivers/usb/core/{hcd-pci.c,driver.c,usb.h}: skip
+  usb_hcd_flush_endpoint() on wake-enabled Interrupt IN endpoints under
+  Salina xHCI during s2idle so usb_suspend_both() does not cancel the
+  armed interrupt URB with -ESHUTDOWN.
+- drivers/usb/host/xhci-{ps5.c,ps5.h,pci.c}: drain stale event TRBs and
+  clear STS_EINT/IMAN_IP while keeping IMAN_IE enabled in
+  xhci_salina_suspend(), and arm enable_irq_wake() on the Salina xHCI
+  MSI IRQ when a wakeup-enabled descendant is present (balanced with
+  disable_irq_wake() on resume).
+---
+diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
+index 89ce86529..1d8891ad0 100644
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
+@@ -9,6 +9,7 @@
+ #include <linux/cpufeature.h>
+ #include <linux/dmi.h>
+ #include <linux/module.h>
++#include <linux/pci.h>
+ #include <linux/usb.h>
+ #include <linux/usb/quirks.h>
+ #include <linux/firmware.h>
+@@ -1082,6 +1083,30 @@ struct btqca_data {
+ #define BTUSB_HW_SSR_ACTIVE	17
+ #define BTUSB_WAKEUP_BROKEN	18
+ #define BTUSB_RESET		19
++#define BTUSB_PS5_WAKE_INTR	20
++
++#if IS_ENABLED(CONFIG_X86_PS5) && IS_ENABLED(CONFIG_PCI)
++static bool btusb_on_ps5_salina(struct usb_device *udev)
++{
++	struct device *ctrl;
++	struct pci_dev *pdev;
++
++	if (!udev || !udev->bus || !udev->bus->controller)
++		return false;
++
++	ctrl = udev->bus->controller;
++	if (!dev_is_pci(ctrl))
++		return false;
++
++	pdev = to_pci_dev(ctrl);
++	return pdev->vendor == PCI_VENDOR_ID_SONY && pdev->device == 0x9108;
++}
++#else
++static inline bool btusb_on_ps5_salina(struct usb_device *udev)
++{
++	return false;
++}
++#endif
+ 
+ struct btusb_data {
+ 	struct hci_dev       *hdev;
+@@ -1738,6 +1763,12 @@ static void btusb_intr_complete(struct urb *urb)
+ 		return;
+ 	}
+ 
++	if (test_and_clear_bit(BTUSB_PS5_WAKE_INTR, &data->flags)) {
++		if (urb->status == 0)
++			pm_wakeup_dev_event(&data->udev->dev, 0, true);
++		return;
++	}
++
+ 	if (!test_bit(BTUSB_INTR_RUNNING, &data->flags))
+ 		return;
+ 
+@@ -2287,6 +2318,7 @@ static int btusb_open(struct hci_dev *hdev)
+ 
+ static void btusb_stop_traffic(struct btusb_data *data)
+ {
++	clear_bit(BTUSB_PS5_WAKE_INTR, &data->flags);
+ 	usb_kill_anchored_urbs(&data->intr_anchor);
+ 	usb_kill_anchored_urbs(&data->bulk_anchor);
+ 	usb_kill_anchored_urbs(&data->isoc_anchor);
+@@ -4898,6 +4930,9 @@ static int btusb_probe(struct usb_interface *intf,
+ 	if (enable_autosuspend && !(id->driver_info & BTUSB_NO_AUTOSUSPEND))
+ 		usb_enable_autosuspend(data->udev);
+ 
++	if (btusb_on_ps5_salina(data->udev))
++		device_init_wakeup(&data->udev->dev, true);
++
+ 	data->poll_sync = enable_poll_sync;
+ 
+ 	err = hci_register_dev(hdev);
+@@ -5043,7 +5078,24 @@ static int btusb_suspend(struct usb_interface *intf, pm_message_t message)
+ 	if (data->suspend)
+ 		data->suspend(data->hdev);
+ 
+-	btusb_stop_traffic(data);
++	if (!PMSG_IS_AUTO(message) &&
++	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++	    device_may_wakeup(&data->udev->dev) &&
++	    btusb_on_ps5_salina(data->udev) &&
++	    test_bit(BTUSB_INTR_RUNNING, &data->flags)) {
++		/*
++		 * PS5 Salina xHCI leaves the Bluetooth port in U0 during s2idle
++		 * because U3 drops the chip until cold boot. Keep the interrupt
++		 * URB armed so an HCI wake event triggers a Salina xHCI MSI.
++		 */
++		set_bit(BTUSB_PS5_WAKE_INTR, &data->flags);
++		usb_kill_anchored_urbs(&data->bulk_anchor);
++		usb_kill_anchored_urbs(&data->isoc_anchor);
++		usb_kill_anchored_urbs(&data->diag_anchor);
++		usb_kill_anchored_urbs(&data->ctrl_anchor);
++	} else {
++		btusb_stop_traffic(data);
++	}
+ 	usb_kill_anchored_urbs(&data->tx_anchor);
+ 
+ 	if (data->oob_wake_irq && device_may_wakeup(&data->udev->dev)) {
+@@ -5105,6 +5157,7 @@ static int btusb_resume(struct usb_interface *intf)
+ {
+ 	struct btusb_data *data = usb_get_intfdata(intf);
+ 	struct hci_dev *hdev = data->hdev;
++	bool wake_intr_kept;
+ 	int err = 0;
+ 
+ 	BT_DBG("intf %p", intf);
+@@ -5118,10 +5171,15 @@ static int btusb_resume(struct usb_interface *intf)
+ 		disable_irq_wake(data->oob_wake_irq);
+ 	}
+ 
+-	if (!test_bit(HCI_RUNNING, &hdev->flags))
+-		goto done;
++	wake_intr_kept = test_and_clear_bit(BTUSB_PS5_WAKE_INTR, &data->flags);
+ 
+-	if (test_bit(BTUSB_INTR_RUNNING, &data->flags)) {
++	if (!test_bit(HCI_RUNNING, &hdev->flags)) {
++		if (wake_intr_kept)
++			usb_kill_anchored_urbs(&data->intr_anchor);
++		goto done;
++	}
++
++	if (test_bit(BTUSB_INTR_RUNNING, &data->flags) && !wake_intr_kept) {
+ 		err = btusb_submit_intr_urb(hdev, GFP_NOIO);
+ 		if (err < 0) {
+ 			clear_bit(BTUSB_INTR_RUNNING, &data->flags);
+diff --git a/drivers/usb/core/driver.c b/drivers/usb/core/driver.c
+index 9af018427..e18f409b3 100644
+--- a/drivers/usb/core/driver.c
++++ b/drivers/usb/core/driver.c
+@@ -1505,7 +1505,8 @@ static int usb_suspend_both(struct usb_device *udev, pm_message_t msg)
+ 		if (!offload_active) {
+ 			for (i = 0; i < 16; ++i) {
+ 				usb_hcd_flush_endpoint(udev, udev->ep_out[i]);
+-				usb_hcd_flush_endpoint(udev, udev->ep_in[i]);
++				if (!usb_ps5_salina_keep_intr(udev, msg, udev->ep_in[i]))
++					usb_hcd_flush_endpoint(udev, udev->ep_in[i]);
+ 			}
+ 		}
+ 	}
+diff --git a/drivers/usb/core/hcd-pci.c b/drivers/usb/core/hcd-pci.c
+index cd2234759..59b7f8e59 100644
+--- a/drivers/usb/core/hcd-pci.c
++++ b/drivers/usb/core/hcd-pci.c
+@@ -6,6 +6,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#include <linux/suspend.h>
+ #include <linux/usb.h>
+ #include <linux/usb/hcd.h>
+ 
+@@ -650,3 +651,23 @@ const struct dev_pm_ops usb_hcd_pci_pm_ops = {
+ EXPORT_SYMBOL_GPL(usb_hcd_pci_pm_ops);
+ 
+ #endif	/* CONFIG_PM */
++
++#if IS_ENABLED(CONFIG_X86_PS5) && IS_ENABLED(CONFIG_SUSPEND)
++bool usb_ps5_salina_keep_intr(struct usb_device *udev, pm_message_t msg,
++			      struct usb_host_endpoint *ep)
++{
++	struct device *ctrl;
++	struct pci_dev *pdev;
++
++	if (PMSG_IS_AUTO(msg) || pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
++	    !udev->do_remote_wakeup || !ep || !usb_endpoint_xfer_int(&ep->desc))
++		return false;
++
++	ctrl = udev->bus ? udev->bus->controller : NULL;
++	if (!ctrl || !dev_is_pci(ctrl))
++		return false;
++
++	pdev = to_pci_dev(ctrl);
++	return pdev->vendor == PCI_VENDOR_ID_SONY && pdev->device == 0x9108;
++}
++#endif
+diff --git a/drivers/usb/core/usb.h b/drivers/usb/core/usb.h
+index a9b37aeb5..3697b0e0f 100644
+--- a/drivers/usb/core/usb.h
++++ b/drivers/usb/core/usb.h
+@@ -206,6 +206,18 @@ extern void usb_notify_remove_bus(struct usb_bus *ubus);
+ extern void usb_hub_adjust_deviceremovable(struct usb_device *hdev,
+ 		struct usb_hub_descriptor *desc);
+ 
++#if IS_ENABLED(CONFIG_X86_PS5) && IS_ENABLED(CONFIG_USB_PCI) && IS_ENABLED(CONFIG_SUSPEND)
++bool usb_ps5_salina_keep_intr(struct usb_device *udev, pm_message_t msg,
++			      struct usb_host_endpoint *ep);
++#else
++static inline bool usb_ps5_salina_keep_intr(struct usb_device *udev,
++					    pm_message_t msg,
++					    struct usb_host_endpoint *ep)
++{
++	return false;
++}
++#endif
++
+ #ifdef CONFIG_ACPI
+ extern int usb_acpi_register(void);
+ extern void usb_acpi_unregister(void);
+diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
+index 7dd72be41..90029ca99 100644
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -846,7 +846,7 @@ static int xhci_pci_suspend(struct usb_hcd *hcd, bool do_wakeup)
+ 	struct pci_dev		*pdev = to_pci_dev(hcd->self.controller);
+ 	int			ret;
+ 
+-	if (xhci_salina_suspend(xhci))
++	if (xhci_salina_suspend(xhci, do_wakeup))
+ 		return 0;
+ 
+ 	/*
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index e7be5ccf5..434eef399 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -5,6 +5,7 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <linux/interrupt.h>
+ #include <linux/pci.h>
+ #include <linux/types.h>
+ #include <linux/io.h>
+@@ -520,10 +521,24 @@ void salina_stop_xhci_poller(void)
+ }
+ 
+ static bool salina_kept_running;
++static int salina_wake_irq = -1;
+ 
+-bool xhci_salina_suspend(struct xhci_hcd *xhci)
++static bool salina_has_wakeup_descendant(struct usb_hcd *hcd)
+ {
+-	struct pci_dev *pdev = to_pci_dev(xhci_to_hcd(xhci)->self.controller);
++	if (hcd->self.root_hub &&
++	    usb_wakeup_enabled_descendants(hcd->self.root_hub) > 0)
++		return true;
++	if (hcd->shared_hcd && hcd->shared_hcd->self.root_hub &&
++	    usb_wakeup_enabled_descendants(hcd->shared_hcd->self.root_hub) > 0)
++		return true;
++	return false;
++}
++
++bool xhci_salina_suspend(struct xhci_hcd *xhci, bool do_wakeup)
++{
++	struct usb_hcd *hcd = xhci_to_hcd(xhci);
++	struct pci_dev *pdev = to_pci_dev(hcd->self.controller);
++	unsigned long flags;
+ 
+ 	if (!(xhci->quirks & XHCI_PS5_SALINA_PHY) ||
+ 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+@@ -533,6 +548,35 @@ bool xhci_salina_suspend(struct xhci_hcd *xhci)
+ 		return false;
+ 
+ 	salina_stop_xhci_poller();
++
++	/*
++	 * Drain already-queued event TRBs and clear stale interrupt status
++	 * while keeping IMAN_IE enabled so a downstream wake event (such as a
++	 * Bluetooth HCI event on an active interrupt URB) raises a clean MSI
++	 * to wake s2idle.
++	 */
++	spin_lock_irqsave(&xhci->lock, flags);
++	if (xhci->interrupters && xhci->interrupters[0]) {
++		struct xhci_interrupter *ir = xhci->interrupters[0];
++		u32 iman;
++
++		if (ring_has_event_pending(ir->event_ring))
++			xhci_handle_events(xhci, ir, false);
++		writel(STS_EINT, &xhci->op_regs->status);
++		iman = readl(&ir->ir_set->iman);
++		writel(iman | IMAN_IP | IMAN_IE, &ir->ir_set->iman);
++		readl(&ir->ir_set->iman);
++	}
++	spin_unlock_irqrestore(&xhci->lock, flags);
++
++	salina_wake_irq = -1;
++	if (do_wakeup && salina_has_wakeup_descendant(hcd)) {
++		int irq = hcd->irq > 0 ? hcd->irq : pci_irq_vector(pdev, 0);
++
++		if (irq > 0 && !enable_irq_wake(irq))
++			salina_wake_irq = irq;
++	}
++
+ 	salina_kept_running = true;
+ 	return true;
+ }
+@@ -544,6 +588,11 @@ bool xhci_salina_resume(struct xhci_hcd *xhci)
+ 	if (!(xhci->quirks & XHCI_PS5_SALINA_PHY) || !salina_kept_running)
+ 		return false;
+ 
++	if (salina_wake_irq > 0) {
++		disable_irq_wake(salina_wake_irq);
++		salina_wake_irq = -1;
++	}
++
+ 	pci_disable_device(pdev);
+ 	salina_kept_running = false;
+ 	salina_start_xhci_poller(xhci);
+diff --git a/drivers/usb/host/xhci-ps5.h b/drivers/usb/host/xhci-ps5.h
+index 949e3558e..8b8761904 100755
+--- a/drivers/usb/host/xhci-ps5.h
++++ b/drivers/usb/host/xhci-ps5.h
+@@ -4,7 +4,7 @@
+ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us);
+ int xhci_salina_init(struct pci_dev *pdev);
+ void xhci_salina_exit(void);
+-bool xhci_salina_suspend(struct xhci_hcd *xhci);
++bool xhci_salina_suspend(struct xhci_hcd *xhci, bool do_wakeup);
+ bool xhci_salina_resume(struct xhci_hcd *xhci);
+ 
+ void salina_start_xhci_poller(struct xhci_hcd *xhci);
