@@ -6,9 +6,10 @@
 # the fan held its temperature: removed once where this script had added it; the kernel's 85 °C applies, as on
 # the other models. A limit the user chose is kept.
 set -eu
-D=/var/lib/ps5-bazzite-deck
+R=${PS5_ROOT:-}   # a fake root for bootc/tests/props
+D=$R/var/lib/ps5-bazzite-deck
 mkdir -p "$D"
-E=; for d in /efi /boot/efi; do [ -f "$d/cmdline.txt" ] && { E=$d; break; }; done
+E=; for d in "$R/efi" "$R/boot/efi"; do [ -f "$d/cmdline.txt" ] && { E=$d; break; }; done
 [ -n "$E" ] || exit 0
 if [ ! -e "$D/vram-2g" ]; then
     V=$(cat "$E/vram.txt" 2>/dev/null | tr -d '[:space:]')
@@ -19,7 +20,7 @@ if [ ! -e "$D/vram-2g" ]; then
     fi
     touch "$D/vram-1g" "$D/vram-2g"
 fi
-if grep -qsiE '^0x13d[ac]$' /sys/bus/pci/devices/0000:20:00.0/device && [ ! -e "$D/pro-limit-85" ]; then
+if grep -qsiE '^0x13d[ac]$' "$R/sys/bus/pci/devices/0000:20:00.0/device" && [ ! -e "$D/pro-limit-85" ]; then
     if grep -qE '(^| )ps5_gpufreq\.temp_limit=80( |$)' "$E/cmdline.txt"; then
         sed -i -E '1s/(^| )ps5_gpufreq\.temp_limit=80( |$)/\1/; 1s/ +$//' "$E/cmdline.txt"
         echo "PS5 Pro: the 80 °C GPU limit removed; the kernel's 85 °C applies from the next start with the loader"
