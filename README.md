@@ -11,6 +11,7 @@ Not affiliated with Bazzite, Universal Blue or Sony. Ask here or on Discord, not
 - [Wiki](https://wiki.ps5-linux.eu/choose/bazzite-deck): requirements, install, troubleshooting
 - [Releases](https://github.com/VivaLaVent/ps5-bazzite-deck/releases): use the one marked **Latest**; **Pre-release** builds are for testing
 - [Changelog](CHANGELOG.md)
+- Fresh installs log in as **ps5** / **ps5**, and SSH is on: change the password with `passwd` after the first start
 
 ## Updates
 

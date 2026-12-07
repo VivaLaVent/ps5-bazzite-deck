@@ -156,7 +156,17 @@ P=/sys/module/hdmi/parameters; [ -e $P/rearm ] && echo "  switches: rearm=$(cat 
 for c in /sys/class/drm/card*-*; do [ -f "$c/status" ] && echo "  ${c##*/}: $(cat "$c/status")$( [ "$(cat "$c/status")" = connected ] && echo ", modes: $(sort "$c/modes" | uniq -c | awk '{printf "%s(%s) ", $2, $1}')")"; done
 k | grep -e 'hdmi' -e 'PS5 VRR' -e 'FRL' -e 'EDID' -e 'ALLM' | grep -v -e 'switched on' | last 25
 echo "  counts: EDID announcements $(k | grep -ciE 'got real (hdmi )?edid'), re-arms $(k | grep -c 're-arm #'), ignored EDIDs $(k | grep -c 'EDID announcement')"
-[ -n "$CON" ] && echo "  EDID: $(sudo base64 -w0 "/sys/class/drm/$CON/edid" 2>/dev/null)"
+# without the display's serial number (bytes 12-15 and its serial text), with the checksum corrected (#121)
+[ -n "$CON" ] && echo "  EDID: $(sudo cat "/sys/class/drm/$CON/edid" 2>/dev/null | python3 -c '
+import base64, sys
+e = bytearray(sys.stdin.buffer.read())
+if len(e) >= 128:
+    e[12:16] = bytes(4)
+    for i in range(54, 126, 18):
+        if e[i:i + 3] == bytes(3) and e[i + 3] == 0xff:
+            e[i + 5:i + 18] = b"\n" + b" " * 12
+    e[127] = -sum(e[:127]) & 0xff
+print(base64.b64encode(bytes(e)).decode())' 2>/dev/null)"
 
 echo; echo "=== GPU"
 k | grep -i -e 'ring .* timeout' -e 'page fault' -e 'gpu reset' -e 'wedged' -e 'amdgpu.*error' | last 8
@@ -204,6 +214,12 @@ base = {k for f in glob.glob("/usr/lib/bootc/kargs.d/*.toml") for k in tomllib.l
 own = ("root=", "boot=", "ostree=", "console=", "ps5_gpufreq.temp_limit=")
 extra = [t for t in open("/proc/cmdline").read().split() if t not in base and t != "rw" and not t.startswith(own)]
 print("  kernel options added: " + (" ".join(extra) or "none"))
+# an upgrade with rpm-ostree instead of bootc doesn't apply the image's own arguments (#112)
+have = set(open("/proc/cmdline").read().split())
+missing = sorted(base - have)
+if missing:
+    print("  image kernel options missing: " + " ".join(missing))
+    print("    (removed on purpose? if not: sudo rpm-ostree kargs " + " ".join("--append-if-missing=" + k for k in missing) + ")")
 PYEOF
 FOREIGN=$(for m in $(cut -d' ' -f1 /proc/modules); do modinfo -n "$m" > /dev/null 2>&1 || printf '%s ' "$m"; done)
 echo "  kernel modules from outside the image: ${FOREIGN:-none}  (taint $(cat /proc/sys/kernel/tainted 2>/dev/null))"
@@ -224,6 +240,7 @@ echo "  session: $(pgrep -a gamescope | head -1 | cut -c1-80)$(pgrep -a startpla
 echo "  boot: $(systemd-analyze 2>/dev/null | head -1)"
 systemctl --failed --no-legend 2>/dev/null | head -8 | sed 's/^/  failed: /'
 } < /dev/null 2>&1 | tee "$OUT.tmp"   # btmgmt and friends read stdin: they would eat pasted lines
-sed -E 's/\x1b\[[0-9;]*m//g' "$OUT.tmp" | perl -CSD -pe 's/[\x{E000}-\x{F8FF}\x{F0000}-\x{FFFFD}] //g' > "$OUT" 2>/dev/null || cp "$OUT.tmp" "$OUT"
+# Bluetooth and network addresses keep their maker part only (#121)
+sed -E 's/\x1b\[[0-9;]*m//g; s/\b(([0-9A-Fa-f]{2}:){3})[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\b/\1xx:xx:xx/g' "$OUT.tmp" | perl -CSD -pe 's/[\x{E000}-\x{F8FF}\x{F0000}-\x{FFFFD}] //g' > "$OUT" 2>/dev/null || cp "$OUT.tmp" "$OUT"
 rm -f "$OUT.tmp"
-echo; echo "saved to $OUT (paste the SUMMARY line in the tester list, the whole file in bug reports)"
+echo; echo "saved to $OUT (paste the SUMMARY line in the tester list, the whole file in bug reports; the file hides your display's serial number and the last half of each Bluetooth or network address)"

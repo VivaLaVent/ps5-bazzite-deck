@@ -1,0 +1,90 @@
+PS5: RTC: never write the console's registry by default; read untested layouts read-only (#111, #123)
+
+Two changes to the official ps5_rtc driver.
+
+Saving off by default (ps5_rtc.write=1 switches it back on). When Linux set the time, the driver saved a new clock
+correction into Sony's registry in NVS, and with CONFIG_RTC_SYSTOHC and chrony's rtcsync the kernel sets the time
+every 11 minutes once network time is synced. The save is careful (one tested layout, at most 4 per boot, only the
+fields Sony's own save changes, read back and compared), but Linux has no need to change the PS5 system's clock,
+which sets its own from the network. A PS5 Pro lost its system database after an update (dvelaren, #123). No link
+to this driver was found, and the driver may not even run on a Pro (it registers on Salina revision 1 only), but
+nothing Linux does should leave that question open.
+
+Untested registry layouts are read, read-only. Original PS5s on 10.01 and Slims on 12.20 have another registry
+header, so the driver registered no clock and the time started at the build date on every boot (jerkiz,
+loseheaven, #111). Their registries pass the checksum and hold a small negative number at 0x6c (-2091 s and
+-921 s), as a correction would. The driver now reads it there, only within 31 days of zero and with the existing
+check that the result is 2025 or later, and never saves to such a layout. If 0x6c is not the correction on some
+console, its clock is off by at most that until network time, where it started weeks off before.
+
+Compiles without warnings. Not run on a console.
+---
+diff --git a/drivers/ps5/ps5_rtc.c b/drivers/ps5/ps5_rtc.c
+index 4276a9d39..3da818650 100644
+--- a/drivers/ps5/ps5_rtc.c
++++ b/drivers/ps5/ps5_rtc.c
+@@ -27,9 +27,14 @@ static bool enable = true;
+ module_param(enable, bool, 0444);
+ MODULE_PARM_DESC(enable, "Register the PS5 RTC (default on)");
+ 
+-static bool allow_write = true;
++/*
++ * Off: Linux has no need to change the PS5 system's clock (it sets its own from the network), and a save rewrites
++ * the console's registry. A Pro's system database was lost after an update (#123); no link to this driver was
++ * found, but nothing Linux does should give that question room.
++ */
++static bool allow_write;
+ module_param_named(write, allow_write, bool, 0444);
+-MODULE_PARM_DESC(write, "Save time changes to Sony's RTC correction in NVS (default on)");
++MODULE_PARM_DESC(write, "Save time changes to Sony's RTC correction in NVS (default off)");
+ 
+ #define PS5_RTC_STATUS		0x80cc
+ #define PS5_RTC_COUNTER		0x80d0
+@@ -252,17 +257,32 @@ static int ps5_nvs_read_image(u8 *packet, u8 *image)
+ 	return -EOPNOTSUPP;
+ }
+ 
++/*
++ * Registry layouts other than the tested one: consoles on 10.01 and 12.20 (#111) have a valid registry whose 0x6c
++ * holds a small negative number, as a correction would. Read there, read-only, only within a month of zero: if it
++ * is something else, the clock is off by at most that until network time, where it started weeks off before.
++ */
++#define PS5_RTC_UNTESTED_MAX	(31 * 86400LL)
++
++/* 0, or 1 for a correction read from an untested layout (never saved to). */
+ static int ps5_rtc_read_correction(s64 *correction)
+ {
+ 	u8 *image, *packet;
+ 	int ret = -ENOMEM;
++	s64 value;
+ 
+ 	image = kzalloc(PS5_REG_IMAGE, GFP_KERNEL);
+ 	packet = kzalloc(ICC_MSG_MAX_SIZE, GFP_KERNEL);
+ 	if (image && packet)
+ 		ret = ps5_nvs_read_image(packet, image);
+-	if (!ret)
+-		*correction = (s64)get_unaligned_le64(image + PS5_REG_CORRECTION);
++	if (!ret || ret == -EOPNOTSUPP)
++		value = (s64)get_unaligned_le64(image + PS5_REG_CORRECTION);
++	if (!ret) {
++		*correction = value;
++	} else if (ret == -EOPNOTSUPP && value > -PS5_RTC_UNTESTED_MAX && value < PS5_RTC_UNTESTED_MAX) {
++		*correction = value;
++		ret = 1;
++	}
+ 	kfree_sensitive(packet);
+ 	kfree_sensitive(image);
+ 	return ret;
+@@ -455,6 +475,12 @@ int ps5_rtc_register(struct pci_dev *pdev)
+ 	ret = ps5_rtc_read_correction(&rtc->correction);
+ 	if (ret == -EOPNOTSUPP)
+ 		dev_notice(dev, "RTC not registered: registry format not recognised\n");
++	if (ret == 1) {
++		dev_notice(dev, "RTC: untested registry layout, correction %+lld s read (read-only)\n",
++			   rtc->correction);
++		writable = false;
++		ret = 0;
++	}
+ 	if (ret) {
+ 		dev_err_probe(dev, ret, "RTC correction unavailable\n");
+ 		goto fail;

@@ -172,7 +172,8 @@ jobs:
         if: ${{ !inputs.resume }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run discord-release.yml --repo "$GITHUB_REPOSITORY" -f tag="${{ needs.meta.outputs.tag }}"
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: gh workflow run discord-release.yml --repo "$GITHUB_REPOSITORY" -f tag="$TAG"
       - name: Post to the bootc testing channel
         if: needs.disk.result == 'success' && needs.loader.result == 'success'
         env:

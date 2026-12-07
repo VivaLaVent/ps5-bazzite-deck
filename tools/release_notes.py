@@ -9,7 +9,6 @@ REPO = "VivaLaVent/ps5-bazzite-deck"
 DISCORD = "https://discord.gg/RquF23vt7y"
 KOFI = "https://ko-fi.com/vivalavent"
 SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = "/tmp/release-notes"
 RELEASES = f"https://github.com/{REPO}/releases"
 NO_PS5 = (f"> **I currently don't have a PS5 to test on.** Every release is tested by the community before it reaches Stable. "
           f"If PS5 Bazzite Deck is useful to you, a [donation on Ko-fi]({KOFI}) would help me get a console again. Thank you!\n")
@@ -97,14 +96,19 @@ def render(tag, tmp, stable=None, pre=None, prerelease=None):
 
 def main():
     dry = "--dry-run" in sys.argv
-    os.makedirs(OUT, exist_ok=True)
+    OUT = tempfile.mkdtemp(prefix="release-notes-")
+    failed = []
     stable, pre, prerelease = release_states()
     for tag in [a for a in sys.argv[1:] if not a.startswith("--")] or tags():
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 notes = render(tag, tmp, stable, pre, prerelease)
         except RuntimeError as e:
-            print(f"skip {tag}: {e}")
+            if "not found" in str(e).lower():
+                print(f"skip {tag}: no release")
+            else:
+                print(f"FAILED {tag}: {e}")
+                failed.append(tag)
             continue
         path = os.path.join(OUT, f"{tag}.md")
         open(path, "w", encoding="utf-8").write(notes)
@@ -114,8 +118,15 @@ def main():
         try:
             gh("release", "edit", tag, "--repo", REPO, "--notes-file", path)
             print(f"updated {tag}")
-        except Exception as e:
-            print(f"skip {tag}: no release ({e})")
+        except RuntimeError as e:
+            # a tag without a release is expected; any other failure has to fail the workflow (#121)
+            if "not found" in str(e).lower():
+                print(f"skip {tag}: no release")
+            else:
+                print(f"FAILED {tag}: {e}")
+                failed.append(tag)
+    if failed:
+        sys.exit(f"release notes not updated: {' '.join(failed)}")
 
 
 if __name__ == "__main__":

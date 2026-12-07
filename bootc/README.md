@@ -27,7 +27,7 @@ more (the system alone is about 25 GB; an SSD is much faster).
 3. Plug it into a **rear** USB-A port of the PS5.
 4. In the PS5 settings: keep USB power on in rest mode, and switch HDMI Device Link off.
 5. Run the jailbreak and bazzite-bootc-loader, and wait until the light stops blinking orange before pressing power.
-6. The first start takes a few minutes. You land in the KDE desktop; Steam Gaming Mode is on its desktop, and Steam can make it the default. Login for the desktop and `sudo`: **ps5** / **ps5**.
+6. The first start takes a few minutes and lands in Steam's Game Mode; Switch to Desktop is in its power menu. Login for the desktop, `sudo` and SSH: **ps5** / **ps5**. SSH is on, so change the password with `passwd` after the first start.
 
 ## Update channels
 

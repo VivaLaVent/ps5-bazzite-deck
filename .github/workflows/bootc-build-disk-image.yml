@@ -37,16 +37,19 @@ jobs:
         id: img
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
         run: |
           REF=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ps5-bazzite-bootc
-          if sudo podman pull "$REF:${{ inputs.release }}"; then REF=$REF:${{ inputs.release }}; else REF=$REF:stable; sudo podman pull "$REF"; fi
+          # an image of another release labelled as this one would be worse than no image (#121)
+          sudo podman pull "$REF:$RELEASE" || { echo "::error::$REF:$RELEASE not found"; exit 1; }
+          REF=$REF:$RELEASE
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
           # installs follow :beta from a pre-release and :stable from a release, not the fixed tag
-          C=stable; [ "$(gh release view "${{ inputs.release }}" --repo "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)" = true ] && C=beta
+          C=stable; [ "$(gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)" = true ] && C=beta
           T=${REF%:*}:$C; [ "$REF" = "$T" ] || sudo podman tag "$REF" "$T"; echo "target=$T" >> "$GITHUB_OUTPUT"
           echo "digest=$(sudo podman image inspect "$REF" --format '{{.Digest}}')" >> "$GITHUB_OUTPUT"
           echo "loader=$(sudo podman run --rm "$REF" sed -n 's/^loader=//p' /usr/share/ps5-bazzite-bootc/VERSION)" >> "$GITHUB_OUTPUT"
-          echo "tag=${{ inputs.release }}" >> "$GITHUB_OUTPUT"
+          echo "tag=$RELEASE" >> "$GITHUB_OUTPUT"
 
       - name: bootc-image-builder
         run: |
