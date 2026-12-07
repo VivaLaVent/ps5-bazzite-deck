@@ -34,27 +34,13 @@ release through Steam's Beta channel (or `sudo bootc upgrade`).
 | Session | A fresh install starts in Game Mode; Switch to Desktop and back; Steam's own startup video when Game Mode starts; Steam's update check finds nothing |
 | M.2 | `ps5-m2-install`, start from the M.2, `--back` |
 
-## Display switches
-
-Four parts of the display code that rmux's tree doesn't have, each with a switch, on by default. Turn one off at a time, at runtime: `echo 0 | sudo tee /sys/module/hdmi/parameters/<switch>` (`ps5-report` shows their state), then do what it is for and note whether anything changes:
-
-| Switch | What it does | Test with it off |
-|---|---|---|
-| `rearm` | sets the picture up again when the same display re-announces itself | TV off and on, switch the TV's input away and back |
-| `edid_keep` | keeps the previous EDID when an announced one is invalid | TV power cycles; modes after that (`ps5-report`, Display) |
-| `scdc_writes` | writes SCDC Source Version and TMDS_Config to every SCDC sink | a mode below 4K60 (1080p, 1440p) and the modes the TV offers after a cold start |
-| `sleep_mute` | stays muted and leaves HDR when the output goes down | sleep and wake, screen blanking on the desktop, with and without HDR |
-
-Report per switch: console, HDMI chip, TV model, and "no difference" or what broke.
-
 ## VERDE switches
 
-HDR, the RGB range, deep colour, 4K above 60 Hz and VRR on consoles with the VERDE HDMI chip (`ps5-report` names the chip on its first lines), from the official ps5-linux-patches #81. All on in the kernel from v3.4 (`sudo rpm-ostree kargs --append=hdmi.<switch>=0` switches one off). With them off VERDE gets exactly what it got before v3.0. They go on the kernel command line (`cmdline.txt`); the two marked live can also be changed at runtime with `echo 1 | sudo tee /sys/module/hdmi/parameters/<switch>`, from the next mode set.
+HDR, the RGB range, deep colour, 4K above 60 Hz and VRR on consoles with the VERDE HDMI chip (`ps5-report` names the chip on its first lines), from the official ps5-linux-patches #81. All on in the kernel from v3.4 (`sudo rpm-ostree kargs --append=hdmi.<switch>=0` switches one off). With them off VERDE gets exactly what it got before v3.0. They go on the kernel command line (`cmdline.txt`); the one marked live can also be changed at runtime with `echo 1 | sudo tee /sys/module/hdmi/parameters/<switch>`, from the next mode set.
 
 | Switch | What it does | Test with it on |
 |---|---|---|
 | `verde_infoframes` (live) | AVI with the stream's format, BT.2020 and RGB range, the HDR InfoFrame, and HDR offered (the EDID keeps its HDR block) | Steam's HDR switch; the TV's signal info says HDR; an HDR game is not washed out; HDR off again |
-| `verde_avi_game` (live, on by default) | IT content and content type game in the AVI, for the TV's game mode | off and on: does the TV's picture mode or colour change |
 | `verde_deep_colour` | HDR never at 8 bpc: 12 bpc YCbCr 4:2:2 over TMDS (1440p120, 2160p60 and below). SDR stays 8 bpc RGB (the display patch holds max bpc at 8) | `dmesg \| grep 'setup:'` with HDR on at 1440p120 and 2160p60 says `12 bpc YCbCr 4:2:2`; the TV says HDR; a gradient without bands |
 | `verde_frl` | 2160p100/120 over HDMI 2.1 FRL in YCbCr 4:2:2: 10 bpc with HDR, 8 bpc in SDR | 2160p120 from Steam's display settings; `dmesg` says `over VERDE FRL (VIC 118, format 2, 10-bit)` with HDR and "VERDE FRL link up"; picture and sound; a TV that can't do it falls back to 2160p60 |
 | `verde_vrr` | VRR for TVs with HDMI VRR and a FreeSync range; on from v3.4, not yet seen working | on an LG C6 the TV drops the picture about 2 s after every VRR setup; over TMDS the screen stays black until Steam's VRR is off. Reports from other TVs: the mode, SDR or HDR, and `dmesg \| grep -E 'VRR\|notify: 0x0[13]'` (the notify lines need `dyndbg="file drivers/ps5/hdmi.c +p"` on the command line) |

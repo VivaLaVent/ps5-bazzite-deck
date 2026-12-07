@@ -73,7 +73,7 @@ cfg '# CONFIG_PS5_GPUFREQ is not set'   # rmux's GPU clock driver: replaced by u
 cfg CONFIG_NF_CONNTRACK_NETBIOS_NS=m    # firewalld's samba-client service
 for o in LOGITECH_FF LOGIRUMBLEPAD2_FF LOGIG940_FF LOGIWHEELS_FF; do cfg "CONFIG_$o=y"; done   # wheel force feedback
 git clone -q --branch "$KERNEL_TAG" --depth 1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git work/linux73
-# rmux's patch without the two files Linux 7.3.6 changed under it: patches/ps5-rmux-7.3.6.patch carries his part of them
+# rmux's patch without the two files Linux 7.3.6 changed under it: patches/ps5-rmux.patch carries his part of them
 git -C work/linux73 apply --exclude=Makefile --exclude=drivers/bluetooth/btusb.c --exclude=drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c ../ps5-linux-patches/linux.patch
 grep -o '^[^# ]*\.patch' "$PATCHES/series" > work/series
 while read -r p; do git -C work/linux73 apply "$PATCHES/$p"; done < work/series

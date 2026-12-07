@@ -65,10 +65,10 @@ index 759960c8d..0daaef6f2 100644
 +obj-y += ps5_rtc.o
 diff --git a/drivers/ps5/ps5_rtc.c b/drivers/ps5/ps5_rtc.c
 new file mode 100644
-index 000000000..b2743004b
+index 000000000..418d48d4d
 --- /dev/null
 +++ b/drivers/ps5/ps5_rtc.c
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,339 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PS5 real-time clock.
@@ -358,7 +358,8 @@ index 000000000..b2743004b
 +	if (ret == -EOPNOTSUPP)
 +		dev_notice(dev, "RTC not registered: registry format not recognised\n");
 +	if (ret == 1) {
-+		dev_notice(dev, "RTC: untested registry layout, correction %+lld s read\n", rtc->correction);
++		dev_notice(dev, "RTC: untested registry layout, correction %+lld s read (read-only)\n",
++			   rtc->correction);
 +		ret = 0;
 +	}
 +	if (ret) {
