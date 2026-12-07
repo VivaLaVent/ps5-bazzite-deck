@@ -1,4 +1,28 @@
 #!/bin/bash
+# the filters the saved file goes through, also on their own for bootc/tests/props
+case "${1:-}" in
+  # Bluetooth and network addresses keep their maker part only (#121), however they are written: aa:bb:..,
+  # BlueZ's dev_AA_BB_.. and aa-bb-..; also the terminal's colours and icon glyphs
+  --mask) exec python3 -c '
+import re, sys
+t = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+t = re.sub(r"\x1b\[[0-9;]*m", "", t)
+t = re.sub(r"([0-9A-Fa-f]{2}([:_-])[0-9A-Fa-f]{2}\2[0-9A-Fa-f]{2}\2)[0-9A-Fa-f]{2}\2[0-9A-Fa-f]{2}\2[0-9A-Fa-f]{2}",
+           lambda m: m.group(1) + "xx" + m.group(2) + "xx" + m.group(2) + "xx", t)
+t = re.sub("[-\U000f0000-\U000ffffd] ", "", t)
+sys.stdout.buffer.write(t.encode("utf-8", "surrogateescape"))' ;;
+  # the display without its serial number (bytes 12-15 and its serial text), the checksum corrected (#121)
+  --edid) exec python3 -c '
+import base64, sys
+e = bytearray(sys.stdin.buffer.read())
+if len(e) >= 128:
+    e[12:16] = bytes(4)
+    for i in range(54, 126, 18):
+        if e[i:i + 3] == bytes(3) and e[i + 3] == 0xff:
+            e[i + 5:i + 18] = b"\n" + b" " * 12
+    e[127] = -sum(e[:127]) & 0xff
+print(base64.b64encode(bytes(e)).decode())' ;;
+esac
 OUT=~/ps5-report-$(date +%Y%m%d-%H%M).txt
 sudo -v < /dev/tty || true
 # one source, or every line counts twice: dmesg while it still has the boot's start, else the journal
@@ -62,9 +86,7 @@ case "$(cat "$FH/pwm1_enable" 2>/dev/null)" in
 esac
 ST=$(cat "$FH/temp1_input" 2>/dev/null); [ -n "$ST" ] && FAN="$FAN, SoC $((ST / 1000)) °C"
 P=/sys/module/hdmi/parameters; SW=
-for f in rearm edid_keep scdc_writes sleep_mute; do [ "$(cat $P/$f 2>/dev/null)" = N ] && SW="$SW $f=off"; done
 for f in verde_infoframes verde_deep_colour verde_frl verde_vrr; do [ "$(cat $P/$f 2>/dev/null)" = Y ] && SW="$SW $f=on"; done
-[ "$(cat $P/verde_avi_game 2>/dev/null)" = N ] && SW="$SW verde_avi_game=off"
 FIELDS=(
   "󱋩|Install|$INSTALL"  "󰏗|Release|${REL:-?}"  "|Kernel|$(uname -r)"
   "󰅐|Boot|$( [ "$WARM" -gt 0 ] && echo "warm reboot" || echo "cold start"), up $(uptime -p | sed 's/^up //')"  "-"
@@ -151,22 +173,12 @@ grep -v 'root hub' <<< "$USB" | sed 's/^/  /'
 k | grep -E 'usb [0-9]+-[0-9.]+:' | grep -i -E 'error|reset|disconnect|-71|descriptor read|over-current' | last 10
 
 echo; echo "=== Display"
-P=/sys/module/hdmi/parameters; [ -e $P/rearm ] && echo "  switches: rearm=$(cat $P/rearm) edid_keep=$(cat $P/edid_keep) scdc_writes=$(cat $P/scdc_writes) sleep_mute=$(cat $P/sleep_mute)"
-[ -e $P/verde_infoframes ] && echo "  VERDE switches: verde_infoframes=$(cat $P/verde_infoframes) verde_avi_game=$(cat $P/verde_avi_game) verde_deep_colour=$(cat $P/verde_deep_colour) verde_frl=$(cat $P/verde_frl) verde_vrr=$(cat $P/verde_vrr 2>/dev/null) rgb_range=$(cat $P/rgb_range)"
+P=/sys/module/hdmi/parameters
+[ -e $P/verde_infoframes ] && echo "  VERDE switches: verde_infoframes=$(cat $P/verde_infoframes) verde_deep_colour=$(cat $P/verde_deep_colour) verde_frl=$(cat $P/verde_frl) verde_vrr=$(cat $P/verde_vrr 2>/dev/null) rgb_range=$(cat $P/rgb_range)"
 for c in /sys/class/drm/card*-*; do [ -f "$c/status" ] && echo "  ${c##*/}: $(cat "$c/status")$( [ "$(cat "$c/status")" = connected ] && echo ", modes: $(sort "$c/modes" | uniq -c | awk '{printf "%s(%s) ", $2, $1}')")"; done
 k | grep -e 'hdmi' -e 'PS5 VRR' -e 'FRL' -e 'EDID' -e 'ALLM' | grep -v -e 'switched on' | last 25
 echo "  counts: EDID announcements $(k | grep -ciE 'got real (hdmi )?edid'), re-arms $(k | grep -c 're-arm #'), ignored EDIDs $(k | grep -c 'EDID announcement')"
-# without the display's serial number (bytes 12-15 and its serial text), with the checksum corrected (#121)
-[ -n "$CON" ] && echo "  EDID: $(sudo cat "/sys/class/drm/$CON/edid" 2>/dev/null | python3 -c '
-import base64, sys
-e = bytearray(sys.stdin.buffer.read())
-if len(e) >= 128:
-    e[12:16] = bytes(4)
-    for i in range(54, 126, 18):
-        if e[i:i + 3] == bytes(3) and e[i + 3] == 0xff:
-            e[i + 5:i + 18] = b"\n" + b" " * 12
-    e[127] = -sum(e[:127]) & 0xff
-print(base64.b64encode(bytes(e)).decode())' 2>/dev/null)"
+[ -n "$CON" ] && echo "  EDID: $(sudo cat "/sys/class/drm/$CON/edid" 2>/dev/null | bash "${BASH_SOURCE[0]}" --edid 2>/dev/null)"
 
 echo; echo "=== GPU"
 k | grep -i -e 'ring .* timeout' -e 'page fault' -e 'gpu reset' -e 'wedged' -e 'amdgpu.*error' | last 8
@@ -185,7 +197,7 @@ grep -h '^PS5_SCANOUT' /sys/kernel/debug/dri/*/amdgpu_vram_mm 2>/dev/null | sed 
 echo "  Memory: $(grep -o '\[[a-z]*\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) huge pages, GTT $(($(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null || echo 0) / 262144)) GiB, swap $(swapon --show=NAME,SIZE --noheadings 2>/dev/null | tr -s ' ' | tr '\n' ',' | sed 's/,$//')"
 thp_sizes() { for d in /sys/kernel/mm/transparent_hugepage/hugepages-*kB; do [ -r "$d/$1" ] || continue; s=$(grep -o '\[[a-z_]*\]' "$d/$1"); [ "$s" = "[never]" ] || echo "${d##*hugepages-}$s"; done | sort -n | tr '\n' ' '; }
 echo "  Huge page sizes (mTHP): anon $(thp_sizes enabled)| shmem $(thp_sizes shmem_enabled)"
-echo "  HDMI fixes: rearm_changed=$(cat /sys/module/hdmi/parameters/rearm_changed 2>/dev/null) verde_hdcp=$(cat /sys/module/hdmi/parameters/verde_hdcp 2>/dev/null) flava3_hdcp=$(cat /sys/module/hdmi/parameters/flava3_hdcp 2>/dev/null) verde_hotplug_guard=$(cat /sys/module/hdmi/parameters/verde_hotplug_guard 2>/dev/null) audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null)"
+echo "  HDMI: verde_hdcp=$(cat /sys/module/hdmi/parameters/verde_hdcp 2>/dev/null) flava3_hdcp=$(cat /sys/module/hdmi/parameters/flava3_hdcp 2>/dev/null) audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null)"
 # tsc=nowatchdog and the black screen at boot it brought (patches/ps5-black-screen-fix.patch)
 echo "  Timers: clocksource $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null), high resolution $(sudo grep -m1 'hres_active' /proc/timer_list 2>/dev/null | grep -q ': *1' && echo on || echo off)"
 echo "  Boot picture: ps5_dentist_kick=$(cat /sys/module/amdgpu/parameters/ps5_dentist_kick 2>/dev/null) ps5_underflow_recovery=$(cat /sys/module/amdgpu/parameters/ps5_underflow_recovery 2>/dev/null)"
@@ -240,7 +252,7 @@ echo "  session: $(pgrep -a gamescope | head -1 | cut -c1-80)$(pgrep -a startpla
 echo "  boot: $(systemd-analyze 2>/dev/null | head -1)"
 systemctl --failed --no-legend 2>/dev/null | head -8 | sed 's/^/  failed: /'
 } < /dev/null 2>&1 | tee "$OUT.tmp"   # btmgmt and friends read stdin: they would eat pasted lines
-# Bluetooth and network addresses keep their maker part only (#121)
-sed -E 's/\x1b\[[0-9;]*m//g; s/\b(([0-9A-Fa-f]{2}:){3})[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\b/\1xx:xx:xx/g' "$OUT.tmp" | perl -CSD -pe 's/[\x{E000}-\x{F8FF}\x{F0000}-\x{FFFFD}] //g' > "$OUT" 2>/dev/null || cp "$OUT.tmp" "$OUT"
+# never the unfiltered copy: a failed filter saves nothing rather than the addresses
+bash "${BASH_SOURCE[0]}" --mask < "$OUT.tmp" > "$OUT" || { rm -f "$OUT"; echo "could not hide the addresses: nothing saved, copy the text above instead"; }
 rm -f "$OUT.tmp"
 echo; echo "saved to $OUT (paste the SUMMARY line in the tester list, the whole file in bug reports; the file hides your display's serial number and the last half of each Bluetooth or network address)"
