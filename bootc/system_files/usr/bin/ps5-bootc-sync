@@ -9,7 +9,7 @@ Options the user added to cmdline.txt are kept.
     ps5-bootc-sync                         on the console
     ps5-bootc-sync --boot DIR --esp DIR    on a mounted disk image
 """
-import argparse, json, os, re, shutil, subprocess, sys
+import argparse, errno, json, os, re, shutil, subprocess, sys
 
 STATE = ".ps5-bootc-sync.json"
 
@@ -143,6 +143,16 @@ def ostree_arg(cmdline):
     return next((t for t in cmdline.split() if t.startswith("ostree=")), None)
 
 
+def root_holds(esp, e):
+    """Whether bzImage/initrd.img at the root are this entry's: cmdline.txt is swapped in with them and names its
+    deployment, so this holds even when a run was cut off before the state file was written."""
+    cmd = os.path.join(esp, "cmdline.txt")
+    if not (os.path.exists(os.path.join(esp, "bzImage")) and os.path.exists(cmd)):
+        return False
+    m = re.search(r"^ostree=/ostree/boot\.\d+/[^/]+/([0-9a-f]{64})/", ostree_arg(open(cmd, encoding="utf-8").read()) or "")
+    return bool(m) and m.group(1)[:12] == entry_id(e)
+
+
 def is_current(boot, esp):
     """Whether the root files on the boot partition are the default deployment's, options included."""
     entries = read_entries(boot)
@@ -150,9 +160,8 @@ def is_current(boot, esp):
         state = json.load(open(os.path.join(esp, STATE)))
     except (OSError, ValueError):
         return False
-    return (bool(entries) and state.get("default") == entry_id(entries[0])
+    return (bool(entries) and state.get("default") == entry_id(entries[0]) and root_holds(esp, entries[0])
             and state.get("options") == entries[0].get("options", "")
-            and os.path.exists(os.path.join(esp, "bzImage"))
             and not os.path.exists(os.path.join(esp, "path-override.txt")))
 
 
@@ -163,6 +172,51 @@ def warn_older(entries, booted, synced=True):
         action = ("restart and run the loader to start it" if synced else
                   "restart with the loader after syncing the boot partition")
         log(f"booted an older deployment than the default ({entries[0].get('title', '')}): {action}")
+
+
+SLACK = 8  # clusters kept free for cmdline.txt, ROLLBACK.txt and the state file, written after the kernels
+
+
+def free_space(esp):
+    st = os.statvfs(esp)
+    return st.f_bavail * st.f_frsize, st.f_frsize
+
+
+def footprint(paths, cl):
+    return sum(-(-os.path.getsize(p) // cl) * cl for p in paths if os.path.exists(p))
+
+
+def kernel_files(boot, e):
+    return boot_path(boot, e["linux"]), boot_path(boot, e["initrd"].split()[0])
+
+
+def listdir(d):
+    return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+
+def remove(path, dry):
+    log(f"{'would remove' if dry else 'remove'} {path}")
+    if not dry:
+        shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+
+
+def leftovers(esp, odir):
+    """What a run that was cut off or ran out of room leaves behind (#125)."""
+    dirs = [esp, os.path.join(esp, AUTOLOADER)] + [os.path.join(odir, x) for x in listdir(odir)]
+    out = [os.path.join(d, f) for d in dirs for f in listdir(d) if f.endswith(".new")]
+    return out + [os.path.join(odir, x) for x in listdir(odir) if x.startswith(".")]
+
+
+def copy_size(odir, i, cl):
+    d = os.path.join(odir, i)
+    return footprint([os.path.join(d, f) for f in listdir(d)], cl) + cl
+
+
+def copy_current(boot, odir, e):
+    d = os.path.join(odir, entry_id(e))
+    # the id is the start of ostree's checksum of kernel and initrd, so matching sizes mean a complete copy
+    return all(os.path.exists(os.path.join(d, f)) and os.path.getsize(os.path.join(d, f)) == os.path.getsize(src)
+               for f, src in zip(("vmlinuz", "initramfs.img"), kernel_files(boot, e)))
 
 
 def sync(boot, esp, dry, booted=None, sysroot="/sysroot"):
@@ -178,37 +232,63 @@ def sync(boot, esp, dry, booted=None, sysroot="/sysroot"):
     except (OSError, ValueError):
         state = {}
 
-    default, others = entries[0], entries[1:]
-
-    keep = set()
-    for e in others:
-        d = os.path.join(esp, "ostree", entry_id(e))
-        keep.add(entry_id(e))
-        if not dry:
-            os.makedirs(d, exist_ok=True)
-        put(boot_path(boot, e["linux"]), os.path.join(d, "vmlinuz"), dry)
-        put(boot_path(boot, e["initrd"].split()[0]), os.path.join(d, "initramfs.img"), dry)
-        write(os.path.join(d, "cmdline.txt"), e.get("options", "") + "\n", dry)
+    # one copy per kernel and initrd, the newest deployment's: also one with the default's kernel and other options
+    default, others = entries[0], []
+    for e in entries[1:]:
+        if entry_id(e) not in {entry_id(o) for o in others}:
+            others.append(e)
     odir = os.path.join(esp, "ostree")
-    for name in os.listdir(odir) if os.path.isdir(odir) else []:
-        if name not in keep:
-            log(f"{'would remove' if dry else 'remove'} {odir}/{name}")
-            if not dry:
-                shutil.rmtree(os.path.join(odir, name))
+    try:
+        # room first: leftovers and copies of deployments ostree no longer has
+        for p in leftovers(esp, odir):
+            remove(p, dry)
+        for name in listdir(odir):
+            if name not in {entry_id(e) for e in others}:
+                remove(os.path.join(odir, name), dry)
 
-    # only when the default changes; initrd.img.noviola is left from ps5-stage-viola-fw (v2.12.1 and older)
-    if state.get("default") != entry_id(default) or not os.path.exists(os.path.join(esp, "bzImage")):
-        put(boot_path(boot, default["linux"]), os.path.join(esp, "bzImage"), dry)
-        put(boot_path(boot, default["initrd"].split()[0]), os.path.join(esp, "initrd.img"), dry)
-        stale = os.path.join(esp, "initrd.img.noviola")
-        if os.path.exists(stale) and not dry:
-            os.remove(stale)
+        cmd_file = os.path.join(esp, "cmdline.txt")
+        current = open(cmd_file, encoding="utf-8").read().strip() if os.path.exists(cmd_file) else ""
+        cmdline = merge_cmdline(current, state.get("options", ""), default.get("options", "")) + "\n"
+        new_state = json.dumps({"default": entry_id(default), "options": default.get("options", "")}, indent=1) + "\n"
+        # only when the default changes; initrd.img.noviola is left from ps5-stage-viola-fw (v2.12.1 and older)
+        if state.get("default") != entry_id(default) or not root_holds(esp, default):
+            if not swap_default(boot, esp, odir, default, others, cmdline, new_state, dry):
+                return 1
+            stale = os.path.join(esp, "initrd.img.noviola")
+            if os.path.exists(stale) and not dry:
+                os.remove(stale)
+        else:
+            write(cmd_file, cmdline, dry)
+            write(state_file, new_state, dry)
 
-    cmd_file = os.path.join(esp, "cmdline.txt")
-    current = open(cmd_file, encoding="utf-8").read().strip() if os.path.exists(cmd_file) else ""
-    cmdline = merge_cmdline(current, state.get("options", ""), default.get("options", ""))
-    write(cmd_file, cmdline + "\n", dry)
+        kept = rollback_copies(boot, esp, odir, others, dry)
+        while True:
+            try:
+                rollback_notes(esp, default, kept, dry)
+                autoloader(esp, deployment_root(sysroot, default), dry)
+                break
+            except OSError as err:
+                # the copies are optional, these notes and the loader are not: the oldest copy makes room
+                if not kept or dry:
+                    raise
+                log(f"no room for ROLLBACK.txt ({err}): the copy of {kept[-1].get('title', '')} goes")
+                for p in leftovers(esp, odir):
+                    remove(p, dry)
+                remove(os.path.join(odir, entry_id(kept.pop())), dry)
+        if not dry:
+            os.sync()
+    except OSError as err:
+        now = (f"starts {default.get('title', entry_id(default))}" if root_holds(esp, default) else
+               "still starts what it started before")
+        log(f"stopped: {err}. The boot partition {now}")
+        for p in leftovers(esp, odir) if not dry else []:
+            remove(p, dry)
+        return 1
+    log(f"boot partition points at {entry_id(default)}")
+    return 0
 
+
+def rollback_notes(esp, default, kept, dry):
     lines = [
         "This partition is kept up to date by ps5-bootc-sync. Normally you never touch it,",
         "except to add kernel options to cmdline.txt: those are kept across updates.",
@@ -216,7 +296,7 @@ def sync(boot, esp, dry, booted=None, sysroot="/sysroot"):
         f"Boots now: {default.get('title', default['file'])}",
         "",
     ]
-    for e in others:
+    for e in kept:
         i = entry_id(e)
         lines += [
             f"Previous: {e.get('title', e['file'])}  (ostree/{i}/)",
@@ -231,14 +311,97 @@ def sync(boot, esp, dry, booted=None, sysroot="/sysroot"):
             "",
         ]
     write(os.path.join(esp, "ROLLBACK.txt"), "\n".join(lines), dry)
-    autoloader(esp, deployment_root(sysroot, default), dry)
 
-    if not dry:
-        write(state_file, json.dumps({"default": entry_id(default),
-                                      "options": default.get("options", "")}, indent=1) + "\n", dry)
-        os.sync()
-    log(f"boot partition points at {entry_id(default)}")
-    return 0
+
+def swap_default(boot, esp, odir, default, others, cmdline, state, dry):
+    """The new kernel, initrd, cmdline.txt and state are written next to the old ones and renamed into place
+    together, so running out of room never leaves the loader a kernel and initrd from different deployments (#125)."""
+    src = kernel_files(boot, default)
+    names = ("bzImage", "initrd.img", "cmdline.txt", STATE)
+    order = [entry_id(e) for e in others]
+    copies = sorted((x for x in listdir(odir) if x in order), key=order.index)
+    log(f"{'would copy' if dry else 'copy'} {src[0]} and {src[1]} -> {esp}")
+    if dry:
+        return True
+    while True:
+        # rollback copies give way to the default, oldest first: ahead of time by the free space the partition
+        # reports, and again if the copy runs out of room anyway
+        free, cl = free_space(esp)
+        if free < footprint(src, cl) + SLACK * cl and copies:
+            remove(os.path.join(odir, copies.pop()), dry)
+            continue
+        try:
+            for s, n in zip(src, names):
+                if not same(s, os.path.join(esp, n)):
+                    shutil.copyfile(s, os.path.join(esp, n + ".new"))
+            for n, text in zip(names[2:], (cmdline, state)):
+                with open(os.path.join(esp, n + ".new"), "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
+            break
+        except OSError as err:
+            for n in names:
+                if os.path.exists(os.path.join(esp, n + ".new")):
+                    os.remove(os.path.join(esp, n + ".new"))
+            if err.errno == errno.ENOSPC and copies:
+                remove(os.path.join(odir, copies.pop()), dry)
+                continue
+            log(f"not enough room on the boot partition for {default.get('title', default['file'])} ({err}). "
+                "It still starts the previous deployment")
+            return False
+    for n in names:
+        if os.path.exists(os.path.join(esp, n + ".new")):
+            os.replace(os.path.join(esp, n + ".new"), os.path.join(esp, n))
+    return True
+
+
+def rollback_copies(boot, esp, odir, others, dry):
+    """Copies of the other deployments for a manual rollback from a PC, newest first, as many as fit."""
+    free, cl = free_space(esp)
+    have = {x: copy_size(odir, x, cl) for x in listdir(odir)}
+    budget = free + sum(have.values()) - SLACK * cl
+    plan = []
+    for e in others:
+        size = have.get(entry_id(e)) or footprint(kernel_files(boot, e), cl) + 2 * cl
+        if size > budget:
+            break
+        plan.append(e)
+        budget -= size
+    for x in have:
+        if x not in {entry_id(e) for e in plan}:
+            remove(os.path.join(odir, x), dry)
+    kept = []
+    for k, e in enumerate(plan):
+        i = entry_id(e)
+        d = os.path.join(odir, i)
+        if copy_current(boot, odir, e):
+            write(os.path.join(d, "cmdline.txt"), e.get("options", "") + "\n", dry)
+        elif not dry:
+            # built under a dot name and renamed, so a folder named after a deployment is always complete
+            tmp = os.path.join(odir, "." + i)
+            try:
+                os.makedirs(tmp)
+                for s, n in zip(kernel_files(boot, e), ("vmlinuz", "initramfs.img")):
+                    shutil.copyfile(s, os.path.join(tmp, n))
+                with open(os.path.join(tmp, "cmdline.txt"), "w", encoding="utf-8", newline="\n") as f:
+                    f.write(e.get("options", "") + "\n")
+            except OSError as err:
+                # the default is already in place: a missing rollback copy is no reason to fail
+                log(f"no room for a rollback copy of {e.get('title', e['file'])} ({err})")
+                shutil.rmtree(tmp, ignore_errors=True)
+                # an older copy must not stay where the newer one, the first rollback target, didn't fit
+                for o in plan[k + 1:]:
+                    if os.path.isdir(os.path.join(odir, entry_id(o))):
+                        remove(os.path.join(odir, entry_id(o)), dry)
+                break
+            if os.path.isdir(d):
+                shutil.rmtree(d)
+            os.rename(tmp, d)
+            log(f"copy {e.get('title', e['file'])} -> {d}")
+        kept.append(e)
+    for e in others[len(kept):]:
+        log(f"no room for a rollback copy of {e.get('title', e['file'])} on the boot partition: "
+            "unpin deployments you no longer need (sudo ostree admin pin --unpin N)")
+    return kept
 
 
 def main():

@@ -1,17 +1,18 @@
-PS5 fan: the console's firmware control by default, kernel curve opt-in
+PS5 fan: the console's firmware control, the kernel curve on request
 
 - pwm1_enable 3 = the console's firmware control on Sony's servo table, with an 80 C SoC target
   (ps5_fan.target=, 0 = Sony's own); 0, 1 and 2 (full, manual, curve) run on the quiet table;
-  sleep and shutdown put Sony's table and target back; ps5_fan.curve=1 starts on the curve
+  sleep and shutdown put Sony's table and target back (ps5_fan.curve, starting on the curve, is gone
+  since v3.4.6: pwm1_enable 2 still selects it)
 - no kernel emergency in firmware mode: the console handles its own temperature, as on the PS5 OS
 - a quiet table left by older kernels on consoles without a table in autoservo_param.h gets the
   controller values all retail tables share
 ---
 diff --git a/drivers/ps5/fan.c b/drivers/ps5/fan.c
-index d5a077532..1ba270591 100644
+index d5a077532..8e66527aa 100644
 --- a/drivers/ps5/fan.c
 +++ b/drivers/ps5/fan.c
-@@ -307,10 +307,22 @@ static inline unsigned int ps5_duty_to_pwm(unsigned int duty)
+@@ -307,10 +307,19 @@ static inline unsigned int ps5_duty_to_pwm(unsigned int duty)
  }
  
  #define PS5_SERVO_SIZE 0x6ae
@@ -25,16 +26,13 @@ index d5a077532..1ba270591 100644
 +
 +#undef MODULE_PARAM_PREFIX
 +#define MODULE_PARAM_PREFIX "ps5_fan."
-+static bool curve;
-+module_param(curve, bool, 0444);
-+MODULE_PARM_DESC(curve, "Start on the fan curve instead of the console's firmware control");
 +static unsigned int target = 80;
 +module_param(target, uint, 0444);
 +MODULE_PARM_DESC(target, "Firmware control SoC target in C, 40 to Sony's (default 80; 0 = Sony's)");
  
  struct ps5_fan_data {
  	struct device *dev;
-@@ -328,6 +340,9 @@ struct ps5_fan_data {
+@@ -328,6 +337,9 @@ struct ps5_fan_data {
  	unsigned int manual_pwm;
  	unsigned int requested_pwm;
  	int wire_mode;
@@ -44,7 +42,7 @@ index d5a077532..1ba270591 100644
  	bool running;
  	bool filtered_valid;
  	bool fault;
-@@ -460,6 +475,58 @@ static void ps5_fan_prepare_backup(struct ps5_fan_data *data)
+@@ -460,6 +472,58 @@ static void ps5_fan_prepare_backup(struct ps5_fan_data *data)
  	put_unaligned_le16(0, data->backup + 0x583);
  }
  
@@ -103,7 +101,7 @@ index d5a077532..1ba270591 100644
  static bool ps5_fan_on_viola(void)
  {
  	struct pci_dev *pdev = NULL;
-@@ -541,11 +608,97 @@ static void ps5_fan_fallback(struct ps5_fan_data *data)
+@@ -541,11 +605,97 @@ static void ps5_fan_fallback(struct ps5_fan_data *data)
  				    ret);
  }
  
@@ -201,7 +199,7 @@ index d5a077532..1ba270591 100644
  	data->temp_error[0] = ps5_fan_read_temp(0, &data->temp[0]);
  	ret = data->temp_error[0];
  	if (ret && data->enable == PS5_PWM_FULL) {
-@@ -678,7 +831,7 @@ static int ps5_fan_hwmon_write(struct device *dev, enum hwmon_sensor_types type,
+@@ -678,7 +828,7 @@ static int ps5_fan_hwmon_write(struct device *dev, enum hwmon_sensor_types type,
  		goto out;
  	}
  	if (attr == hwmon_pwm_enable) {
@@ -210,16 +208,16 @@ index d5a077532..1ba270591 100644
  			ret = -EINVAL;
  			goto out;
  		}
-@@ -880,7 +1033,7 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
+@@ -880,7 +1030,7 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
  		return -ENOMEM;
  	data->dev = &pdev->dev;
  	data->curve = ps5_fan_default_curve();
 -	data->enable = PS5_PWM_AUTO;
-+	data->enable = curve ? PS5_PWM_AUTO : PS5_PWM_FIRMWARE;
++	data->enable = PS5_PWM_FIRMWARE;
  	data->wire_mode = -1;
  	mutex_init(&data->lock);
  	INIT_DELAYED_WORK(&data->work, ps5_fan_control_work);
-@@ -893,18 +1046,22 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
+@@ -893,18 +1043,22 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
  	ret = ps5_fan_snapshot(data);
  	if (ret)
  		return ret;
@@ -247,19 +245,19 @@ index d5a077532..1ba270591 100644
  	ret = devm_add_action_or_reset(&pdev->dev, ps5_fan_hwmon_cleanup, data);
  	if (ret)
  		return ret;
-@@ -925,8 +1082,9 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
+@@ -925,8 +1079,9 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
  	if (IS_ERR(hwmon))
  		return PTR_ERR(hwmon);
  	schedule_delayed_work(&data->work, PS5_CONTROL_INTERVAL);
 -	dev_info(&pdev->dev, "quiet fan curve enabled; configure through %s\n",
 -		 dev_name(hwmon));
-+	dev_info(&pdev->dev, "%s, target %u C (Sony's %u C); pwm1_enable 3 firmware, 2 curve: %s\n",
-+		 curve ? "fan curve" : "firmware fan control", ps5_fan_target(data),
++	dev_info(&pdev->dev, "firmware fan control, target %u C (Sony's %u C); pwm1_enable 3 firmware, 2 curve: %s\n",
++		 ps5_fan_target(data),
 +		 data->sony_target, dev_name(hwmon));
  	return 0;
  }
  
-@@ -940,8 +1098,7 @@ static int ps5_fan_hwmon_suspend(struct device *dev)
+@@ -940,8 +1095,7 @@ static int ps5_fan_hwmon_suspend(struct device *dev)
  	mutex_unlock(&data->lock);
  	cancel_delayed_work_sync(&data->work);
  	mutex_lock(&data->lock);
@@ -269,7 +267,7 @@ index d5a077532..1ba270591 100644
  	mutex_unlock(&data->lock);
  	if (ret) {
  		mutex_lock(&data->lock);
-@@ -958,14 +1115,10 @@ static int ps5_fan_hwmon_resume(struct device *dev)
+@@ -958,14 +1112,10 @@ static int ps5_fan_hwmon_resume(struct device *dev)
  	int ret;
  
  	mutex_lock(&data->lock);
@@ -285,7 +283,7 @@ index d5a077532..1ba270591 100644
  	mutex_unlock(&data->lock);
  	schedule_delayed_work(&data->work, PS5_CONTROL_INTERVAL);
  	return ret;
-@@ -989,8 +1142,7 @@ static void ps5_fan_hwmon_shutdown(struct platform_device *pdev)
+@@ -989,8 +1139,7 @@ static void ps5_fan_hwmon_shutdown(struct platform_device *pdev)
  	mutex_unlock(&data->lock);
  	cancel_delayed_work_sync(&data->work);
  	mutex_lock(&data->lock);

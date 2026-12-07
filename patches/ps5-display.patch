@@ -1,3 +1,13 @@
+PS5 display: the FLAVA3/VERDE stack and the HDMI chip driver
+
+One patch since v3.4.6, made of the display patches below (each kept as it was written). The fixes that were
+test switches are now always on and their switches are gone: hdmi.rearm, rearm_changed, edid_keep, scdc_writes,
+sleep_mute, bt2020_rgb, verde_hotplug_guard, verde_hide_hdr (now whenever verde_infoframes is off), verde_vrr_msa
+and verde_avi_game. What a TV may need set differently stays a switch: vrr, frl_4k120, verde_vrr, verde_frl,
+verde_deep_colour, verde_infoframes, rgb_range, audio_channels, flava3_hdcp and verde_hdcp.
+
+From ps5-display.patch:
+
 PS5 display: the FLAVA3/VERDE stack of v1.8.9, in place of rmux's display rework
 
 - HDMI chip driver: FLAVA3 and VERDE setup, 4K120 over FRL (Lawson), VRR and HDR (12 bpc 4:2:2) on FLAVA3,
@@ -19,9 +29,238 @@ PS5 display: the FLAVA3/VERDE stack of v1.8.9, in place of rmux's display rework
 - GPU load and temperature for overlays: gpu_busy_percent from the GFX busy time and an amdgpu hwmon with the
   die's sensor, since the base PS5 runs amdgpu without its SMU. Not with the Viola firmware, where amdgpu's own
   work.
+
+From ps5-verde-hdmi.patch:
+
+PS5: HDR at 10/12 bpc, RGB range and 4K over FRL on VERDE (opt-in, all off by default); VRR switch experimental
+
+The VERDE side of the official ps5-linux-patches b33e7c5 (#81), "ps5: add opt-in hdr, deep colour, frl, vrr and allm
+on verde", on our display stack instead of the official HDMI plan:
+
+  the verde hdmi bridge only gets the 8 bpc tmds set-up, an avi for 1080p60, 1440p and 4k60 and no hdr signalling.
+  sony uses the same bridge for frl, deep colour, vrr and allm. [...] not tested on a verde console. the messages
+  were compared byte for byte with ps5 os captures from two verde consoles
+
+Switches (drivers/ps5/hdmi.c), every one off by default; with all of them off VERDE gets exactly the writes it got
+before (same register sequence, the AVI byte for byte for all 256 VICs) and FLAVA3 is unchanged:
+- hdmi.verde_infoframes (live): the official verde_avi/verde_packets/verde_if_update InfoFrames (AVI with the
+  stream's format, BT.2020 and RGB range from hdmi.rgb_range; the DRM InfoFrame for HDR). The HDR Static Metadata
+  block is kept in the EDID only with it on (verde_drop_hdr() otherwise, as since v2.9), and isHdmiHdrSupported()
+  is true on VERDE with it.
+- hdmi.verde_avi_game (live, default on): IT content and content type game in the AVI, what Bazzite always sent;
+  off sends the official AVI without them.
+- hdmi.verde_deep_colour: HDR never goes out at 8 bpc. Over TMDS (1440p120, 2160p60 and below) HDR is 12 bpc
+  YCbCr 4:2:2, the same TMDS clock as 8 bpc RGB (the official dm_ps5_set_hdr_timing() rule). The RGB 10/12 bpc
+  path (official ps5_hdmi_bpc_limit(), depth in 0x3033) is in but does not run today: ps5-display.patch holds
+  every PS5 connector's max_requested_bpc at 8 (drivers/gpu/drm/drm_atomic.c, "Deeper RGB comes out of the
+  bridges as posterized contours"), so SDR stays 8 bpc RGB, as before.
+- hdmi.verde_frl: 2160p100/120 over HDMI 2.1 FRL in YCbCr 4:2:2 with the official VERDE sequences (0x84 and 0x8a
+  registered with the bridge firmware, then 5/3 02); with HDR at 10 bpc, the most the HBR3 x4 link carries in
+  4:2:2 (12 does not fit; the official planner picks the same), SDR at 8. No 6 bpc on that output. Our addition:
+  VERDE has no 0x7019, so the link counts as up on the bridge's "link / picture up" notification (0x03); without it
+  in frl_check_fn's window the display is marked failed and amdgpu falls back, as on FLAVA3. The HDR InfoFrame is
+  written again after link up, since sequence 0x8a rewrites the AVI and packet enables. 2160p60 RGB deeper than 8
+  bpc over FRL is in for the same future as the RGB path above.
+- hdmi.verde_vrr (experimental, do not turn on yet): the official verde_vrr (0x8000 bit 7, 0x9200, 0x3271/0x326a,
+  0x3261/0x3262 in the TMDS setup and in FRL sequence 0x8a; modes as the official vrr_mode_ok(), including the two
+  1440p timings with Sony's 1440p fields in the timing SDP; SDP and ignore-MSA as the official policy). The
+  register writes match the official byte for byte, and it fails on the one TV tried (below).
+Not ported: ALLM on VERDE.
+
+Seen here on a PS5 Slim CFI-2115 (VERDE, system software 13.60) with an LG C6, kernel 7.3.3-viva of v2.10 with
+this patch (bzImage and amdgpu.ko swapped; Module.symvers: 0 CRCs changed), switches on the command line,
+16 November (dmesg lines from drivers/ps5/hdmi.c):
+- 1440p120 HDR: "setup: 2560x1440@120 497750 kHz vic 0, 12 bpc YCbCr 4:2:2"; the TV reports HDR.
+- 2160p60 HDR: "setup: 3840x2160@60 594000 kHz vic 97, 12 bpc YCbCr 4:2:2"; games at 60 fps. 2160p60 itself
+  needs none of the switches (Game Mode had been pinned to 1440p120 on this console).
+- 2160p120 HDR: "setup: 3840x2160@120 1188000 kHz vic 118, 10 bpc YCbCr 4:2:2", "over VERDE FRL (VIC 118,
+  format 2, 10-bit)", "VERDE FRL link up (bridge notification 0x03)"; the TV's game bar shows 3840x2160, 120 Hz
+  and HDR; Dusklight and Forza Horizon 2 played at 2160p120. Both 2160p rates chosen from Steam's display
+  settings.
+- EDID announces and re-arms per start: 2 and 2 on the first, 1 and 0 on the last; Dolby Digital 5.1 over HDMI
+  unchanged.
+- VRR (hdmi.verde_vrr=1): at 1440p120 (TMDS) and at 2160p120 (FRL) the TV drops the link (bridge notification
+  0x01) about 2 s after every VRR setup and announces its EDID again, never 0x03. Over FRL the link check marks
+  VRR failed and the display comes back at fixed refresh after 17 s; over TMDS there is no such check, the
+  re-arms run out (4 in 120 s) and the screen stays black until VRR is switched off. Not tried: SDR, RGB.
+- Starts: five with these builds. Two, back to back, stopped before any picture (white light, no signal, no
+  journal); the same build started normally the next time, with a network console that the two stops did not
+  have. The other three were normal. Cause not found.
+
+From ps5-hdmi-manual-sync.patch:
+
+PS5: HDMI: every manual timing goes to the FLAVA3 bridge as +H -V
+
+The bridge's manual setup (index 0x05) shows nothing for timings with +H +V sync: 75 Hz monitors and
+VESA modes such as 800x600 and 1280x1024 stayed black. ps5_hdmi_fixup_timing() already sent 1440p as
++H -V; now every non-preset timing on FLAVA3 is sent that way too, as long as it carries nothing but
+sync flags. The bridge's own setups (presets) and VERDE are unchanged.
+
+Found by PS5-CachyOS (abrocoma), who tested 1920x1080 @ 75 Hz and VESA modes on two monitors; this is
+our own implementation in our display stack. Compiles without warnings; not run on a console here.
+
+From ps5-hdmi-audio-channels.patch:
+
+PS5: HDMI: hdmi.audio_channels, a test switch for the channel count the chip is set up for
+
+amdgpu sets the HDMI chip's audio up once per mode set, for the most channels the sink advertises in its EDID
+(often 8 for 7.1 PCM), whatever is playing. Reports fit a mismatch: silence in stereo while 7.1 works (#90),
+noise instead of Dolby Digital passthrough (#93), broken audio on a Pro at every resolution (#79), rear or side
+speakers silent in 5.1 or 7.1. hdmi.audio_channels=N (2 to 8) sets the chip up for N channels instead, to confirm
+the cause before the setup follows each stream. 0 (the default) keeps the current behaviour. Writable at runtime;
+it applies at the next mode set. Compiles without warnings; not run on a console.
+
+From ps5-hdmi-rearm-changed.patch:
+
+PS5: HDMI: hdmi.rearm_changed, re-arm when the same TV re-announces a changed EDID (test switch, off by default)
+
+Some TVs re-announce a different EDID while they start: a Samsung QLED on a PS5 Pro (FLAVA3) announced four in a
+row, its VRR range and TMDS limit coming and going. The driver compares whole EDIDs, so each counted as a different
+display: hotplug, and the re-arm (re-training the link once the TV has settled) skipped. The compositor's mode set
+then met a TV still switching; DP link training failed ("could not get CR after 100 tries") and the screen stayed
+white until the cable was re-plugged.
+
+With hdmi.rearm_changed=1, a changed EDID with the same identity (manufacturer, product, serial, week, year; bytes
+8 to 17) still gets its hotplug and is re-armed as well. A different display is handled as before. Off by default:
+re-arming after every change could feed the announcement storm the same-sink rule prevents, on other TVs.
+Compiles without warnings; not run on a console.
+
+From ps5-hdmi-verde-hdcp.patch:
+
+PS5: HDMI: hdmi.verde_hdcp, the HDCP mode the PS5 OS sends on VERDE (test switch, off by default)
+
+From the official driver (Slip, ps5-linux/ps5-linux-patches c8fe83a, issue 85: a VERDE console looping through
+mode sets on a Philips TV). The PS5 OS sends the HDCP mode (ICC 5/1) on VERDE at HDMI init and resume; this driver
+never did, so VERDE kept whatever the PS5 OS had set. hdmi.verde_hdcp=0..3 sends that value at the next init or
+resume; -1 (the default) sends nothing and changes nothing. The 5/1 command builder and the send function follow
+the official code; the call sites are the same two (sceHdmiInitVideoConfig before the HDCP stop, hdmiSystemResume).
+
+Not ported from the same commit, because they are built on the official driver's own FRL and hotplug code, which
+this driver does not share: the FRL link check (our VERDE FRL start is PR #74's), verde_hotplug_guard (our re-arm
+logic covers repeated announcements), verde_hide_hdr (only matters with verde_infoframes off, which is on here)
+and verde_vrr_msa (VERDE VRR is still off here). Compiles without warnings; not run on a console.
+
+From ps5-hdmi-verde-switches.patch:
+
+PS5: HDMI: three more VERDE switches from Slip's work (official c8fe83a), fitted to this driver
+
+The official driver and this one share the chip commands but not the code around them (VERDE support here is
+PR #74), so each piece is placed where this driver does the same job:
+
+hdmi.verde_hotplug_guard: upstream limits hotplugs for an unchanged EDID to 4 in 120 s. This driver does not
+hotplug for an unchanged EDID at all, it re-arms; the same counter (his function) now limits those re-arms.
+
+hdmi.verde_hide_hdr: without verde_infoframes VERDE cannot send HDR, but the EDID still offers it, so
+compositors turn it on. With the switch, DRM gets a copy of the EDID without the HDR static metadata block
+(verde_edid_without_hdr(), unchanged); the CRC and the driver's own parsers keep the raw EDID.
+
+hdmi.verde_vrr_msa: VERDE reports in DPCD 0x0007 that it can ignore MSA timing, FLAVA3 loses its input. DC
+cleared the bit for the HDMI chip always; with verde_vrr and this switch it stays as amdgpu sets it for VRR.
+
+Slip's FRL link check, a diagnostic, is not carried. The defaults are set in ps5-hdmi-fixes-on.patch. Both files
+compile without warnings on Linux 7.3.6; none of it has run on a console, here or upstream ("not run on hardware").
+
+From ps5-hdmi-fixes-on.patch:
+
+PS5: HDMI: the fixes that were test switches, on by default
+
+hdmi.rearm_changed (a TV that changes its EDID while starting: re-arm instead of a white screen),
+hdmi.verde_hotplug_guard, hdmi.verde_hide_hdr (only acts with verde_infoframes off), hdmi.verde_vrr_msa (only
+acts with verde_vrr on), hdmi.verde_hdcp=3 (what the official driver sends on FLAVA3 by default: HDCP off with the
+HDCP 2.2 bit set; now also sent on VERDE at init and resume, as the PS5 OS does) and hdmi.audio_channels=2 (the
+chip set up for stereo, the output almost everyone uses; 0 restores the most the sink advertises, for 5.1 and 7.1
+PCM). Each can still be set back on the kernel command line.
+
+Left off on purpose: hdmi.verde_vrr, a feature that failed on the one TV tested.
+
+From ps5-verde-4k60-tmds.patch:
+
+PS5: HDMI: VERDE 2160p60 back on TMDS (FRL for it opt-in: hdmi.verde_frl_4k60), so Game Mode keeps HDMI audio
+
+v3.0 switched hdmi.verde_frl on by default. From then on every 2160p60 mode with deep colour on VERDE went over
+FRL (PR #74's verde_frl_setup, which mutes audio and sets up the audio clock for FRL), and Game Mode, which starts
+at the TV's native 4K, had no sound on VERDE consoles while the desktop at a lower resolution had (Ignis, #90).
+2160p60 uses the TMDS path it used up to v2.16 again, where HDR still goes out as 12-bit YCbCr 4:2:2;
+hdmi.verde_frl_4k60=1 restores the FRL route. 2160p100/120 cannot go over TMDS and keep FRL.
+Compiles without warnings; not run on a console.
+
+From ps5-hdmi-verde-unplug.patch:
+
+PS5: HDMI: hdmi.verde_hotplug_guard resets on an unplug, as upstream (official c8fe83a)
+
+The guard (ps5-hdmi-verde-switches.patch, on by default since ps5-hdmi-fixes-on.patch) stops re-arming after 5
+announcements of an unchanged EDID in 120 s, "until a replug". Upstream clears the count on the unplug event
+(0x01) in its notification handler; this driver's handler has no 0x01 branch, so the count was only cleared by a
+different EDID. Pulling the cable and plugging the same TV back in brings the same EDID: no re-arm until a reboot.
+
+Not compiled in a full kernel tree yet: checked by applying it on the series' drivers/ps5/hdmi.c and with a
+user-space copy of verde_hotplug_limited() and the handler's branches. Not run on a console.
+
+From ps5-defaults-on.patch:
+
+PS5: no opt-in switches: VERDE InfoFrames, deep colour, FRL, VRR and the scanout segment are the defaults
+
+hdmi.verde_infoframes, hdmi.verde_deep_colour and hdmi.verde_frl were off here and switched on by the image's
+kernel arguments since v3.0, amdgpu.ps5_scanout_segment=256 since v3.4: the defaults are now in the kernel and the
+arguments are gone. hdmi.verde_vrr is on as well; it acts when VRR is enabled on a VERDE console.
+
+hdmi.verde_frl_4k60 is removed together with the route it opened: 2160p60 over FRL is what took Game Mode's HDMI
+audio away on VERDE (v3.0 to v3.2), so it stays on TMDS and there is nothing left to opt into.
+
+From ps5-flava3-hdcp.patch:
+
+PS5: HDMI: FLAVA3: HDCP off before each output start, and an HDCP failure (event 0x04) stopped and unmuted (#97)
+
+On an original PS5 with a 1440p monitor, every change of resolution or refresh rate after boot left the screen
+black until a cold start (petewins, #97): the mode was set, the desktop kept rendering, and the chip announced
+event 0x04 about 3.1 s after each mode set.
+
+rmux's base driver knows this event: FLAVA3 starts HDCP together with the output unless the 5/1 command turned it
+off, and where the display fails it the chip mutes the picture about 3 s later. The base sends "HDCP off" (5/1,
+mode 3) at HDMI init and before every setup, and on event 0x04 within 5 s of an output start it stops HDCP and
+unmutes picture and sound. This driver did neither: it read 0x04 as "picture up" and only cancelled a re-arm.
+
+Both are back, on by default:
+ - hdmi.flava3_hdcp (default 3, as the base's hdcp_mode): the mode sent at init and before each setup, the same
+   18 bytes as the base's message. -1 sends nothing and switches the recovery off (the behaviour before this).
+ - Event 0x04 within 5 s of a FLAVA3 output start: HDCP stopped, picture and sound unmuted, one line in the log
+   with the time since the start. The window closes when a mode set mutes the output or the display is
+   unplugged, so a wanted mute is never undone. The unmute is skipped while the VRR follow block still owns it,
+   and its two writes do not go through the shared i2c_ctx, which a mode set may be filling at that moment.
+
+The notify debug line now shows up to 16 bytes of an event instead of 4 (an EDID announcement keeps 4).
+
+Compiles without warnings on the full series; the three chip messages compared byte for byte with the base's
+HDCP message and this driver's own unmute calls. Not run on a console: whether it cures #97 is for its reporter
+to confirm.
+
+From ps5-flava3-hdcp-log.patch:
+
+PS5: HDMI: FLAVA3: log each step of the event 0x04 recovery (#97)
+
+petewins triggered the recovery from ps5-flava3-hdcp.patch on v3.4.3: the log said "picture and sound unmuted"
+and the screen stayed black. The line only carried stopHdcpHw()'s result, and said "unmuted" even when the
+picture unmute was left to the VRR follow block. It now gives the result of the HDCP stop, of the picture unmute
+(or that it was left to the VRR block) and of the sound unmute. No change in what is done.
+
+From ps5-hdmi-bt2020-rgb.patch:
+
+PS5: HDMI: list BT.2020 RGB for a display with HDR10 and BT.2020 YCC only (#110)
+
+Gamescope offers HDR only to a display whose EDID colorimetry block lists BT.2020 RGB together with PQ. A TCL
+P7K lists BT.2020 YCC alone: HDR works on it from the desktop (KWin doesn't ask for the RGB bit) and Game Mode
+says the display has no HDR (jon-torres, #110). His own EDID override couldn't stick: the driver takes the EDID
+from the bridge at every announcement.
+
+For such a display (HDR static metadata with PQ, BT.2020 YCC set, RGB not set) the driver sets the RGB bit in
+the EDID Linux sees and corrects the block's checksum. Nothing changes for any other display.
+hdmi.bt2020_rgb=0 leaves the EDID alone.
+
+The EDID function was run on six synthetic EDIDs (the TCL case, RGB already set, no PQ, no BT.2020, no
+colorimetry block, a truncated announcement). Not run on a console.
 ---
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
-index 52390f05c..82baa3316 100644
+index 52390f05c..2beed9fe2 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 @@ -88,10 +88,9 @@
@@ -217,7 +456,7 @@ index 52390f05c..82baa3316 100644
  static void dm_ps5_hotplug_handler(void *data)
  {
  	struct amdgpu_display_manager *dm = data;
-@@ -1418,6 +1500,12 @@ static void dm_ps5_hotplug_handler(void *data)
+@@ -1418,6 +1500,13 @@ static void dm_ps5_hotplug_handler(void *data)
   * - Vblank support
   * - Debug FS entries, if enabled
   */
@@ -225,17 +464,19 @@ index 52390f05c..82baa3316 100644
 +static struct drm_device *ps5_frl_fallback_dev;
 +static struct delayed_work ps5_frl_fallback_work;
 +static void dm_ps5_frl_fallback_kick(void);
++static void dm_ps5_vrr_fallback_kick(void);
 +#endif
 +
  static int dm_hw_init(struct amdgpu_ip_block *ip_block)
  {
  	struct amdgpu_device *adev = ip_block->adev;
-@@ -1435,10 +1523,10 @@ static int dm_hw_init(struct amdgpu_ip_block *ip_block)
+@@ -1435,10 +1524,11 @@ static int dm_hw_init(struct amdgpu_ip_block *ip_block)
  	/* HDMI uses controller notifications; USB-C uses its physical HPD. */
  	INIT_DELAYED_WORK(&adev->dm.ps5_hotplug_work, dm_ps5_hotplug_work_func);
  	INIT_DELAYED_WORK(&adev->dm.ps5_hdmi_resetup_work, dm_ps5_hdmi_resetup_work_func);
 +	ps5_frl_fallback_dev = adev_to_drm(adev);
 +	hdmi_set_frl_fallback(dm_ps5_frl_fallback_kick);
++	hdmi_set_vrr_fallback(dm_ps5_vrr_fallback_kick);
  	adev->dm.ps5_hdmi_resetup_until = jiffies;
  	hdmi_set_hotplug_handler(dm_ps5_hotplug_handler, &adev->dm);
 -	ps5_frl_fallback_dev = adev_to_drm(adev);
@@ -243,18 +484,23 @@ index 52390f05c..82baa3316 100644
  	amdgpu_dm_ps5_usbc_init(&adev->dm);
  #endif
  	amdgpu_dm_hpd_init(adev);
-@@ -1474,9 +1562,9 @@ static int dm_hw_fini(struct amdgpu_ip_block *ip_block)
+@@ -1472,11 +1562,13 @@ static int dm_hw_fini(struct amdgpu_ip_block *ip_block)
+ 
+ #ifdef CONFIG_X86_PS5
  	hdmi_set_hotplug_handler(NULL, NULL);
++	/* before the cancel: the callback queues the setup work. NULL also waits for a link check that read it. */
++	hdmi_set_vrr_fallback(NULL);
++	WRITE_ONCE(ps5_frl_fallback_dev, NULL);	/* the kick checks it: nothing queues the setup work after this */
  	cancel_delayed_work_sync(&adev->dm.ps5_hotplug_work);
  	cancel_delayed_work_sync(&adev->dm.ps5_hdmi_resetup_work);
 +	hdmi_set_frl_fallback(NULL);
  	cancel_delayed_work_sync(&ps5_frl_fallback_work);
- 	ps5_frl_fallback_dev = NULL;
+-	ps5_frl_fallback_dev = NULL;
 -	ps5_frl_fallback_crtcs = 0;
  	amdgpu_dm_ps5_usbc_stop(&adev->dm);
  #endif
  	amdgpu_dm_hpd_fini(adev);
-@@ -4194,6 +4282,12 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+@@ -4194,6 +4286,12 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
  			if (acrtc_state->freesync_vrr_info_changed)
  				bundle->stream_update.vrr_infopacket =
  					&acrtc_state->stream->vrr_infopacket;
@@ -267,7 +513,7 @@ index 52390f05c..82baa3316 100644
  		}
  	}
  
-@@ -5059,43 +5153,29 @@ static void amdgpu_dm_update_hdcp(struct drm_atomic_commit *state)
+@@ -5059,43 +5157,29 @@ static void amdgpu_dm_update_hdcp(struct drm_atomic_commit *state)
  }
  
  #ifdef CONFIG_X86_PS5
@@ -329,7 +575,7 @@ index 52390f05c..82baa3316 100644
  
  	for (i = 0; i < stream->audio_info.mode_count; i++) {
  		if (stream->audio_info.modes[i].channel_count > channels)
-@@ -5106,55 +5186,12 @@ static int dm_ps5_hdmi_enable(struct dc_stream_state *stream,
+@@ -5106,55 +5190,12 @@ static int dm_ps5_hdmi_enable(struct dc_stream_state *stream,
  	if (channels == 0)
  		channels = 2;
  
@@ -389,7 +635,7 @@ index 52390f05c..82baa3316 100644
  }
  #endif
  
-@@ -5260,6 +5297,121 @@ STATIC_IFN_KUNIT void dm_enable_per_frame_crtc_master_sync(struct dc_state *cont
+@@ -5260,6 +5301,136 @@ STATIC_IFN_KUNIT void dm_enable_per_frame_crtc_master_sync(struct dc_state *cont
  }
  EXPORT_IF_KUNIT(dm_enable_per_frame_crtc_master_sync);
  
@@ -411,6 +657,19 @@ index 52390f05c..82baa3316 100644
 +static void dm_ps5_frl_fallback_kick(void)
 +{
 +	mod_delayed_work(system_dfl_wq, &ps5_frl_fallback_work, 0);
++}
++
++/*
++ * VERDE VRR failed for the display (hdmi.verde_vrr): the HDMI setup again, the same mode at fixed refresh. The
++ * setup work withdraws the connector's VRR capability first (hdmi.c says VRR is blocked) and forces the commit.
++ */
++static void dm_ps5_vrr_fallback_kick(void)
++{
++	struct drm_device *dev = READ_ONCE(ps5_frl_fallback_dev);
++
++	if (dev)
++		mod_delayed_work(system_dfl_wq, &drm_to_adev(dev)->dm.ps5_hdmi_resetup_work,
++				 msecs_to_jiffies(100));
 +}
 +
 +static int dm_ps5_commit_mode(struct drm_connector *connector, const struct drm_display_mode *mode)
@@ -470,7 +729,9 @@ index 52390f05c..82baa3316 100644
 +		    !connector->state->crtc->state->active)
 +			continue;
 +		cur = &connector->state->crtc->state->mode;
-+		if (drm_match_cea_mode(cur) != 118 && drm_match_cea_mode(cur) != 117)
++		/* VERDE with verde_frl: 2160p60 deep colour is an FRL setup too; the same mode comes back at 8 bpc */
++		if (drm_match_cea_mode(cur) != 118 && drm_match_cea_mode(cur) != 117 &&
++		    !(drm_match_cea_mode(cur) == 97 && ps5_hdmi_verde_frl()))
 +			continue;
 +		changed = true;
 +		list_for_each_entry(mode, &connector->modes, head) {
@@ -511,7 +772,7 @@ index 52390f05c..82baa3316 100644
  /**
   * amdgpu_dm_atomic_commit_tail() - AMDgpu DM's commit tail implementation.
   * @state: The atomic state to commit
-@@ -5302,23 +5454,24 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5302,23 +5473,22 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  		    (old_crtc_state->active &&
  		    (!new_crtc_state->active ||
  		     drm_atomic_crtc_needs_modeset(new_crtc_state)))) {
@@ -538,11 +799,9 @@ index 52390f05c..82baa3316 100644
 +					sceHdmiSetVrrMode(ps5_hdmi_vrr_possible() &&
 +							  dm_new_crtc_state->freesync_config.state == VRR_STATE_ACTIVE_VARIABLE);
 +					sceHdmiInitVideoConfig();
-+				} else if (ps5_hdmi_sleep_mute()) {
++				} else {
 +					/* Output going down: stay muted and leave HDR, or the TV flickers until the picture returns. */
 +					sceHdmiSetHdrConfig(NULL, false);
-+				} else {
-+					sceHdmiInitVideoConfig();
  				}
 -				/* Init failures are logged; the video setup result decides. */
 -				sceHdmiInitVideoConfig();
@@ -550,7 +809,7 @@ index 52390f05c..82baa3316 100644
  			}
  		}
  	}
-@@ -5339,45 +5492,24 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5339,45 +5509,24 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  		if (new_crtc_state->active &&
  		    (!old_crtc_state->active ||
  		     drm_atomic_crtc_needs_modeset(new_crtc_state))) {
@@ -611,7 +870,7 @@ index 52390f05c..82baa3316 100644
  		}
  	}
  #endif
-@@ -5409,15 +5541,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5409,15 +5558,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  		dm_new_crtc_state = to_dm_crtc_state(new_crtc_state);
  		dm_old_crtc_state = to_dm_crtc_state(old_crtc_state);
  
@@ -627,7 +886,7 @@ index 52390f05c..82baa3316 100644
  		scaling_changed = is_scaling_state_different(dm_new_con_state,
  							     dm_old_con_state);
  
-@@ -5449,12 +5572,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5449,12 +5589,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  				= amdgpu_dm_get_output_color_space(&dm_new_crtc_state->stream->timing, new_con_state);
  
  			stream_update.output_color_space = &dm_new_crtc_state->stream->output_color_space;
@@ -640,7 +899,7 @@ index 52390f05c..82baa3316 100644
  		}
  
  		if (abm_changed) {
-@@ -5597,6 +5714,18 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5597,6 +5731,18 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  
  		if (dm_new_crtc_state->stream)
  			amdgpu_dm_commit_planes(state, dev, dm, crtc, wait_for_vblank);
@@ -659,7 +918,7 @@ index 52390f05c..82baa3316 100644
  	}
  
  	/* Enable writeback */
-@@ -5802,30 +5931,6 @@ static int dm_update_crtc_state(struct amdgpu_display_manager *dm,
+@@ -5802,30 +5948,6 @@ static int dm_update_crtc_state(struct amdgpu_display_manager *dm,
  			goto fail;
  		}
  
@@ -690,6 +949,29 @@ index 52390f05c..82baa3316 100644
  		/*
  		 * TODO: Check VSDB bits to decide whether this should
  		 * be enabled or not.
+@@ -6024,6 +6146,22 @@ static int dm_update_crtc_state(struct amdgpu_display_manager *dm,
+ 	/* Update Freesync settings. */
+ 	amdgpu_dm_get_freesync_config_for_crtc(dm_new_crtc_state,
+ 				     dm_new_conn_state);
++#ifdef CONFIG_X86_PS5
++	/*
++	 * VERDE VRR (hdmi.verde_vrr): only the modes the bridge follows have it, as in the official freesync code;
++	 * the others are fixed refresh. FLAVA3 and VERDE without verde_vrr are not touched.
++	 */
++	if (dm_new_crtc_state->vrr_supported && aconnector && ps5_hdmi_verde_vrr() &&
++	    ps5_dm_is_hdmi_connector(aconnector) &&
++	    !ps5_hdmi_verde_vrr_allowed(&new_crtc_state->mode)) {
++		dm_new_crtc_state->vrr_supported = false;
++		memset(&dm_new_crtc_state->freesync_config, 0, sizeof(dm_new_crtc_state->freesync_config));
++		dm_new_crtc_state->freesync_config.state = VRR_STATE_UNSUPPORTED;
++		dm_new_crtc_state->stream->ignore_msa_timing_param = false;
++		memset(&dm_new_crtc_state->stream->adaptive_sync_infopacket, 0,
++		       sizeof(dm_new_crtc_state->stream->adaptive_sync_infopacket));
++	}
++#endif
+ 
+ 	return ret;
+ 
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
 index ab32cc453..07d3e8812 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
@@ -800,7 +1082,7 @@ index ab32cc453..07d3e8812 100644
 +
  #endif /* __AMDGPU_DM_H__ */
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
-index 32b98290c..bf21a797c 100644
+index 32b98290c..dc6f0b7e8 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
 @@ -42,9 +42,6 @@
@@ -836,7 +1118,7 @@ index 32b98290c..bf21a797c 100644
  	return color_space;
  }
  EXPORT_IF_KUNIT(amdgpu_dm_get_output_color_space);
-@@ -904,117 +885,39 @@ bool dm_ps5_is_hdmi_connector(struct drm_connector *connector)
+@@ -904,117 +885,60 @@ bool dm_ps5_is_hdmi_connector(struct drm_connector *connector)
  	return link && link->ep_type == DISPLAY_ENDPOINT_PHY && !link->ps5_usbc;
  }
  
@@ -862,16 +1144,37 @@ index 32b98290c..bf21a797c 100644
 -	    !isHdmiSink422(info) ||
 -	    timing->pixel_encoding != PIXEL_ENCODING_RGB ||
 -	    timing->display_color_depth < COLOR_DEPTH_121212)
-+	    !(info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422)) ||
-+	    timing->pixel_encoding != PIXEL_ENCODING_RGB)
++	    !(info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422)))
  		return;
  	if (state->colorspace != DRM_MODE_COLORIMETRY_BT2020_RGB &&
  	    state->colorspace != DRM_MODE_COLORIMETRY_BT2020_YCC)
  		return;
 -	/* Preserve the stock 1080p60 and 2160p60 HDR rule when disabled. */
 -	if (!getHdmiExtendedModes() && vic != 16 && vic != 97)
-+	if (vic != 16 && vic != 97) /* 1080p60, 2160p60 */
++	/*
++	 * VERDE over FRL (2160p100/120): the stream is already 4:2:2, at the 8 bpc every PS5 connector is held to
++	 * (drm_atomic.c). HDR10 goes out at 10 bpc, the most the HBR3 x4 link carries in 4:2:2 (12 does not fit).
++	 */
++	if (ps5_hdmi_verde_bpc_limited() && timing->pixel_encoding == PIXEL_ENCODING_YCBCR422) {
++		if ((vic == 117 || vic == 118) && timing->display_color_depth < COLOR_DEPTH_101010 &&
++		    !drm_hdmi_infoframe_set_hdr_metadata(&frame, state) &&
++		    frame.eotf == HDMI_EOTF_SMPTE_ST2084)
++			timing->display_color_depth = COLOR_DEPTH_101010;
++		return;
++	}
++	if (timing->pixel_encoding != PIXEL_ENCODING_RGB)
  		return;
++	/*
++	 * VERDE with verde_deep_colour: HDR keeps RGB where the TMDS clock carries 10 bpc or more (the stream
++	 * already got that depth), and goes out as 12 bpc 4:2:2 at any mode where it does not (1440p120,
++	 * 2160p60 over TMDS), so HDR is never sent at 8 bpc. Without it, Bazzite's 1080p60/2160p60 rule.
++	 */
++	if (ps5_hdmi_verde_deep_colour()) {
++		if (timing->display_color_depth >= COLOR_DEPTH_101010)
++			return;
++	} else if (vic != 16 && vic != 97) { /* 1080p60, 2160p60 */
++		return;
++	}
  	if (drm_hdmi_infoframe_set_hdr_metadata(&frame, state) ||
  	    frame.eotf != HDMI_EOTF_SMPTE_ST2084)
  		return;
@@ -966,7 +1269,7 @@ index 32b98290c..bf21a797c 100644
  #endif
  
  STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
-@@ -1129,20 +1032,10 @@ STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
+@@ -1129,19 +1053,35 @@ STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
  
  #ifdef CONFIG_X86_PS5
  	dm_ps5_set_hdr_timing(timing_out, mode_in, connector_state);
@@ -983,15 +1286,39 @@ index 32b98290c..bf21a797c 100644
 -		else if (dm_ps5_select_frl_plan(mode_in, connector_state, requested_bpc,
 -						&probe) == PS5_HDMI_PLAN_OK)
 -			dm_ps5_apply_frl_timing(timing_out, &probe);
--	}
-+	/* Deeper RGB comes out of the bridges as posterized contours; HDR is 4:2:2 at 12 bpc anyway. */
++	/* VERDE with verde_frl, 2160p60: RGB goes over FRL at the depth the sink and the request allow, not clamped to the sink's TMDS clock. */
 +	if (timing_out->pixel_encoding == PIXEL_ENCODING_RGB &&
-+	    timing_out->display_color_depth > COLOR_DEPTH_888)
-+		timing_out->display_color_depth = COLOR_DEPTH_888;
++	    ps5_hdmi_verde_bpc_limited() && connector_state &&
++	    dm_ps5_is_hdmi_connector(connector_state->connector) &&
++	    ps5_hdmi_verde_frl_deep(mode_in)) {
++		timing_out->display_color_depth = amdgpu_dm_convert_color_depth_from_display_info(
++			connector, false, ps5_hdmi_bpc_limit(mode_in, info, requested_bpc));
++	} else if (timing_out->pixel_encoding == PIXEL_ENCODING_RGB &&
++		   timing_out->display_color_depth > COLOR_DEPTH_888) {
++		/*
++		 * Deeper RGB comes out of the bridges as posterized contours; HDR is 4:2:2 at 12 bpc anyway.
++		 * VERDE with verde_deep_colour: deeper RGB up to what the sink's TMDS clock carries.
++		 */
++		if (ps5_hdmi_verde_bpc_limited() && connector_state &&
++		    dm_ps5_is_hdmi_connector(connector_state->connector)) {
++			unsigned int bpc = ps5_hdmi_bpc_limit(mode_in, info,
++				amdgpu_dm_convert_dc_color_depth_into_bpc(timing_out->display_color_depth));
++
++			if (bpc < 10)
++				timing_out->display_color_depth = COLOR_DEPTH_888;
++			else if (bpc < 12)
++				timing_out->display_color_depth = min(timing_out->display_color_depth,
++								      COLOR_DEPTH_101010);
++			else
++				timing_out->display_color_depth = min(timing_out->display_color_depth,
++								      COLOR_DEPTH_121212);
++		} else {
++			timing_out->display_color_depth = COLOR_DEPTH_888;
++		}
+ 	}
  #endif
  
- 	stream->output_color_space = amdgpu_dm_get_output_color_space(timing_out, connector_state);
-@@ -1721,6 +1614,28 @@ create_stream_for_sink(struct drm_connector *connector,
+@@ -1721,6 +1661,28 @@ create_stream_for_sink(struct drm_connector *connector,
  	if (recalculate_timing)
  		drm_mode_set_crtcinfo(&saved_mode, 0);
  
@@ -1020,7 +1347,7 @@ index 32b98290c..bf21a797c 100644
  	/*
  	 * If scaling is enabled and refresh rate didn't change
  	 * we copy the vic and polarities of the old timings
-@@ -2135,12 +2050,8 @@ void amdgpu_dm_connector_funcs_reset(struct drm_connector *connector)
+@@ -2135,12 +2097,8 @@ void amdgpu_dm_connector_funcs_reset(struct drm_connector *connector)
  	if (!state)
  		return;
  
@@ -1034,7 +1361,19 @@ index 32b98290c..bf21a797c 100644
  
  	kfree(old_state);
  
-@@ -2176,11 +2087,6 @@ amdgpu_dm_connector_atomic_duplicate_state(struct drm_connector *connector)
+@@ -2151,6 +2109,11 @@ void amdgpu_dm_connector_funcs_reset(struct drm_connector *connector)
+ 	state->underscan_hborder = 0;
+ 	state->underscan_vborder = 0;
+ 	state->base.max_requested_bpc = 8;
++#ifdef CONFIG_X86_PS5
++	/* VERDE with verde_deep_colour or verde_frl: the connector offers 8-12 bpc; nothing in userspace raises it. */
++	if (ps5_hdmi_verde_bpc_limited() && dm_ps5_is_hdmi_connector(connector))
++		state->base.max_requested_bpc = 12;
++#endif
+ 	state->vcpi_slots = 0;
+ 	state->pbn = 0;
+ 
+@@ -2176,11 +2139,6 @@ amdgpu_dm_connector_atomic_duplicate_state(struct drm_connector *connector)
  		return NULL;
  
  	__drm_atomic_helper_connector_duplicate_state(connector, &new_state->base);
@@ -1046,7 +1385,7 @@ index 32b98290c..bf21a797c 100644
  
  	new_state->freesync_capable = state->freesync_capable;
  	new_state->abm_level = state->abm_level;
-@@ -2194,15 +2100,6 @@ amdgpu_dm_connector_atomic_duplicate_state(struct drm_connector *connector)
+@@ -2194,15 +2152,6 @@ amdgpu_dm_connector_atomic_duplicate_state(struct drm_connector *connector)
  }
  EXPORT_IF_KUNIT(amdgpu_dm_connector_atomic_duplicate_state);
  
@@ -1062,7 +1401,7 @@ index 32b98290c..bf21a797c 100644
  STATIC_IFN_KUNIT int
  amdgpu_dm_connector_late_register(struct drm_connector *connector)
  {
-@@ -2279,7 +2176,7 @@ static const struct drm_connector_funcs amdgpu_dm_connector_funcs = {
+@@ -2279,7 +2228,7 @@ static const struct drm_connector_funcs amdgpu_dm_connector_funcs = {
  	.fill_modes = drm_helper_probe_single_connector_modes,
  	.destroy = amdgpu_dm_connector_destroy,
  	.atomic_duplicate_state = amdgpu_dm_connector_atomic_duplicate_state,
@@ -1071,7 +1410,32 @@ index 32b98290c..bf21a797c 100644
  	.atomic_set_property = amdgpu_dm_connector_atomic_set_property,
  	.atomic_get_property = amdgpu_dm_connector_atomic_get_property,
  	.late_register = amdgpu_dm_connector_late_register,
-@@ -2633,25 +2530,6 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
+@@ -2569,6 +2518,12 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
+ 			encoding_mask |= BIT(PIXEL_ENCODING_YCBCR420);
+ 	}
+ 
++#ifdef CONFIG_X86_PS5
++	/* VERDE with verde_deep_colour or verde_frl: a depth the HDMI side cannot carry gives a black screen. */
++	if (ps5_hdmi_verde_bpc_limited() && dm_ps5_is_hdmi_connector(connector))
++		requested_bpc = ps5_hdmi_bpc_limit(drm_mode, info, requested_bpc);
++#endif
++
+ 	/*
+ 	 * Build the set of bit depths to try, high-to-low. Start from the
+ 	 * atomic-requested cap and clear anything the sink cannot do:
+@@ -2589,6 +2544,11 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
+ 
+ 		if (bpc == 6 && is_hdmi_ep)
+ 			continue;
++#ifdef CONFIG_X86_PS5
++		/* VERDE with verde_frl: HDMI has no 6 bpc; without it 2160p100/120 falls through to 4:2:2. */
++		if (bpc == 6 && ps5_hdmi_verde_frl() && dm_ps5_is_hdmi_connector(connector))
++			continue;
++#endif
+ 
+ 		if (info->bpc && bpc > info->bpc)
+ 			continue;
+@@ -2633,25 +2593,6 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
  				return NULL;
  			}
  
@@ -1097,7 +1461,7 @@ index 32b98290c..bf21a797c 100644
  			dc_result = dc_validate_stream(adev->dm.dc, stream);
  
  			if (dc_result == DC_OK &&
-@@ -2702,9 +2580,13 @@ enum drm_mode_status amdgpu_dm_connector_mode_valid(struct drm_connector *connec
+@@ -2702,9 +2643,13 @@ enum drm_mode_status amdgpu_dm_connector_mode_valid(struct drm_connector *connec
  	struct amdgpu_dm_connector *aconnector = to_amdgpu_dm_connector(connector);
  
  #ifdef CONFIG_X86_PS5
@@ -1114,7 +1478,7 @@ index 32b98290c..bf21a797c 100644
  		return MODE_ERROR;
  #endif
  
-@@ -2837,30 +2719,6 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
+@@ -2837,30 +2782,6 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
  	if (!crtc)
  		return 0;
  
@@ -1145,7 +1509,7 @@ index 32b98290c..bf21a797c 100644
  	if (new_con_state->privacy_screen_sw_state != old_con_state->privacy_screen_sw_state) {
  		new_crtc_state = drm_atomic_get_crtc_state(state, crtc);
  		if (IS_ERR(new_crtc_state))
-@@ -2882,11 +2740,7 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
+@@ -2882,11 +2803,7 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
  		if (IS_ERR(new_crtc_state))
  			return PTR_ERR(new_crtc_state);
  
@@ -1158,7 +1522,7 @@ index 32b98290c..bf21a797c 100644
  	}
  
  	if (!drm_connector_atomic_hdr_metadata_equal(old_con_state, new_con_state)) {
-@@ -2916,17 +2770,6 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
+@@ -2916,17 +2833,6 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
  			!new_con_state->hdr_output_metadata;
  	}
  
@@ -1176,7 +1540,7 @@ index 32b98290c..bf21a797c 100644
  	return 0;
  }
  
-@@ -3359,50 +3202,6 @@ STATIC_IFN_KUNIT void amdgpu_dm_connector_add_freesync_modes(struct drm_connecto
+@@ -3359,50 +3265,6 @@ STATIC_IFN_KUNIT void amdgpu_dm_connector_add_freesync_modes(struct drm_connecto
  }
  EXPORT_IF_KUNIT(amdgpu_dm_connector_add_freesync_modes);
  
@@ -1227,7 +1591,7 @@ index 32b98290c..bf21a797c 100644
  static int amdgpu_dm_connector_get_modes(struct drm_connector *connector)
  {
  	struct amdgpu_dm_connector *amdgpu_dm_connector =
-@@ -3434,13 +3233,13 @@ static int amdgpu_dm_connector_get_modes(struct drm_connector *connector)
+@@ -3434,13 +3296,13 @@ static int amdgpu_dm_connector_get_modes(struct drm_connector *connector)
  		}
  	} else {
  		amdgpu_dm_connector_ddc_get_modes(connector, drm_edid);
@@ -1245,7 +1609,7 @@ index 32b98290c..bf21a797c 100644
  	}
  	amdgpu_dm_fbc_init(connector);
  
-@@ -3569,9 +3368,12 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+@@ -3569,9 +3431,12 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
  		break;
  	}
  
@@ -1258,16 +1622,27 @@ index 32b98290c..bf21a797c 100644
  
  	if (connector_type == DRM_MODE_CONNECTOR_HDMIA
  		|| (connector_type == DRM_MODE_CONNECTOR_DisplayPort && !aconnector->mst_root))
-@@ -3587,22 +3389,24 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+@@ -3587,22 +3452,35 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
  				adev->mode_info.underscan_vborder_property,
  				0);
  
 +#ifdef CONFIG_X86_PS5
-+	/* The bridges take 8 bpc RGB only, so the property offers nothing else. */
-+	if (!aconnector->mst_root)
-+		drm_connector_attach_max_bpc_property(&aconnector->base, 8, 8);
++	/*
++	 * The bridges take 8 bpc RGB only, so the property offers nothing else; VERDE with verde_deep_colour
++	 * also takes 10 and 12 bpc, the TMDS clock limit is applied per mode, and with verde_frl 2160p60 does.
++	 */
++	if (ps5_hdmi_verde_bpc_limited() && dm_ps5_is_hdmi_connector(&aconnector->base)) {
++		if (!aconnector->mst_root)
++			drm_connector_attach_max_bpc_property(&aconnector->base, 8, 12);
 +
-+	aconnector->base.state->max_bpc = 8;
++		aconnector->base.state->max_bpc = 12;
++		aconnector->base.state->max_requested_bpc = 12;
++	} else {
++		if (!aconnector->mst_root)
++			drm_connector_attach_max_bpc_property(&aconnector->base, 8, 8);
++
++		aconnector->base.state->max_bpc = 8;
++	}
 +#else
  	if (!aconnector->mst_root)
  		drm_connector_attach_max_bpc_property(&aconnector->base, 8, 16);
@@ -1289,7 +1664,30 @@ index 32b98290c..bf21a797c 100644
  
  	if (connector_type == DRM_MODE_CONNECTOR_HDMIA) {
  		if (!drm_mode_create_hdmi_colorspace_property(&aconnector->base, supported_colorspaces))
-@@ -3938,7 +3742,8 @@ void dm_ps5_hdmi_resetup_work_func(struct work_struct *work)
+@@ -3923,6 +3801,22 @@ void dm_restore_drm_connector_state(struct drm_device *dev,
+ }
+ 
+ #ifdef CONFIG_X86_PS5
++/*
++ * VERDE VRR failed for this display (hdmi.verde_vrr): the connector stops being VRR capable before the same mode is
++ * set up again, so the new stream is fixed refresh; amdgpu_dm_update_freesync_caps() keeps it so until the EDID changes.
++ */
++static void dm_ps5_vrr_withdraw(struct drm_connector *connector)
++{
++	struct amdgpu_dm_connector *aconnector = to_amdgpu_dm_connector(connector);
++
++	to_dm_connector_state(connector->state)->freesync_capable = false;
++	aconnector->min_vfreq = 0;
++	aconnector->max_vfreq = 0;
++	aconnector->as_type = ADAPTIVE_SYNC_TYPE_NONE;
++	if (connector->vrr_capable_property)
++		drm_connector_set_vrr_capable_property(connector, false);
++}
++
+ void dm_ps5_hdmi_resetup_work_func(struct work_struct *work)
+ {
+ 	struct amdgpu_display_manager *dm =
+@@ -3938,10 +3832,14 @@ void dm_ps5_hdmi_resetup_work_func(struct work_struct *work)
  
  	drm_connector_list_iter_begin(dev, &iter);
  	drm_for_each_connector_iter(connector, &iter) {
@@ -1299,7 +1697,13 @@ index 32b98290c..bf21a797c 100644
  		    !connector->state || !connector->encoder)
  			continue;
  
-@@ -4318,6 +4123,53 @@ void amdgpu_dm_update_freesync_caps(struct drm_connector *connector,
++		if (ps5_hdmi_vrr_block() == 2)
++			dm_ps5_vrr_withdraw(connector);
++
+ 		acrtc = to_amdgpu_crtc(connector->encoder->crtc);
+ 		/* Nothing to set up again if the link didn't train. */
+ 		if (acrtc && to_dm_crtc_state(acrtc->base.state)->stream &&
+@@ -4318,6 +4216,61 @@ void amdgpu_dm_update_freesync_caps(struct drm_connector *connector,
  	    !sink->edid_caps.freesync_vcp_code)
  		freesync_capable = false;
  
@@ -1307,10 +1711,18 @@ index 32b98290c..bf21a797c 100644
 +	if (ps5_dm_is_hdmi_bridge(amdgpu_dm_connector)) {
 +		static int ps5_vrr_logged = -1;
 +		const char *src = "none";
-+		int lo = 0, hi = 0, key;
++		int lo = 0, hi = 0, key, block;
 +
 +		/* the TV's own VRR range (the generic DP path can't see past the HDMI chip) */
 +		freesync_capable = !ps5_hdmi_vrr_range(&lo, &hi, &src);
++		/* VERDE (hdmi.verde_vrr): only a sink with HDMI VRR, and not one VRR failed with; FLAVA3 has no block */
++		block = ps5_hdmi_vrr_block();
++		if (block) {
++			freesync_capable = false;
++			lo = hi = 0;
++			src = block == 1 ? "no HDMI VRR in the EDID" :
++			      "a VRR setup failed with this display, fixed refresh until its EDID changes";
++		}
 +		amdgpu_dm_connector->min_vfreq = freesync_capable ? lo : 0;
 +		amdgpu_dm_connector->max_vfreq = freesync_capable ? hi : 0;
 +
@@ -1325,7 +1737,7 @@ index 32b98290c..bf21a797c 100644
 +			amdgpu_dm_connector->as_type = FREESYNC_TYPE_PCON_IN_WHITELIST;
 +		}
 +
-+		key = freesync_capable ? lo | hi << 10 : 0;
++		key = freesync_capable ? lo | hi << 10 : block;
 +		if (key != ps5_vrr_logged) {
 +			ps5_vrr_logged = key;
 +			drm_info(connector->dev, "PS5 VRR: %s, range %d-%d Hz (%s)\n",
@@ -1336,7 +1748,7 @@ index 32b98290c..bf21a797c 100644
 +	} else if (ps5_dm_is_hdmi_connector(amdgpu_dm_connector)) {
 +		static bool ps5_vrr_off_logged;
 +
-+		/* Only FLAVA3's follow mode is known to work: no VRR on VERDE or with hdmi.vrr=0. */
++		/* No VRR on FLAVA3 with hdmi.vrr=0, nor on VERDE without hdmi.verde_vrr. */
 +		freesync_capable = false;
 +		amdgpu_dm_connector->min_vfreq = 0;
 +		amdgpu_dm_connector->max_vfreq = 0;
@@ -1345,7 +1757,7 @@ index 32b98290c..bf21a797c 100644
 +			ps5_vrr_off_logged = true;
 +			drm_info(connector->dev, "PS5 VRR: not offered (%s)\n",
 +				 ps5_hdmi_ic_is_flava3() ? "hdmi.vrr=0" :
-+				 "supported on the FLAVA3 HDMI chip only");
++				 "VERDE: hdmi.verde_vrr=0");
 +		}
 +	}
 +#endif
@@ -1354,7 +1766,7 @@ index 32b98290c..bf21a797c 100644
  	if (do_mccs) {
  		dm_helpers_read_mccs_caps(adev->dm.dc->ctx, amdgpu_dm_connector->dc_link, sink);
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
-index a51cf46d0..e4bc85183 100644
+index a51cf46d0..3b5cb6c27 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
 @@ -37,6 +37,9 @@
@@ -1367,21 +1779,25 @@ index a51cf46d0..e4bc85183 100644
  
  bool amdgpu_dm_is_dc_timing_adjust_needed(struct dm_crtc_state *old_state,
  					  struct dm_crtc_state *new_state)
-@@ -137,7 +140,13 @@ void amdgpu_dm_get_freesync_config_for_crtc(
+@@ -137,7 +140,17 @@ void amdgpu_dm_get_freesync_config_for_crtc(
  	new_crtc_state->stream->allow_freesync = new_crtc_state->vrr_supported;
  
  	if (new_crtc_state->vrr_supported) {
 +#ifdef CONFIG_X86_PS5
-+		/* the HDMI chip: ignore the MSA (DRR) only while VRR is on; the DPCD bit stays clear */
++		/*
++		 * the HDMI chip: ignore the MSA (DRR) only while VRR is on; the DPCD bit stays clear. VERDE with
++		 * hdmi.verde_vrr follows the official policy: whenever VRR is supported on the mode.
++		 */
 +		new_crtc_state->stream->ignore_msa_timing_param =
-+			ps5_dm_is_hdmi_bridge(aconnector) ? new_crtc_state->base.vrr_enabled : true;
++			ps5_dm_is_hdmi_bridge(aconnector) && !ps5_hdmi_verde_vrr() ?
++			new_crtc_state->base.vrr_enabled : true;
 +#else
  		new_crtc_state->stream->ignore_msa_timing_param = true;
 +#endif
  		fs_vid_mode = new_crtc_state->freesync_config.state == VRR_STATE_ACTIVE_FIXED;
  
  		config.min_refresh_in_uhz = aconnector->min_vfreq * 1000000;
-@@ -226,6 +235,10 @@ void amdgpu_dm_update_freesync_state_on_stream(
+@@ -226,6 +239,10 @@ void amdgpu_dm_update_freesync_state_on_stream(
  	}
  
  	aconn = (struct amdgpu_dm_connector *)new_stream->dm_stream_context;
@@ -1392,7 +1808,7 @@ index a51cf46d0..e4bc85183 100644
  
  	if (aconn && (aconn->as_type == FREESYNC_TYPE_PCON_IN_WHITELIST || aconn->vsdb_info.replay_mode)) {
  		pack_sdp_v1_3 = aconn->pack_sdp_v1_3;
-@@ -239,6 +252,34 @@ void amdgpu_dm_update_freesync_state_on_stream(
+@@ -239,6 +256,44 @@ void amdgpu_dm_update_freesync_state_on_stream(
  
  		mod_build_adaptive_sync_infopacket(new_stream, aconn->as_type, NULL,
  					&new_stream->adaptive_sync_infopacket);
@@ -1421,13 +1837,23 @@ index a51cf46d0..e4bc85183 100644
 +				p->sb[2 * i + 1] = f[i] & 0xff;
 +			}
 +			p->sb[10] = 0x01;
++			/* VERDE with hdmi.verde_vrr: Sony's 1440p fields, as the official dm_ps5_set_vrr_sdp() */
++			if (ps5_hdmi_verde_vrr() && t->h_addressable == 2560 && t->v_addressable == 1440) {
++				if (t->pix_clk_100hz >= 2414000 && t->pix_clk_100hz <= 2418000) {
++					p->sb[11] = t->v_front_porch + 1;
++					p->sb[13] = 60;
++				} else if (t->pix_clk_100hz >= 4972000 && t->pix_clk_100hz <= 4978000) {
++					p->sb[11] = t->v_front_porch + 2;
++					p->sb[13] = 120;
++				}
++			}
 +			p->valid = true;
 +		}
 +#endif
  	}
  
  	app_tf = dm_dp_in_hdr_mode(new_stream) ?
-@@ -253,11 +294,25 @@ void amdgpu_dm_update_freesync_state_on_stream(
+@@ -253,11 +308,27 @@ void amdgpu_dm_update_freesync_state_on_stream(
  		app_tf,
  		&vrr_infopacket,
  		pack_sdp_v1_3);
@@ -1435,7 +1861,9 @@ index a51cf46d0..e4bc85183 100644
 +	/* the HDMI chip gets the timing packet instead of the FreeSync one, and only while VRR is on */
 +	if (ps5_bridge) {
 +		vrr_infopacket.valid = false;
-+		if (!amdgpu_dm_crtc_vrr_active(new_crtc_state))
++		/* VERDE with hdmi.verde_vrr keeps the timing packet whenever VRR is supported, as official */
++		if (!amdgpu_dm_crtc_vrr_active(new_crtc_state) &&
++		    !(ps5_hdmi_verde_vrr() && new_crtc_state->vrr_supported))
 +			new_stream->adaptive_sync_infopacket.valid = false;
 +	}
 +#endif
@@ -2055,27 +2483,28 @@ index 2b6ed8302..08d7357e2 100644
  		if (dc->hwss.subvp_pipe_control_lock)
  			dc->hwss.subvp_pipe_control_lock(dc, context, true, should_lock_all_pipes, NULL, subvp_prev_use);
 diff --git a/drivers/gpu/drm/amd/display/dc/link/link_dpms.c b/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
-index 25ec3d38a..bf7f7fc4a 100644
+index 25ec3d38a..b99c95008 100644
 --- a/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
 +++ b/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
-@@ -59,6 +59,10 @@
+@@ -59,6 +59,11 @@
  #include "atomfirmware.h"
  #include "vpg.h"
  
 +#ifdef CONFIG_X86_PS5
 +bool ps5_dm_link_is_hdmi_bridge(const struct dc_link *link);	/* amdgpu_dm.c: VRR on the HDMI chip */
++bool ps5_hdmi_keep_ignore_msa(void);					/* drivers/ps5/hdmi.c: VERDE may ignore MSA timing */
 +#endif
 +
  #define DC_LOGGER \
  	dc_logger
  #define DC_LOGGER_INIT(logger) \
-@@ -1017,6 +1021,11 @@ static void enable_stream_features(struct pipe_ctx *pipe_ctx)
+@@ -1017,6 +1022,11 @@ static void enable_stream_features(struct pipe_ctx *pipe_ctx)
  
  		new_downspread.bits.IGNORE_MSA_TIMING_PARAM =
  				(stream->ignore_msa_timing_param) ? 1 : 0;
 +#ifdef CONFIG_X86_PS5
 +		/* The HDMI chip drops its input lock with MSA ignored (DPCD 0x107 bit 7): keep DRR, keep MSA. */
-+		if (ps5_dm_link_is_hdmi_bridge(link))
++		if (ps5_dm_link_is_hdmi_bridge(link) && !ps5_hdmi_keep_ignore_msa())
 +			new_downspread.bits.IGNORE_MSA_TIMING_PARAM = 0;
 +#endif
  
@@ -3179,7 +3608,7 @@ index a2b12d65a..000000000
 -	return !rate || (rate <= 4 && permitted & BIT(rate));
 -}
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 4ade01ba6..a8c56f116 100755
+index 4ade01ba6..f7570b377 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -3,51 +3,31 @@
@@ -3249,7 +3678,18 @@ index 4ade01ba6..a8c56f116 100755
  struct icc_i2c_msg {
  	u8 code;
  	u16 length;
-@@ -140,7 +120,6 @@ struct i2c_context {
+@@ -113,6 +93,10 @@ struct i2c_cmd_3_5 {
+ 	u8 value;
+ } __packed;
+ 
++struct i2c_cmd_5_1 {
++	u8 value;
++} __packed;
++
+ struct i2c_cmd_5_3 {
+ 	u8 value;
+ } __packed;
+@@ -140,7 +124,6 @@ struct i2c_context {
  };
  
  static struct i2c_context i2c_ctx;
@@ -3257,7 +3697,7 @@ index 4ade01ba6..a8c56f116 100755
  
  static u8 hdmi_ic_type;
  static u8 tmds_polarity;
-@@ -148,230 +127,72 @@ static u8 tmds_ch_swap;
+@@ -148,230 +131,134 @@ static u8 tmds_ch_swap;
  static u8 dp_polarity;
  static u8 dp_ch_swap;
  static bool scrambling;
@@ -3323,8 +3763,7 @@ index 4ade01ba6..a8c56f116 100755
 -	mutex_unlock(&frl_state_lock);
 -	return failed;
 -}
-+static bool sink_scdc;		/* the sink's EDID has an HDMI Forum VSDB with SCDC */
- 
+-
 -static unsigned int frl_get_sink_generation(void)
 -{
 -	unsigned int generation;
@@ -3344,7 +3783,8 @@ index 4ade01ba6..a8c56f116 100755
 -static bool frl_output_safe(void)
 -{
 -	bool safe;
--
++static bool sink_scdc;		/* the sink's EDID has an HDMI Forum VSDB with SCDC */
+ 
 -	mutex_lock(&frl_state_lock);
 -	safe = !frl_cleanup_failed;
 -	mutex_unlock(&frl_state_lock);
@@ -3359,9 +3799,15 @@ index 4ade01ba6..a8c56f116 100755
 -	return atomic64_inc_return(&recovery_request_id);
 -}
 -EXPORT_SYMBOL(ps5_hdmi_recovery_next_request);
--
++static u8 last_edid_id[10];
+ 
 -void ps5_hdmi_recovery_report(const struct ps5_hdmi_recovery_status *status)
--{
++/*
++ * SCDC sink: an HF-VSDB with SCDC_Present, or 4K / 4:2:0-only modes (an HDMI 2.x TV
++ * showing its HDMI 1.4 EDID still lists those and needs the Source Version to come back).
++ */
++static bool edid_has_scdc(const u8 *e, int len)
+ {
 -	mutex_lock(&frl_state_lock);
 -	if (status->generation == frl_sink_generation &&
 -	    (status->request > recovery_status.request ||
@@ -3371,11 +3817,17 @@ index 4ade01ba6..a8c56f116 100755
 -	mutex_unlock(&frl_state_lock);
 -}
 -EXPORT_SYMBOL(ps5_hdmi_recovery_report);
--
++	int ext, i, j;
+ 
 -static int recovery_status_get(char *buf, const struct kernel_param *kp)
 -{
 -	struct ps5_hdmi_recovery_status status;
--
++	if (len < 256)
++		return false;
++	for (ext = 1; ext <= e[0x7e] && (ext + 1) * 128 <= len; ext++) {
++		const u8 *b = &e[ext * 128];
++		int d = b[2];
+ 
 -	mutex_lock(&frl_state_lock);
 -	status = recovery_status;
 -	if (!frl_edid_valid || status.generation != frl_sink_generation)
@@ -3391,80 +3843,6 @@ index 4ade01ba6..a8c56f116 100755
 -		status.actual_millihz / 1000, status.actual_millihz % 1000,
 -		status.actual_width ? status.frl ? "FRL" : "TMDS" : "none",
 -		status.format, status.bpc, status.hdr);
--}
--
--static const struct kernel_param_ops recovery_status_ops = {
--	.get = recovery_status_get,
--};
--module_param_cb(recovery_status, &recovery_status_ops, NULL, 0444);
--MODULE_PARM_DESC(recovery_status, "Last HDMI request, output and bounded recovery result (read only)");
--
--static void frl_mark_failed(unsigned int generation)
--{
--	mutex_lock(&frl_state_lock);
--	if (frl_edid_valid && generation == frl_sink_generation)
--		frl_failed = true;
--	mutex_unlock(&frl_state_lock);
--}
-+static bool rearm = true;
-+module_param(rearm, bool, 0644);
-+MODULE_PARM_DESC(rearm, "Set the picture up again when the same display re-announces itself (default on; test switch)");
-+static bool edid_keep = true;
-+module_param(edid_keep, bool, 0644);
-+MODULE_PARM_DESC(edid_keep, "Keep the previous EDID when an announced one is invalid (default on; test switch)");
-+static bool scdc_writes = true;
-+module_param(scdc_writes, bool, 0644);
-+MODULE_PARM_DESC(scdc_writes, "Write SCDC Source Version and TMDS_Config to every SCDC sink (default on; test switch)");
-+static bool sleep_mute = true;
-+module_param(sleep_mute, bool, 0644);
-+MODULE_PARM_DESC(sleep_mute, "Stay muted and leave HDR when the output goes down (default on; test switch)");
- 
--static void frl_record_failure(const struct ps5_hdmi_plan *plan, bool fatal)
-+bool ps5_hdmi_sleep_mute(void)
- {
--	mutex_lock(&frl_state_lock);
--	if (frl_edid_valid && plan->generation == frl_sink_generation &&
--	    (!READ_ONCE(frl_recovery) || fatal || !frl_failure_add(&frl_failures, plan)))
--		frl_failed = true;
--	mutex_unlock(&frl_state_lock);
-+	return READ_ONCE(sleep_mute);
- }
-+EXPORT_SYMBOL(ps5_hdmi_sleep_mute);
- 
--bool ps5_hdmi_recovery_enabled(void)
-+/*
-+ * SCDC sink: an HF-VSDB with SCDC_Present, or 4K / 4:2:0-only modes (an HDMI 2.x TV
-+ * showing its HDMI 1.4 EDID still lists those and needs the Source Version to come back).
-+ */
-+static bool edid_has_scdc(const u8 *e, int len)
- {
--	return READ_ONCE(frl_recovery);
--}
--EXPORT_SYMBOL(ps5_hdmi_recovery_enabled);
-+	int ext, i, j;
- 
--static int frl_failed_set(const char *val, const struct kernel_param *kp)
--{
--	bool mark;
--	int ret = kstrtobool(val, &mark);
-+	if (len < 256)
-+		return false;
-+	for (ext = 1; ext <= e[0x7e] && (ext + 1) * 128 <= len; ext++) {
-+		const u8 *b = &e[ext * 128];
-+		int d = b[2];
- 
--	if (ret)
--		return ret;
--	/* Nothing to mark before HDMI init, e.g. from the command line. */
--	if (!hdmi_ic_type)
--		return 0;
--	if (mark) {
--		frl_mark_failed(frl_get_sink_generation());
--	} else {
--		mutex_lock(&frl_state_lock);
--		frl_failed = false;
--		memset(&frl_failures, 0, sizeof(frl_failures));
--		mutex_unlock(&frl_state_lock);
 +		if (b[0] != 0x02 || d < 4 || d > 127)
 +			continue;
 +		for (i = 4; i < d; i += 1 + (b[i] & 0x1f)) {
@@ -3483,18 +3861,137 @@ index 4ade01ba6..a8c56f116 100755
 +			if (tag == 7 && l >= 1 && p[0] == 14)
 +				return true;				/* 4:2:0-only modes */
 +		}
- 	}
++	}
++	return false;
+ }
+ 
+-static const struct kernel_param_ops recovery_status_ops = {
+-	.get = recovery_status_get,
+-};
+-module_param_cb(recovery_status, &recovery_status_ops, NULL, 0444);
+-MODULE_PARM_DESC(recovery_status, "Last HDMI request, output and bounded recovery result (read only)");
+-
+-static void frl_mark_failed(unsigned int generation)
++/*
++ * HDMI VRR in the HF-VSDB or HF-SCDB: a nonzero VRRmax at +9 and +10 of the block header (the official
++ * edid_hf_vrr(), same checks: the CTA block checksums to zero and its data block collection ends exactly at
++ * the DTD offset).
++ */
++static bool edid_hf_vrr(const u8 *edid, size_t size)
+ {
+-	mutex_lock(&frl_state_lock);
+-	if (frl_edid_valid && generation == frl_sink_generation)
+-		frl_failed = true;
+-	mutex_unlock(&frl_state_lock);
+-}
++	size_t off, i;
+ 
+-static void frl_record_failure(const struct ps5_hdmi_plan *plan, bool fatal)
+-{
+-	mutex_lock(&frl_state_lock);
+-	if (frl_edid_valid && plan->generation == frl_sink_generation &&
+-	    (!READ_ONCE(frl_recovery) || fatal || !frl_failure_add(&frl_failures, plan)))
+-		frl_failed = true;
+-	mutex_unlock(&frl_state_lock);
+-}
++	if (size < EDID_LENGTH)
++		return false;
++	size = min(size, (size_t)(edid[126] + 1) * EDID_LENGTH);
++	for (off = EDID_LENGTH; off + EDID_LENGTH <= size; off += EDID_LENGTH) {
++		const u8 *blk = edid + off;
++		u8 end = blk[2], sum = 0;
+ 
+-bool ps5_hdmi_recovery_enabled(void)
+-{
+-	return READ_ONCE(frl_recovery);
++		if (blk[0] != 2 || blk[1] < 3 || end < 4 || end > 127)
++			continue;
++		for (i = 0; i < EDID_LENGTH; i++)
++			sum += blk[i];
++		if (sum)
++			continue;
++		for (i = 4; i < end; i += 1 + (blk[i] & 31))
++			if (i + 1 + (blk[i] & 31) > end)
++				break;
++		if (i != end)
++			continue;
++		for (i = 4; i < end; i += 1 + (blk[i] & 31)) {
++			u8 tag = blk[i] >> 5, len = blk[i] & 31;
++
++			if (((tag == 3 && len >= 3 && blk[i + 1] == 0xd8 &&
++			      blk[i + 2] == 0x5d && blk[i + 3] == 0xc4) ||
++			     (tag == 7 && len >= 1 && blk[i + 1] == 0x79)) &&
++			    len >= 10 && ((blk[i + 9] & 0xc0) || blk[i + 10]))
++				return true;
++		}
++	}
++	return false;
+ }
+-EXPORT_SYMBOL(ps5_hdmi_recovery_enabled);
+-
+-static int frl_failed_set(const char *val, const struct kernel_param *kp)
++/*
++ * Gamescope offers HDR only to a display whose EDID lists BT.2020 RGB. Some TVs list BT.2020 YCC alone
++ * (TCL P7K, #110): HDR works on them from the desktop, which doesn't ask, and Game Mode says the display has
++ * no HDR. Such a display gets the RGB bit set in the EDID Linux sees.
++ */
++static void edid_list_bt2020_rgb(u8 *e, int len)
+ {
+-	bool mark;
+-	int ret = kstrtobool(val, &mark);
++	int ext = len >= EDID_LENGTH ? e[0x7e] : 0, x, i;
++	u8 *col = NULL, *blk = NULL;
++	bool pq = false;
+ 
+-	if (ret)
+-		return ret;
+-	/* Nothing to mark before HDMI init, e.g. from the command line. */
+-	if (!hdmi_ic_type)
+-		return 0;
+-	if (mark) {
+-		frl_mark_failed(frl_get_sink_generation());
+-	} else {
+-		mutex_lock(&frl_state_lock);
+-		frl_failed = false;
+-		memset(&frl_failures, 0, sizeof(frl_failures));
+-		mutex_unlock(&frl_state_lock);
+-	}
 -	WRITE_ONCE(frl_decision_logged, -1);
 -	pr_info("native FRL %s for this display; replug or re-probe it to apply\n",
 -		mark ? "disabled" : "allowed again");
 -	return 0;
 -}
--
++	for (x = 1; x <= ext && (x + 1) * EDID_LENGTH <= len; x++) {
++		u8 *b = e + x * EDID_LENGTH;
++		u8 d = b[2];
+ 
 -static int frl_failed_get(char *buf, const struct kernel_param *kp)
 -{
 -	return scnprintf(buf, PAGE_SIZE, "%c\n", frl_sink_failed() ? 'Y' : 'N');
--}
--
++		if (b[0] != 0x02 || d < 4 || d > 127)
++			continue;
++		for (i = 4; i < d; i += (b[i] & 0x1f) + 1) {
++			int n = b[i] & 0x1f;
++
++			if (i + 1 + n > d)
++				break;
++			if (b[i] >> 5 != 7 || n < 2)
++				continue;
++			if (b[i + 1] == 0x06 && (b[i + 2] & 0x04))
++				pq = true;
++			if (b[i + 1] == 0x05 && !col) {
++				col = &b[i + 2];
++				blk = b;
++			}
++		}
++	}
++	if (!pq || !col || (*col & 0xc0) != 0x40)
++		return;
++	*col |= 0x80;
++	blk[127] -= 0x80;
++	pr_info_once("EDID lists BT.2020 YCC without RGB: RGB added so Game Mode offers HDR\n");
+ }
+ 
 -static const struct kernel_param_ops frl_failed_ops = {
 -	.set = frl_failed_set,
 -	.get = frl_failed_get,
@@ -3518,8 +4015,7 @@ index 4ade01ba6..a8c56f116 100755
 -	if (mode >= 0 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
 -		pr_info("HDCP mode %d sent: %d\n", mode, frl_send_hdcp_mode(mode));
 -	return 0;
-+	return false;
- }
+-}
 +static bool hdr_enabled;
 +static bool bt2020_enabled;
  
@@ -3540,7 +4036,7 @@ index 4ade01ba6..a8c56f116 100755
  	i2c_ctx.msg_cur = i2c_ctx.msg_buf;
  	i2c_ctx.msg_hdr = (struct icc_i2c_msg *)i2c_ctx.msg_cur;
  
-@@ -387,7 +208,6 @@ static int i2c_exec(void)
+@@ -387,7 +274,6 @@ static int i2c_exec(void)
  {
  	u8 buf[ICC_MSG_MAX_SIZE] = {};
  	struct icc_msg *msg = (struct icc_msg *)buf;
@@ -3548,7 +4044,7 @@ index 4ade01ba6..a8c56f116 100755
  
  	i2c_ctx.msg_hdr->length = i2c_ctx.msg_cur - i2c_ctx.msg_buf;
  
-@@ -395,18 +215,8 @@ static int i2c_exec(void)
+@@ -395,18 +281,8 @@ static int i2c_exec(void)
  	msg->msg_type = 0;
  	msg->length = sizeof(*msg) + i2c_ctx.msg_hdr->length;
  	memcpy(msg->data, i2c_ctx.msg_hdr, i2c_ctx.msg_hdr->length);
@@ -3568,7 +4064,77 @@ index 4ade01ba6..a8c56f116 100755
  }
  
  static void i2c_write_block(struct i2c_block *block, size_t count)
-@@ -669,22 +479,6 @@ static int stopHdcpHw(void)
+@@ -606,6 +482,69 @@ static void i2c_cmd_4_16(void *data, size_t size)
+ 	i2c_ctx.msg_hdr->count++;
+ }
+ 
++static void i2c_cmd_5_1(u8 value)
++{
++	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++	hdr->major = 5;
++	hdr->minor = 1;
++	hdr->count = 1;
++	hdr->length = sizeof(*hdr);
++	i2c_ctx.msg_cur += sizeof(*hdr);
++
++	struct i2c_cmd_5_1 *cmd = (struct i2c_cmd_5_1 *)i2c_ctx.msg_cur;
++	cmd->value = value;
++	i2c_ctx.msg_cur += sizeof(*cmd);
++	hdr->length += sizeof(*cmd);
++
++	i2c_ctx.msg_hdr->count++;
++}
++
++/* From the official driver (Slip, ps5-linux-patches c8fe83a): the PS5 OS sends the HDCP mode (5/1) on VERDE at
++ * HDMI init and resume; nothing sent it here, so VERDE kept whatever the PS5 OS had set. Values 0 to 3 as the
++ * official hdcp_mode; -1 (the default) sends nothing. A test switch for VERDE black screens and mode-set loops. */
++static int verde_hdcp = 3;
++module_param(verde_hdcp, int, 0644);
++MODULE_PARM_DESC(verde_hdcp, "VERDE: HDCP mode sent at the next HDMI init or resume, 0 to 3 as the official hdcp_mode (default 3: off, HDCP 2.2 bit set; -1: none)");
++
++static void verde_send_hdcp_mode(void)
++{
++	int mode = READ_ONCE(verde_hdcp);
++	int ret;
++
++	if (hdmi_ic_type != HDMI_IC_TYPE_VERDE || mode < 0 || mode > 3)
++		return;
++	i2c_init(0);
++	i2c_cmd_5_1(mode);
++	ret = i2c_exec();
++	pr_info("verde: HDCP mode %d sent: %d\n", mode, ret);
++}
++
++/*
++ * FLAVA3 starts HDCP with the output unless 5/1 turned it off. Where the display fails it, the chip mutes the
++ * picture about 3 s after the start and announces event 0x04: on such a display every mode change after boot
++ * ended in a black screen (#97). As rmux's base driver does: HDCP off before each start, and if it fails all
++ * the same, stopped and the output unmuted (flava3_hdcp_failed()). -1 sends nothing and recovers nothing.
++ */
++static int flava3_hdcp = 3;
++module_param(flava3_hdcp, int, 0644);
++MODULE_PARM_DESC(flava3_hdcp, "FLAVA3: HDCP mode sent before each HDMI output start, 0 to 3 as the official hdcp_mode (default 3: off, HDCP 2.2 bit set; -1: none, and no unmute after an HDCP failure)");
++
++static void flava3_send_hdcp_mode(void)
++{
++	int mode = READ_ONCE(flava3_hdcp);
++	int ret;
++
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || mode < 0 || mode > 3)
++		return;
++	i2c_init(4);
++	i2c_cmd_5_1(mode);
++	i2c_mask(0x7021, 0x00, 0xf0);
++	ret = i2c_exec();
++	if (ret)
++		pr_warn("flava3: HDCP mode %d not sent: %d\n", mode, ret);
++}
++
++
+ static void i2c_cmd_5_3(u8 unk)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+@@ -669,22 +608,6 @@ static int stopHdcpHw(void)
  	return icc_query(buf, buf);
  }
  
@@ -3591,7 +4157,7 @@ index 4ade01ba6..a8c56f116 100755
  static void i2c_cmd_4_2(void)
  {
  	static u8 data[] = {0x31, 0x7a, 0xb8, 0x08, 0x32, 0x7a, 0xb0, 0x05, 0x33, 0x7a, 0xa0, 0x05, 0x34, 0x7a, 0xe1, 0x01, 0x35, 0x7a, 0xe2, 0x01, 0x36, 0x7a, 0xe0, 0x01, 0x37, 0x7c, 0x00, 0x05};
-@@ -707,31 +501,6 @@ static void i2c_cmd_4_2(void)
+@@ -707,31 +630,6 @@ static void i2c_cmd_4_2(void)
  	i2c_exec();
  }
  
@@ -3623,13 +4189,14 @@ index 4ade01ba6..a8c56f116 100755
  static void sceSetEdidSequence(int sequence)
  {
  	static u8 seq_0[] = {0x04, 0x3f, 0x06, 0x00, 0x02, 0x0c, 0x02, 0x02, 0x01, 0x7a, 0x88, 0xff, 0x01, 0x7a, 0x83, 0x88, 0x03, 0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01, 0x02, 0x0f, 0x02, 0x02, 0x01, 0x7a, 0x9c, 0x0e, 0x04, 0x7a, 0x80, 0x00, 0x00, 0x7f, 0x82, 0x03, 0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01};
-@@ -790,13 +559,8 @@ static void sceControlHdmiEvent(u8 enable)
+@@ -790,13 +688,9 @@ static void sceControlHdmiEvent(u8 enable)
  
  void hdmiSystemResume(void)
  {
 -	int mode = READ_ONCE(hdcp_mode);
 -	int ret;
 -
++	verde_send_hdcp_mode();
  	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
 -		/* Needed for audio to come back after a replug. */
 -		sceSetBackToUnpluggedSequence();
@@ -3638,7 +4205,7 @@ index 4ade01ba6..a8c56f116 100755
  		i2c_cmd_4_2();
  		// sceSetHdcpSequence1st();
  		// sceSetHdcpSequence2nd();
-@@ -807,18 +571,28 @@ void hdmiSystemResume(void)
+@@ -807,18 +701,29 @@ void hdmiSystemResume(void)
  		sceSetEdidSequence(3);
  		sceSetWaitPllSequence();
  		unk_akv();
@@ -3648,6 +4215,7 @@ index 4ade01ba6..a8c56f116 100755
 -			if (ret)
 -				pr_warn("HDCP mode %d failed at init: %d\n", mode, ret);
 -		}
++		flava3_send_hdcp_mode();
  	}
  	sceControlHdmiEvent(1);
  }
@@ -3674,7 +4242,7 @@ index 4ade01ba6..a8c56f116 100755
  {
  	i2c_init(0);
  	i2c_begin_block();
-@@ -840,10 +614,10 @@ static int initIsrForFlava3(void)
+@@ -840,10 +745,10 @@ static int initIsrForFlava3(void)
  	if (tmds_ch_swap == 1) {
  		i2c_mask(0x701a, 0xb1, 0xff);
  	}
@@ -3687,7 +4255,7 @@ index 4ade01ba6..a8c56f116 100755
  {
  	i2c_init(0);
  	i2c_begin_block();
-@@ -871,14 +645,17 @@ static int initDpForFlava3(unsigned int delay_ms)
+@@ -871,14 +776,17 @@ static int initDpForFlava3(unsigned int delay_ms)
  	i2c_write(0x603c, 0x04);
  	i2c_write(0x100e, 0x10);
  	i2c_end_block();
@@ -3709,7 +4277,7 @@ index 4ade01ba6..a8c56f116 100755
  {
  	i2c_init(1);
  	i2c_begin_block();
-@@ -888,10 +665,10 @@ static int configVSyncSettingFlava3(void)
+@@ -888,10 +796,10 @@ static int configVSyncSettingFlava3(void)
  	i2c_write(0x6c07, 0x00);
  	i2c_write_data(0x7214, (u8[]){0x00, 0x00}, 2);
  	i2c_end_block();
@@ -3722,7 +4290,7 @@ index 4ade01ba6..a8c56f116 100755
  {
  	i2c_init(1);
  	i2c_begin_block();
-@@ -902,10 +679,10 @@ static int configParamFlava3Pre(void)
+@@ -902,10 +810,10 @@ static int configParamFlava3Pre(void)
  	i2c_write(0x7077, 0x00);
  	i2c_write(0x7079, 0x80);
  	i2c_end_block();
@@ -3735,7 +4303,7 @@ index 4ade01ba6..a8c56f116 100755
  {
  	i2c_init(1);
  	i2c_begin_block();
-@@ -923,10 +700,10 @@ static int configLinkTrainingFlava3(void)
+@@ -923,10 +831,10 @@ static int configLinkTrainingFlava3(void)
  	i2c_write(0x6a01, 0x4d);
  	i2c_waitset(0x60f9, 0x1a);
  	i2c_waitset(0x6083, 0x02);
@@ -3748,7 +4316,7 @@ index 4ade01ba6..a8c56f116 100755
  {
  	i2c_init(0);
  	i2c_begin_block();
-@@ -963,11 +740,39 @@ static int initHdmiPhyForFlava3_1st(void)
+@@ -963,11 +871,39 @@ static int initHdmiPhyForFlava3_1st(void)
  	i2c_write(0x7025, 0x70);
  	i2c_write(0x7030, 0x36);
  	i2c_write(0x7025, 0x77);
@@ -3790,21 +4358,27 @@ index 4ade01ba6..a8c56f116 100755
  {
  	i2c_init(0);
  	i2c_begin_block();
-@@ -1010,115 +815,243 @@ static int initHdmiPhyForFlava3_2nd(void)
+@@ -1010,115 +946,364 @@ static int initHdmiPhyForFlava3_2nd(void)
  	i2c_write(0x7030, 0x3b);
  	i2c_write(0x7026, 0xef);
  	i2c_end_block();
 -	return i2c_exec();
 +	i2c_exec();
-+}
-+
+ }
+ 
+-/* Caller holds frl_state_lock; notification callbacks must never take setup_lock. */
+-static void allm_reset_locked(void)
 +static void mask_7203(void)
-+{
+ {
+-	WRITE_ONCE(allm_ready, false);
+-	WRITE_ONCE(allm_valid, false);
+-	WRITE_ONCE(allm_active, false);
 +	i2c_init(1);
 +	i2c_mask(0x7203, 0x00, 0x80);
 +	i2c_exec();
-+}
-+
+ }
+ 
+-static void allm_reset(void)
 +static bool hdmi_mode_is_hi_rate(const struct drm_display_mode *mode);
 +
 +/*
@@ -3817,6 +4391,33 @@ index 4ade01ba6..a8c56f116 100755
 +static bool avi_rgb;
 +
 +/*
++ * VERDE InfoFrames: AVI (4:2:2, BT.2020, RGB range) and HDR (DRM) the way the PS5 OS writes them, read at
++ * each modeset; off by default, the bridge then gets the fixed AVI it always got. HDR is only offered
++ * once the EDID keeps its HDR block, so switching this live needs the TV to announce itself again
++ * (reconnect it) or the parameter on the kernel command line.
++ */
++static bool verde_infoframes = true;
++module_param(verde_infoframes, bool, 0644);
++MODULE_PARM_DESC(verde_infoframes, "VERDE: send AVI colour format/colorimetry/range and HDR (DRM) InfoFrames, and offer HDR (default on; live, HDR needs the TV to re-announce)");
++/*
++ * VERDE deep colour: RGB at 10 or 12 bpc where the sink's TMDS clock allows it (ps5_hdmi_bpc_limit()), the
++ * depth goes to 0x3033 and the deep packet flag to 0x3000. Read when the module loads: it decides the
++ * connector's max bpc range in amdgpu. Off, the bridge always gets the 8 bpc setup.
++ */
++static bool verde_deep_colour = true;
++module_param(verde_deep_colour, bool, 0444);
++MODULE_PARM_DESC(verde_deep_colour, "VERDE: 10 and 12 bpc RGB where the TMDS clock allows, and HDR as RGB instead of 4:2:2 (default on)");
++/*
++ * VERDE over FRL: 2160p100/120 (4:2:2) and 2160p60 RGB deeper than 8 bpc go out on the bridge's FRL setup, the
++ * sequences the PS5 OS uses (sequences 0x84 and 0x8a, then 5/3 02). Needs a sink with Max_FRL_Rate >= 4 and
++ * 4:2:2; the link is checked by the bridge's "picture up" notification. Read when the module loads: it decides
++ * the connector's max bpc range in amdgpu. Off, the bridge gets the TMDS setup it always got.
++ */
++static bool verde_frl = true;
++module_param(verde_frl, bool, 0444);
++MODULE_PARM_DESC(verde_frl, "VERDE: 2160p100/120 over HDMI 2.1 FRL (default on)");
++
++/*
 + * 4K120 over FRL (Sony's 13.60 setup, mode id 211): VIC 118 gets mode index 0x0b, the chip trains
 + * the link after 5/3 02, event sequence 0x30 updates the InfoFrames once it's up. The DP link (HBR3 x4)
 + * carries it as 4:2:2. FLAVA3 only, when the TV lists 4K120; hdmi.frl_4k120=0 never offers it.
@@ -3825,13 +4426,20 @@ index 4ade01ba6..a8c56f116 100755
 +module_param(frl_4k120, bool, 0644);
 +MODULE_PARM_DESC(frl_4k120, "Offer 3840x2160 at 120 Hz over HDMI 2.1 FRL on FLAVA3 consoles (default on; 0 never offers it)");
 +
++/* 2160p100/120: FLAVA3 unless hdmi.frl_4k120=0, VERDE only with hdmi.verde_frl */
 +static bool ps5_mode_frl(u8 vic)
-+{
-+	return frl_4k120 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 && (vic == 118 || vic == 117);
+ {
+-	mutex_lock(&frl_state_lock);
+-	allm_reset_locked();
+-	mutex_unlock(&frl_state_lock);
++	return (frl_4k120 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 && (vic == 118 || vic == 117)) ||
++	       (hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_frl) && (vic == 118 || vic == 117));
  }
  
--/* Caller holds frl_state_lock; notification callbacks must never take setup_lock. */
--static void allm_reset_locked(void)
+-/* Publish only against the connection that accepted the converter message. */
+-static bool allm_record(unsigned int generation, bool on, bool valid)
+-{
+-	bool matches;
 +/*
 + * 4K120 only where it can work: EDID Max_FRL_Rate >= 4 with 4:2:2, the chip's own FRL report not 1-3,
 + * and 0x7019 bit 6 set after the setup; otherwise it's withheld for this display and amdgpu falls back.
@@ -3842,33 +4450,6 @@ index 4ade01ba6..a8c56f116 100755
 +static u32 frl_edid_crc;
 +static void (*frl_fallback_cb)(void);
 +static atomic_t frl_check_seq = ATOMIC_INIT(0);
-+
-+void hdmi_set_frl_fallback(void (*cb)(void))
- {
--	WRITE_ONCE(allm_ready, false);
--	WRITE_ONCE(allm_valid, false);
--	WRITE_ONCE(allm_active, false);
-+	WRITE_ONCE(frl_fallback_cb, cb);
- }
-+EXPORT_SYMBOL(hdmi_set_frl_fallback);
- 
--static void allm_reset(void)
-+static bool frl_offer_ok(void)
- {
--	mutex_lock(&frl_state_lock);
--	allm_reset_locked();
--	mutex_unlock(&frl_state_lock);
-+	u8 rate = READ_ONCE(frl_ic_rate);
-+
-+	return READ_ONCE(frl_edid_ok) && !READ_ONCE(frl_failed) && !(rate && rate < 4);
- }
- 
--/* Publish only against the connection that accepted the converter message. */
--static bool allm_record(unsigned int generation, bool on, bool valid)
-+static void edid_frl_caps(const u8 *e, int len, u8 *max_frl, bool *y422)
- {
--	bool matches;
-+	int ext, n = len >= 128 ? e[0x7e] : 0, i;
  
 -	mutex_lock(&frl_state_lock);
 -	matches = generation == frl_sink_generation && frl_edid_valid;
@@ -3876,6 +4457,67 @@ index 4ade01ba6..a8c56f116 100755
 -		WRITE_ONCE(allm_ready, true);
 -		WRITE_ONCE(allm_valid, valid);
 -		WRITE_ONCE(allm_active, valid && on);
+-	}
+-	mutex_unlock(&frl_state_lock);
+-	return matches;
++void hdmi_set_frl_fallback(void (*cb)(void))
++{
++	WRITE_ONCE(frl_fallback_cb, cb);
+ }
++EXPORT_SYMBOL(hdmi_set_frl_fallback);
++
++/*
++ * VERDE VRR (the official hdmi.verde_vrr): for sinks with HDMI VRR in the HF-VSDB and an AMD VSDB FreeSync range
++ * the bridge follows the DP timing and the VRR packets are sent. It is set up with the video: sceHdmiSetVrrMode() records
++ * what amdgpu wants, the next video setup programs VRR on or off (a VRR switch re-runs the setup, as on FLAVA3).
++ * If a VRR setup fails the same mode is set up again at fixed refresh once, and VRR stays off for that display
++ * until its EDID changes. Off by default: nothing below runs and every bridge write is the one made without it.
++ */
++static bool verde_vrr = true;
++module_param(verde_vrr, bool, 0444);
++MODULE_PARM_DESC(verde_vrr, "VERDE: HDMI VRR for sinks with HDMI VRR and a FreeSync range (default on)");
++static bool sink_hf_vrr;			/* the sink's EDID has HDMI VRR (edid_hf_vrr()) */
++static bool verde_vrr_want;			/* amdgpu's last sceHdmiSetVrrMode(), VERDE with verde_vrr */
++static bool verde_vrr_bad;			/* a VRR setup failed ... */
++static u32 verde_vrr_bad_crc;			/* ... for the display with this EDID crc */
++static bool verde_frl_vrr;			/* the running FRL setup has VRR on */
++static u32 verde_frl_vrr_crc;
++static void (*verde_vrr_fallback_cb)(void);
+ 
+-static bool allm_wanted(void)
++static bool frl_offer_ok(void)
+ {
+-	unsigned int policy = READ_ONCE(allm);
++	u8 rate = READ_ONCE(frl_ic_rate);
+ 
+-	return hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 && READ_ONCE(frl_edid_valid) &&
+-	       READ_ONCE(sink_allm) &&
+-	       (policy == 2 || (policy == 1 && READ_ONCE(allm_game)));
++	return READ_ONCE(frl_edid_ok) && !READ_ONCE(frl_failed) && !(rate && rate < 4);
+ }
+ 
+-/* HF-VSIF with ALLM_Mode set; off clears 7203 bit 7 to stop the packet. */
+-static int setAllmFlava3(bool on)
++static void edid_frl_caps(const u8 *e, int len, u8 *max_frl, bool *y422)
+ {
+-	/* PB1-PB28: OUI C4-5D-D8, version 1, ALLM_Mode (PB5 bit 1) */
+-	u8 payload[28] = { 0xd8, 0x5d, 0xc4, 0x01, 0x02 };
++	int ext, n = len >= 128 ? e[0x7e] : 0, i;
+ 
+-	i2c_init(1);
+-	if (on) {
+-		i2c_mask(0x7206, 0x80, 0x80);
+-		i2c_mask(0x7203, 0x00, 0x04);
+-		i2c_mask(0x7203, 0x80, 0x80);
+-		i2c_mask(0x7214, 0x10, 0x10);
+-		i2c_begin_block();
+-		i2c_write_data(0x72c0, (u8[]){0x81, 0x01, 0x05}, 3);
+-		i2c_write_data(0x72c4, payload, sizeof(payload));
+-		i2c_end_block();
+-		i2c_mask(0x7204, 0x80, 0x80);
+-		i2c_waitclear(0x7204, 0x80);
+-	} else {
+-		i2c_mask(0x7203, 0x00, 0x80);
 +	*max_frl = 0;
 +	*y422 = false;
 +	for (ext = 1; ext <= n && (ext + 1) * 128 <= len; ext++) {
@@ -3896,30 +4538,44 @@ index 4ade01ba6..a8c56f116 100755
 +				*max_frl = max_t(u8, *max_frl, b[i + 7] >> 4);
 +		}
  	}
--	mutex_unlock(&frl_state_lock);
--	return matches;
+-	return i2c_exec();
  }
  
--static bool allm_wanted(void)
+-static bool isTimingValid(const struct drm_display_mode *mode)
 +/* EDID notification: the chip's FRL report and the display's capabilities for 4K120 */
 +static void frl_note_edid(u8 byte0, const u8 *e, int len)
  {
--	unsigned int policy = READ_ONCE(allm);
+-	if (mode->flags & ~(DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC |
+-			    DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC))
+-		return false;
+-
+-	if (mode->hdisplay < 640 || mode->hdisplay > 3840 ||
+-	    mode->vdisplay < 480 || mode->vdisplay > 2160 ||
+-	    mode->clock < 25000 || mode->clock > 600000)
+-		return false;
 +	u32 crc = crc32_le(~0, e, len);
 +	u8 max_frl;
 +	bool y422, ok;
-+
+ 
+-	if (mode->hsync_start < mode->hdisplay ||
+-	    mode->hsync_end <= mode->hsync_start ||
+-	    mode->htotal < mode->hsync_end || mode->htotal > 65535 ||
+-	    mode->htotal - mode->hsync_start < 2 ||
+-	    mode->vsync_start < mode->vdisplay ||
+-	    mode->vsync_end <= mode->vsync_start ||
+-	    mode->vtotal < mode->vsync_end || mode->vtotal > 65535)
+-		return false;
 +	u8 rate = (byte0 >> 1) & 7;
 +	bool changed = crc != frl_edid_crc;
  
--	return hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 && READ_ONCE(frl_edid_valid) &&
--	       READ_ONCE(sink_allm) &&
--	       (policy == 2 || (policy == 1 && READ_ONCE(allm_game)));
+-	return (u64)mode->htotal * mode->vtotal <= 0x100000000ULL &&
+-	       (u64)mode->htotal * (mode->vsync_end - mode->vsync_start) <= 0x1000000ULL;
 +	edid_frl_caps(e, len, &max_frl, &y422);
 +	ok = max_frl >= 4 && y422;
 +	if (changed) {
 +		frl_edid_crc = crc;
 +		WRITE_ONCE(frl_failed, false);	/* another display, or the same one changed */
++		WRITE_ONCE(verde_vrr_bad, false);
 +	}
 +	if (changed || ok != READ_ONCE(frl_edid_ok) || rate != READ_ONCE(frl_ic_rate))
 +		pr_info("hdmi: 4K120 %s (EDID FRL rate %u, YCbCr 4:2:2 %s, chip reports %u%s)\n",
@@ -3930,33 +4586,20 @@ index 4ade01ba6..a8c56f116 100755
 +	WRITE_ONCE(frl_edid_ok, ok);
  }
  
--/* HF-VSIF with ALLM_Mode set; off clears 7203 bit 7 to stop the packet. */
--static int setAllmFlava3(bool on)
+-static bool isManualTiming(const struct drm_display_mode *mode)
 +/* one chip register, read through the EMC */
 +static int hdmi_reg_read(u16 reg, u8 *val)
  {
--	/* PB1-PB28: OUI C4-5D-D8, version 1, ALLM_Mode (PB5 bit 1) */
--	u8 payload[28] = { 0xd8, 0x5d, 0xc4, 0x01, 0x02 };
+-	return mode->flags == (DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC) &&
+-	       isTimingValid(mode);
+-}
 +	static u8 buf[ICC_MSG_MAX_SIZE];
 +	static DEFINE_MUTEX(lock);
 +	const u8 body[] = { 0x04, 0x0c, 0x00, 0x01, 0x01, 0x08, 0x01, 0x01, 1, reg >> 8, reg & 0xff, 0x00 };
 +	struct icc_msg *msg = (struct icc_msg *)buf;
 +	int ret;
  
--	i2c_init(1);
--	if (on) {
--		i2c_mask(0x7206, 0x80, 0x80);
--		i2c_mask(0x7203, 0x00, 0x04);
--		i2c_mask(0x7203, 0x80, 0x80);
--		i2c_mask(0x7214, 0x10, 0x10);
--		i2c_begin_block();
--		i2c_write_data(0x72c0, (u8[]){0x81, 0x01, 0x05}, 3);
--		i2c_write_data(0x72c4, payload, sizeof(payload));
--		i2c_end_block();
--		i2c_mask(0x7204, 0x80, 0x80);
--		i2c_waitclear(0x7204, 0x80);
--	} else {
--		i2c_mask(0x7203, 0x00, 0x80);
+-static bool isManualMode(const struct drm_display_mode *mode)
 +	mutex_lock(&lock);
 +	memset(buf, 0, sizeof(buf));
 +	msg->service_id = ICC_SERVICE_ID_HDMI;
@@ -3973,11 +4616,16 @@ index 4ade01ba6..a8c56f116 100755
 +}
 +
 +static void frl_check_fn(struct work_struct *work)
-+{
+ {
+-	if (!isManualTiming(mode))
+-		return false;
 +	int seq = atomic_read(&frl_check_seq), i;
 +	void (*cb)(void);
 +	u8 v = 0;
-+
+ 
+-	/* 1440p */
+-	if (mode->hdisplay == 2560 && mode->vdisplay == 1440)
+-		return mode->clock > 340000;
 +	for (i = 0; i < 20; i++) {
 +		if (atomic_read(&frl_check_seq) != seq)
 +			return;		/* a new setup started */
@@ -3986,8 +4634,7 @@ index 4ade01ba6..a8c56f116 100755
 +			return;
 +		}
 +		msleep(250);
- 	}
--	return i2c_exec();
++	}
 +	if (atomic_read(&frl_check_seq) != seq)
 +		return;
 +	WRITE_ONCE(frl_failed, true);
@@ -3995,23 +4642,88 @@ index 4ade01ba6..a8c56f116 100755
 +	cb = READ_ONCE(frl_fallback_cb);
 +	if (cb)
 +		cb();
- }
++}
 +static DECLARE_DELAYED_WORK(frl_check_work, frl_check_fn);
- 
--static bool isTimingValid(const struct drm_display_mode *mode)
++
++/*
++ * VERDE has no 0x7019: its FRL link counts as up when the bridge reports "link / picture up" (notification
++ * 0x03, hdmi_notification_handler()) after the setup started. Same window as frl_check_fn: 1.5 s, then 20
++ * polls of 250 ms; without the notification the mode is withheld for this display and amdgpu falls back.
++ */
++static atomic_t verde_link_events = ATOMIC_INIT(0);
++static int verde_link_base;
++static void verde_frl_resend_infoframes(int seq);
++static void verde_vrr_fail(u32 crc, const char *why);
++static bool verde_vrr_kick(void);
++
++static void verde_frl_check_fn(struct work_struct *work)
++{
++	int seq = atomic_read(&frl_check_seq), i;
++	void (*cb)(void);
++
++	for (i = 0; i < 20; i++) {
++		if (atomic_read(&frl_check_seq) != seq)
++			return;		/* a new setup started */
++		if (atomic_read(&verde_link_events) != READ_ONCE(verde_link_base)) {
++			pr_info("hdmi: VERDE FRL link up (bridge notification 0x03)\n");
++			verde_frl_resend_infoframes(seq);
++			return;
++		}
++		msleep(250);
++	}
++	if (atomic_read(&frl_check_seq) != seq)
++		return;
++	/* With VRR on the link is not FRL's failure yet: the same setup again at fixed refresh, once. */
++	if (READ_ONCE(verde_frl_vrr)) {
++		WRITE_ONCE(verde_frl_vrr, false);
++		verde_vrr_fail(READ_ONCE(verde_frl_vrr_crc), "no link with VRR");
++		if (verde_vrr_kick())
++			return;
++	}
++	WRITE_ONCE(frl_failed, true);
++	pr_warn("hdmi: VERDE FRL link didn't come up (no 0x03 notification from the bridge): not offered for this display any more, falling back\n");
++	cb = READ_ONCE(frl_fallback_cb);
++	if (cb)
++		cb();
++}
++static DECLARE_DELAYED_WORK(verde_frl_check_work, verde_frl_check_fn);
++
++/*
++ * amdgpu's callback that withdraws VRR and sets the same mode up again. NULL is the teardown: a link check that
++ * already read the callback is waited for, so nothing queues amdgpu's work after it is cancelled.
++ */
++void hdmi_set_vrr_fallback(void (*cb)(void))
++{
++	WRITE_ONCE(verde_vrr_fallback_cb, cb);
++	if (!cb && READ_ONCE(verde_vrr)) {
++		atomic_inc(&frl_check_seq);	/* the check leaves at its next poll */
++		cancel_delayed_work_sync(&verde_frl_check_work);
++	}
++}
++EXPORT_SYMBOL(hdmi_set_vrr_fallback);
++
++/* a video setup or mute starts: whatever link check is pending belongs to the old one */
++static void verde_frl_check_cancel(void)
++{
++	atomic_inc(&frl_check_seq);
++	cancel_delayed_work(&verde_frl_check_work);
++}
++
++/*
++ * 2160p60 never goes over FRL on VERDE: when it did (v3.0 to v3.2), Game Mode at a TV's native 4K had no HDMI
++ * audio. It uses TMDS, where HDR goes out as 12-bit YCbCr 4:2:2. 2160p100/120 need FRL and use it.
++ */
++static bool verde_frl_deep(u8 vic, unsigned int bpc, bool yuv422)
++{
++	return false;
++}
++
 +/* Sony's 4K mode index (0x7227 / 0x7070): 0x0a = 4K100, 0x0b = 4K120 */
 +static u8 ps5_frl_index(u8 vic)
- {
--	if (mode->flags & ~(DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC |
--			    DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC))
--		return false;
++{
 +	return vic == 118 ? 0x0b : 0x0a;
 +}
- 
--	if (mode->hdisplay < 640 || mode->hdisplay > 3840 ||
--	    mode->vdisplay < 480 || mode->vdisplay > 2160 ||
--	    mode->clock < 25000 || mode->clock > 600000)
--		return false;
++
 +/* Source Product Description "SCEI" / "PS5", sent by the PS5 OS in FRL modes */
 +static void sendSpdFlava3(void)
 +{
@@ -4025,15 +4737,7 @@ index 4ade01ba6..a8c56f116 100755
 +	i2c_waitclear(0x7204, 0x80);
 +	i2c_exec();
 +}
- 
--	if (mode->hsync_start < mode->hdisplay ||
--	    mode->hsync_end <= mode->hsync_start ||
--	    mode->htotal < mode->hsync_end || mode->htotal > 65535 ||
--	    mode->htotal - mode->hsync_start < 2 ||
--	    mode->vsync_start < mode->vdisplay ||
--	    mode->vsync_end <= mode->vsync_start ||
--	    mode->vtotal < mode->vsync_end || mode->vtotal > 65535)
--		return false;
++
 +/* event sequence 0x30, run by the chip once the FRL link is up: AVI with the VIC, IT content, game */
 +static void sceSetFrlLinkUpSequence(u8 vic)
 +{
@@ -4048,20 +4752,15 @@ index 4ade01ba6..a8c56f116 100755
 +		     0x02, 0x09, 0x03, 0x01, 0x01, 0x72, 0x28, 0x00, 0x30,
 +		     0x02, 0x08, 0x02, 0x01, 0x01, 0x72, 0x04, 0x40,
 +		     0x03, 0x08, 0x03, 0x01, 0x00, 0x72, 0x04, 0x40};
- 
--	return (u64)mode->htotal * mode->vtotal <= 0x100000000ULL &&
--	       (u64)mode->htotal * (mode->vsync_end - mode->vsync_start) <= 0x1000000ULL;
++
 +	i2c_init(0);
 +	i2c_cmd_4_16(data, sizeof(data));
 +	i2c_exec();
- }
- 
--static bool isManualTiming(const struct drm_display_mode *mode)
++}
++
 +/* FRL replacement for setVideoAdditionalConfigFlava3: no TMDS scrambling/SCDC, start in FRL mode */
 +static void setVideoAdditionalConfigFrlFlava3(void)
- {
--	return mode->flags == (DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC) &&
--	       isTimingValid(mode);
++{
 +	i2c_init(1);
 +	i2c_begin_block();
 +	i2c_write(0x705f, 0x80);
@@ -4078,25 +4777,19 @@ index 4ade01ba6..a8c56f116 100755
 +	i2c_cmd_5_3(0x02);
 +	i2c_exec();
 +	scrambling = false;
- }
++}
  
--static bool isManualMode(const struct drm_display_mode *mode)
+-	return mode->clock <= 297000 && !drm_match_cea_mode(mode);
 +/* The bridge's own setups; FLAVA3 takes any other timing through its manual setup (index 0x05, from rmux) */
 +static bool hdmi_mode_is_preset(const struct drm_display_mode *mode)
- {
--	if (!isManualTiming(mode))
--		return false;
++{
 +	u8 vic = drm_match_cea_mode(mode);
- 
--	/* 1440p */
++
 +	/*
 +	 * FLAVA3's 1440p setup is the 60 Hz one: above 340 MHz (100 and 120 Hz) the timing goes in by the
 +	 * manual setup. VERDE has no manual setup and keeps its 1440p setup at every rate.
 +	 */
- 	if (mode->hdisplay == 2560 && mode->vdisplay == 1440)
--		return mode->clock > 340000;
--
--	return mode->clock <= 297000 && !drm_match_cea_mode(mode);
++	if (mode->hdisplay == 2560 && mode->vdisplay == 1440)
 +		return mode->htotal == 2720 &&
 +		       (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || mode->clock <= 340000);
 +	return vic == 16 || vic == 63 || vic == 64 || vic == 97 || ps5_mode_frl(vic);
@@ -4107,7 +4800,7 @@ index 4ade01ba6..a8c56f116 100755
  static void setManualTimingFlava3(const struct drm_display_mode *mode)
  {
  	u16 hstart = mode->htotal - mode->hsync_start - 2;
-@@ -1140,22 +1073,15 @@ static void setManualTimingFlava3(const struct drm_display_mode *mode)
+@@ -1140,22 +1325,15 @@ static void setManualTimingFlava3(const struct drm_display_mode *mode)
  	i2c_write_data(0x7078, (u8[]){clock, 0x80 | ((clock >> 8) & 0x07)}, 2);
  }
  
@@ -4134,7 +4827,7 @@ index 4ade01ba6..a8c56f116 100755
  	i2c_begin_block();
  	i2c_write(0x100c, 0x01);
  	i2c_write_data(0x68a0, (u8[]){0x96, 0x04}, 2);
-@@ -1163,17 +1089,13 @@ static int setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+@@ -1163,17 +1341,13 @@ static int setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
  	i2c_write(0x7019, 0x00);
  	i2c_write(0x100c, 0x01);
  	i2c_write(0x7005, 0x80);
@@ -4155,7 +4848,7 @@ index 4ade01ba6..a8c56f116 100755
  		/* Set VIC and content type */
  		i2c_write_data(0x7227, (u8[]){vic, 0x00}, 2);
  		i2c_write_data(0x7070, (u8[]){vic, vic, 0x00, 0x00, 0x00, 0x00}, 6);
-@@ -1185,32 +1107,27 @@ static int setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+@@ -1185,32 +1359,27 @@ static int setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
  		/* Set VIC and content type */
  		i2c_write_data(0x7227, (u8[]){0x06, 0x00}, 2);
  		i2c_write_data(0x7070, (u8[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 6);
@@ -4201,7 +4894,7 @@ index 4ade01ba6..a8c56f116 100755
  	i2c_write(0x7018, (tmds_polarity == 1) << 1);
  	if (tmds_ch_swap == 1) {
  		i2c_end_block();
-@@ -1219,18 +1136,15 @@ static int setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+@@ -1219,18 +1388,15 @@ static int setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
  	}
  	i2c_write(0x10e7, 0xff);
  	i2c_write(0x7202, 0x20);
@@ -4227,7 +4920,7 @@ index 4ade01ba6..a8c56f116 100755
  		i2c_write(0x7072, 0x01);
  		i2c_write(0x7074, 0x07);
  		i2c_write(0x7206, 0x80);
-@@ -1242,29 +1156,15 @@ static int setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+@@ -1242,29 +1408,15 @@ static int setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
  	}
  	i2c_end_block();
  	i2c_waitclear(0x7011, 0xff);
@@ -4260,7 +4953,7 @@ index 4ade01ba6..a8c56f116 100755
  
  	i2c_init(1);
  	i2c_waitset(0x10e7, 0x80);
-@@ -1272,33 +1172,21 @@ static int setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+@@ -1272,33 +1424,21 @@ static int setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
  		/* Set VIC */
  		i2c_mask(0x7227, vic, 0xff);
  	}
@@ -4306,14 +4999,14 @@ index 4ade01ba6..a8c56f116 100755
  		i2c_write(0x7019, 0x01);
  	} else {
  		i2c_write(0x7019, 0x00);
-@@ -1314,14 +1202,29 @@ static int setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+@@ -1314,14 +1454,29 @@ static int setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
  	i2c_waitclear(0x7a84, 0x01);
  	i2c_begin_block();
  	i2c_write(0x7a8b, 0x05);
 -	if (scramble || scrambling) {
 -		i2c_write(0x7c00, scramble ? 0x03 : 0x00);
 +	i2c_end_block();
-+	if (sink_scdc && READ_ONCE(scdc_writes)) {
++	if (sink_scdc) {
 +		/*
 +		 * Source Version 1, as HDMI 2.x sources write it: some TVs only show their HDMI 2.x EDID then.
 +		 * 0x7a80 is the bridge's DDC write: SCDC address, register, length-1, start.
@@ -4326,13 +5019,13 @@ index 4ade01ba6..a8c56f116 100755
 +	}
 +	/* TMDS_Config for every SCDC sink, 0x00 at low rates too, as a PC does: some TVs fall back to HDMI 1.4 otherwise. */
 +	i2c_begin_block();
-+	if (vic == 97 || hdmi_mode_is_hi_rate(mode) || scrambling || (sink_scdc && READ_ONCE(scdc_writes))) {
++	if (vic == 97 || hdmi_mode_is_hi_rate(mode) || scrambling || sink_scdc) {
 +		i2c_write(0x7c00, (vic == 97 || hdmi_mode_is_hi_rate(mode)) ? 0x03 : 0x00);
  		i2c_write_data(0x7a80, (u8[]){0xa8, 0x20, 0x00, 0x80}, 4);
  	}
  	i2c_end_block();
 -	if (scramble || scrambling)
-+	if (vic == 97 || hdmi_mode_is_hi_rate(mode) || scrambling || (sink_scdc && READ_ONCE(scdc_writes))) {
++	if (vic == 97 || hdmi_mode_is_hi_rate(mode) || scrambling || sink_scdc) {
  		i2c_waitclear(0x7a84, 0x01);
 -	scrambling = scramble;
 +	}
@@ -4340,7 +5033,7 @@ index 4ade01ba6..a8c56f116 100755
  	i2c_begin_block();
  	i2c_write(0x7021, 0xff);
  	i2c_write(0x700a, 0x02);
-@@ -1329,53 +1232,281 @@ static int setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+@@ -1329,53 +1484,443 @@ static int setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
  	i2c_end_block();
  	i2c_delay(700);
  	i2c_write(0x7a8b, 0x00);
@@ -4390,9 +5083,16 @@ index 4ade01ba6..a8c56f116 100755
 +	spin_unlock_irqrestore(&vrr_edid_lock, flags);
 +}
 +
-+bool ps5_hdmi_vrr_possible(void)
++/* FLAVA3's follow mode (everything below up to sceHdmiSetVrrMode()), hdmi.vrr */
++static bool vrr_flava3(void)
 +{
 +	return vrr && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3;
++}
++
++/* VRR can be offered on this chip: FLAVA3 with hdmi.vrr, VERDE with hdmi.verde_vrr (the sink decides after that) */
++bool ps5_hdmi_vrr_possible(void)
++{
++	return vrr_flava3() || (hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_vrr));
 +}
 +EXPORT_SYMBOL(ps5_hdmi_vrr_possible);
 +
@@ -4403,13 +5103,73 @@ index 4ade01ba6..a8c56f116 100755
 +EXPORT_SYMBOL(ps5_hdmi_ic_is_flava3);
 +
 +
-+/* the TV's VRR range: HDMI Forum VSDB or SCDB (VRRmin/VRRmax), else the AMD FreeSync VSDB */
++/*
++ * VERDE with hdmi.verde_vrr: the official range rule (dm_ps5_parse_vrr_range() and the PS5 freesync code in
++ * amdgpu_dm_update_freesync_caps()). Only the AMD VSDB counts: its supported bit, a minimum, a maximum above it
++ * and above min + 10. An HDMI Forum-only range is not used for the bridge and the minimum is not clamped.
++ * Does not touch vrr_min_hz (the FLAVA3 FreeSync SPD).
++ */
++static int verde_vrr_range(int *min_hz, int *max_hz, const char **src)
++{
++	unsigned int amd_min = 0, amd_max = 0;
++	int ext, n, off, len, end, elen;
++	unsigned long flags;
++	u8 *e;
++
++	e = kmalloc(sizeof(vrr_edid), GFP_KERNEL);
++	if (!e)
++		return -ENOMEM;
++	spin_lock_irqsave(&vrr_edid_lock, flags);
++	elen = vrr_edid_len;
++	memcpy(e, vrr_edid, elen);
++	spin_unlock_irqrestore(&vrr_edid_lock, flags);
++
++	if (elen < 128) {
++		kfree(e);
++		return -ENODATA;
++	}
++
++	n = e[0x7e];
++	for (ext = 1; ext <= n && (ext + 1) * 128 <= elen; ext++) {
++		const u8 *b = &e[ext * 128];
++
++		end = b[2];
++		if (b[0] != 0x02 || end < 4 || end > 127)
++			continue;
++		for (off = 4; off < end; off += 1 + len) {
++			const u8 *db = b + off;
++
++			len = db[0] & 0x1f;
++			if (off + 1 + len > end)
++				break;
++			if (db[0] >> 5 == 3 && len >= 7 &&
++			    db[1] == 0x1a && !db[2] && !db[3] &&
++			    (db[5] & 0x01) && db[6] && db[7] > db[6]) {
++				amd_min = db[6];
++				amd_max = db[7];
++			}
++		}
++	}
++	kfree(e);
++
++	if (!amd_min || amd_max <= amd_min + 10)
++		return -ENODATA;
++	*min_hz = amd_min;
++	*max_hz = amd_max;
++	*src = "FreeSync range";
++	return 0;
++}
++
++/* the TV's VRR range: HDMI Forum VSDB or SCDB (VRRmin/VRRmax), else the AMD FreeSync VSDB (VERDE: see above) */
 +int ps5_hdmi_vrr_range(int *min_hz, int *max_hz, const char **src)
 +{
 +	int amd_min = 0, amd_max = 0, hf_min = 0, hf_max = 0;
 +	int ext, n, i, len;
 +	unsigned long flags;
 +	u8 *e;
++
++	if (ps5_hdmi_verde_vrr())
++		return verde_vrr_range(min_hz, max_hz, src);
 +
 +	e = kmalloc(sizeof(vrr_edid), GFP_KERNEL);
 +	if (!e)
@@ -4452,8 +5212,7 @@ index 4ade01ba6..a8c56f116 100755
 +	/* VRRmax 0 is open-ended: use the FreeSync maximum, else 120 Hz, this chip's highest. */
 +	if (hf_min >= 1 && hf_max == 0)
 +		hf_max = amd_max > hf_min + 10 ? amd_max : 120;
- 
--	WRITE_ONCE(hdcp_abort_until, jiffies + msecs_to_jiffies(HDCP_ABORT_MS));
++
 +	if (hf_min >= 1 && hf_max > hf_min + 10) {
 +		*min_hz = hf_min; *max_hz = hf_max; *src = "HDMI VRR range";
 +	} else if (amd_min >= 1 && amd_max > amd_min + 10) {
@@ -4469,6 +5228,100 @@ index 4ade01ba6..a8c56f116 100755
 +}
 +EXPORT_SYMBOL(ps5_hdmi_vrr_range);
 +
++/*
++ * VERDE VRR modes, as the official vrr_mode_ok(): the standard 1080p/2160p ones (VICs 16, 63, 97, 117, 118)
++ * and the two 1440p timings the bridge follows, for which amdgpu_dm_freesync.c adds Sony's 1440p fields
++ * (sb[11], sb[13]) to the timing SDP.
++ */
++static bool vrr_mode_ok(const struct drm_display_mode *mode)
++{
++	u8 vic;
++
++	if (!mode || mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN |
++				    DRM_MODE_FLAG_3D_MASK) ||
++	    mode->vscan > 1)
++		return false;
++	vic = drm_match_cea_mode(mode);
++	if (vic == 16 || vic == 63 || vic == 97 || vic == 117 || vic == 118)
++		return true;
++	/* the two 1440p timings the bridge follows, with Sony's 1440p SDP fields (amdgpu_dm_freesync.c), as official */
++	if (mode->hdisplay != 2560 || mode->hsync_start != 2608 ||
++	    mode->hsync_end != 2640 || mode->htotal != 2720 ||
++	    mode->vdisplay != 1440 || mode->vsync_start != 1443 ||
++	    mode->vsync_end != 1448 ||
++	    mode->flags != (DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC))
++		return false;
++	return (mode->vtotal == 1481 && (mode->clock == 241500 || mode->clock == 241700)) ||
++	       (mode->vtotal == 1525 && (mode->clock == 497500 || mode->clock == 497750));
++}
++
++/* VERDE with hdmi.verde_vrr */
++bool ps5_hdmi_verde_vrr(void)
++{
++	return hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_vrr);
++}
++EXPORT_SYMBOL(ps5_hdmi_verde_vrr);
++
++/* FLAVA3 loses its input when told to ignore MSA timing; VERDE reports in DPCD 0x0007 that it can. */
++bool ps5_hdmi_keep_ignore_msa(void)
++{
++	return ps5_hdmi_verde_vrr();
++}
++EXPORT_SYMBOL(ps5_hdmi_keep_ignore_msa);
++
++/* A VRR setup failed for the display whose EDID is the current one. */
++static bool verde_vrr_failed_now(void)
++{
++	return READ_ONCE(verde_vrr_bad) && READ_ONCE(verde_vrr_bad_crc) == READ_ONCE(frl_edid_crc);
++}
++
++/*
++ * Why VRR is not offered for this display even though the chip can: 0 nothing, 1 no HDMI VRR in the EDID (the
++ * official sink_hf_vrr rule), 2 a VRR setup failed for it. FLAVA3 and VERDE without verde_vrr: always 0.
++ */
++int ps5_hdmi_vrr_block(void)
++{
++	if (!ps5_hdmi_verde_vrr())
++		return 0;
++	if (!READ_ONCE(sink_hf_vrr))
++		return 1;
++	return verde_vrr_failed_now() ? 2 : 0;
++}
++EXPORT_SYMBOL(ps5_hdmi_vrr_block);
++
++/* This mode can go out with VRR on: VERDE with verde_vrr, a sink with HDMI VRR, a mode the bridge follows, inside the range. */
++bool ps5_hdmi_verde_vrr_allowed(const struct drm_display_mode *mode)
++{
++	const char *src;
++	int lo, hi, refresh;
++
++	if (!ps5_hdmi_verde_vrr() || ps5_hdmi_vrr_block() || !vrr_mode_ok(mode) ||
++	    ps5_hdmi_vrr_range(&lo, &hi, &src))
++		return false;
++	refresh = drm_mode_vrefresh(mode);
++	return refresh >= lo && refresh <= hi;
++}
++EXPORT_SYMBOL(ps5_hdmi_verde_vrr_allowed);
+ 
+-	WRITE_ONCE(hdcp_abort_until, jiffies + msecs_to_jiffies(HDCP_ABORT_MS));
++/* A VRR setup failed for the display with this EDID crc: fixed refresh for it until the EDID changes. */
++static void verde_vrr_fail(u32 crc, const char *why)
++{
++	WRITE_ONCE(verde_vrr_bad_crc, crc);
++	WRITE_ONCE(verde_vrr_bad, true);
++	pr_warn("verde: VRR failed (%s): this display stays at fixed refresh until its EDID changes\n", why);
++}
++
++/* amdgpu stops offering VRR and sets the same mode up again (the stream is still variable until it does). */
++static bool verde_vrr_kick(void)
++{
++	void (*cb)(void) = READ_ONCE(verde_vrr_fallback_cb);
++
++	if (cb)
++		cb();
++	return cb != NULL;
++}
++
 +/* The chip only follows with stock's full PHY tail and the VSync block at stock's position. */
 +static bool vrr_stock_setup(void)
 +{
@@ -4476,7 +5329,7 @@ index 4ade01ba6..a8c56f116 100755
 +	int lo, hi;
 +
 +	/* not in FRL modes: 4K120 VRR runs on Sony's FRL setup without them */
-+	return ps5_hdmi_vrr_possible() && !setup_frl && !ps5_hdmi_vrr_range(&lo, &hi, &src);
++	return vrr_flava3() && !setup_frl && !ps5_hdmi_vrr_range(&lo, &hi, &src);
 +}
 +
 +/* one I2C program to the chip, without the shared i2c_ctx (runs from a work item) */
@@ -4607,7 +5460,9 @@ index 4ade01ba6..a8c56f116 100755
 +{
 +	atomic_inc(&vrr_follow_gen);
 +	vrr_requested = on;
-+	WRITE_ONCE(vrr_follow, on && ps5_hdmi_vrr_possible());
++	WRITE_ONCE(vrr_follow, on && vrr_flava3());
++	/* VERDE has no follow block: the next video setup programs it */
++	WRITE_ONCE(verde_vrr_want, on && hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_vrr));
 +	if (!vrr_follow) {
 +		cancel_delayed_work(&vrr_follow_work);
 +		WRITE_ONCE(vrr_follow_pending, false);	/* the coming setup unmutes as usual */
@@ -4659,7 +5514,7 @@ index 4ade01ba6..a8c56f116 100755
  }
  
  static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt2020)
-@@ -1383,7 +1514,6 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
+@@ -1383,7 +1928,6 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
  	struct hdmi_drm_infoframe sdr;
  	u8 data[HDMI_INFOFRAME_SIZE(DRM)];
  	bool hdr = frame != NULL;
@@ -4667,7 +5522,7 @@ index 4ade01ba6..a8c56f116 100755
  
  	/* Sinks keep the last InfoFrame, send EOTF 0 when leaving HDR. */
  	if (!frame && hdr_enabled) {
-@@ -1410,26 +1540,11 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
+@@ -1410,26 +1954,11 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
  		i2c_write(0x7204, 0x40);
  		i2c_waitclear(0x7204, 0x40);
  	}
@@ -4695,20 +5550,286 @@ index 4ade01ba6..a8c56f116 100755
  static void setHdmiAudioConfigBasic(int channels)
  {
  	i2c_init(2);
-@@ -1559,19 +1674,18 @@ static void setTmdsConfigVerde(void)
+@@ -1494,12 +2023,25 @@ static void sceHdmiSetAudioConfigFlava3(int channels)
+ 	setAudioConfigAdditional(channels);
+ }
+ 
+-static void initVerde(void)
++/* Status bits 4 and 6 of 0x00f3 each ask for a reset, as the PS5 OS does it. */
++static void initVerdeStatus(u8 status)
+ {
+ 	i2c_init(0);
+ 	i2c_mask(0x105, 0x00, 0x03);
+ 	i2c_mask(0x104, 0x00, 0x02);
+ 	i2c_cmd_2_1(0x400, 0x00);
++	if (status & 0x10) {
++		i2c_cmd_2_1(0xf1, 0x10);
++		i2c_waitset(0xf2, 0x10);
++		i2c_waitset(0x16, 0x08);
++		i2c_cmd_2_1(0x16, 0x08);
++	}
++	if (status & 0x40) {
++		i2c_cmd_2_1(0xf1, 0x40);
++		i2c_waitset(0xf2, 0x40);
++		i2c_waitset(0x16, 0x08);
++		i2c_cmd_2_1(0x16, 0x08);
++	}
+ 	i2c_cmd_2_1(0x3261, 0x02);
+ 	i2c_begin_block();
+ 	i2c_write(0x11, 0x03);
+@@ -1512,6 +2054,12 @@ static void initVerde(void)
  	i2c_exec();
  }
  
-+/* Verde AVI InfoFrame (0x3058): RGB, the mode's VIC, ITC and content type game, as on FLAVA3, so TVs pick their game mode */
- static void setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode)
++/* status 0: no reset requests, the writes initVerde() always made */
++static void initVerde(void)
++{
++	initVerdeStatus(0);
++}
++
+ static void linkConfigVerde(const struct drm_display_mode *mode)
  {
--	u8 vic = drm_match_cea_mode(mode);
-+	u8 avi[18] = { 0x02, 0x0d, 0x00, 0x00, 0x28, 0x88, drm_match_cea_mode(mode), 0x70 };
-+	int i, sum = 0x82;
+ 	i2c_init(0);
+@@ -1526,19 +2074,21 @@ static void linkConfigVerde(const struct drm_display_mode *mode)
+ 	i2c_exec();
+ }
  
-+	for (i = 0; i < ARRAY_SIZE(avi); i++)
+-static void configDpLinkTrainingVerde(void)
++/* VRR sets bit 7 of 0x8003 for the DP input. */
++static int configDpLinkTrainingVerde(bool vrr)
+ {
+ 	i2c_init(0);
+ 	i2c_cmd_2_1(0x9002, 0x01);
++	if (vrr)
++		i2c_write_data(0x8000, (u8[]){0x00, 0x01, 0x07, 0x80}, 4);
+ 	i2c_waitset(0x4001, 0x02);
+ 	i2c_cmd_2_1(0x11, 0x01);
+-	i2c_exec();
++	return i2c_exec();
+ }
+ 
+-static void setTmdsConfigVerde(void)
++/* the audio clock block of the TMDS setup and of the FRL output sequence, queued into the running message */
++static void queueVerdeAudio(void)
+ {
+-	i2c_init(0);
+-	i2c_cmd_2_1(0x9200, 0x00);
+ 	i2c_begin_block();
+ 	i2c_write(0x9800, 0x00);
+ 	i2c_write(0x33b3, 0x1a);
+@@ -1550,34 +2100,228 @@ static void setTmdsConfigVerde(void)
+ 	i2c_waitclear(0x9830, 0x80);
+ 	i2c_cmd_2_1(0x9830, 0x81);
+ 	i2c_waitclear(0x9830, 0x80);
++}
++
++static int setTmdsConfigVerde(bool vrr)
++{
++	i2c_init(0);
++	i2c_cmd_2_1(0x9200, vrr);
++	queueVerdeAudio();
+ 	i2c_waitclear(0x108, 0x10);
+ 	i2c_mask(0x108, 0x11, 0x17);
+ 	i2c_waitset(0x13, 0x40);
+ 	i2c_cmd_2_1(0x13, 0x40);
+ 	i2c_cmd_3_5(0x4001, 0x03);
+ 	i2c_cmd_2_1(0x11, 0x01);
+-	i2c_exec();
++	return i2c_exec();
++}
++
++/*
++ * verde_infoframes state: what amdgpu asked for since the last video setup, and what was written.
++ * valid is false when that setup is plain RGB with verde_infoframes off: nothing is rewritten then.
++ */
++static DEFINE_MUTEX(verde_if_lock);
++static struct {
++	bool valid;
++	u8 vic;
++	u8 format;
++	u8 range;
++	bool bt2020;
++	bool hdr;
++	struct hdmi_drm_infoframe frame;
++	u8 avi[18];
++	bool drm_sent;
++	u8 drm[HDMI_INFOFRAME_SIZE(DRM)];
++} verde_if;
++
++/*
++ * The AVI InfoFrame at 0x3058 without its type byte: version, length, checksum, PB1-PB13 and two zero
++ * bytes, as in the PS5 OS captures. range is hdmi.rgb_range (1 full, 2 limited, else TV decides): Q in
++ * PB3 for RGB as on FLAVA3, YQ in PB5. IT content (PB3) and content type game (PB5), as FLAVA3 sends, so
++ * TVs pick their game mode.
++ */
++static void verde_avi(u8 avi[18], u8 vic, u8 format, bool bt2020, u8 range)
++{
++	bool rgb = format == PS5_HDMI_RGB;
++	u8 sum = HDMI_INFOFRAME_TYPE_AVI;
++	unsigned int i;
++
++	memset(avi, 0, 18);
++	avi[0] = 0x02;
++	avi[1] = HDMI_AVI_INFOFRAME_SIZE;
++	avi[3] = format == PS5_HDMI_422 ? 0x20 : format == PS5_HDMI_444 ? 0x40 : 0x00;
++	avi[4] = bt2020 ? 0xe8 : 0x28;
++	avi[5] = (bt2020 ? 0x60 : 0x00) | 0x80 |
++		 (rgb ? (range == 1 ? 0x08 : range == 2 ? 0x04 : 0x00) : 0x00);
++	avi[6] = vic;
++	avi[7] = (range == 1 ? 0x40 : 0x00) | 0x30;
++	for (i = 0; i < 3 + HDMI_AVI_INFOFRAME_SIZE; i++)
 +		sum += avi[i];
 +	avi[2] = -sum;
++}
++
++/* Packet enables at 0x3000: ALLM (HF-VSIF), DRM and 8 bpc (deep clears the 8 bpc flag). */
++static void verde_packets(u8 out[10], bool allm, bool drm, bool deep)
++{
++	static const u8 base[10] = { 0x56, 0xaa, 0x00, 0x24, 0x00, 0xa8, 0x00, 0x00, 0x08, 0x80 };
++
++	memcpy(out, base, sizeof(base));
++	if (allm) {
++		out[1] = (out[1] & ~0x30) | 0x10;
++		out[6] |= 0x20;
++	}
++	if (drm) {
++		out[1] = (out[1] & ~0xc0) | 0x40;
++		out[6] |= 0x80;
++	}
++	if (deep)
++		out[9] = 0x00;
++}
++
++/* 0x3033 byte 3 is the RGB/4:4:4 depth, byte 4 is set over FRL. */
++static void verde_depth(u8 out[9], unsigned int bpc, u8 format, bool frl)
++{
++	memset(out, 0, 9);
++	if (format == PS5_HDMI_422 || bpc <= 8)
++		return;
++	out[3] = bpc >= 12 ? 0x06 : 0x05;
++	out[4] = frl;
++}
++
++/*
++ * Rewrite the AVI and DRM InfoFrames on a running output when they change,
++ * in the order the PS5 OS uses for its VERDE audio InfoFrame update: blocks,
++ * the enable bits in 0x3000, the trigger 0x300a and the done flag in 0x0013.
++ */
++static void verde_if_update(void)
++{
++	const struct hdmi_drm_infoframe *frame = NULL;
++	struct hdmi_drm_infoframe sdr;
++	u8 drm[HDMI_INFOFRAME_SIZE(DRM)];
++	bool send_drm;
++	u8 avi[18];
++	int ret;
++
++	lockdep_assert_held(&verde_if_lock);
++	if (!verde_if.valid)
++		return;
++	/* Sinks keep the last DRM InfoFrame: send EOTF 0 when leaving HDR. */
++	if (verde_if.hdr) {
++		frame = &verde_if.frame;
++	} else if (verde_if.drm_sent) {
++		hdmi_drm_infoframe_init(&sdr);
++		frame = &sdr;
++	}
++	send_drm = frame && hdmi_drm_infoframe_pack_only(frame, drm, sizeof(drm)) == sizeof(drm);
++	if (frame && !send_drm)
++		return;
++	verde_avi(avi, verde_if.vic, verde_if.format, verde_if.bt2020, verde_if.range);
++	if (!memcmp(avi, verde_if.avi, sizeof(avi)) && send_drm == verde_if.drm_sent &&
++	    (!send_drm || !memcmp(drm, verde_if.drm, sizeof(drm))))
++		return;
++
++	i2c_init(2);
++	i2c_begin_block();
++	i2c_write_data(0x3058, avi, sizeof(avi));
++	if (send_drm)
++		i2c_write_data(0x3102, drm + 1, sizeof(drm) - 1);
++	i2c_end_block();
++	i2c_mask(0x3001, send_drm ? 0x40 : 0x80, 0xc0);
++	i2c_mask(0x3006, send_drm ? 0x80 : 0x00, 0xc0);
++	i2c_cmd_2_1(0x300a, 0x01);
++	i2c_waitset(0x13, 0x80);
++	i2c_cmd_2_1(0x13, 0x80);
++	ret = i2c_exec();
++
++	memcpy(verde_if.avi, avi, sizeof(avi));
++	verde_if.drm_sent = send_drm;
++	if (send_drm)
++		memcpy(verde_if.drm, drm, sizeof(drm));
++	pr_info("verde: InfoFrames vic %u, range %u, %s, DRM %s (%d)\n", verde_if.vic,
++		verde_if.range, verde_if.bt2020 ? "BT.2020" : "default colorimetry",
++		!send_drm ? "off" : verde_if.hdr ? "HDR" : "EOTF 0", ret);
+ }
+ 
+-static void setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode)
++/*
++ * Sequence 0x8a (verde_frl_packet_sequence()) runs in the bridge firmware after link training and writes the
++ * AVI without BT.2020 and the packet enables without DRM, over whatever sceHdmiSetHdrConfig() wrote before the
++ * link was up. Once the link is up, write the HDR announcement again: drop the cached AVI so verde_if_update()
++ * cannot match it. Nothing to do while neither HDR nor BT.2020 is set (what 0x8a wrote is then right).
++ */
++static void verde_frl_resend_infoframes(int seq)
++{
++	msleep(200);	/* let 0x8a finish after the notification */
++	guard(mutex)(&verde_if_lock);
++	if (atomic_read(&frl_check_seq) != seq || (!verde_if.hdr && !verde_if.bt2020))
++		return;
++	memset(verde_if.avi, 0, sizeof(verde_if.avi));
++	verde_if_update();
++}
++
++static const u8 verde_spd[28] = {
++	0x01, 0x19, 0x5f, 0x53, 0x43, 0x45, 0x49, 0x00, 0x00, 0x00, 0x00, 0x50, 0x53, 0x35,
++	[27] = 0x08,
++};
++
++/* VRR registers of the TMDS setup (frl false, refresh from the mode) and of the FRL packet sequence (frl true). */
++static void queueVerdeVrr(unsigned int refresh, bool frl)
++{
++	i2c_write(0x326a, 0x84);
++	if (frl)
++		i2c_write_data(0x3271, (u8[]){0x01, 0x00, 0x00, 0x00}, 4);
++	else
++		i2c_write_data(0x3271, (u8[]){0x01, 0x03, 0x00, refresh}, 4);
++}
++
++/* RGB deeper than 8 bpc goes out only with verde_deep_colour; 4:2:2 has its own depth (0x3033 stays zero). */
++static bool verde_deep(unsigned int bpc, u8 format)
++{
++	return READ_ONCE(verde_deep_colour) && format != PS5_HDMI_422 && bpc > 8;
++}
++
++/*
++ * Verde AVI InfoFrame (0x3058): the mode's VIC, ITC and content type game as on FLAVA3 so TVs pick their
++ * game mode, RGB unless the stream is 4:2:2 with verde_infoframes on. The depth (0x3033)
++ * and packet enables (0x3000) are the fixed 8 bpc ones unless verde_deep_colour asks for more bpc.
++ */
++static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, unsigned int bpc, u8 format, bool vrr)
+ {
+ 	u8 vic = drm_match_cea_mode(mode);
++	bool infoframes = READ_ONCE(verde_infoframes) || format != PS5_HDMI_RGB;
++	unsigned int rgb = READ_ONCE(rgb_range);
++	u8 range = !infoframes ? 1 : rgb <= 2 ? rgb : 0;	/* full as always without verde_infoframes; with it, as FLAVA3 */
++	bool deep = verde_deep(bpc, format);
++	u8 avi[18], packets[10], depth[9];
++
++	verde_avi(avi, vic, format, false, range);
++	verde_packets(packets, false, false, deep);
++	verde_depth(depth, deep ? bpc : 8, format, false);
++	mutex_lock(&verde_if_lock);
++	verde_if.valid = infoframes;
++	verde_if.vic = vic;
++	verde_if.format = format;
++	verde_if.range = range;
++	verde_if.bt2020 = false;
++	verde_if.hdr = false;
++	memcpy(verde_if.avi, avi, sizeof(avi));
++	verde_if.drm_sent = false;
++	mutex_unlock(&verde_if_lock);
+ 
  	i2c_init(0);
  	i2c_begin_block();
 -	if (vic == 16) {
@@ -4718,11 +5839,254 @@ index 4ade01ba6..a8c56f116 100755
 -	} else if (vic == 97) {
 -		i2c_write_data(0x3058, (u8[]){0x02, 0x0d, 0x9e, 0x00, 0x28, 0x08, 0x61, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 18);
 -	}
+-	i2c_write_data(0x31d0, (u8[]){0x01, 0x19, 0x5f, 0x53, 0x43, 0x45, 0x49, 0x00, 0x00, 0x00, 0x00, 0x50, 0x53, 0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08}, 28);
 +	i2c_write_data(0x3058, avi, sizeof(avi));
- 	i2c_write_data(0x31d0, (u8[]){0x01, 0x19, 0x5f, 0x53, 0x43, 0x45, 0x49, 0x00, 0x00, 0x00, 0x00, 0x50, 0x53, 0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08}, 28);
++	i2c_write_data(0x31d0, (u8 *)verde_spd, sizeof(verde_spd));
  	i2c_end_block();
  	i2c_begin_block();
-@@ -1638,236 +1752,34 @@ static void sceHdmiSetAudioConfigVerde(int channels)
+-	i2c_write_data(0x3033, (u8[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 9);
++	i2c_write_data(0x3033, depth, sizeof(depth));
+ 	i2c_write_data(0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
+-	i2c_write_data(0x3000, (u8[]){0x56, 0xaa, 0x00, 0x24, 0x00, 0xa8, 0x00, 0x00, 0x08, 0x80}, 10);
++	if (vrr)
++		queueVerdeVrr(min(drm_mode_vrefresh(mode), 255), false);
++	i2c_write_data(0x3000, packets, sizeof(packets));
++	if (vrr) {
++		i2c_write(0x3261, 0x01);
++		i2c_write(0x3262, 0x02);
++	}
+ 	i2c_end_block();
+ 	i2c_cmd_2_1(0x300a, 0x01);
+ 	i2c_waitclear(0x300c, 0xf3);
+@@ -1591,15 +2335,222 @@ static void setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode)
+ 	i2c_mask(0x105, 0x01, 0x03);
+ 	i2c_delay(700);
+ 	i2c_cmd_5_3(0x01);
+-	i2c_exec();
++	return i2c_exec();
++}
++
++/*
++ * FRL setup for VERDE, in the order the PS5 OS uses (ps5-linux-patches, frl-verde.inc). The sequences are
++ * registered with the firmware, which runs them once the link is trained.
++ */
++
++/* Turn the commands queued since i2c_init() into registered sequence @id. */
++static int verde_register_sequence(u8 id)
++{
++	u8 seq[255];
++	size_t len = i2c_ctx.msg_cur - i2c_ctx.msg_buf;
++
++	if (len > sizeof(seq))
++		return -E2BIG;
++	seq[0] = id;
++	seq[1] = len;
++	seq[2] = i2c_ctx.msg_hdr->count;
++	seq[3] = 0;
++	memcpy(seq + 4, i2c_ctx.msg_buf + 4, len - 4);
++	i2c_ctx.msg_cur = i2c_ctx.msg_buf + sizeof(*i2c_ctx.msg_hdr);
++	i2c_ctx.msg_hdr->count = 0;
++	i2c_cmd_4_16(seq, len);
++	return i2c_exec();
++}
++
++/* Sequence 0x84: the HDMI side, run by the firmware after training. */
++static int verde_frl_output_sequence(bool vrr)
++{
++	i2c_init(0);
++	i2c_waitset(0x102, 0x01);
++	i2c_cmd_2_1(0x13, 0x10);
++	queueVerdeAudio();
++	i2c_cmd_2_1(0x9200, vrr);
++	i2c_cmd_2_1(0x109, 0x04);
++	i2c_waitclear(0x108, 0x10);
++	i2c_mask(0x108, 0x11, 0x17);
++	i2c_waitset(0x13, 0x40);
++	i2c_cmd_2_1(0x13, 0x40);
++	i2c_cmd_3_5(0x4001, 0x03);
++	i2c_cmd_2_1(0x11, 0x01);
++	return verde_register_sequence(0x84);
++}
++
++/*
++ * Sequence 0x8a: InfoFrames and packet enables, then unmute. No HDR or ALLM here: the HDR InfoFrame
++ * arrives after the video setup (sceHdmiSetHdrConfig()) and is written again once the link is up
++ * (verde_frl_resend_infoframes()); ALLM is not offered on VERDE. VRR (verde_vrr) is in the sequence.
++ */
++static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 range, bool vrr)
++{
++	u8 avi[18], packets[10], depth[9];
++	bool rgb = format == PS5_HDMI_RGB;
++
++	verde_avi(avi, vic, format, false, range);
++	verde_packets(packets, false, false, rgb && bpc > 8);
++	verde_depth(depth, bpc, format, true);
++
++	i2c_init(0);
++	i2c_begin_block();
++	i2c_write_data(0x3058, avi, sizeof(avi));
++	i2c_write_data(0x31d0, (u8 *)verde_spd, sizeof(verde_spd));
++	i2c_end_block();
++	i2c_begin_block();
++	i2c_write_data(0x3033, depth, sizeof(depth));
++	i2c_write_data(0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
++	if (vrr)
++		queueVerdeVrr(0, true);
++	i2c_write_data(0x3000, packets, sizeof(packets));
++	i2c_end_block();
++	i2c_cmd_2_1(0x300a, 0x01);
++	i2c_waitset(0x13, 0x80);
++	i2c_cmd_2_1(0x13, 0x80);
++	if (vrr) {
++		i2c_cmd_2_1(0x3261, 0x01);
++		i2c_cmd_2_1(0x3262, 0x02);
++		i2c_cmd_2_1(0x300a, 0x01);
++		i2c_waitset(0x13, 0x80);
++		i2c_cmd_2_1(0x13, 0x80);
++	}
++	i2c_mask(0x105, 0x01, 0x03);
++	return verde_register_sequence(0x8a);
++}
++
++/*
++ * One FRL video setup (2160p100/120 in 4:2:2, 2160p60 RGB deeper than 8 bpc). A failed write ends in the
++ * plain initVerde() state, the display is withheld for FRL and amdgpu falls back; the link itself is
++ * checked later by verde_frl_check_fn(). With vrr a failed write is a VRR failure instead: VRR stays off for
++ * the display, nothing is withheld and -EAGAIN asks for the same setup at fixed refresh.
++ */
++static int verde_frl_setup(const struct drm_display_mode *mode, unsigned int bpc, u8 format, bool vrr)
++{
++	u8 vic = drm_match_cea_mode(mode), status = 0, avi[18];
++	unsigned int rgb = READ_ONCE(rgb_range);
++	u8 range = rgb <= 2 ? rgb : 0;	/* as FLAVA3: anything else is default */
++	int base = atomic_read(&verde_link_events);
++	u32 crc = READ_ONCE(frl_edid_crc);
++	void (*cb)(void);
++	int ret;
++
++	ret = hdmi_reg_read(0xf3, &status);
++	if (ret)
++		goto fail;
++	initVerdeStatus(status);
++	sceHdmiSetAudioMute(1);
++	linkConfigVerde(mode);
++	ret = verde_frl_output_sequence(vrr);
++	if (ret)
++		goto fail;
++	ret = verde_frl_packet_sequence(vic, format, bpc, range, vrr);
++	if (ret)
++		goto fail;
++	ret = configDpLinkTrainingVerde(vrr);
++	if (ret)
++		goto fail;
++	i2c_init(0);
++	i2c_mask(0x104, 0x02, 0x02);
++	i2c_cmd_5_3(0x02);
++	ret = i2c_exec();
++	if (ret)
++		goto fail;
++
++	verde_avi(avi, vic, format, false, range);
++	mutex_lock(&verde_if_lock);
++	verde_if.valid = READ_ONCE(verde_infoframes) || format != PS5_HDMI_RGB;
++	verde_if.vic = vic;
++	verde_if.format = format;
++	verde_if.range = range;
++	verde_if.bt2020 = false;
++	verde_if.hdr = false;
++	memcpy(verde_if.avi, avi, sizeof(avi));
++	verde_if.drm_sent = false;
++	mutex_unlock(&verde_if_lock);
++	pr_info("hdmi: %dx%d@%d over VERDE FRL (VIC %u, format %u, %u-bit)%s\n", mode->hdisplay, mode->vdisplay,
++		drm_mode_vrefresh(mode), vic, format, bpc, vrr ? ", VRR" : "");
++	WRITE_ONCE(verde_link_base, base);
++	/* the link check tells a VRR failure from an FRL one */
++	WRITE_ONCE(verde_frl_vrr_crc, crc);
++	WRITE_ONCE(verde_frl_vrr, vrr);
++	mod_delayed_work(system_dfl_wq, &verde_frl_check_work, msecs_to_jiffies(1500));
++	return 0;
++
++fail:
++	if (vrr) {
++		initVerde();
++		verde_vrr_fail(crc, "FRL setup");
++		return -EAGAIN;
++	}
++	pr_err("hdmi: VERDE FRL setup failed (%d): not offered for this display any more, falling back\n", ret);
++	initVerde();
++	WRITE_ONCE(frl_failed, true);
++	cb = READ_ONCE(frl_fallback_cb);
++	if (cb)
++		cb();
++	return ret;
+ }
+ 
+-static void setHdmiVideoConfigVerde(const struct drm_display_mode *mode)
++/*
++ * VRR for this setup: amdgpu asked for it (sceHdmiSetVrrMode()) and the mode and display can have it. A request that
++ * cannot be met is a VRR failure (the official source_vrr && !vrr): the display goes to fixed refresh, set up now,
++ * and amdgpu stops offering VRR. Without hdmi.verde_vrr nothing is asked and this is false without side effects.
++ */
++static bool verde_vrr_start(const struct drm_display_mode *mode, u32 crc)
+ {
++	if (!READ_ONCE(verde_vrr_want))
++		return false;
++	if (ps5_hdmi_verde_vrr_allowed(mode))
++		return true;
++	verde_vrr_fail(crc, "the stream is variable, the mode or the display cannot follow");
++	verde_vrr_kick();
++	return false;
++}
++
++/* The TMDS setup in the order it has always had; the first error, if any. */
++static int verde_tmds_setup(const struct drm_display_mode *mode, unsigned int bpc, u8 format, bool vrr)
++{
++	int ret, ret2, ret3;
++
+ 	linkConfigVerde(mode);
+-	configDpLinkTrainingVerde();
+-	setTmdsConfigVerde();
+-	setHdmiBasicVideoConfigVerde(mode);
++	ret = configDpLinkTrainingVerde(vrr);
++	ret2 = setTmdsConfigVerde(vrr);
++	ret3 = setHdmiBasicVideoConfigVerde(mode, bpc, format, vrr);
++	return ret ?: ret2 ?: ret3;
++}
++
++/*
++ * 4:2:2 only with verde_infoframes: the AVI then says what amdgpu sends. With it off the bridge gets
++ * the RGB setup it always got, whatever the stream is. The FRL setup (verde_frl) is a different one.
++ * A failed VRR setup is made again once at fixed refresh (the official retry), the bridge starting from
++ * initVerde() as for any setup.
++ */
++static void setHdmiVideoConfigVerde(const struct drm_display_mode *mode, unsigned int bpc, bool yuv422)
++{
++	u8 vic = drm_match_cea_mode(mode);
++	u8 format = yuv422 && READ_ONCE(verde_infoframes) ? PS5_HDMI_422 : PS5_HDMI_RGB;
++	u32 crc = READ_ONCE(frl_edid_crc);
++	bool vrr;
++
++	verde_frl_check_cancel();
++	vrr = verde_vrr_start(mode, crc);
++	if (ps5_mode_frl(vic) || verde_frl_deep(vic, bpc, yuv422)) {
++		u8 frl_format = yuv422 ? PS5_HDMI_422 : PS5_HDMI_RGB;
++
++		if (verde_frl_setup(mode, bpc, frl_format, vrr) == -EAGAIN && vrr) {
++			verde_vrr_kick();
++			verde_frl_setup(mode, bpc, frl_format, false);
++		}
++		return;
++	}
++	if (verde_tmds_setup(mode, bpc, format, vrr) && vrr) {
++		initVerde();
++		verde_vrr_fail(crc, "TMDS setup");
++		verde_vrr_kick();
++		verde_tmds_setup(mode, bpc, format, false);
++	}
+ }
+ 
+ static void setAudioConfigForVerde(int channels)
+@@ -1638,236 +2589,39 @@ static void sceHdmiSetAudioConfigVerde(int channels)
  	setAudioConfigForVerde(channels);
  }
  
@@ -4808,6 +6172,8 @@ index 4ade01ba6..a8c56f116 100755
 -
 -	mutex_lock(&frl_setup_lock);
 -	allm_reset();
++	verde_send_hdcp_mode();
++	flava3_send_hdcp_mode();
 +	stopHdcpHw();
  	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
 -		/* As in the FRL setup, 5/1 comes first and applies at the next start. */
@@ -4916,11 +6282,13 @@ index 4ade01ba6..a8c56f116 100755
 -	return getHdmiFrlConfig(mode, 10, &config);
 -}
 -EXPORT_SYMBOL(isHdmiModeFrl);
+-
+-#include "frl-plan.inc"
 +/* when the bridge was last set up for a mode (any path); see REARM_QUIET_MS */
 +static ktime_t last_video_setup;
++/* when FLAVA3's output was last started; 0 once it is muted or unplugged again (flava3_hdcp_failed()) */
++static ktime_t flava3_started;
  
--#include "frl-plan.inc"
--
 -const char *ps5_hdmi_plan_reason(enum ps5_hdmi_plan_status status)
 +void sceHdmiSetVideoConfig(const struct drm_display_mode *mode, unsigned int bpc, bool yuv422)
  {
@@ -4966,8 +6334,9 @@ index 4ade01ba6..a8c56f116 100755
 +		 bpc, yuv422 ? "YCbCr 4:2:2" : "RGB");
 +	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
 +		setHdmiVideoConfigFlava3(mode, bpc, yuv422);
++		WRITE_ONCE(flava3_started, ktime_get());
 +	} else {
-+		setHdmiVideoConfigVerde(mode);
++		setHdmiVideoConfigVerde(mode, bpc, yuv422);
  	}
 -	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
 -		return setHdmiVideoConfigFlava3(mode, bpc, yuv422);
@@ -4976,31 +6345,46 @@ index 4ade01ba6..a8c56f116 100755
  }
  EXPORT_SYMBOL(sceHdmiSetVideoConfig);
  
-@@ -1879,31 +1791,23 @@ void sceHdmiSetHdrConfig(const struct hdmi_drm_infoframe *frame, bool bt2020)
+@@ -1875,40 +2629,51 @@ void sceHdmiSetHdrConfig(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ {
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+ 		setHdrConfigFlava3(frame, bt2020);
++		return;
+ 	}
++	guard(mutex)(&verde_if_lock);
++	verde_if.bt2020 = bt2020;
++	verde_if.hdr = frame && frame->eotf != HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
++	if (verde_if.hdr)
++		verde_if.frame = *frame;
++	verde_if_update();
  }
  EXPORT_SYMBOL(sceHdmiSetHdrConfig);
  
 -/* The converter resets RGB range signaling to full on each modeset. */
 -void sceHdmiSetRgbRange(bool limited)
--{
++void sceHdmiDeviceSetVideoMute(int mute)
+ {
 -	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
 -		setRgbRangeFlava3(limited);
 -}
 -EXPORT_SYMBOL(sceHdmiSetRgbRange);
 -
 -int sceHdmiDeviceSetVideoMute(int mute)
-+void sceHdmiDeviceSetVideoMute(int mute)
- {
+-{
 -	int ret;
 -
 +	/* A modeset begins: the link a 4K120 check was started for is taken down, with or without a setup after it. */
 +	if (mute == 1) {
 +		cancel_delayed_work(&frl_check_work);
 +		atomic_inc(&frl_check_seq);
++		/* a wanted mute: an event 0x04 still on its way must not undo it */
++		WRITE_ONCE(flava3_started, 0);
 +	}
 +	/* VRR: while the chip switches to follow mode, the follow block unmutes when done */
 +	if (mute != 1 && READ_ONCE(vrr_follow_pending) && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
 +		return;
++	if (mute == 1 && hdmi_ic_type != HDMI_IC_TYPE_FLAVA3)
++		verde_frl_check_cancel();
  	i2c_init(4);
  	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
  		i2c_write(0x705f, (mute == 1) << 7);
@@ -5018,7 +6402,58 @@ index 4ade01ba6..a8c56f116 100755
  }
  EXPORT_SYMBOL(sceHdmiDeviceSetVideoMute);
  
-@@ -1980,223 +1884,230 @@ u32 getHdmiDpAudioN(u32 default_n)
++/* Test switch: the chip is set up for the most channels the TV or receiver advertises, not for what is playing;
++ * reports of silence in stereo, sound only in 7.1, and noise with Dolby Digital point there. 0 keeps that count. */
++static unsigned int audio_channels = 2;
++module_param(audio_channels, uint, 0644);
++MODULE_PARM_DESC(audio_channels, "PS5: audio channels the HDMI chip is set up for (default 2; 0 = the most the sink advertises, for 5.1/7.1 PCM)");
++
+ void sceHdmiSetAudioConfig(int channels)
+ {
++	if (audio_channels >= 2 && audio_channels <= 8)
++		channels = audio_channels;
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+ 		sceHdmiSetAudioConfigFlava3(channels);
+ 	} else {
+@@ -1929,6 +2694,37 @@ void sceHdmiSetAudioMute(int mute)
+ }
+ EXPORT_SYMBOL(sceHdmiSetAudioMute);
+ 
++/* Longer than the 3.2 s an HDCP failure takes to show after an output start (rmux's base driver: 5 s). */
++#define HDCP_ABORT_MS	5000
++
++/* one mask write of one register (code, then a 2/3 command), as vrr_icc_write() */
++static int vrr_icc_mask(u8 code, u16 reg, u8 value, u8 mask)
++{
++	const u8 b[] = { code, 13, 0, 1, 0x02, 9, 0x03, 1, 1, reg >> 8, reg & 0xff, value, mask };
++
++	return vrr_icc(b, sizeof(b));
++}
++
++/* FLAVA3 event 0x04 shortly after an output start: see flava3_hdcp. */
++static void flava3_hdcp_failed(void)
++{
++	ktime_t started = READ_ONCE(flava3_started);
++	s64 ms = ktime_ms_delta(ktime_get(), started);
++	bool follow = READ_ONCE(vrr_follow_pending);
++	int ret, video = 0, audio;
++
++	if (READ_ONCE(flava3_hdcp) < 0 || !started || ms >= HDCP_ABORT_MS)
++		return;
++	ret = stopHdcpHw();
++	/* not through the shared i2c_ctx: a mode set on another thread may be filling it */
++	if (!follow)
++		video = vrr_icc_write(0x04, 0x705f, (u8[]){ 0x00 }, 1);
++	audio = vrr_icc_mask(0x04, 0x70a8, 0x00, 0x04);
++	/* each step's result: a console reported this recovery and stayed black (#97) */
++	pr_info("flava3: event 0x04 %lld ms after the output start: HDCP stop %d, picture unmute %s%d, sound unmute %d\n",
++		ms, ret, follow ? "left to the VRR block, " : "", video, audio);
++}
++
+ void sceHdmiOutputMode(void)
+ {
+ 	i2c_init(4);
+@@ -1980,235 +2776,307 @@ u32 getHdmiDpAudioN(u32 default_n)
  }
  EXPORT_SYMBOL(getHdmiDpAudioN);
  
@@ -5176,6 +6611,96 @@ index 4ade01ba6..a8c56f116 100755
 -		.rate_per_lane = info->hdmi.max_frl_rate_per_lane,
 -		.min_rate = 4,
 -	};
+-
+-	if (!caps.enabled)
+-		return PS5_HDMI_PLAN_BACKEND;
+-	if (drm_mode_is_420_only(info, mode) && !yuv420)
+-		return PS5_HDMI_PLAN_FORMAT;
+-	if (metadata && metadata->eotf != HDMI_EOTF_SMPTE_ST2084)
+-		return PS5_HDMI_PLAN_DEPTH;
+-	if (metadata && !(info->hdr_sink_metadata.hdmi_type1.eotf & BIT(metadata->eotf)))
+-		return PS5_HDMI_PLAN_SINK;
+-	/* Pair the connection generation with its admission state. */
+-	mutex_lock(&frl_state_lock);
+-	if (edid_crc != frl_edid_crc) {
+-		mutex_unlock(&frl_state_lock);
+-		return PS5_HDMI_PLAN_STALE;
+-	}
+-	caps.generation = frl_sink_generation;
+-	if (READ_ONCE(frl_recovery))
+-		caps.failed_candidates = frl_failure_mask(&frl_failures, mode,
+-							  metadata, bt2020, limited);
+-	caps.failed_candidates |= rejected;
+-	in.failed = frl_failed || frl_cleanup_failed;
+-	in.rate = frl_trained_rate;
+-	in.rate_max = frl_rate_max;
+-	caps.formats = BIT(PS5_HDMI_RGB);
+-	if (info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422) || sink_cta_422)
+-		caps.formats |= BIT(PS5_HDMI_422);
+-	if (info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR444) || sink_cta_444)
+-		caps.formats |= BIT(PS5_HDMI_444);
+-	y420_mode = sink_y420_modes[vic];
+-	/* The extension-local map and DRM's must both permit 4:2:0 here. */
+-	if (y420_allowed && (yuv420 == 1 || yuv420 == 2) &&
+-	    (y420_mode & (Y420_ONLY | Y420_ALSO)) &&
+-	    (drm_mode_is_420_only(info, mode) || drm_mode_is_420_also(info, mode)))
+-		caps.formats |= BIT(PS5_HDMI_420);
+-	if (drm_mode_is_420_only(info, mode) || y420_mode & Y420_ONLY)
+-		caps.formats &= BIT(PS5_HDMI_420);
+-	in.ycbcr422 = true;
+-	policy_reason = frl_4k120_reason(&in);
+-	if (!frl_edid_valid) {
+-		mutex_unlock(&frl_state_lock);
+-		return PS5_HDMI_PLAN_SINK;
+-	}
+-	mutex_unlock(&frl_state_lock);
+-	if (policy_reason != FRL_OK)
+-		caps.converter_rate = 0;
+-	for (rate = 1; rate <= 6; rate++) {
+-		static const u8 lanes[] = { 0, 3, 3, 4, 4, 4, 4 };
+-		static const u8 gbps[] = { 0, 3, 6, 6, 8, 10, 12 };
+-
+-		if (in.lanes >= lanes[rate] && in.rate_per_lane >= gbps[rate])
+-			caps.sink_rate = rate;
+-	}
+-	status = frl_select_plan(mode, &caps, max_bpc, metadata, bt2020, &candidate);
+-	if (status != PS5_HDMI_PLAN_OK)
+-		return status;
+-	/* HDCP off with the HDCP 2.2 bit set; the IC picks the FRL rate. */
+-	candidate.hdcp = 3;
+-	candidate.start = 0x02;
+-	candidate.verify_ms = 2000;
+-	if (candidate.generation != frl_get_sink_generation())
+-		return PS5_HDMI_PLAN_STALE;
+-	*plan = candidate;
+-	return PS5_HDMI_PLAN_OK;
+-}
+-EXPORT_SYMBOL(ps5_hdmi_select_plan_filtered);
+-
+-enum ps5_hdmi_plan_status
+-ps5_hdmi_select_plan(const struct drm_display_mode *mode,
+-		     const struct drm_display_info *info, unsigned int max_bpc,
+-		     const struct hdmi_drm_infoframe *metadata, bool bt2020,
+-		     u32 dp_capacity_kbps, u32 edid_crc, u8 preferred_format,
+-		     bool limited, bool y420_allowed, struct ps5_hdmi_plan *plan)
+-{
+-	return ps5_hdmi_select_plan_filtered(mode, info, max_bpc, metadata, bt2020,
+-					     dp_capacity_kbps, edid_crc, preferred_format, limited,
+-					     y420_allowed, 0, plan);
+-}
+-EXPORT_SYMBOL(ps5_hdmi_select_plan);
+-
+-int getHdmiExtendedModes(void)
+-{
+-	return hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 ? extended_modes : 0;
+-}
+-EXPORT_SYMBOL(getHdmiExtendedModes);
+-
+-bool isHdmiModeValid(const struct drm_display_mode *mode,
+-		     const struct drm_display_info *info, int force_1080p)
+-{
+-	struct ps5_hdmi_frl_config config;
+-	struct ps5_hdmi_plan plan;
 +	if (!mode)
 +		return 0;
 +	if (ps5_has_mode(connector, mode)) {
@@ -5216,19 +6741,8 @@ index 4ade01ba6..a8c56f116 100755
 +		m->type &= ~DRM_MODE_TYPE_PREFERRED;
 +	}
  
--	if (!caps.enabled)
--		return PS5_HDMI_PLAN_BACKEND;
--	if (drm_mode_is_420_only(info, mode) && !yuv420)
--		return PS5_HDMI_PLAN_FORMAT;
--	if (metadata && metadata->eotf != HDMI_EOTF_SMPTE_ST2084)
--		return PS5_HDMI_PLAN_DEPTH;
--	if (metadata && !(info->hdr_sink_metadata.hdmi_type1.eotf & BIT(metadata->eotf)))
--		return PS5_HDMI_PLAN_SINK;
--	/* Pair the connection generation with its admission state. */
--	mutex_lock(&frl_state_lock);
--	if (edid_crc != frl_edid_crc) {
--		mutex_unlock(&frl_state_lock);
--		return PS5_HDMI_PLAN_STALE;
+-	if (force_1080p)
+-		return drm_match_cea_mode(mode) == 16; /* 1080p60 */
 +	added += ps5_add_mode(connector, drm_display_mode_from_cea_vic(dev, 16));
 +	if (max_hz >= 119 && tmds >= 297000)
 +		added += ps5_add_mode(connector, drm_display_mode_from_cea_vic(dev, 63));
@@ -5245,50 +6759,20 @@ index 4ade01ba6..a8c56f116 100755
 +			added += ps5_add_mode(connector, drm_mode_duplicate(dev, &ps5_1440p100_short));
 +		else if (has_1440 && tmds >= 410500)
 +			added += ps5_add_mode(connector, drm_mode_duplicate(dev, &ps5_1440p100));
- 	}
--	caps.generation = frl_sink_generation;
--	if (READ_ONCE(frl_recovery))
--		caps.failed_candidates = frl_failure_mask(&frl_failures, mode,
--							  metadata, bt2020, limited);
--	caps.failed_candidates |= rejected;
--	in.failed = frl_failed || frl_cleanup_failed;
--	in.rate = frl_trained_rate;
--	in.rate_max = frl_rate_max;
--	caps.formats = BIT(PS5_HDMI_RGB);
--	if (info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422) || sink_cta_422)
--		caps.formats |= BIT(PS5_HDMI_422);
--	if (info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR444) || sink_cta_444)
--		caps.formats |= BIT(PS5_HDMI_444);
--	y420_mode = sink_y420_modes[vic];
--	/* The extension-local map and DRM's must both permit 4:2:0 here. */
--	if (y420_allowed && (yuv420 == 1 || yuv420 == 2) &&
--	    (y420_mode & (Y420_ONLY | Y420_ALSO)) &&
--	    (drm_mode_is_420_only(info, mode) || drm_mode_is_420_also(info, mode)))
--		caps.formats |= BIT(PS5_HDMI_420);
--	if (drm_mode_is_420_only(info, mode) || y420_mode & Y420_ONLY)
--		caps.formats &= BIT(PS5_HDMI_420);
--	in.ycbcr422 = true;
--	policy_reason = frl_4k120_reason(&in);
--	if (!frl_edid_valid) {
--		mutex_unlock(&frl_state_lock);
--		return PS5_HDMI_PLAN_SINK;
-+
++	}
+ 
+-	/* Native 4:2:0 needs FRL, VERDE keeps the stock check. */
+-	if (drm_mode_is_420_only(info, mode) && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
+-		return ps5_hdmi_select_plan(mode, info, 10, NULL, false, 25920000,
+-				    READ_ONCE(frl_edid_crc), PS5_HDMI_RGB, false, true,
+-				    &plan) == PS5_HDMI_PLAN_OK;
 +	list_for_each_entry(m, &connector->probed_modes, head) {
 +		if (m->hdisplay == pref_w && m->vdisplay == pref_h && drm_mode_vrefresh(m) == 60 &&
 +		    m->clock <= tmds && hdmi_mode_is_preset(m) && isHdmiModeValid(m, 0)) {
 +			pick = m;
 +			break;
 +		}
- 	}
--	mutex_unlock(&frl_state_lock);
--	if (policy_reason != FRL_OK)
--		caps.converter_rate = 0;
--	for (rate = 1; rate <= 6; rate++) {
--		static const u8 lanes[] = { 0, 3, 3, 4, 4, 4, 4 };
--		static const u8 gbps[] = { 0, 3, 6, 6, 8, 10, 12 };
--
--		if (in.lanes >= lanes[rate] && in.rate_per_lane >= gbps[rate])
--			caps.sink_rate = rate;
++	}
 +	if (!pick) {
 +		list_for_each_entry(m, &connector->probed_modes, head) {
 +			if (drm_match_cea_mode(m) == 16) {
@@ -5296,40 +6780,18 @@ index 4ade01ba6..a8c56f116 100755
 +				break;
 +			}
 +		}
- 	}
--	status = frl_select_plan(mode, &caps, max_bpc, metadata, bt2020, &candidate);
--	if (status != PS5_HDMI_PLAN_OK)
--		return status;
--	/* HDCP off with the HDCP 2.2 bit set; the IC picks the FRL rate. */
--	candidate.hdcp = 3;
--	candidate.start = 0x02;
--	candidate.verify_ms = 2000;
--	if (candidate.generation != frl_get_sink_generation())
--		return PS5_HDMI_PLAN_STALE;
--	*plan = candidate;
--	return PS5_HDMI_PLAN_OK;
++	}
 +	if (pick)
 +		pick->type |= DRM_MODE_TYPE_PREFERRED;
 +	pr_info("modes: standard set added %d (max %d Hz, TMDS %d MHz, 1440p %d, 2160p %d), %dx%d@60 preferred (sink prefers %dx%d)\n",
 +		added, max_hz, tmds / 1000, has_1440, has_2160, pick ? pick->hdisplay : 0,
 +		pick ? pick->vdisplay : 0, pref_w, pref_h);
 +	return added;
- }
--EXPORT_SYMBOL(ps5_hdmi_select_plan_filtered);
++}
 +EXPORT_SYMBOL(ps5_hdmi_add_modes);
  
--enum ps5_hdmi_plan_status
--ps5_hdmi_select_plan(const struct drm_display_mode *mode,
--		     const struct drm_display_info *info, unsigned int max_bpc,
--		     const struct hdmi_drm_infoframe *metadata, bool bt2020,
--		     u32 dp_capacity_kbps, u32 edid_crc, u8 preferred_format,
--		     bool limited, bool y420_allowed, struct ps5_hdmi_plan *plan)
--{
--	return ps5_hdmi_select_plan_filtered(mode, info, max_bpc, metadata, bt2020,
--					     dp_capacity_kbps, edid_crc, preferred_format, limited,
--					     y420_allowed, 0, plan);
--}
--EXPORT_SYMBOL(ps5_hdmi_select_plan);
+-	if (isHdmiModeStock(mode))
+-		return true;
 +/*
 + * FLAVA3 places 1440p as if the syncs were the standard +hsync -vsync; the other polarity shifts the
 + * picture by the pulse width (-hsync 32 px left, +vsync 5 lines up). Safety net for sink and desktop modes.
@@ -5341,56 +6803,25 @@ index 4ade01ba6..a8c56f116 100755
 +#define PS5_FLAVA3_1440P_HBP	80
 +#define PS5_FLAVA3_1440P_VBP	33
  
--int getHdmiExtendedModes(void)
-+static bool ps5_set_sync(int disp, int total, int bp, int width, u16 *start, u16 *end)
- {
--	return hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 ? extended_modes : 0;
-+	int new_end = total - bp;
-+	int new_start = new_end - width;
-+
-+	if (width <= 0 || new_start <= disp ||
-+	    (new_start == *start && new_end == *end))
-+		return false;
-+	*start = new_start;
-+	*end = new_end;
-+	return true;
- }
--EXPORT_SYMBOL(getHdmiExtendedModes);
- 
--bool isHdmiModeValid(const struct drm_display_mode *mode,
--		     const struct drm_display_info *info, int force_1080p)
-+void ps5_hdmi_fixup_timing(struct drm_display_mode *m)
- {
--	struct ps5_hdmi_frl_config config;
--	struct ps5_hdmi_plan plan;
--
--	if (force_1080p)
--		return drm_match_cea_mode(mode) == 16; /* 1080p60 */
-+	static u16 last_hs, last_vs;
-+	static u32 last_flags;
-+	bool h, v, pol = false;
- 
--	/* Native 4:2:0 needs FRL, VERDE keeps the stock check. */
--	if (drm_mode_is_420_only(info, mode) && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
--		return ps5_hdmi_select_plan(mode, info, 10, NULL, false, 25920000,
--				    READ_ONCE(frl_edid_crc), PS5_HDMI_RGB, false, true,
--				    &plan) == PS5_HDMI_PLAN_OK;
--
--	if (isHdmiModeStock(mode))
--		return true;
--
 -	/* The plan supplies the required FRL rate for this converter timing. */
 -	if (getHdmiFrlConfig(mode, 10, &config))
 -		return (READ_ONCE(frl_yuv420) || frl_config_allowed(&config, info)) &&
 -		       ps5_hdmi_select_plan(mode, info, 10, NULL, false, 25920000,
 -					    READ_ONCE(frl_edid_crc), PS5_HDMI_RGB, false, true,
 -					    &plan) == PS5_HDMI_PLAN_OK;
--
++static bool ps5_set_sync(int disp, int total, int bp, int width, u16 *start, u16 *end)
++{
++	int new_end = total - bp;
++	int new_start = new_end - width;
+ 
 -	if (!getHdmiExtendedModes())
--		return false;
-+	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 ||
-+	    m->hdisplay != 2560 || m->vdisplay != 1440)
-+		return;
++	if (width <= 0 || new_start <= disp ||
++	    (new_start == *start && new_end == *end))
+ 		return false;
++	*start = new_start;
++	*end = new_end;
++	return true;
++}
  
 -	/* Use the stock 1440p setup up to 297 MHz. */
 -	if (mode->hdisplay == 2560 && mode->vdisplay == 1440 &&
@@ -5399,6 +6830,32 @@ index 4ade01ba6..a8c56f116 100755
 -			return false;
 -	} else if (!isManualMode(mode)) {
 -		return false;
+-	}
++void ps5_hdmi_fixup_timing(struct drm_display_mode *m)
++{
++	static u16 last_hs, last_vs;
++	static u32 last_flags;
++	bool h, v, pol = false;
+ 
+-	/* Default to 165 MHz when the EDID has no HDMI VSDB. */
+-	if (mode->clock > (info->max_tmds_clock ?: 165000))
+-		return false;
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3)
++		return;
++	/* The bridge's manual setup takes +H -V only: timings sent with +H +V (75 Hz monitors, VESA
++	 * modes such as 800x600 and 1280x1024) stay black. Found by PS5-CachyOS. */
++	if ((m->hdisplay != 2560 || m->vdisplay != 1440) && !hdmi_mode_is_preset(m)) {
++		if ((m->flags & (DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_PVSYNC)) &&
++		    (m->flags & ~(DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC |
++				  DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC)) == 0)
++			m->flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC;
++		return;
++	}
++	if (m->hdisplay != 2560 || m->vdisplay != 1440)
++		return;
+ 
+-	return mode->clock <= 340000 ||
+-	       (info->hdmi.scdc.supported && info->hdmi.scdc.scrambling.supported);
 +	h = v = false;
 +	if (m->clock <= 340000) {
 +		h = ps5_set_sync(m->hdisplay, m->htotal, PS5_FLAVA3_1440P_HBP,
@@ -5427,34 +6884,85 @@ index 4ade01ba6..a8c56f116 100755
 +		pr_info("FLAVA3 1440p: standard syncs (hsync %d-%d +, vsync %d-%d %c)\n",
 +			m->hsync_start, m->hsync_end, m->vsync_start, m->vsync_end,
 +			(m->flags & DRM_MODE_FLAG_PVSYNC) ? '+' : '-');
- 	}
--
--	/* Default to 165 MHz when the EDID has no HDMI VSDB. */
--	if (mode->clock > (info->max_tmds_clock ?: 165000))
--		return false;
--
--	return mode->clock <= 340000 ||
--	       (info->hdmi.scdc.supported && info->hdmi.scdc.scrambling.supported);
++	}
  }
 -EXPORT_SYMBOL(isHdmiModeValid);
 +EXPORT_SYMBOL(ps5_hdmi_fixup_timing);
  
  bool isHdmiHdrSupported(void)
  {
-@@ -2204,12 +2115,6 @@ bool isHdmiHdrSupported(void)
+-	return hdmi_ic_type == HDMI_IC_TYPE_FLAVA3;
++	return hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 ||
++	       (hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_infoframes));
  }
  EXPORT_SYMBOL(isHdmiHdrSupported);
  
 -bool isHdmiNative420Supported(void)
--{
++/* True on VERDE with verde_deep_colour: amdgpu may then build RGB streams deeper than 8 bpc. */
++bool ps5_hdmi_verde_deep_colour(void)
+ {
 -	return hdmi_ic_type == HDMI_IC_TYPE_FLAVA3;
--}
++	return hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_deep_colour);
++}
++EXPORT_SYMBOL(ps5_hdmi_verde_deep_colour);
++
++/* True on VERDE with verde_frl: 2160p60 RGB may be deeper than 8 bpc, so the connector's max bpc range opens up. */
++bool ps5_hdmi_verde_frl(void)
++{
++	return hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_frl);
++}
++EXPORT_SYMBOL(ps5_hdmi_verde_frl);
++
++/* True where amdgpu applies ps5_hdmi_bpc_limit(): VERDE with verde_deep_colour or verde_frl. */
++bool ps5_hdmi_verde_bpc_limited(void)
++{
++	return hdmi_ic_type == HDMI_IC_TYPE_VERDE && (READ_ONCE(verde_deep_colour) || READ_ONCE(verde_frl));
+ }
 -EXPORT_SYMBOL(isHdmiNative420Supported);
--
++EXPORT_SYMBOL(ps5_hdmi_verde_bpc_limited);
++
++/* 2160p60 on VERDE with FRL on and offered: RGB deeper than 8 bpc goes out over FRL, not past the sink's TMDS clock. */
++bool ps5_hdmi_verde_frl_deep(const struct drm_display_mode *mode)
++{
++	return false;
++}
++EXPORT_SYMBOL(ps5_hdmi_verde_frl_deep);
++
++/*
++ * Highest bpc amdgpu may try for @mode; FLAVA3 keeps the requested value. On VERDE the HDMI side runs at
++ * the sink's TMDS clock: 8/10/12 bpc RGB need clock, clock * 1.25 and clock * 1.5, capped at 600 MHz, at
++ * 340 MHz without SCDC scrambling (a missing max TMDS clock means 165 MHz). Without verde_deep_colour it is
++ * 8, except 2160p60 over FRL (verde_frl), which keeps the request up to 12.
++ */
++unsigned int ps5_hdmi_bpc_limit(const struct drm_display_mode *mode,
++				const struct drm_display_info *info, unsigned int requested)
++{
++	unsigned int bpc, khz;
++
++	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
++		return requested;
++	requested = requested ?: 16;
++	/* 2160p60 over FRL carries what the sink and the request allow, whatever its TMDS clock */
++	if (ps5_hdmi_verde_frl_deep(mode))
++		return min(requested, 12U);
++	/* 2160p100/120 over FRL: the DP link decides (12 bpc RGB does not fit, 10 bpc 4:2:2 does) */
++	if (ps5_mode_frl(drm_match_cea_mode(mode)) && frl_offer_ok())
++		return min(requested, 12U);
++	if (!READ_ONCE(verde_deep_colour))
++		return min(requested, 8U);
++	khz = min(info->max_tmds_clock ?: 165000, 600000);
++	if (!info->hdmi.scdc.supported || !info->hdmi.scdc.scrambling.supported)
++		khz = min(khz, 340000U);
++	for (bpc = 12; bpc > 8; bpc -= 2)
++		if (bpc <= requested && (u64)mode->clock * bpc <= (u64)khz * 8)
++			return bpc;
++	return 8;
++}
++EXPORT_SYMBOL(ps5_hdmi_bpc_limit);
+ 
  static DEFINE_MUTEX(hdmi_edid_lock);
  static const struct drm_edid *real_edid;
- static struct drm_connector *hdmi_connector;
-@@ -2232,13 +2137,18 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_clear_connector);
+@@ -2232,13 +3100,18 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_clear_connector);
  const struct drm_edid *ps5_hdmi_get_edid(struct drm_connector *connector)
  {
  	guard(mutex)(&hdmi_edid_lock);
@@ -5476,11 +6984,11 @@ index 4ade01ba6..a8c56f116 100755
  
  static void fix_edid(u8 *edid)
  {
-@@ -2252,6 +2162,36 @@ static void fix_edid(u8 *edid)
+@@ -2252,6 +3125,36 @@ static void fix_edid(u8 *edid)
  	edid[0x7f] = -sum & 0xff;
  }
  
-+/* VERDE has no HDR setup: without the HDR Static Metadata block nothing switches to an HDR output the TV never learns of. */
++/* VERDE without verde_infoframes has no HDR setup: without the HDR Static Metadata block nothing switches to an HDR output the TV never learns of. */
 +static void verde_drop_hdr(u8 *e, int len)
 +{
 +	int ext = len >= EDID_LENGTH ? e[0x7e] : 0, x, i, j;
@@ -5513,7 +7021,7 @@ index 4ade01ba6..a8c56f116 100755
  static DEFINE_MUTEX(hotplug_lock);
  static void (*hotplug_handler)(void *data);
  static void *hotplug_data;
-@@ -2265,15 +2205,7 @@ void hdmi_set_hotplug_handler(void (*handler)(void *data), void *data)
+@@ -2265,15 +3168,7 @@ void hdmi_set_hotplug_handler(void (*handler)(void *data), void *data)
  }
  EXPORT_SYMBOL(hdmi_set_hotplug_handler);
  
@@ -5530,7 +7038,7 @@ index 4ade01ba6..a8c56f116 100755
  static DEFINE_MUTEX(cec_lock);
  static void (*cec_handler)(void *data, const struct icc_msg *msg);
  static void *cec_data;
-@@ -2288,129 +2220,252 @@ void hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *msg)
+@@ -2288,129 +3183,347 @@ void hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *msg)
  }
  EXPORT_SYMBOL(hdmi_set_cec_handler);
  
@@ -5581,19 +7089,6 @@ index 4ade01ba6..a8c56f116 100755
 -	if (msg->length < sizeof(*msg) + 4 || msg->length > ICC_MSG_MAX_SIZE) {
 -		pr_warn_ratelimited("short or oversized HDMI notification\n");
 -		return;
--	}
--	hdmi_log_notification(msg);
--	if (msg->data[1] == 0x01) {
--		mutex_lock(&frl_state_lock);
--		frl_sink_generation++;
--		memset(&frl_failures, 0, sizeof(frl_failures));
--		frl_failed = false;
--		frl_edid_valid = false;
--		WRITE_ONCE(sink_allm, false);
--		allm_reset_locked();
--		mutex_unlock(&frl_state_lock);
--		last_edid_size = 0;
--		WRITE_ONCE(hdcp_abort_until, jiffies);
 +	struct drm_atomic_commit *state;
 +	struct drm_crtc_state *cs;
 +	int ret;
@@ -5607,46 +7102,30 @@ index 4ade01ba6..a8c56f116 100755
 +		ret = PTR_ERR(cs);
 +		goto out;
  	}
-+	cs->active = active;
-+	ret = drm_atomic_add_affected_connectors(state, crtc);
-+	if (!ret)
-+		ret = drm_atomic_commit(state);
-+out:
-+	drm_atomic_commit_put(state);
-+	return ret;
-+}
- 
+-	hdmi_log_notification(msg);
+-	if (msg->data[1] == 0x01) {
+-		mutex_lock(&frl_state_lock);
+-		frl_sink_generation++;
+-		memset(&frl_failures, 0, sizeof(frl_failures));
+-		frl_failed = false;
+-		frl_edid_valid = false;
+-		WRITE_ONCE(sink_allm, false);
+-		allm_reset_locked();
+-		mutex_unlock(&frl_state_lock);
+-		last_edid_size = 0;
+-		WRITE_ONCE(hdcp_abort_until, jiffies);
+-	}
+-
 -	/* Event 4: HDCP failed after the start and the IC muted the video. */
 -	if (msg->data[1] == 0x04 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 &&
 -	    time_before(jiffies, READ_ONCE(hdcp_abort_until))) {
 -		int ret = stopHdcpHw();
-+static int rearm_output(struct drm_device *dev)
-+{
-+	struct drm_modeset_acquire_ctx ctx;
-+	struct drm_connector_list_iter it;
-+	struct drm_connector *conn;
-+	struct drm_crtc *crtc;
-+	struct fb_info *info;
-+	int ret;
- 
+-
 -		sceHdmiDeviceSetVideoMute(0);
 -		sceHdmiSetAudioMute(0);
 -		pr_info("HDCP failed (event 4): stopped HDCP (%d) and unmuted\n", ret);
-+	info = rearm_fbcon_screen(dev);
-+	if (info && ktime_ms_delta(ktime_get(), READ_ONCE(last_video_setup)) < REARM_QUIET_MS) {
-+		pr_info("re-arm: console just got the display (session switch?), skipped\n");
-+		return 0;
-+	}
-+	if (info) {
-+		pr_info("re-arm: blanking fb%d (no DRM master)\n", info->node);
-+		console_lock();
-+		ret = fb_blank(info, FB_BLANK_POWERDOWN);
-+		/* always try to bring it back */
-+		ret = fb_blank(info, FB_BLANK_UNBLANK) ?: ret;
-+		console_unlock();
-+		return ret;
- 	}
- 
+-	}
+-
 -	if (msg->data[1] == 0x02) {
 -		u16 size = get_unaligned_le16(msg->data + 2);
 -		const struct drm_edid *edid = NULL;
@@ -5716,17 +7195,39 @@ index 4ade01ba6..a8c56f116 100755
 -			pr_debug("EDID notification: %u bytes, byte0 %02x (HDCP 2.2 %u, FRL rate %u, %u on this connection), %s %04x crc %08x, EDID FRL rate %u DSC %u, 4:2:2 %s\n",
 -				 size, byte0, byte0 & 1, frl_rate, rate_max, vendor, product,
 -				 crc, max_frl, dsc_frl, ycbcr422 ? "yes" : "no");
--		}
--		drm_edid_free(edid);
--		sceHdmiOutputMode();
--
--		/* An HDCP abort mutes video without changing the sink. */
--		if (same && time_before(jiffies, READ_ONCE(hdcp_abort_until))) {
--			WRITE_ONCE(hdcp_abort_until, jiffies);
--			pr_info("HDCP failed, unmuting video\n");
--			sceHdmiDeviceSetVideoMute(0);
--		} else {
--			hdmi_request_hotplug();
++	cs->active = active;
++	ret = drm_atomic_add_affected_connectors(state, crtc);
++	if (!ret)
++		ret = drm_atomic_commit(state);
++out:
++	drm_atomic_commit_put(state);
++	return ret;
++}
++
++static int rearm_output(struct drm_device *dev)
++{
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_connector_list_iter it;
++	struct drm_connector *conn;
++	struct drm_crtc *crtc;
++	struct fb_info *info;
++	int ret;
++
++	info = rearm_fbcon_screen(dev);
++	if (info && ktime_ms_delta(ktime_get(), READ_ONCE(last_video_setup)) < REARM_QUIET_MS) {
++		pr_info("re-arm: console just got the display (session switch?), skipped\n");
++		return 0;
++	}
++	if (info) {
++		pr_info("re-arm: blanking fb%d (no DRM master)\n", info->node);
++		console_lock();
++		ret = fb_blank(info, FB_BLANK_POWERDOWN);
++		/* always try to bring it back */
++		ret = fb_blank(info, FB_BLANK_UNBLANK) ?: ret;
++		console_unlock();
++		return ret;
++	}
++
 +	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
 +	crtc = NULL;
 +	drm_connector_list_iter_begin(dev, &it);
@@ -5737,7 +7238,17 @@ index 4ade01ba6..a8c56f116 100755
 +			pr_info("re-arm: cycling %s on %s\n", crtc->name, conn->name);
 +			break;
  		}
- 	}
+-		drm_edid_free(edid);
+-		sceHdmiOutputMode();
+-
+-		/* An HDCP abort mutes video without changing the sink. */
+-		if (same && time_before(jiffies, READ_ONCE(hdcp_abort_until))) {
+-			WRITE_ONCE(hdcp_abort_until, jiffies);
+-			pr_info("HDCP failed, unmuting video\n");
+-			sceHdmiDeviceSetVideoMute(0);
+-		} else {
+-			hdmi_request_hotplug();
++	}
 +	drm_connector_list_iter_end(&it);
 +	if (!crtc) {
 +		pr_info("re-arm: no active output\n");
@@ -5807,16 +7318,86 @@ index 4ade01ba6..a8c56f116 100755
 +static u32 last_edid_crc;
 +static bool have_edid_crc;
 +
++/* Re-arms for an unchanged EDID; only the notification handler uses these. */
++static unsigned int verde_same_edids;
++static unsigned long verde_same_since;
++
++/* At most 4 re-arms for an unchanged EDID in 120 s, then none until a replug or a different EDID. */
++static bool verde_hotplug_limited(bool same)
++{
++	if (hdmi_ic_type != HDMI_IC_TYPE_VERDE || !same) {
++		verde_same_edids = 0;
++		return false;
++	}
++	if (verde_same_edids > 4)
++		return true;
++	if (!verde_same_edids || time_after(jiffies, verde_same_since + 120 * HZ)) {
++		verde_same_since = jiffies;
++		verde_same_edids = 0;
++	}
++	if (++verde_same_edids <= 4)
++		return false;
++	pr_info("verde: same EDID 5 times in 120 s; no re-arm until a replug\n");
++	return true;
++}
++
++/* Without verde_infoframes VERDE cannot send HDR, but the EDID still offers it, so compositors turn it on. */
++static const struct drm_edid *verde_edid_without_hdr(const u8 *raw, size_t size)
++{
++	const struct drm_edid *edid = NULL;
++	bool found = false;
++	size_t ext;
++	u8 *buf;
++
++	buf = kmemdup(raw, size, GFP_KERNEL);
++	if (!buf)
++		return NULL;
++	for (ext = EDID_LENGTH; ext + EDID_LENGTH <= size; ext += EDID_LENGTH) {
++		u8 *b = buf + ext;
++		u8 dtd = b[2], i = 4, len, sum = 0;
++		bool strip = false;
++
++		if (b[0] != 0x02 || dtd < 4 || dtd > EDID_LENGTH - 1)
++			continue;
++		while (i < dtd) {
++			len = (b[i] & 0x1f) + 1;
++			if (i + len > dtd)
++				break;
++			if (b[i] >> 5 == 7 && len > 1 && b[i + 1] == 6) {
++				memmove(b + i, b + i + len, EDID_LENGTH - 1 - i - len);
++				memset(b + EDID_LENGTH - 1 - len, 0, len);
++				dtd -= len;
++				strip = true;
++				continue;
++			}
++			i += len;
+ 		}
++		if (!strip)
++			continue;
++		b[2] = dtd;
++		for (i = 0; i < EDID_LENGTH - 1; i++)
++			sum += b[i];
++		b[EDID_LENGTH - 1] = -sum;
++		found = true;
+ 	}
++	if (found)
++		edid = drm_edid_alloc(buf, size);
++	kfree(buf);
++	return edid;
++}
++
 +void hdmi_notification_handler(struct icc_msg *msg)
 +{
 +	u32 crc;
-+	bool other, first;
++	bool other, first, same_tv;
 +
 +	/* PR #57: validate the ICC message before touching its payload */
 +	if (msg->length < sizeof(*msg) + 4 || msg->length > ICC_MSG_MAX_SIZE)
 +		return;
 +
-+	pr_debug("notify: 0x%02x (%*ph)\n", msg->data[1], 4, msg->data);
++	/* an EDID announcement is long and logged elsewhere; the other events carry a few bytes worth reading */
++	pr_debug("notify: 0x%02x (%*ph)\n", msg->data[1],
++		 msg->data[1] == 0x02 ? 4 : (int)min_t(size_t, msg->length - sizeof(*msg), 16), msg->data);
 +
 +		if (msg->data[1] == 0x02) {
 +			const struct drm_edid *edid, *old;
@@ -5831,16 +7412,22 @@ index 4ade01ba6..a8c56f116 100755
 +				u8 byte0 = msg->data[4];
 +
 +				fix_edid(&msg->data[4]);
-+				if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3)
++				edid_list_bt2020_rgb(&msg->data[4], length);
++				/* read per announcement: toggling verde_infoframes live takes effect when the TV announces again */
++				if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 && !READ_ONCE(verde_infoframes))
 +					verde_drop_hdr(&msg->data[4], length);
 +				frl_note_edid(byte0, &msg->data[4], length);
 +			}
-+			edid = drm_edid_alloc(&msg->data[4], length);
++			edid = NULL;
++			if (hdmi_ic_type == HDMI_IC_TYPE_VERDE && !READ_ONCE(verde_infoframes))
++				edid = verde_edid_without_hdr(&msg->data[4], length);
++			if (!edid)
++				edid = drm_edid_alloc(&msg->data[4], length);
 +			/*
 +			 * A short or broken announcement (display power changes) must not replace the EDID: the next
 +			 * detection would get the bridge's own, a "generic display" with 1080p only.
 +			 */
-+			if (!edid || (READ_ONCE(edid_keep) && !drm_edid_valid(edid))) {
++			if (!edid || !drm_edid_valid(edid)) {
 +				drm_edid_free(edid);
 +				pr_info_ratelimited("ignored an invalid EDID announcement, keeping the previous EDID\n");
 +				goto notify_cec;
@@ -5852,6 +7439,7 @@ index 4ade01ba6..a8c56f116 100755
 +			}
 +			drm_edid_free(old);
 +			sink_scdc = edid_has_scdc(&msg->data[4], length);
++			WRITE_ONCE(sink_hf_vrr, edid_hf_vrr(&msg->data[4], length));
 +			ps5_vrr_save_edid(msg);
 +			pr_info("got real edid\n");
 +			sceHdmiOutputMode();
@@ -5859,6 +7447,10 @@ index 4ade01ba6..a8c56f116 100755
 +			/* Same sink re-announcing: re-arm. A different one is set up by the hotplug and the compositor. */
 +			crc = crc32_le(~0, &msg->data[4], length);
 +			other = have_edid_crc && crc != last_edid_crc;
++			/* manufacturer, product, serial, week and year: the same TV with changed capabilities */
++			same_tv = have_edid_crc && length >= 18 && !memcmp(last_edid_id, &msg->data[4 + 8], 10);
++			if (length >= 18)
++				memcpy(last_edid_id, &msg->data[4 + 8], 10);
 +			first = !have_edid_crc;
 +			last_edid_crc = crc;
 +			have_edid_crc = true;
@@ -5873,17 +7465,31 @@ index 4ade01ba6..a8c56f116 100755
 +					hotplug_handler(hotplug_data);
 +				mutex_unlock(&hotplug_lock);
 +			}
-+			if (other) {
++			/* a TV that re-announces a changed EDID while it starts (some Samsung models: VRR range and TMDS
++			 * limit come and go) is still the same TV: without the re-arm a failed link stays failed */
++			if (other && !same_tv) {
 +				cancel_delayed_work(&rearm_work);
 +				pr_info("different display, re-arm skipped\n");
-+			} else if (READ_ONCE(rearm)) {
++			} else if (verde_hotplug_limited(!other && !first)) {
++				cancel_delayed_work(&rearm_work);
++			} else {
++				if (other)
++					pr_info("same display, changed EDID: re-arm\n");
 +				rearm_announce = ktime_get();
 +				mod_delayed_work(system_dfl_wq, &rearm_work,
 +						 msecs_to_jiffies(REARM_SETTLE_MS));
 +			}
++		} else if (msg->data[1] == 0x01) {
++			/* unplug: a replug of the same TV may re-arm again, as upstream */
++			verde_same_edids = 0;
++			WRITE_ONCE(flava3_started, 0);
 +		} else if (msg->data[1] == 0x03 ||
 +			   (msg->data[1] == 0x04 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)) {
-+			/* link / picture up (Verde 0x03, FLAVA3 0x04): nothing to re-arm */
++			/* VERDE 0x03: link up. FLAVA3 0x04: HDCP gave up, the picture is there once unmuted. Nothing to re-arm */
++			if (msg->data[1] == 0x03)
++				atomic_inc(&verde_link_events);	/* verde_frl_check_fn() */
++			else
++				flava3_hdcp_failed();
 +			if (cancel_delayed_work(&rearm_work))
 +				pr_info("picture up (0x%02x), re-arm cancelled\n", msg->data[1]);
 +		}
@@ -5894,7 +7500,7 @@ index 4ade01ba6..a8c56f116 100755
  	if (cec_handler)
  		cec_handler(cec_data, msg);
 diff --git a/include/linux/ps5.h b/include/linux/ps5.h
-index ef41e56df..ab8704397 100755
+index ef41e56df..08a72be1f 100755
 --- a/include/linux/ps5.h
 +++ b/include/linux/ps5.h
 @@ -3,19 +3,24 @@
@@ -5927,7 +7533,7 @@ index ef41e56df..ab8704397 100755
  struct hdmi_drm_infoframe;
  
  #define ICC_MSG_MIN_SIZE	0x20
-@@ -65,113 +70,24 @@ u32 spcie_pervasive0_4000_read(u32 reg);
+@@ -65,18 +70,7 @@ u32 spcie_pervasive0_4000_read(u32 reg);
  int icc_query(u8 *query, u8 *reply);
  
  void hdmiSystemResume(void);
@@ -5943,13 +7549,14 @@ index ef41e56df..ab8704397 100755
 -	u32 dp_kbps;
 -};
 -
--enum ps5_hdmi_format {
--	PS5_HDMI_RGB,
--	PS5_HDMI_444,
--	PS5_HDMI_422,
--	PS5_HDMI_420,
--};
--
++void sceHdmiInitVideoConfig(void);
+ enum ps5_hdmi_format {
+ 	PS5_HDMI_RGB,
+ 	PS5_HDMI_444,
+@@ -84,94 +78,30 @@ enum ps5_hdmi_format {
+ 	PS5_HDMI_420,
+ };
+ 
 -enum ps5_hdmi_plan_status {
 -	PS5_HDMI_PLAN_OK,
 -	PS5_HDMI_PLAN_BACKEND,
@@ -6022,7 +7629,6 @@ index ef41e56df..ab8704397 100755
 -bool getHdmiFrlConfig(const struct drm_display_mode *mode, unsigned int max_bpc,
 -		      struct ps5_hdmi_frl_config *config);
 -bool isHdmiFrlTiming(const struct drm_display_mode *mode);
-+void sceHdmiInitVideoConfig(void);
 +void sceHdmiSetVideoConfig(const struct drm_display_mode *mode, unsigned int bpc, bool yuv422);
  void sceHdmiSetHdrConfig(const struct hdmi_drm_infoframe *frame, bool bt2020);
 -void sceHdmiSetRgbRange(bool limited);
@@ -6042,6 +7648,13 @@ index ef41e56df..ab8704397 100755
 +bool isHdmiModeValid(const struct drm_display_mode *mode, int force_1080p);
  bool isHdmiHdrSupported(void);
 -bool isHdmiNative420Supported(void);
++bool ps5_hdmi_verde_deep_colour(void);
++bool ps5_hdmi_verde_frl(void);
++bool ps5_hdmi_verde_bpc_limited(void);
++struct drm_display_info;
++bool ps5_hdmi_verde_frl_deep(const struct drm_display_mode *mode);
++unsigned int ps5_hdmi_bpc_limit(const struct drm_display_mode *mode,
++				const struct drm_display_info *info, unsigned int requested);
 +void ps5_hdmi_fixup_timing(struct drm_display_mode *mode);
 +struct drm_connector;
 +int ps5_hdmi_add_modes(struct drm_connector *connector);
@@ -6052,21 +7665,26 @@ index ef41e56df..ab8704397 100755
  
  int icc_nvs_write(u32 partition, u16 offset, u16 length, const void *data);
  int icc_nvs_read(u32 partition, u16 offset, u16 length, void *data);
-@@ -193,6 +109,13 @@ struct ps5_usbc_state {
+@@ -193,6 +123,18 @@ struct ps5_usbc_state {
  	u8 hpd;
  };
  
 +bool ps5_hdmi_vrr_possible(void);
 +bool ps5_hdmi_ic_is_flava3(void);
-+bool ps5_hdmi_sleep_mute(void);
 +int ps5_hdmi_vrr_range(int *min_hz, int *max_hz, const char **src);
 +void sceHdmiSetVrrMode(bool on);
 +bool sceHdmiGetVrrMode(void);
 +void hdmi_set_frl_fallback(void (*cb)(void));
++/* VERDE VRR (hdmi.verde_vrr): amdgpu sets the callback that withdraws VRR and sets the same mode up again */
++void hdmi_set_vrr_fallback(void (*cb)(void));
++bool ps5_hdmi_verde_vrr(void);
++bool ps5_hdmi_keep_ignore_msa(void);
++int ps5_hdmi_vrr_block(void);
++bool ps5_hdmi_verde_vrr_allowed(const struct drm_display_mode *mode);
  bool ps5_usbc_dp_matches_link(unsigned int aux_index, unsigned int hpd_index,
  			      bool bios_usbc);
  bool ps5_usbc_dp_enabled(void);
-@@ -237,23 +160,26 @@ void hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *msg)
+@@ -237,23 +179,26 @@ void hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *msg)
  
  void mp1_set_pm1_addr(u64 addr);
  int mp1_set_sleep_entry(void);

@@ -26,10 +26,10 @@ index c020194eb..619fd8444 100644
  	pci_save_state(pdev);
  	pci_set_power_state(pdev, PCI_D3hot);
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu.h b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
-index 2b6333a24..943c50da5 100644
+index b206880d3..15df122ce 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu.h
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
-@@ -863,6 +863,9 @@ struct amdgpu_device {
+@@ -872,6 +872,9 @@ struct amdgpu_device {
  	bool				in_s4;
  	bool				in_s0ix;
  	suspend_state_t			last_suspend_state;
@@ -40,7 +40,7 @@ index 2b6333a24..943c50da5 100644
  	enum pp_mp1_state               mp1_state;
  	struct amdgpu_doorbell_index doorbell_index;
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
-index 914d70213..8d82fea5a 100644
+index 672337c0b..41a3119de 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
 @@ -2677,6 +2677,11 @@ static int amdgpu_pmops_suspend(struct device *dev)
@@ -70,7 +70,7 @@ index 914d70213..8d82fea5a 100644
  		return 0;
  
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
-index 651002696..d83f0e486 100644
+index 3ad47ef58..52390f05c 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 @@ -1647,6 +1647,18 @@ static void dm_destroy_cached_state(struct amdgpu_device *adev)
@@ -471,10 +471,10 @@ index 470bafe18..9202c9af2 100644
  		/* USB core sets remote wake mask for USB 3.0 hubs,
  		 * including the USB 3.0 roothub, but only if CONFIG_PM
 diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
-index 9841be24a..d06167a98 100644
+index f8ffaddd8..5829029cb 100644
 --- a/drivers/usb/host/xhci-pci.c
 +++ b/drivers/usb/host/xhci-pci.c
-@@ -840,6 +840,9 @@ static int xhci_pci_suspend(struct usb_hcd *hcd, bool do_wakeup)
+@@ -843,6 +843,9 @@ static int xhci_pci_suspend(struct usb_hcd *hcd, bool do_wakeup)
  	struct pci_dev		*pdev = to_pci_dev(hcd->self.controller);
  	int			ret;
  
@@ -484,7 +484,7 @@ index 9841be24a..d06167a98 100644
  	/*
  	 * Systems with the TI redriver that loses port status change events
  	 * need to have the registers polled during D3, so avoid D3cold.
-@@ -881,6 +884,9 @@ static int xhci_pci_resume(struct usb_hcd *hcd, pm_message_t msg)
+@@ -884,6 +887,9 @@ static int xhci_pci_resume(struct usb_hcd *hcd, pm_message_t msg)
  	bool power_lost = msg.event == PM_EVENT_RESTORE;
  	bool is_auto_resume = msg.event == PM_EVENT_AUTO_RESUME;
  
@@ -574,7 +574,7 @@ index 90d41d3dc..949e3558e 100755
  void salina_stop_xhci_poller(void);
 \ No newline at end of file
 diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
-index e694e1681..348ec1588 100644
+index f874f0794..77f6edcc9 100644
 --- a/drivers/usb/host/xhci.c
 +++ b/drivers/usb/host/xhci.c
 @@ -644,7 +644,7 @@ int xhci_run(struct usb_hcd *hcd)

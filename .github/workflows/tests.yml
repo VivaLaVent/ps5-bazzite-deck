@@ -1,0 +1,21 @@
+name: Tests
+# the release builds run the quick script tests too; the property tests run here, so they never slow a release
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Scripts
+        working-directory: bootc
+        run: for t in tests/*.sh; do bash "$t"; done
+      - name: Properties
+        run: bash bootc/tests/props/run.sh

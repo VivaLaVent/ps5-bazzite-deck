@@ -1,3 +1,10 @@
+PS5: rmux's changes to btusb, vcn_v2_0 and L2CAP, re-anchored for Linux 7.3.7
+
+His patch (VivaLaVent/ps5-linux-patches-rmux, linux.patch) is applied without btusb.c and vcn_v2_0.c (build.sh);
+this is his change to them, and the L2CAP check 7.3.7 broke.
+
+From ps5-rmux-7.3.6.patch:
+
 PS5: rmux's changes to btusb and vcn_v2_0, re-anchored for Linux 7.3.6
 
 Linux 7.3.6 renamed drivers/bluetooth/btusb.c to btusb_main.c and changed lines next to rmux's hunks there, and
@@ -8,9 +15,21 @@ against 7.3.6. build.sh excludes the two files from his patch.
 7.3.6 also removed BTUSB_BROKEN_EXT_SCAN: its definition, a Realtek table entry and the two probe lines that set
 HCI_QUIRK_BROKEN_EXT_SCAN from it. The PS5's table entries use that flag (the IW620's extended scan times out), so
 the definition and the probe lines are restored here; the quirk itself is still in the Bluetooth core.
+
+From ps5-rmux-7.3.7.patch:
+
+PS5: rmux's L2CAP encryption check, for Linux 7.3.7
+
+Linux 7.3.7 turned a Bluetooth connection's flags into a bitmap ("Bluetooth: hci_core: Convert hci_conn flags
+to a bitmap") and changed every test_bit() on them from &hcon->flags to hcon->flags. rmux's check for a
+connection request that arrives before the encryption change (MediaTek 0e8d:3603) still passed the address, and
+the kernel no longer compiles. The same one-character change as upstream's.
+
+7.3.7 also holds L2CAP data back while the encryption key size is read (HCI_CONN_ENC_KEY_SIZE_PEND). That flag is
+set after the encryption change, so rmux's case, a request before it, still takes his path.
 ---
 diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
-index 67b7271c9..929c5c60f 100644
+index 2cc28d4af..36321e070 100644
 --- a/drivers/bluetooth/btusb_main.c
 +++ b/drivers/bluetooth/btusb_main.c
 @@ -24,6 +24,8 @@
@@ -75,7 +94,7 @@ index 67b7271c9..929c5c60f 100644
  	/* CSR BlueCore devices */
  	{ USB_DEVICE(0x0a12, 0x0001), .driver_info = BTUSB_CSR },
  
-@@ -2186,7 +2216,17 @@ static struct urb *alloc_ctrl_urb(struct hci_dev *hdev, struct sk_buff *skb)
+@@ -2188,7 +2218,17 @@ static struct urb *alloc_ctrl_urb(struct hci_dev *hdev, struct sk_buff *skb)
  
  	dr->bRequestType = data->cmdreq_type;
  	dr->bRequest     = data->cmdreq;
@@ -94,7 +113,7 @@ index 67b7271c9..929c5c60f 100644
  	dr->wValue       = 0;
  	dr->wLength      = __cpu_to_le16(skb->len);
  
-@@ -3024,6 +3064,8 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+@@ -3026,6 +3066,8 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
  	struct btusb_data *data = hci_get_drvdata(hdev);
  	struct btmtk_data *btmtk_data = hci_get_priv(hdev);
  	int err;
@@ -103,7 +122,7 @@ index 67b7271c9..929c5c60f 100644
  
  	/* MediaTek WMT vendor cmd requiring below USB resources to
  	 * complete the handshake.
-@@ -3035,7 +3077,7 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+@@ -3037,7 +3079,7 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
  	btmtk_data->reset_sync = btusb_mtk_reset;
  
  	/* Claim ISO data interface and endpoint */
@@ -112,7 +131,7 @@ index 67b7271c9..929c5c60f 100644
  		btmtk_data->isopkt_intf = usb_ifnum_to_if(data->udev, MTK_ISO_IFNUM);
  		btusb_mtk_claim_iso_intf(data);
  	}
-@@ -3044,6 +3086,95 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+@@ -3046,6 +3088,95 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
  	if (err)
  		return err;
  
@@ -208,7 +227,7 @@ index 67b7271c9..929c5c60f 100644
  	switch (btmtk_data->dev_id) {
  	case 0x7922:
  	case 0x7925:
-@@ -4194,11 +4325,18 @@ static int btusb_probe(struct usb_interface *intf,
+@@ -4196,11 +4327,18 @@ static int btusb_probe(struct usb_interface *intf,
  
  	BT_DBG("intf %p id %p", intf, id);
  
@@ -227,7 +246,7 @@ index 67b7271c9..929c5c60f 100644
  	ifnum_base = intf->cur_altsetting->desc.bInterfaceNumber;
  
  	if (!id->driver_info) {
-@@ -4209,6 +4347,13 @@ static int btusb_probe(struct usb_interface *intf,
+@@ -4211,6 +4349,13 @@ static int btusb_probe(struct usb_interface *intf,
  			id = match;
  	}
  
@@ -241,7 +260,7 @@ index 67b7271c9..929c5c60f 100644
  	if (id->driver_info & BTUSB_IGNORE)
  		return -ENODEV;
  
-@@ -4233,12 +4378,70 @@ static int btusb_probe(struct usb_interface *intf,
+@@ -4235,12 +4380,70 @@ static int btusb_probe(struct usb_interface *intf,
  	if (err)
  		goto err_free_data;
  
@@ -312,7 +331,7 @@ index 67b7271c9..929c5c60f 100644
  	}
  
  	data->udev = interface_to_usbdev(intf);
-@@ -4462,6 +4665,9 @@ static int btusb_probe(struct usb_interface *intf,
+@@ -4464,6 +4667,9 @@ static int btusb_probe(struct usb_interface *intf,
  		set_bit(BTUSB_USE_ALT3_FOR_WBS, &data->flags);
  	}
  
@@ -322,7 +341,7 @@ index 67b7271c9..929c5c60f 100644
  	if (id->driver_info & BTUSB_ACTIONS_SEMI) {
  		/* Support is advertised, but not implemented */
  		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_ERR_DATA_REPORTING);
-@@ -4490,6 +4696,17 @@ static int btusb_probe(struct usb_interface *intf,
+@@ -4492,6 +4698,17 @@ static int btusb_probe(struct usb_interface *intf,
  	if (id->driver_info & BTUSB_INVALID_LE_STATES)
  		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LE_STATES);
  
@@ -340,7 +359,7 @@ index 67b7271c9..929c5c60f 100644
  	if (id->driver_info & BTUSB_DIGIANSWER) {
  		data->cmdreq_type = USB_TYPE_VENDOR;
  		hci_set_quirk(hdev, HCI_QUIRK_RESET_ON_CLOSE);
-@@ -4546,7 +4763,7 @@ static int btusb_probe(struct usb_interface *intf,
+@@ -4548,7 +4765,7 @@ static int btusb_probe(struct usb_interface *intf,
  			data->diag = NULL;
  	}
  
@@ -349,7 +368,7 @@ index 67b7271c9..929c5c60f 100644
  		usb_enable_autosuspend(data->udev);
  
  	data->poll_sync = enable_poll_sync;
-@@ -4852,9 +5069,15 @@ MODULE_PARM_DESC(force_scofix, "Force fixup of wrong SCO buffers size");
+@@ -4858,9 +5075,15 @@ MODULE_PARM_DESC(force_scofix, "Force fixup of wrong SCO buffers size");
  module_param(enable_autosuspend, bool, 0644);
  MODULE_PARM_DESC(enable_autosuspend, "Enable USB autosuspend by default");
  
@@ -498,3 +517,16 @@ index a8bead312..460784b03 100644
  	vcn_v2_0_enable_clock_gating(vinst);
  	vcn_v2_0_enable_static_power_gating(vinst);
  
+diff --git a/net/bluetooth/l2cap_core.c b/net/bluetooth/l2cap_core.c
+index f97c9641b..eef5c9b39 100644
+--- a/net/bluetooth/l2cap_core.c
++++ b/net/bluetooth/l2cap_core.c
+@@ -4236,7 +4236,7 @@ static void l2cap_connect(struct l2cap_conn *conn, struct l2cap_cmd_hdr *cmd,
+ 	 * channel once the link is actually encrypted.
+ 	 */
+ 	if (psm != cpu_to_le16(L2CAP_PSM_SDP) &&
+-	    !test_bit(HCI_CONN_ENCRYPT, &conn->hcon->flags) &&
++	    !test_bit(HCI_CONN_ENCRYPT, conn->hcon->flags) &&
+ 	    conn->hcon->key_type != 0xff &&
+ 	    (conn->info_state & L2CAP_INFO_FEAT_MASK_REQ_DONE)) {
+ 		BT_DBG("conn %p encryption pending, deferring psm 0x%2.2x",

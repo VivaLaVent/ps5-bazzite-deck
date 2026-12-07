@@ -1,3 +1,7 @@
+PS5: amdgpu.ps5_scanout_segment, on by default (256 MiB)
+
+From ps5-scanout-segment.patch:
+
 PS5: amdgpu: a VRAM segment framebuffer pins can always clear for themselves (amdgpu.ps5_scanout_segment, off by default)
 
 The display scans out only from contiguous VRAM (amdgpu.sg_display=1 stops the console from starting). A
@@ -64,17 +68,18 @@ over, HDR switched on and off repeatedly:
 Not yet tested together with ps5-dmem's budget.
 
 v2.1 compiles without warnings (clang, also W=1) on Linux 7.3.5 (v3.0.4), 7.3.6 (v3.2.2) and 7.3.6 (v3.3, this file).
----
-  drivers/gpu/drm/amd/amdgpu/amdgpu_object.c         | 182 ++++++-
-  drivers/gpu/drm/amd/amdgpu/amdgpu_object.h         |   9 +
-  drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.h            |  16 +
-  drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c       | 588 ++++++++++++++++++++-
-  drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.h       |  35 ++
-  .../drm/amd/display/amdgpu_dm/amdgpu_dm_plane.c    |   6 +-
-  drivers/gpu/drm/ttm/ttm_bo.c                       |  12 +
-  include/drm/ttm/ttm_bo.h                           |   7 +
- 8 files changed, 851 insertions(+), 4 deletions(-)
 
+From ps5-defaults-on.patch:
+
+PS5: no opt-in switches: VERDE InfoFrames, deep colour, FRL, VRR and the scanout segment are the defaults
+
+hdmi.verde_infoframes, hdmi.verde_deep_colour and hdmi.verde_frl were off here and switched on by the image's
+kernel arguments since v3.0, amdgpu.ps5_scanout_segment=256 since v3.4: the defaults are now in the kernel and the
+arguments are gone. hdmi.verde_vrr is on as well; it acts when VRR is enabled on a VERDE console.
+
+hdmi.verde_frl_4k60 is removed together with the route it opened: 2160p60 over FRL is what took Game Mode's HDMI
+audio away on VERDE (v3.0 to v3.2), so it stays on TMDS and there is nothing left to opt into.
+---
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
 index ee366d729..2514071e0 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
@@ -346,7 +351,7 @@ index af1e7fcc7..31e801c67 100644
  			    struct ttm_resource *res);
  
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
-index 249f07f30..63e4a66ed 100644
+index 249f07f30..68f3f188f 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
 @@ -23,6 +23,8 @@
@@ -388,10 +393,10 @@ index 249f07f30..63e4a66ed 100644
 + *  - mgr->lock is never held while allocating memory here: interval arrays are
 + *    allocated with the lock dropped, and the collection repeated if one was short.
 + */
-+static unsigned int ps5_scanout_segment;
++static unsigned int ps5_scanout_segment = 256;
 +module_param(ps5_scanout_segment, uint, 0444);
 +MODULE_PARM_DESC(ps5_scanout_segment,
-+		 "PS5: MiB of VRAM framebuffer pins may always clear for themselves; movable buffers may use it meanwhile (default 0 = off, boot time)");
++		 "PS5: MiB of VRAM framebuffer pins may always clear for themselves; movable buffers may use it meanwhile (default 256; 0 = off, boot time)");
 +
 +#define PS5_SEG_ALIGN		SZ_2M
 +#define PS5_SEG_COLLECT_TRIES	4
