@@ -2,7 +2,7 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
-## [v3.4.5] – 2026-12-06
+## [v3.4.5] – 2026-12-07
 Pre-release.
 - Kernel: the clock driver no longer writes the console's registry by default (`patches/ps5-rtc-read-only.patch`, `ps5_rtc.write=1` switches saving back on). It saved a new clock correction into Sony's NVS whenever Linux set the time, which the kernel does every 11 minutes once network time is synced. A PS5 Pro had to be reset after its system database broke following an update (dvelaren, #123); no link to Linux was found, and the driver may not run on a Pro at all, but Linux has no need to change the PS5 system's clock
 - Kernel: the console clock is read on original PS5s with system software 10.01 and Slims with 12.20 (jerkiz, loseheaven, #111). Their registry has another header, so the driver registered no clock and the time started at the build date. Its correction is read read-only, only within 31 days of zero, and never saved to. Untested on a console
