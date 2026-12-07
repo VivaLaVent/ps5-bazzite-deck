@@ -28,3 +28,4 @@ ps5-flava3-hdcp-log.patch      # the event 0x04 recovery logs the result of each
 ps5-hdmi-bt2020-rgb.patch      # hdmi.bt2020_rgb: BT.2020 RGB listed for a display with HDR10 and BT.2020 YCC only, so Game Mode offers HDR (#110)
 ps5-rtc-layout-log.patch       # the clock driver logs the header of a registry layout it doesn't know (#111)
 ps5-vcn-hevc-chroma.patch      # VCN 2.0.3: patch Navi 10 firmware IP-version check so HEVC P-frame chroma uses VCN 2.0.2 SRAM layout (#115)
+ps5-gpu-soft-reset.patch       # GFX10 SQ_CMD soft recovery, non-wedging KGQ reset, and display-preserving PS5 GC IP-block soft reset
