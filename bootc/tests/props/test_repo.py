@@ -37,7 +37,8 @@ class GpuIds(unittest.TestCase):
 class Changelog(unittest.TestCase):
     def test_headings(self):
         """#121: a CHANGELOG edit replaced the v3.4.3 heading."""
-        heads = re.findall(r"^## \[(v[\d.]+)\] – \d{4}-\d{2}-\d{2}$", read("CHANGELOG.md"), re.M)
+        # "unreleased" is the next release's entry until tools/release.sh dates it
+        heads = re.findall(r"^## \[(v[\d.]+)\] – (?:\d{4}-\d{2}-\d{2}|unreleased)$", read("CHANGELOG.md"), re.M)
         self.assertEqual(len(heads), len(set(heads)), "each version once")
         self.assertEqual(heads, sorted(heads, key=version, reverse=True), "newest first")
         for f in glob.glob(repo_file("docs/release-notes/v*.md")):
