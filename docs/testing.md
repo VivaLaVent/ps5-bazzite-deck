@@ -32,7 +32,7 @@ release through Steam's Beta channel (or `sudo bootc upgrade`).
 | Input | DualSense pairs once and reconnects after switching between the PS5 OS and Linux; sleep and wake |
 | Network | Wi-Fi connects and survives sleep; a hidden network; Ethernet; `firewall-cmd --state` says `running`; a warm reboot (`ps5-warm-reboot on`) keeps Wi-Fi and Bluetooth |
 | Session | A fresh install starts in Game Mode; Switch to Desktop and back; Steam's own startup video when Game Mode starts; Steam's update check finds nothing |
-| M.2 | `ps5-m2-install`, start from the M.2, `--back` |
+| M.2 | `ps5-m2-install`, start from the M.2, `--back`; `ps5-m2-gpt.bin`, `ps5-m2-gpt-backup.bin` and `M2-RECOVERY.txt` in `/var/lib/ps5-m2` after the first start; `sudo ps5-m2-install --restore-steps` names them; `--restore-table` is for a lost table only (test on a disk image, never by damaging a real drive) |
 
 ## Display switches
 

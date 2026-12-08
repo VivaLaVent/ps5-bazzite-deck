@@ -2,6 +2,10 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
+## [v3.4.6] – unreleased
+
+- M.2 installs (#114): a copy of the M.2's partition table is kept on the boot partition and in `/var/lib/ps5-m2` at every start and after `ps5-m2-install`, with `M2-RECOVERY.txt` beside it. The PS5 keeps its own data in the first 65536 sectors, so the table is at sector 65536, where `sfdisk` doesn't look; the copy is those sectors and the backup table, saved only when their CRC32s hold, so a damaged table never replaces a good copy. When the install isn't found, `ps5-m2-install` (also `--restore-steps`) shows how to bring it back with `ps5-m2-install --restore-table`, which only starts after you type yes, stops unless the drive has the same size and serial, nothing on it is mounted and its table is missing or damaged, saves what is there first, and never writes below sector 65536. `--fetch-copy` reads the copy out of the M.2 in a PC without mounting it, for installs with no boot USB drive (`docs/m2-recovery.md`). Two installs lost their table after an update; the cause is still unknown
+
 ## [v3.4.5] – 2026-12-07
 Pre-release.
 - Kernel: the clock driver no longer writes the console's registry by default (`patches/ps5-rtc-read-only.patch`, `ps5_rtc.write=1` switches saving back on). It saved a new clock correction into Sony's NVS whenever Linux set the time, which the kernel does every 11 minutes once network time is synced. A PS5 Pro had to be reset after its system database broke following an update (dvelaren, #123); no link to Linux was found, and the driver may not run on a Pro at all, but Linux has no need to change the PS5 system's clock

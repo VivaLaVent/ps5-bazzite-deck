@@ -16,9 +16,189 @@ cmdline_set_root() {   # <cmdline.txt> <root=...>
     sed -i "1s/\broot=[^ ]*/$2/" "$1"
 }
 
+# The M.2's partition table, kept where losing the drive's table doesn't take the copy along (#114): on the boot
+# partition (the USB drive) and on the system. The PS5 keeps its own data in the first 65536 sectors of the M.2, so
+# the kernel (block/partitions/efi.c) reads the protective MBR from sector 65536 and the primary GPT from 65537 on,
+# and the backup GPT from the sector the primary names; sfdisk, which reads sector 0, sees no table. The copies are
+# those sectors, raw, checked with the GPT's own CRC32s. Writing them back is only ever done by --restore-table,
+# which the user starts and confirms: nothing here writes a partition table by itself.
+TABLE=ps5-m2-gpt.bin; BACKUP=ps5-m2-gpt-backup.bin; META=ps5-m2-gpt.meta
+NOTE=M2-RECOVERY.txt
+M2_STATE=${M2_STATE:-/var/lib/ps5-m2}
+LABEL=bazzite-bootc-m2
+NVME_DISK=${NVME_DISK:-${NVME%p[0-9]*}}
+FIRST_LBA=65536     # the PS5's own data is below this; no write may start under it
+READ_SECTORS=34     # more than any table needs: protective MBR, header and up to 128 entries
+
+m2_is_ours() {   # <partition>: the filesystem this script made, not some other drive's first partition
+    [ "$(blkid -s LABEL -o value "$1" 2>/dev/null)" = "$LABEL" ]
+}
+disk_sectors() { if [ -b "$1" ]; then blockdev --getsz "$1"; else echo $(( $(stat -c %s "$1") / 512 )); fi; }
+disk_serial() { if [ -n "${M2_SERIAL+x}" ]; then echo "$M2_SERIAL"; else lsblk -dno SERIAL "$1" 2>/dev/null | tr -d ' '; fi; }
+read_sectors() { dd if="$1" bs=512 skip="$2" count="$3" status=none; }   # <disk> <first> <count>
+gpt_check() {   # primary <file> | backup <file> <header sector> <entry sectors>; a good primary prints both of those
+    python3 -I - "$@" <<'PY'
+import struct, sys, zlib
+kind, path = sys.argv[1], sys.argv[2]
+first = 65536
+d = open(path, "rb").read()
+def header(h, my):
+    if h[:8] != b"EFI PART" or len(h) < 92: return None
+    size, crc = struct.unpack_from("<II", h, 12)
+    if not 92 <= size <= 512 or zlib.crc32(h[:16] + b"\0\0\0\0" + h[20:size]) != crc: return None
+    mine, alt, _, _, _, ents, n, esz, ecrc = struct.unpack_from("<QQQQ16sQIII", h, 24)
+    if mine != my or esz != 128 or not 0 < n <= 128: return None
+    return alt, ents, n, esz, ecrc
+esect = lambda n: -(-n * 128 // 512)
+if kind == "primary":
+    if len(d) < 1024 or d[510:512] != b"\x55\xaa": sys.exit(1)
+    r = header(d[512:1024], first + 1)
+    if r is None or r[1] != first + 2: sys.exit(1)
+    alt, ents, n, esz, ecrc = r
+    e = d[1024:1024 + n * esz]
+    if len(e) != n * esz or zlib.crc32(e) != ecrc or not any(e): sys.exit(1)
+    print(alt, esect(n))
+else:
+    alt, es = int(sys.argv[3]), int(sys.argv[4])
+    if len(d) != (es + 1) * 512: sys.exit(1)
+    r = header(d[es * 512:], alt)
+    if r is None or r[0] != first + 1 or r[1] != alt - es or esect(r[2]) != es: sys.exit(1)
+    if zlib.crc32(d[:r[2] * r[3]]) != r[4]: sys.exit(1)
+PY
+}
+save_table() {   # <disk> <dir>...: refuses a drive without a good table there, so a damaged one never replaces a good copy
+    local disk=$1 d t b alt es n meta; shift
+    t=$(mktemp) b=$(mktemp) || return 1
+    read_sectors "$disk" "$FIRST_LBA" "$READ_SECTORS" > "$t"
+    read -r alt es < <(gpt_check primary "$t") && [ -n "${es-}" ] || { rm -f "$t" "$b"; return 1; }
+    n=$(disk_sectors "$disk")
+    [ "$alt" -ge $((FIRST_LBA + 2 + es)) ] && [ "$alt" -lt "$n" ] || { rm -f "$t" "$b"; return 1; }
+    head -c $(((2 + es) * 512)) "$t" > "$t.cut" && mv "$t.cut" "$t"
+    read_sectors "$disk" $((alt - es)) $((es + 1)) > "$b"
+    gpt_check backup "$b" "$alt" "$es" || { echo "the backup GPT at sector $alt is damaged: only the primary is saved" >&2; : > "$b"; }
+    meta="sectors=$n
+serial=$(disk_serial "$disk")
+first=$FIRST_LBA
+backup_header=$alt"
+    for d in "$@"; do
+        mkdir -p "$d" 2>/dev/null || continue
+        keep "$t" "$d/$TABLE"; [ ! -s "$b" ] || keep "$b" "$d/$BACKUP"
+        [ "$(cat "$d/$META" 2>/dev/null)" = "$meta" ] || printf '%s\n' "$meta" > "$d/$META"
+        restore_steps "$disk" "$d" > "$d/$NOTE.new" && mv -f "$d/$NOTE.new" "$d/$NOTE"
+    done
+    rm -f "$t" "$b"
+}
+keep() {   # <new> <dest>: replaces dest when it differs, keeping the one before as .prev
+    ! { [ -f "$2" ] && cmp -s "$1" "$2"; } || return 0
+    [ ! -f "$2" ] || cp -f "$2" "$2.prev"
+    cp "$1" "$2.new" && mv -f "$2.new" "$2"
+}
+meta_get() { sed -n "s/^$2=//p" "$1" | head -1; }
+saved_copy() {   # <dir>...: the first folder holding a table copy that still passes its checks
+    local d
+    for d in "$@"; do
+        [ -f "$d/$TABLE" ] && [ -f "$d/$META" ] && gpt_check primary "$d/$TABLE" > /dev/null 2>&1 && { echo "$d"; return 0; }
+    done
+    return 1
+}
+restore_table() {   # <disk> <dir>...: after every check and a typed yes, writes back what is missing or damaged
+    local disk=$1 d cur alt es n pending= before ans w src at cnt len; shift
+    [ -b "$disk" ] || [ -f "$disk" ] || { echo "STOP: $disk not found"; return 1; }
+    d=$(saved_copy "$@") || { echo "STOP: no saved copy of the partition table passes its checks in: $*"; return 1; }
+    alt=$(meta_get "$d/$META" backup_header); n=$(disk_sectors "$disk")
+    read -r _ es < <(gpt_check primary "$d/$TABLE")
+    [ "$(meta_get "$d/$META" first)" = "$FIRST_LBA" ] || { echo "STOP: the copy is for another layout"; return 1; }
+    [ "$n" = "$(meta_get "$d/$META" sectors)" ] || { echo "STOP: $disk has $n sectors, the drive the copy was made from had $(meta_get "$d/$META" sectors)"; return 1; }
+    [ "$(disk_serial "$disk")" = "$(meta_get "$d/$META" serial)" ] || { echo "STOP: $disk has serial '$(disk_serial "$disk")', the copy's drive had '$(meta_get "$d/$META" serial)'"; return 1; }
+    if [ -b "$disk" ] && [ -n "$(lsblk -rno MOUNTPOINTS "$disk" 2>/dev/null | tr -d '\n ')" ]; then
+        echo "STOP: something on $disk is mounted; the install must not be running from it"; return 1
+    fi
+    cur=$(mktemp); read_sectors "$disk" "$FIRST_LBA" "$READ_SECTORS" > "$cur"
+    len=$(stat -c %s "$d/$TABLE")
+    if gpt_check primary "$cur" > /dev/null 2>&1; then
+        if cmp -s -n "$len" "$cur" "$d/$TABLE"; then echo "The primary table on $disk is the saved one already."
+        else echo "STOP: $disk has a valid table that differs from the copy; this only replaces a missing or damaged one"; rm -f "$cur"; return 1; fi
+    else pending=primary; fi
+    if [ -f "$d/$BACKUP" ]; then
+        read_sectors "$disk" $((alt - es)) $((es + 1)) > "$cur"
+        gpt_check backup "$cur" "$alt" "$es" > /dev/null 2>&1 || pending="$pending backup"
+    fi
+    rm -f "$cur"
+    [ -n "${pending# }" ] || { echo "Nothing to restore."; return 0; }
+    echo "Will write ${pending# } of the saved table to $disk ($n sectors, serial '$(disk_serial "$disk")'):"
+    echo "  primary: sectors $FIRST_LBA-$((FIRST_LBA + 1 + es))   backup: sectors $((alt - es))-$alt"
+    echo "The PS5's own first $FIRST_LBA sectors and the partition's files are not touched. What is there now is saved first."
+    read -rp "Type yes to continue: " ans; [ "$ans" = yes ] || { echo "Nothing written."; return 1; }
+    before=$M2_STATE/before-restore-$(date +%Y%m%d-%H%M%S); mkdir -p "$before" || { echo "STOP: can't save what is there now"; return 1; }
+    read_sectors "$disk" "$FIRST_LBA" $((2 + es)) > "$before/primary.bin"
+    read_sectors "$disk" $((alt - es)) $((es + 1)) > "$before/backup.bin"
+    for w in $pending; do
+        if [ "$w" = primary ]; then src=$d/$TABLE at=$FIRST_LBA; else src=$d/$BACKUP at=$((alt - es)); fi
+        cnt=$(( $(stat -c %s "$src") / 512 ))
+        [ "$at" -ge "$FIRST_LBA" ] && [ $((at + cnt)) -le "$n" ] || { echo "STOP: $w would be written outside the allowed sectors"; return 1; }
+        dd if="$src" of="$disk" bs=512 seek="$at" count="$cnt" conv=notrunc status=none &&
+            [ "$(read_sectors "$disk" "$at" "$cnt" | cksum)" = "$(cksum < "$src")" ] || { echo "STOP: writing the $w failed; the old sectors are in $before"; return 1; }
+    done
+    sync; [ ! -b "$disk" ] || blockdev --rereadpt "$disk" 2>/dev/null || true
+    echo "Restored. The sectors that were there are in $before. Next: sudo blkid ${NVME:-$disk}, then power off and start with the loader."
+}
+PART_LBA=67584   # the partition's first sector on a PS5 M.2: 2048 after the table
+fetch_copy() {   # <disk> <dest>: reads the saved copy out of the system on the drive, mounting nothing and writing nothing to it
+    local disk=$1 dest=$2 src off=$((PART_LBA * 512)) name f
+    [ "$(blkid -p -O "$off" -s LABEL -o value "$disk" 2>/dev/null)" = "$LABEL" ] ||
+        { echo "STOP: no filesystem labelled $LABEL at sector $PART_LBA of $disk"; return 1; }
+    src="$disk?offset=$off"
+    mkdir -p "$dest" || return 1
+    for name in $(debugfs -R 'ls -p /ostree/deploy' "$src" 2>/dev/null | cut -d/ -f6); do
+        [ "$name" != . ] && [ "$name" != .. ] && [ -n "$name" ] || continue
+        for f in "$TABLE" "$BACKUP" "$META"; do
+            debugfs -R "dump /ostree/deploy/$name/var/lib/ps5-m2/$f $dest/$f" "$src" > /dev/null 2>&1 || true
+            [ -s "$dest/$f" ] || rm -f "$dest/$f"
+        done
+        saved_copy "$dest" > /dev/null && { echo "Copy read from the drive into $dest"; return 0; }
+    done
+    echo "STOP: no saved copy of the table on $disk (the system there never saved one, or the filesystem is damaged)"; return 1
+}
+restore_steps() {   # <disk> <dir>...: prints what to do when the M.2 install is not found; writes nothing to any drive
+    local disk=$1 d; shift
+    echo "The M.2 install was not found ($NVME)."
+    if [ ! -b "$disk" ] && [ ! -f "$disk" ]; then
+        echo "The system doesn't see the drive $disk either: restoring a partition table can't help. Power off, check that the"
+        echo "M.2 drive sits firmly in its slot, and start again."
+        return 0
+    fi
+    if ! d=$(saved_copy "$@"); then
+        echo "No usable copy of its partition table was saved, so there is nothing to restore it from. If the M.2 had an install,"
+        echo "don't run m2_init or ps5-m2-install: both erase the partition. Ask for help with the drive's files first (the PS5 Bazzite Deck"
+        echo "Discord or an issue on GitHub); a tool such as testdisk can often find the lost partition."
+        return 0
+    fi
+    echo "A copy of its partition table was saved in $d. The PS5 keeps the table $FIRST_LBA sectors into the drive, where"
+    echo "sfdisk and fdisk don't look. If the files are still on the drive, writing the copy back brings the install back."
+    echo "Do not run m2_init or ps5-m2-install first: both erase the partition."
+    echo "  From the USB system:  sudo ps5-m2-install --restore-table"
+    echo "  From another Linux PC with the M.2 in an adapter, nothing mounted, and the folder $d copied to it:"
+    echo "     sudo NVME_DISK=/dev/nvmeXn1 bash ps5-m2-install.sh --restore-table /path/to/that/folder"
+    echo "     (the script is https://github.com/VivaLaVent/ps5-bazzite-deck/blob/main/tools/ps5-m2-install.sh)"
+    echo "  If the M.2 is the only place the copy was saved (no boot USB drive), read it out of the drive first, on that PC:"
+    echo "     sudo NVME_DISK=/dev/nvmeXn1 bash ps5-m2-install.sh --fetch-copy ./m2copy   (reads only; nothing is mounted)"
+    echo "     then use --restore-table ./m2copy as above. The same steps: https://github.com/VivaLaVent/ps5-bazzite-deck/blob/main/docs/m2-recovery.md"
+    echo "It stops unless the drive has the same size and serial as when the copy was made, nothing on it is mounted, and"
+    echo "the table is missing or damaged; it saves what is there first, asks you to type yes, and writes only the table's own"
+    echo "sectors, never the PS5's first $FIRST_LBA. Then: sudo blkid $NVME should say LABEL=\"$LABEL\"."
+}
+
 [ "${1-}" = --functions-only ] && return 0 2>/dev/null
 [ "$EUID" -eq 0 ] || { echo "Run with sudo"; exit 1; }
 E=; for d in /efi /boot/efi; do [ -f "$d/cmdline.txt" ] && { E=$d; break; }; done
+if [ "${1-}" = --save-table ]; then   # at every start (ps5-bootc-sync.service): quiet unless there is a table to save
+    [ -b "$NVME" ] && m2_is_ours "$NVME" || exit 0
+    save_table "$NVME_DISK" ${E:+"$E"} "$M2_STATE" || echo "ps5-m2-install: no partition table to save from $NVME_DISK"
+    exit 0
+fi
+if [ "${1-}" = --fetch-copy ]; then fetch_copy "$NVME_DISK" "${2:?--fetch-copy needs a folder to put the copy in}"; exit $?; fi
+if [ "${1-}" = --restore-table ]; then restore_table "$NVME_DISK" ${2:+"$2"} ${E:+"$E"} "$M2_STATE"; exit $?; fi
+if [ "${1-}" = --restore-steps ]; then restore_steps "$NVME_DISK" ${E:+"$E"} "$M2_STATE"; exit 0; fi
 [ -n "$E" ] || { echo "STOP: no boot partition with cmdline.txt mounted at /efi or /boot/efi"; exit 1; }
 STATE=$E/ps5-m2-usb-root.txt
 [ -e /run/ostree-booted ] || { echo "STOP: not a bootc install"; exit 1; }
@@ -89,8 +269,8 @@ if [ "${1-}" = --boot ]; then
     exit 0
 fi
 
-[ -b "$NVME" ] || { cat << EOF
-STOP: $NVME not found: the M.2 needs its Linux partition first. Build and run m2_init once:
+[ -b "$NVME" ] || { restore_steps "$NVME_DISK" ${E:+"$E"} "$M2_STATE"; echo; cat << EOF
+If the M.2 never had an install: it needs its Linux partition first. Build and run m2_init once:
   git clone https://github.com/ps5-linux/ps5-linux-tools ~/ps5-linux-tools && make -C ~/ps5-linux-tools m2_init
   sudo ~/ps5-linux-tools/m2_init
 Not its install.sh: that adds a second fan and CPU control beside PS5 Bazzite Deck's own.
@@ -106,7 +286,6 @@ size=$(blockdev --getsize64 "$NVME")
 echo "Copies this system ($ROOTDEV, $((used >> 30)) GiB) to $NVME ($((size >> 30)) GiB). Everything on $NVME is erased."
 read -rp "Type yes to continue: " a; [ "$a" = yes ] || exit 1
 
-LABEL=bazzite-bootc-m2
 mkfs.ext4 -q -F -L "$LABEL" "$NVME"
 mkdir -p "$SRC" "$DST"
 # a second mount of the root device would have to match its read-write state; a bind mount shows the partition
@@ -121,6 +300,7 @@ else
     cp -a "$SRC/." "$DST/"
 fi
 sync
+save_table "$NVME_DISK" "$E" "$M2_STATE" || echo "No partition table to save from $NVME_DISK"
 
 old=$(blkid -s UUID -o value "$ROOTDEV"); new=$(blkid -s UUID -o value "$NVME")
 [ -d "$DST/ostree/deploy" ] || { echo "STOP: the copy has no ostree deployments"; exit 1; }
