@@ -31,3 +31,4 @@ ps5-vcn-hevc-chroma.patch      # VCN 2.0.3: patch Navi 10 firmware IP-version ch
 ps5-gpu-soft-reset.patch       # GFX10 SQ_CMD soft recovery, non-wedging KGQ reset, and display-preserving PS5 GC IP-block soft reset
 ps5-s2idle-bt-wake.patch       # DualSense/Bluetooth PS-button wake from s2idle on Salina xHCI
 ps5-rtc-read-only.patch        # ps5_rtc.write off by default; untested registry layouts (10.01, 12.20) read read-only (#111, #123)
+ps5-pt-gtt.patch              # Allow GPU page tables to use GTT when VRAM is full

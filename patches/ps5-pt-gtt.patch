@@ -1,0 +1,43 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
+@@ -22,11 +22,26 @@
+  */
+ 
+ #include <drm/drm_drv.h>
++#include <linux/iommu.h>
+ 
+ #include "amdgpu.h"
+ #include "amdgpu_trace.h"
+ #include "amdgpu_vm.h"
+ #include "amdgpu_job.h"
+ 
++#ifdef CONFIG_X86_PS5
++static bool ps5_pt_gtt_allowed(struct amdgpu_device *adev)
++{
++	struct iommu_domain *domain;
++
++	if (adev->no_hw_access || amdgpu_sriov_vf(adev) ||
++	    adev->asic_type != CHIP_CYAN_SKILLFISH)
++		return false;
++
++	domain = iommu_get_domain_for_dev(adev->dev);
++	return domain && domain->type == IOMMU_DOMAIN_IDENTITY;
++}
++#endif
++
+ /*
+  * amdgpu_vm_pt_cursor - state for for_each_amdgpu_vm_pt
+@@ -455,7 +470,12 @@
+ 	else
+ 		bp.domain = AMDGPU_GEM_DOMAIN_GTT;
+ 
+ 	bp.domain = amdgpu_bo_get_preferred_domain(adev, bp.domain);
++#ifdef CONFIG_X86_PS5
++	/* Allow page tables to spill to GTT on PS5 when VRAM is full. */
++	if (ps5_pt_gtt_allowed(adev))
++		bp.domain |= AMDGPU_GEM_DOMAIN_GTT;
++#endif
+ 	bp.flags = AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS |
+ 		AMDGPU_GEM_CREATE_CPU_GTT_USWC;
+ 
