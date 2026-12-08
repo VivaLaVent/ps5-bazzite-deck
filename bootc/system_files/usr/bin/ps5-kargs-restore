@@ -20,7 +20,7 @@ With no state (first start with this tool) every missing option is added.
 
     ps5-kargs-restore [--dry-run]
 """
-import argparse, glob, json, os, subprocess, sys, tomllib
+import argparse, glob, json, os, shlex, subprocess, sys, tomllib
 
 STATE = "/var/lib/ps5-bazzite-bootc/kargs-restore.json"
 
@@ -33,7 +33,8 @@ def image_kargs(d):
     out = []
     for f in sorted(glob.glob(os.path.join(d, "*.toml"))):
         with open(f, "rb") as fh:
-            out += tomllib.load(fh).get("kargs", [])
+            # one entry may hold several options: Bazzite ships "quiet rhgb"
+            out += [k for entry in tomllib.load(fh).get("kargs", []) for k in shlex.split(entry)]
     return out
 
 

@@ -7,9 +7,11 @@ D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 mkdir -p "$D/kargs.d"
 # the image's real options, as shipped
 cp "$(dirname "$S")/../lib/bootc/kargs.d/10-ps5.toml" "$D/kargs.d/"
+# Bazzite's own file, as the v3.4.5 image ships it: two options in one entry
+printf 'kargs = ["quiet rhgb"]\n' > "$D/kargs.d/10-bazzite-plymouth.toml"
 # stand-in for rpm-ostree: records what it was asked to append
 printf '#!/bin/sh\necho "$@" >> "%s/calls"\n' "$D" > "$D/rpm-ostree"; chmod +x "$D/rpm-ostree"
-FULL=$(python3 -I -c 'import tomllib,sys;print(" ".join(tomllib.load(open(sys.argv[1],"rb"))["kargs"]))' "$D/kargs.d/10-ps5.toml")
+FULL="$(python3 -I -c 'import tomllib,sys;print(" ".join(tomllib.load(open(sys.argv[1],"rb"))["kargs"]))' "$D/kargs.d/10-ps5.toml") rhgb"
 fail=0; check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fail=1; fi; }
 run() { # image, cmdline
     echo "root=UUID=x rw $2" > "$D/cmdline"; rm -f "$D/calls"
@@ -25,6 +27,10 @@ check "upgrade to B drops two options: both come back" \
 check "no restore while the dropped options are still pending" \
     "$(run B "$(drop ttm.pages_limit=2621440 init_on_alloc=0)")" ""
 check "after the restart nothing is left to do" "$(run B "$FULL")" ""
+
+check "one kargs.d entry holding two options is satisfied by both" "$(run B "$FULL")" ""
+check "one of the two options dropped by an upgrade: only it is restored" "$(run Bx "$(drop rhgb)")" "rhgb"
+run B "$FULL" >/dev/null
 
 # the user deletes an option on image B (rpm-ostree kargs --delete): it stays deleted
 check "same image, option deleted by the user: kept deleted" "$(run B "$(drop mitigations=off)")" ""

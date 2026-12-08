@@ -3,7 +3,7 @@
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
 ## [Unreleased]
-- Kernel options the image sets come back after `rpm-ostree upgrade` (#112): `ps5-kargs-restore` runs at every start and adds what is missing with `rpm-ostree kargs --append-if-missing`, effective from the next start. An option the user deleted (on the same image, or before the upgrade) stays deleted, and so does a changed value of an option the image sets once (e.g. `ttm.pages_limit`). With no earlier record, every missing option is added once. Tested on a PC with a stand-in `rpm-ostree` (12 checks); not yet on a console
+- Kernel options the image sets come back after `rpm-ostree upgrade` (#112): `ps5-kargs-restore` runs at every start and adds what is missing with `rpm-ostree kargs --append-if-missing`, effective from the next start. An option the user deleted (on the same image, or before the upgrade) stays deleted, and so does a changed value of an option the image sets once (e.g. `ttm.pages_limit`). With no earlier record, every missing option is added once. Tested with a stand-in `rpm-ostree` (14 checks), and on an original PS5 on v3.4.5 through two restarts
 
 ## [v3.4.5] – 2026-12-07
 Pre-release.
