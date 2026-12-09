@@ -58,7 +58,7 @@ With a DualSense paired in the PS5 system and the loader of the release:
 
 DirectMesh (original PS5 and Slim, the session's Vulkan driver from v3.0): `ps5-directmesh status` says `on`, and `tr '\0' '\n' < /proc/$(pgrep -of /usr/bin/gamescope)/environ | grep VK_DRIVER` names it in Game Mode; a D3D12 game that needs Mesh shaders starts; games that ran before still run. `vulkaninfo | grep -i mesh_shader` lists `VK_EXT_mesh_shader`; with `ps5-directmesh --system` in front it doesn't. A game that fails: try it with `ps5-directmesh --system %command%` and report both results. On a PS5 Pro nothing changes. A hang: `sudo dmesg | grep -iE "amdgpu|ring|timeout" | tail -20`.
 
-What the loader dumps reaches Linux through the initrd (`loader/patches/0005`): `ps5-report` lists it under Wi-Fi as
+What the loader dumps reaches Linux through the initrd (upstream's `append_dumps_to_initrd`, our `0005` until v3.4.7): `ps5-report` lists it under Wi-Fi as
 "from the loader via the initrd (/run/ps5)", the Wi-Fi firmware and, until it is imported, `ps5-bt-sync.json`. A PS5 Pro
 shows 60 compute units on the first start after installing or updating.
 

@@ -79,8 +79,8 @@ install -m755 -s "$W/b64/src/amd/vulkan/libvulkan_radeon.so" "$OUT/lib64/"
 install -m755 -s "$W/b32/src/amd/vulkan/libvulkan_radeon.so" "$OUT/lib/"
 echo "$MESA_VERSION+$(cat "$M"/patches/*.patch | sha256sum | cut -c1-12)" > "$OUT/VERSION"
 
-# DirectMesh: a second RADV beside the system one, from its own tested tree, for games started with
-# ps5-directmesh. It changes how every GFX1013 draw is submitted, so it does not replace the system driver.
+# DirectMesh: a second RADV beside the system one, from its own tested tree, the session's Vulkan driver on the
+# original PS5 and Slim (60-ps5-directmesh). It changes how every GFX1013 draw is submitted, so it does not replace the system driver.
 # Bazzite's three patches apply to it; 0004 is for the Pro, and DirectMesh opens the compute queue itself (0005).
 # 64-bit only: 32-bit programs keep the system driver.
 # Optional: when its source is gone or its tag no longer names the pinned commit, the image is built without it

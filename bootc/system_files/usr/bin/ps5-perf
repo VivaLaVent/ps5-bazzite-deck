@@ -2,7 +2,6 @@
 CONF=/etc/ps5-bazzite-deck/perf.conf
 [ -f "$CONF" ] && . "$CONF"
 CPU_BOOST=${CPU_BOOST:-1}; ENABLED=${ENABLED:-1}; PRO_BOOST=${PRO_BOOST:-1}
-# Also run by the NetworkManager dispatcher and a timer: Steam's developer toggle turns power saving back on.
 boost_set() {   # global knob (acpi-cpufreq) and per-policy knobs (amd_pstate)
     for f in /sys/devices/system/cpu/cpufreq/boost /sys/devices/system/cpu/cpufreq/policy*/boost; do
         [ -w "$f" ] && echo "$1" > "$f" 2>/dev/null

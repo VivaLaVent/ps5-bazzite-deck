@@ -52,12 +52,14 @@ jobs:
             BODY=$(gh api "repos/$REPO/releases/tags/$TAG" --jq .body 2>/dev/null || printf '%s' "$BODY")
           done
 
-          # "What's new" in whole lines, at most 3500 characters (embed limit 4096), then a link
+          # the notice above the notes and "What's new" in whole lines, at most 3500 characters (embed limit 4096),
+          # then a link. The page starts with the notice, so the second heading, not the first, ends it.
           DESC=$(printf '%s\n' "$BODY" | python3 -c '
           import sys
-          out = []; n = 0
+          out = []; n = 0; heads = 0
           for l in sys.stdin.read().split("\n"):
-              if l.strip() == "---" or (l.startswith("## ") and out) or n + len(l) + 1 > 3500:
+              heads += l.startswith("## ")
+              if l.strip() == "---" or heads > 1 or n + len(l) + 1 > 3500:
                   break
               out.append(l); n += len(l) + 1
           print("\n".join(out).rstrip())')

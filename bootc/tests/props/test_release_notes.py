@@ -32,7 +32,7 @@ class ReleaseNotes(unittest.TestCase):
             os.makedirs(os.path.join(src, "docs/release-notes"))
             for t in tags:
                 with open(os.path.join(src, "docs/release-notes", f"{t}.md"), "w") as f:
-                    f.write(f"## What's new\n- {t} things\n\n## Known issues\n- {t} issue\n\n## What to test\n- {t} test\n")
+                    f.write(f"## What's new\nPre-release on top of v1.0.\n\n- {t} things\n\n## Known issues\n- {t} issue\n\n## What to test\n- {t} test\n")
             rn.SRC = src
 
             def gh(*args):
@@ -54,6 +54,8 @@ class ReleaseNotes(unittest.TestCase):
                 self.assertEqual(testing, [], "no page asks for testing when no pre-release is newer than stable")
             for t, p in pages.items():
                 self.assertIn(f"{t} things", p)
+                # a promoted release's page no longer calls it a pre-release (v3.4.5's did)
+                self.assertEqual("Pre-release on top of" in p, pre[t])
                 if t not in (latest, current_pre):
                     self.assertIn(LATEST, p, f"{t} is old: it points at the current release")
                 for other in tags:

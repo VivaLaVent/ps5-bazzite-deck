@@ -90,7 +90,11 @@ def render(tag, tmp, stable=None, pre=None, prerelease=None):
     def secs(*names):
         return "".join(f"## {n}\n{body}\n" for n in names if (body := section(per, n)))
 
-    parts = [status(tag, stable, pre, prerelease or {}) + NO_PS5, "## What's new\n" + section(per, "What's new") + "\n",
+    new = section(per, "What's new")
+    if (prerelease or {}).get(tag) is False:
+        # promoted: the notes were written for the pre-release, the page is a stable release's now
+        new = re.sub(r"\APre-release on top of ", "On top of ", new)
+    parts = [status(tag, stable, pre, prerelease or {}) + NO_PS5, "## What's new\n" + new + "\n",
              secs("bootc", "Problems"), known, secs("What to test") if testing else "", secs("Sharing logs"), versions,
              files_section(tag, assets), "---\n" + PROBLEMS]
     return "\n".join(p for p in parts if p)
