@@ -90,3 +90,47 @@ class Edid(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+plain = st.sampled_from(["quiet", "rhgb", "rootwait", "mitigations=off", "idle=halt", "init_on_alloc=0", "tsc=nowatchdog",
+                         "ttm.pages_limit=2621440", "transparent_hugepage=always", "console=ttyTitania0", "console=tty0"])
+
+
+def report_kargs(entries, cmdline):
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "10-ps5.toml"), "w") as f:
+            f.write("kargs = [" + ", ".join(f'"{e}"' for e in entries) + "]\n")
+        with open(os.path.join(d, "cmdline"), "w") as f:
+            f.write(" ".join(cmdline) + "\n")
+        out = subprocess.run(["bash", REPORT, "--kargs", d, os.path.join(d, "cmdline")], capture_output=True, text=True,
+                             check=True, timeout=30).stdout
+    added = re.search(r"kernel options added: (.*)", out).group(1).split()
+    m = re.search(r"image kernel options missing: (.*)", out)
+    return [] if added == ["none"] else added, m.group(1).split() if m else []
+
+
+class Kargs(unittest.TestCase):
+    """dirtymisfit, 8 Dec: Bazzite's "quiet rhgb" is one kargs.d entry, and ps5-report called both missing while
+    both were on the command line."""
+
+    @PROFILE
+    @given(opts=st.lists(plain, min_size=1, max_size=8, unique=True), joins=st.lists(st.booleans(), max_size=8),
+           drop=st.sets(st.integers(0, 7)), extra=st.lists(st.sampled_from(["hdmi.tmds_khz=600000", "nomodeset"]),
+                                                              unique=True), order=st.randoms(use_true_random=False))
+    def test_missing_is_what_was_dropped(self, opts, joins, drop, extra, order):
+        entries = [opts[0]]
+        for o, j in zip(opts[1:], joins + [False] * len(opts)):
+            if j:
+                entries[-1] += " " + o
+            else:
+                entries.append(o)
+        cmdline = [o for i, o in enumerate(opts) if i not in drop] + extra
+        order.shuffle(cmdline)
+        added, missing = report_kargs(entries, ["rw", "root=UUID=1"] + cmdline)
+        self.assertEqual(sorted(missing), sorted(o for i, o in enumerate(opts) if i in drop))
+        self.assertEqual(sorted(added), sorted(extra))
+
+    def test_changed_value_is_not_missing(self):
+        added, missing = report_kargs(["quiet rhgb", "ttm.pages_limit=2621440"], ["quiet", "rhgb", "ttm.pages_limit=999"])
+        self.assertEqual((added, missing), (["ttm.pages_limit=999"], []))

@@ -22,7 +22,26 @@ if len(e) >= 128:
             e[i + 5:i + 18] = b"\n" + b" " * 12
     e[127] = -sum(e[:127]) & 0xff
 print(base64.b64encode(bytes(e)).decode())'; }
-case "${1:-}" in --mask) mask; exit ;; --edid) edid; exit ;; esac
+# the kernel options changed on this console. One kargs.d entry can hold several ("quiet rhgb", Bazzite's), and a
+# value changed on purpose counts as there, the way ps5-kargs-restore sees it
+kargs() { python3 - "$@" << 'PYEOF'
+import glob, shlex, sys, tomllib
+base = [k for f in sorted(glob.glob(sys.argv[1] + "/*.toml")) for e in tomllib.load(open(f, "rb")).get("kargs", [])
+        for k in shlex.split(e)]
+cmd = open(sys.argv[2]).read().split()
+key = lambda k: k.partition("=")[0]
+own = ("root=", "boot=", "ostree=", "console=", "ps5_gpufreq.temp_limit=")
+extra = [t for t in cmd if t not in base and t != "rw" and not t.startswith(own)]
+print("  kernel options added: " + (" ".join(extra) or "none"))
+# an upgrade with rpm-ostree instead of bootc doesn't apply the image's own arguments (#112)
+missing = [k for k in dict.fromkeys(base) if k not in cmd
+           and not (sum(key(b) == key(k) for b in base) == 1 and any(key(t) == key(k) for t in cmd))]
+if missing:
+    print("  image kernel options missing: " + " ".join(missing))
+    print("    (removed on purpose? if not: sudo rpm-ostree kargs " + " ".join("--append-if-missing=" + k for k in missing) + ")")
+PYEOF
+}
+case "${1:-}" in --mask) mask; exit ;; --edid) edid; exit ;; --kargs) shift; kargs "$@"; exit ;; esac
 OUT=~/ps5-report-$(date +%Y%m%d-%H%M).txt
 sudo -v < /dev/tty || true
 # one source, or every line counts twice: dmesg while it still has the boot's start, else the journal
@@ -220,19 +239,7 @@ fi
 
 echo; echo "=== Changed on this console"
 # what is not the image's own: it decides whether a problem is ours to find
-python3 - << 'PYEOF' 2>/dev/null
-import glob, tomllib
-base = {k for f in glob.glob("/usr/lib/bootc/kargs.d/*.toml") for k in tomllib.load(open(f, "rb")).get("kargs", [])}
-own = ("root=", "boot=", "ostree=", "console=", "ps5_gpufreq.temp_limit=")
-extra = [t for t in open("/proc/cmdline").read().split() if t not in base and t != "rw" and not t.startswith(own)]
-print("  kernel options added: " + (" ".join(extra) or "none"))
-# an upgrade with rpm-ostree instead of bootc doesn't apply the image's own arguments (#112)
-have = set(open("/proc/cmdline").read().split())
-missing = sorted(base - have)
-if missing:
-    print("  image kernel options missing: " + " ".join(missing))
-    print("    (removed on purpose? if not: sudo rpm-ostree kargs " + " ".join("--append-if-missing=" + k for k in missing) + ")")
-PYEOF
+kargs /usr/lib/bootc/kargs.d /proc/cmdline 2>/dev/null
 FOREIGN=$(for m in $(cut -d' ' -f1 /proc/modules); do modinfo -n "$m" > /dev/null 2>&1 || printf '%s ' "$m"; done)
 echo "  kernel modules from outside the image: ${FOREIGN:-none}  (taint $(cat /proc/sys/kernel/tainted 2>/dev/null))"
 SVC=$(for u in ps5fan.service ps5boost.service; do [ "$(systemctl is-enabled "$u" 2>/dev/null)" = enabled ] && printf '%s ' "$u"; done)
@@ -249,6 +256,10 @@ echo "  driver and network settings changed in /etc: ${ETC:-none}"
 echo; echo "=== System"
 echo "  cmdline: $(cat /proc/cmdline)"
 echo "  session: $(pgrep -a gamescope | head -1 | cut -c1-80)$(pgrep -a startplasma | head -1 | cut -c1-60)"
+# Game Mode falling back to the desktop: what crashed since the start, and gamescope's last complaints
+CRASHED=$(sudo coredumpctl -q --no-pager -S "$(uptime -s)" -F COREDUMP_EXE 2>/dev/null | sed 's#.*/##' | sort | uniq -c | sort -rn | head -5 | awk '{printf "%s%s (%d)", NR > 1 ? ", " : "", $2, $1}')
+echo "  crashed since the start: ${CRASHED:-none}"
+sudo journalctl -b "_UID=$(id -u)" --no-pager -o cat 2>/dev/null | grep -i gamescope | grep -iE 'error|fail|abort|crash|segfault' | tail -6 | sed 's/^/  gamescope: /'
 echo "  boot: $(systemd-analyze 2>/dev/null | head -1)"
 systemctl --failed --no-legend 2>/dev/null | head -8 | sed 's/^/  failed: /'
 } < /dev/null 2>&1 | tee "$OUT.tmp"   # btmgmt and friends read stdin: they would eat pasted lines

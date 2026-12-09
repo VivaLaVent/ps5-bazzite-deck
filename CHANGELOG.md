@@ -2,6 +2,11 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
+## [v3.4.7] – unreleased
+Pre-release.
+- `ps5-report`: one kargs.d entry can hold several options (Bazzite's `quiet rhgb`), so both were reported missing while on the command line (dirtymisfit); a value changed on purpose no longer counts as missing, as `ps5-kargs-restore` already saw it. The check is `ps5-report --kargs DIR CMDLINE`, with a property test
+- `ps5-report`: what crashed since the start (`coredumpctl`) and gamescope's last errors, for Game Mode falling back to the desktop
+
 ## [v3.4.6] – 2026-12-09
 Pre-release.
 - Kernel: Linux 7.3.8 (from 7.3.7). It changed three files under rmux's patch, so his part of `amdgpu_dm.c`, `amdgpu_dm_connector.c` and `xhci-ring.c` is now carried in `patches/ps5-rmux.patch`. 7.3.8 only defaults RGB to limited range on an HDMI signal; the PS5 sends DisplayPort into its HDMI chip, so the PS5's connector keeps the HDMI default and the range a TV gets on Automatic stays as it was. Its change that stops a link enable after a failure other than link training, and its FreeSync flip timing fix, are taken as they are. All 16 patches apply; every file they touch compiles, and so does the Wi-Fi driver against it. Not yet run on a console
