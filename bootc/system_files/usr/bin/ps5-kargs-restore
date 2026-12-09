@@ -98,7 +98,9 @@ def main():
     if not a.dry_run:
         os.makedirs(os.path.dirname(a.state), exist_ok=True)
         with open(a.state + ".new", "w") as f:
-            json.dump({"image": image, "base": base, "cmdline": cmdline}, f)
+            # with what was just added: if that deployment is replaced before it starts (another upgrade, a
+            # cleanup), the next image must not take these for options the user removed
+            json.dump({"image": image, "base": base, "cmdline": cmdline + add}, f)
         os.replace(a.state + ".new", a.state)
     return 0
 
