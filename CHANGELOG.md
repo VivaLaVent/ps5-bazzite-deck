@@ -1,6 +1,6 @@
 # Changelog
 
-Changes per release. Upstream versions are in each release's `VERSIONS.md`.
+Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.4.7] – unreleased
 Pre-release.
@@ -11,6 +11,8 @@ Pre-release.
 - Image: only `cloud-utils-growpart` is added to Bazzite's packages (for `ps5-grow-root`). gwenview, kdiff3 and okular came from the ps5-linux-image Bazzite build's list of "Plasma utilities most people expect" and are gone (Flatpaks from Discover if wanted); plasma-systemmonitor, ksystemstats, ark, spectacle, chrony and cpio are Bazzite's own and stay
 - `ps5-amdgpu-reprobe` is gone: udev ends what a RUN program leaves running in the background when the event is done, so its delayed connector re-detection never ran
 - Bluetooth "connectable": one unit, `ps5-bt-connectable`, at every start of bluetoothd and whenever the adapter appears; the bluetooth.service drop-in that did the same is gone
+- Release pages: Install, Update and Problems are written once in `tools/release_notes.py` instead of in each release's notes, which now hold only What's new, Known issues and What to test. The "bootc" heading, the separate "Sharing logs" section and the footer that repeated them are gone, and the Update text no longer says Steam's update button updates the PS5 (it doesn't). No more `VERSIONS.md` handling: no release has had one
+- Back to Bazzite's own: its startup and suspend videos (`ps5-user-defaults` is gone; installs keep the videos it already copied). `/etc/ps5-bazzite-deck-version` is gone (the release is `deck=` in `/usr/share/ps5-bazzite-bootc/VERSION`)
 - Releases: the Discord post of a release carries its "What's new" again; it stopped at the Ko-fi notice above it, the page's first heading. A promoted release's page no longer opens with "Pre-release on top of"
 
 ## [v3.4.6] – 2026-12-09

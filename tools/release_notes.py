@@ -13,8 +13,24 @@ SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RELEASES = f"https://github.com/{REPO}/releases"
 NO_PS5 = (f"> **I currently don't have a PS5 to test on.** Every release is tested by the community before it reaches Stable. "
           f"If PS5 Bazzite Deck is useful to you, a [donation on Ko-fi]({KOFI}) would help me get a console again. Thank you!\n")
-PROBLEMS = (f"**Found a problem?** Run `ps5-report` on the PS5 and post the file it saves in [Discord]({DISCORD}).\n"
-            f"Like the project? Support it on [Ko-fi]({KOFI}).\n")
+# the same on every page: written once here, not in each release's notes
+UPDATE = ("## Update\n`sudo bootc upgrade`, then start with the loader; Steam's update button doesn't update the PS5. The loader "
+          "isn't part of an update: change it when What's new says so.\n\n"
+          "Stable follows the release marked **Latest**, Beta the newest pre-release: Steam → Settings → System → OS Update "
+          "Channel, or `sudo bootc switch ghcr.io/vivalavent/ps5-bazzite-bootc:beta` (or `:stable`).\n")
+PROBLEMS = ("## Problems\n- `sudo bootc rollback`, then power off and start with the loader.\n"
+            "- It doesn't start at all: follow `ROLLBACK.txt` on the drive's boot partition.\n"
+            f"- Report it in [Discord]({DISCORD}) with the file this saves, and paste its `SUMMARY` line:\n"
+            "```\nbash <(curl -fsSL https://raw.githubusercontent.com/VivaLaVent/ps5-bazzite-deck/main/tools/ps5-report.sh)\n```\n")
+
+
+def install(tag):
+    img = f"ps5-bazzite-deck-bootc-{tag}.img"
+    return ("## Install\nA USB drive or SSD of 64 GB or more; flashing erases it.\n\n"
+            f"1. Extract `{img}.7z.001` with [7-Zip](https://www.7-zip.org). The first line of `{img}.sha256` is the image's SHA-256.\n"
+            "2. Flash the `.img` with [balenaEtcher](https://etcher.balena.io), not Rufus. If Windows offers to format the drive, "
+            "choose **Cancel**.\n"
+            f"3. Start it with `bazzite-bootc-loader-{tag}.elf`. The first start takes a few minutes.\n")
 
 
 def version(tag):
@@ -51,7 +67,7 @@ def section(text, name):
 
 def files_section(tag, assets):
     known = [
-        (f"ps5-bazzite-deck-bootc-{tag}.img.sha256", "checksums for the bootc image and its volumes"),
+        (f"ps5-bazzite-deck-bootc-{tag}.img.sha256", "checksums of the image and its volumes"),
         (f"bazzite-bootc-loader-{tag}.elf", "the PS5 Linux loader for this release: soniciso1's ps5-linux-loader, which also hands Linux "
                                             "the PS5 Pro GPU firmware, the Wi-Fi firmware and the console's Bluetooth pairings"),
         (f"bazzite-bootc-loader-{tag}.elf.sha256", "loader checksum"),
@@ -59,7 +75,7 @@ def files_section(tag, assets):
         ("linux-ps5-kernel.inputs", "what the kernel was built from; an unchanged kernel is reused by the next release"),
     ] + [(a, "PS5 Linux kernel RPM (used by the bootc image build)") for a in sorted(assets) if a.endswith(".rpm")]
     vols = sorted(a for a in assets if re.fullmatch(rf"ps5-bazzite-deck-bootc-{re.escape(tag)}\.img\.7z\.\d{{3}}", a))
-    lines = [f"- `ps5-bazzite-deck-bootc-{tag}.img.7z.*` – bootc disk image, 7-Zip multi-volume (extract from `.001`)"] if vols else []
+    lines = [f"- `ps5-bazzite-deck-bootc-{tag}.img.7z.*` – disk image, 7-Zip multi-volume (extract from `.001`)"] if vols else []
     lines += [f"- `{name}` – {desc}" for name, desc in known if name in assets]
     used = set(vols) | {name for name, _ in known}
     lines += [f"- `{a}`" for a in sorted(assets) if a not in used]
@@ -75,36 +91,27 @@ def status(tag, stable, pre, prerelease):
     return f"> **This is not the current release.** The current stable release is always [here]({RELEASES}/latest).\n"
 
 
-def render(tag, tmp, stable=None, pre=None, prerelease=None):
+def render(tag, stable=None, pre=None, prerelease=None):
     assets = [a["name"] for a in json.loads(gh("release", "view", tag, "--repo", REPO, "--json", "body,assets"))["assets"]]
     per = open(os.path.join(SRC, "docs/release-notes", f"{tag}.md"), encoding="utf-8").read()
-    versions = ""
-    if "VERSIONS.md" in assets:
-        gh("release", "download", tag, "--repo", REPO, "-p", "VERSIONS.md", "-D", tmp, "--clobber")
-        v = open(os.path.join(tmp, "VERSIONS.md"), encoding="utf-8").read().split("\n")
-        versions = "## Versions\n" + "\n".join(l for l in v if l.startswith("|")) + "\n"
     testing = tag == pre
     issues = [l for l in section(per, "Known issues").splitlines() if l.startswith("- ")] if testing else []
     known = ("## Known issues\n" + "\n".join(issues) + "\n") if issues else ""
-
-    def secs(*names):
-        return "".join(f"## {n}\n{body}\n" for n in names if (body := section(per, n)))
 
     new = section(per, "What's new")
     if (prerelease or {}).get(tag) is False:
         # promoted: the notes were written for the pre-release, the page is a stable release's now
         new = re.sub(r"\APre-release on top of ", "On top of ", new)
-    parts = [status(tag, stable, pre, prerelease or {}) + NO_PS5, "## What's new\n" + new + "\n",
-             secs("bootc", "Problems"), known, secs("What to test") if testing else "", secs("Sharing logs"), versions,
-             files_section(tag, assets), "---\n" + PROBLEMS]
+    tests = section(per, "What to test") if testing else ""
+    parts = [status(tag, stable, pre, prerelease or {}) + NO_PS5, "## What's new\n" + new + "\n", known,
+             f"## What to test\n{tests}\n" if tests else "", install(tag), UPDATE, PROBLEMS, files_section(tag, assets)]
     return "\n".join(p for p in parts if p)
 
 
 def publish(tag, stable, pre, prerelease, out, dry):
     """One page: (message, failed)."""
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            notes = render(tag, tmp, stable, pre, prerelease)
+        notes = render(tag, stable, pre, prerelease)
         path = os.path.join(out, f"{tag}.md")
         open(path, "w", encoding="utf-8").write(notes)
         if dry:

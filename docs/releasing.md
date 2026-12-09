@@ -4,7 +4,7 @@
 
 Tests: `.github/workflows/tests.yml` runs `bootc/tests` and the property tests (`bash bootc/tests/props/run.sh`, about a minute) on every push and pull request.
 
-Before tagging: the CHANGELOG entry and `docs/release-notes/vX.Y.md`, cumulative since the last release people actually ran. Its sections, rendered in this order by `tools/release_notes.py`: **What's new** (Discord posts this part), **bootc** with *New install* and *Updating*, **Problems** (rollback, the previous stable version), **Known issues**, **What to test**, **Sharing logs**. Written plainly, without "we" or "our".
+Before tagging: the CHANGELOG entry and `docs/release-notes/vX.Y.md`, cumulative since the last release people actually ran. It holds **What's new** (Discord posts this part), **Known issues** and **What to test**; `tools/release_notes.py` adds the same **Install**, **Update**, **Problems** and **Files** to every page. Written plainly, without "we" or "our".
 
 
 Releases kept on GitHub: the current stable and the previous stable as the fallback, plus open pre-releases. `docs/release-notes/` keeps the sources of the pages that still change, the previous stable release and newer: an older page already points at the current release and stays as it is.

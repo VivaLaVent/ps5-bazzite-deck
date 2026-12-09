@@ -45,7 +45,7 @@ class ReleaseNotes(unittest.TestCase):
             rn.gh = gh
 
             stable, current_pre, prerelease = rn.release_states()
-            pages = {t: rn.render(t, src, stable, current_pre, prerelease) for t in rn.tags()}
+            pages = {t: rn.render(t, stable, current_pre, prerelease) for t in rn.tags()}
             testing = [t for t, p in pages.items() if "## Known issues" in p or "## What to test" in p]
             newest_pre = max((t for t in tags if pre[t]), key=rn.version, default=None)
             if newest_pre and (latest is None or rn.version(newest_pre) > rn.version(latest)):
@@ -56,6 +56,11 @@ class ReleaseNotes(unittest.TestCase):
                 self.assertIn(f"{t} things", p)
                 # a promoted release's page no longer calls it a pre-release (v3.4.5's did)
                 self.assertEqual("Pre-release on top of" in p, pre[t])
+                # install, update and problems come from the renderer, once per page, for this page's own files
+                for head in ("## Install", "## Update", "## Problems", "## Files"):
+                    self.assertEqual(p.count(head + "\n"), 1, head)
+                self.assertIn(f"`ps5-bazzite-deck-bootc-{t}.img.7z.001`", p)
+                self.assertIn(f"`bazzite-bootc-loader-{t}.elf`", p)
                 if t not in (latest, current_pre):
                     self.assertIn(LATEST, p, f"{t} is old: it points at the current release")
                 for other in tags:

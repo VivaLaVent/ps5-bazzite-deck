@@ -1,9 +1,0 @@
-[Unit]
-Description=PS5 Bazzite Deck: Steam's own startup videos, once
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/ps5-user-defaults
-
-[Install]
-WantedBy=default.target

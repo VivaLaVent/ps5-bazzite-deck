@@ -1,8 +1,8 @@
 # RADV patches
 
-Applied in order on Mesa 26.2.6 (`pins.env`, the `mesa-26.2.6` tag of a GitHub mirror of gitlab.freedesktop.org/mesa/mesa):
+Applied in order on Mesa 26.3.1 (`pins.env`, the `mesa-26.3.1` tag of a GitHub mirror of gitlab.freedesktop.org/mesa/mesa):
 
-- `0001` to `0003`: Terra's Mesa patches, as in Bazzite's `mesa-vulkan-drivers` (OpenGamingCollective/mesa, tag 26.2.6)
+- `0001` to `0003`: Terra's Mesa patches, as in Bazzite's `mesa-vulkan-drivers` (OpenGamingCollective/mesa)
 - `0004`: RADV support for the PS5 Pro's int8 matrix instructions and its compute queue, Borchev/mesa_viola_support @ 7da6e50 (MIT)
 - `0005`: the compute queue on the base PS5 and Slim too, after DryhoppedIPA's BC-250 finding (bc250-gfx1013-fix)
 - `0006`: GFX1013 RADV tuning on system RADV (32B GDDR6 DCC min block size, 12-param NGG culling threshold, skip `is_local` BOs in `radv_amdgpu_cs_add_buffer`)
@@ -16,7 +16,7 @@ When Bazzite's Mesa moves to a new version, move `pins.env` and these patches wi
 its own tree at the commit in `pins.env` (Mesa 26.2.1 with its changes), with `0001` to `0003` and `../directmesh/`, and
 installed beside the system driver in `/usr/lib64/directmesh/`. From v3.0 it is the Vulkan driver of the whole session on the original PS5 and Slim, gamescope included (user environment generator `60-ps5-directmesh`; `ps5-directmesh on|off|status`, `--system` per program).
 
-- **Not merged into the system driver:** its patch doesn't apply to 26.2.6 (seven files conflict), and it changes how
+- **Not merged into the system driver:** its patch doesn't apply to the system driver's Mesa, and it changes how
   every GFX1013 draw is submitted and where buffers go, with or without Mesh shaders.
 - **v1.4, not the newest:** v1.4.1 is withdrawn upstream for GPU hangs on a BC-250. Move the pin only to a version its
   author's installer uses.

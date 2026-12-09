@@ -97,7 +97,7 @@ VSET=; [[ ${VTXT#0x} =~ ^[0-9a-fA-F]{1,12}$ ]] && VSET=$(( 16#${VTXT#0x} / 10485
 
 C=; [ -t 1 ] && C=1
 {
-REL=$(sed -n 's/^deck=//p' /usr/share/ps5-bazzite-bootc/VERSION 2>/dev/null); [ -n "$REL" ] || REL=$(sed 's/.*ps5-bazzite-deck //; s/)$//' /etc/ps5-bazzite-deck-version 2>/dev/null)
+REL=$(sed -n 's/^deck=//p' /usr/share/ps5-bazzite-bootc/VERSION 2>/dev/null)
 FH=; for h in /sys/class/hwmon/hwmon*; do [ "$(cat "$h/name" 2>/dev/null)" = ps5_fan ] && FH=$h && break; done
 case "$(cat "$FH/pwm1_enable" 2>/dev/null)" in
   3) T=$(cat /sys/module/ps5_fan/parameters/target 2>/dev/null); [ "$T" = 0 ] && T="Sony's"; FAN="firmware control${T:+, target $T °C}" ;;

@@ -6,7 +6,6 @@ __pycache__/
 loader/output/
 output/
 work/
-files/ps5-bt-sync
 # fetched at build time by tools/fetch-bt-sync.sh
 bootc/build_files/ps5-bt-sync
 # downloaded by the image build from the release

@@ -32,7 +32,7 @@ release through Steam's Beta channel (or `sudo bootc upgrade`).
 | Input | DualSense pairs once and reconnects after switching between the PS5 OS and Linux; sleep and wake |
 | Network | Wi-Fi connects and survives sleep; a hidden network; Ethernet; `firewall-cmd --state` says `running`; a warm reboot (`ps5-warm-reboot on`) keeps Wi-Fi and Bluetooth |
 | Session | A fresh install starts in Game Mode; Switch to Desktop and back; Steam's own startup video when Game Mode starts; Steam's update check finds nothing |
-| M.2 | `ps5-m2-install`, start from the M.2, `--back`; `ps5-m2-gpt.bin`, `ps5-m2-gpt-backup.bin` and `M2-RECOVERY.txt` in `/var/lib/ps5-m2` after the first start; `sudo ps5-m2-install --restore-steps` names them; `--restore-table` is for a lost table only (test on a disk image, never by damaging a real drive) |
+| M.2 | `ps5-m2-install`, start from the M.2, `--back`; `--boot`, then a start without the USB drive; `ps5-m2-gpt.bin`, `ps5-m2-gpt-backup.bin` and `M2-RECOVERY.txt` in `/var/lib/ps5-m2` after the first start; `sudo ps5-m2-install --restore-steps` names them; `--restore-table` is for a lost table only (test on a disk image, never by damaging a real drive) |
 
 ## VERDE switches
 
@@ -58,31 +58,6 @@ With a DualSense paired in the PS5 system and the loader of the release:
 
 DirectMesh (original PS5 and Slim, the session's Vulkan driver from v3.0): `ps5-directmesh status` says `on`, and `tr '\0' '\n' < /proc/$(pgrep -of /usr/bin/gamescope)/environ | grep VK_DRIVER` names it in Game Mode; a D3D12 game that needs Mesh shaders starts; games that ran before still run. `vulkaninfo | grep -i mesh_shader` lists `VK_EXT_mesh_shader`; with `ps5-directmesh --system` in front it doesn't. A game that fails: try it with `ps5-directmesh --system %command%` and report both results. On a PS5 Pro nothing changes. A hang: `sudo dmesg | grep -iE "amdgpu|ring|timeout" | tail -20`.
 
-What the loader dumps reaches Linux through the initrd (upstream's `append_dumps_to_initrd`, our `0005` until v3.4.7): `ps5-report` lists it under Wi-Fi as
+What the loader dumps reaches Linux through the initrd: `ps5-report` lists it under Wi-Fi as
 "from the loader via the initrd (/run/ps5)", the Wi-Fi firmware and, until it is imported, `ps5-bt-sync.json`. A PS5 Pro
 shows 60 compute units on the first start after installing or updating.
-
-## Starting without a USB drive (in progress)
-
-The loader also looks for its files in `/data/PS5/Linux/` on the console's own storage, after the USB drives
-(`loader/patches/0003`), so a USB drive that has them always wins. Plan: the loader starts a fixed kernel and initrd
-from there, whose initrd mounts the M.2 and kexecs the system's current boot entry; nothing else needs the USB drive.
-
-Test 1, loader only, on a bootc console whose system is on the M.2 (`ps5-m2-install`), done 2026-11-06 on an
-original PS5 (IW620): the loader read all four files from `/data/PS5/Linux/` and Linux started from the M.2, then
-stopped in emergency mode, because `/boot` is still on the USB drive.
-
-Test 2, `/boot` on the M.2 as well:
-
-1. Start from the USB drive as usual and run `sudo ps5-m2-install --boot`. It copies `/boot` onto the M.2, drops the
-   USB `/boot` from fstab (ostree then bind-mounts the M.2's own) and makes the boot partition optional.
-2. Power off, start with the loader and the USB drive: the system starts as before, `findmnt /boot` shows the M.2.
-3. Copy `bzImage`, `initrd.img`, `cmdline.txt` and `vram.txt` from the boot partition to `/data/PS5/Linux/` again
-   (the ones from test 1 still match if nothing was updated since).
-4. Unplug the USB drive and start with the test loader. Report how far it gets, `/data/linuxdebug/loader.log`, and
-   from the next start with the USB drive `journalctl -b -1 -p warning --no-pager | head -80`.
-5. The `/data` copies go stale with the next update; with the USB drive plugged in, updates and starts work as before.
-
-From v2.13 the loader also hands Linux the Wi-Fi firmware, the pairing export and the PS5 Pro GPU firmware in the initrd,
-so a start from `/data/PS5/Linux/` gets them without the boot partition: check Wi-Fi, a DualSense paired in the PS5
-system, and on a Pro `active_cu_number 60`.

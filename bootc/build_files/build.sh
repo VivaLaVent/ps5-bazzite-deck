@@ -115,7 +115,6 @@ for k in CLIENT_CONFIG_DIR_ETC post_gamescope_start gamescope_pid; do
 done
 for n in 2 3 4 5 6; do systemctl enable "getty@tty$n.service"; done
 
-systemctl --global enable ps5-user-defaults.service
 
 # Bazzite's hardware setup sets x86 kargs
 systemctl mask bazzite-hardware-setup.service
@@ -155,7 +154,6 @@ radv=$(cat "$CTX/radv/VERSION")
 directmesh=$(cat "$CTX/radv/directmesh/VERSION" 2>/dev/null || echo none)
 kmods=$(sed -z 's/\n/, /g; s/, $//' "$CTX/kmods/VERSION" 2>/dev/null || echo none)
 EOF
-echo "$IMAGE_VERSION (bootc, ps5-bazzite-deck $DECK)" > /etc/ps5-bazzite-deck-version   # for ps5-report
 
 # no EROFS in the PS5 kernel, so no composefs: ostree bind-mounts the deployment
 C=/usr/lib/ostree/prepare-root.conf
