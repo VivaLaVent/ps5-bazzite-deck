@@ -1,0 +1,106 @@
+#!/usr/bin/python3
+"""Put back the image's kernel options that `rpm-ostree upgrade` dropped (#112).
+
+bootc applies /usr/lib/bootc/kargs.d on an upgrade, rpm-ostree does not, so after
+an upgrade with layered packages the GPU memory limit and the other options are
+gone. Options the user changed on purpose stay changed. What the last start looked
+like is kept in STATE, because the command line alone can't tell "dropped by an
+upgrade" from "deleted by the user":
+
+  - the same image as at the last start: whatever is missing was removed on this
+    image (rpm-ostree kargs --delete), so it stays removed;
+  - another image, and the option was in the last image's options but not on the
+    last command line: the user had removed it, so it stays removed;
+  - an option with one value in the image (ttm.pages_limit=...) that the command
+    line gives another value: the user's value stays;
+  - otherwise it is added with rpm-ostree kargs --append-if-missing, which takes
+    effect at the next start.
+
+With no state (first start with this tool) every missing option is added.
+
+    ps5-kargs-restore [--dry-run]
+"""
+import argparse, glob, json, os, shlex, subprocess, sys, tomllib
+
+STATE = "/var/lib/ps5-bazzite-bootc/kargs-restore.json"
+
+
+def log(msg):
+    print(f"ps5-kargs-restore: {msg}", flush=True)
+
+
+def image_kargs(d):
+    out = []
+    for f in sorted(glob.glob(os.path.join(d, "*.toml"))):
+        with open(f, "rb") as fh:
+            # one entry may hold several options: Bazzite ships "quiet rhgb"
+            out += [k for entry in tomllib.load(fh).get("kargs", []) for k in shlex.split(entry)]
+    return out
+
+
+def key(k):
+    return k.partition("=")[0]
+
+
+def satisfied(k, base, cmdline):
+    if k in cmdline:
+        return True
+    # a changed value of an option the image sets once; console= and the like
+    # appear several times, where a different value is another option
+    return sum(key(b) == key(k) for b in base) == 1 and any(key(t) == key(k) for t in cmdline)
+
+
+def to_restore(base, cmdline, image, state):
+    missing = [k for k in base if not satisfied(k, base, cmdline)]
+    if not state:
+        return missing
+    if state.get("image") == image:
+        return []
+    old_base, old_cmd = state.get("base", []), state.get("cmdline", [])
+    return [k for k in missing
+            if not (k in old_base and not satisfied(k, old_base, old_cmd))]
+
+
+def booted_image(rpm_ostree):
+    out = subprocess.run([rpm_ostree, "status", "--json"], capture_output=True, text=True, check=True).stdout
+    return next(d["checksum"] for d in json.loads(out)["deployments"] if d.get("booted"))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--kargs-dir", default="/usr/lib/bootc/kargs.d")
+    ap.add_argument("--cmdline", default="/proc/cmdline")
+    ap.add_argument("--state", default=STATE)
+    ap.add_argument("--image", help="id of the booted image; default: rpm-ostree's booted checksum")
+    ap.add_argument("--rpm-ostree", default="rpm-ostree")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    base = image_kargs(a.kargs_dir)
+    cmdline = open(a.cmdline).read().split()
+    image = a.image or booted_image(a.rpm_ostree)
+    try:
+        state = json.load(open(a.state))
+    except (OSError, ValueError):
+        state = None
+
+    add = to_restore(base, cmdline, image, state)
+    if add:
+        log("restoring " + " ".join(add))
+        if a.dry_run:
+            return 0
+        r = subprocess.run([a.rpm_ostree, "kargs"] + [f"--append-if-missing={k}" for k in add])
+        if r.returncode:
+            # no state is written, so the next start tries again
+            log(f"rpm-ostree kargs failed ({r.returncode})")
+            return 1
+        log("added; they apply from the next start")
+    if not a.dry_run:
+        os.makedirs(os.path.dirname(a.state), exist_ok=True)
+        with open(a.state + ".new", "w") as f:
+            json.dump({"image": image, "base": base, "cmdline": cmdline}, f)
+        os.replace(a.state + ".new", a.state)
+    return 0
+
+
+sys.exit(main())

@@ -2,6 +2,9 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
+## [Unreleased]
+- Kernel options the image sets come back after `rpm-ostree upgrade` (#112): `ps5-kargs-restore` runs at every start and adds what is missing with `rpm-ostree kargs --append-if-missing`, effective from the next start. An option the user deleted (on the same image, or before the upgrade) stays deleted, and so does a changed value of an option the image sets once (e.g. `ttm.pages_limit`). With no earlier record, every missing option is added once. Tested with a stand-in `rpm-ostree` (14 checks), and on an original PS5 on v3.4.5 through two restarts
+
 ## [v3.4.5] – 2026-12-07
 Pre-release.
 - Kernel: the clock driver no longer writes the console's registry by default (`patches/ps5-rtc-read-only.patch`, `ps5_rtc.write=1` switches saving back on). It saved a new clock correction into Sony's NVS whenever Linux set the time, which the kernel does every 11 minutes once network time is synced. A PS5 Pro had to be reset after its system database broke following an update (dvelaren, #123); no link to Linux was found, and the driver may not run on a Pro at all, but Linux has no need to change the PS5 system's clock
