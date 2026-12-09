@@ -1,21 +1,31 @@
 # PS5 Bazzite Deck
 
-[Bazzite](https://bazzite.gg) in Steam Deck mode for the PlayStation 5. It runs from a USB drive or the M.2 slot and starts in Game Mode, with the KDE desktop one click away. The PS5's own system stays untouched.
+[Bazzite](https://bazzite.gg) in Steam Deck mode for the PlayStation 5: Bazzite Deck as it ships, plus what the PS5's
+hardware and its controller need and the optimizations that make games run well on it. It runs from a USB drive or the
+M.2 slot and starts in Game Mode, with the KDE desktop one click away. The PS5's own system stays untouched.
 
 Not affiliated with Bazzite, Universal Blue or Sony. Ask here or on Discord, not in Bazzite's channels.
 
 > **I currently don't have a PS5 to test on.** Every release is tested by the community before it reaches Stable. If PS5 Bazzite Deck is useful to you, a [donation on Ko-fi](https://ko-fi.com/vivalavent) would help me get a console again. Thank you!
 
-## Install
+## Install and use
 
-- [Wiki](https://wiki.ps5-linux.eu/choose/bazzite-deck): requirements, install, troubleshooting
+- [Wiki](https://wiki.ps5-linux.eu/choose/bazzite-deck): requirements, install, updating, troubleshooting
 - [Releases](https://github.com/VivaLaVent/ps5-bazzite-deck/releases): use the one marked **Latest**; **Pre-release** builds are for testing
 - [Changelog](CHANGELOG.md)
 - Fresh installs log in as **ps5** / **ps5**, and SSH is on: change the password with `passwd` after the first start
+- Updates: `sudo bootc upgrade`; back: `sudo bootc rollback`. Steam's OS Update Channel switches between Stable and Beta
 
-## Updates
+## This repository
 
-The system is one bootc image: `sudo bootc upgrade` updates it, `sudo bootc rollback` goes back. Steam's OS Update Channel switches between Stable and Beta. Start it with bazzite-bootc-loader from the same release. Details: [bootc/README.md](bootc/README.md).
+| Folder | What it builds |
+|---|---|
+| `kernel/` | the PS5 kernel: Linux, rmux's PS5 patch and `kernel/patches/series` |
+| `loader/` | bazzite-bootc-loader: soniciso1's loader with `loader/patches` |
+| `image/` | the image: `Containerfile`, the PS5 files (`system_files/`), RADV and DirectMesh (`mesa/`), drivers (`kmods/`), the disk image (`disk/`) |
+| `tools/` | what you run yourself (`ps5-report.sh`, `ps5-m2-install.sh`, `gpt-first-lba.py`) and the release scripts |
+| `tests/` | script tests and property tests (`bash tests/props/run.sh`) |
+| `docs/` | [how it's built](docs/building.md) and what it changes in Bazzite Deck, [releasing](docs/releasing.md), [testing](docs/testing.md), release notes |
 
 ## Community
 

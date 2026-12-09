@@ -1,0 +1,128 @@
+# How PS5 Bazzite Deck is built
+
+The goal: Bazzite Deck as it ships, plus what the PS5's hardware and its controller need and the optimizations that
+make games run well on it. Everything not listed under [What the image changes](#what-the-image-changes) is
+Bazzite Deck's own.
+
+## Outputs
+
+| Output | Built from | By |
+|---|---|---|
+| Kernel RPM `linux-ps5-*.rpm` | `kernel/build.sh`, `kernel/patches/` | `release.yml`, on the self-hosted runner |
+| Loader `bazzite-bootc-loader-vX.elf` | `loader/` | `release.yml` |
+| Image `ghcr.io/vivalavent/ps5-bazzite-bootc` (`:stable`, `:beta`, `:vX`) | `image/` and the kernel RPM | `image.yml`: each release, every Monday |
+| Disk image `ps5-bazzite-deck-bootc-vX.img.7z.*` | the `:vX` image, `image/disk/` | `disk-image.yml` |
+| Release pages | `docs/release-notes/vX.md`, `tools/release_notes.py` | `release.yml` |
+| Wiki | [VivaLaVent/wiki.ps5-linux.eu](https://github.com/VivaLaVent/wiki.ps5-linux.eu) | updated with each release |
+
+## How it boots
+
+The PS5 Linux loader knows nothing about bootc. It loads `bzImage`, `initrd.img` and `cmdline.txt` from the USB
+drive's FAT partition, as it always has. bootc writes its boot entries to `/boot/loader/entries`, as on any Fedora
+system. `ps5-bootc-sync` copies the default entry's kernel and initramfs to the FAT partition and writes
+`cmdline.txt` from its options, at every start (so a `bootc rollback` takes effect) and at shutdown, after ostree
+has written the entry for a staged update. Options added to `cmdline.txt` by hand are kept. The previous deployment
+stays under `ostree/`, with `ROLLBACK.txt` for starting it from a PC. The files and who writes them:
+[loader-contract.md](loader-contract.md).
+
+## What the image changes
+
+`image/build_files/build.sh` makes these changes to `ghcr.io/ublue-os/bazzite-deck:stable`, then copies
+`image/system_files/` over it.
+
+### PS5 hardware
+
+- **Kernel**: the PS5 kernel replaces Bazzite's, with the same packages removed and the initramfs built as Bazzite
+  builds it, plus two dracut modules: `ps5-dumps` (the firmware and pairings the loader puts in the initrd, to
+  `/run/ps5`) and `ps5-ostree-path` (a deployment under the other `boot.N` on M.2 installs). Bazzite's out-of-tree
+  drivers went with its kernel; `image/kmods/` builds them again for ours (`modules.list`). The GPU's `cyan_skillfish`
+  firmware is stored unpacked, because amdgpu writes into it on the PS5.
+- **Boot partition**: `ps5-bootc-sync`, `boot-efi.mount` and the `/dev/ps5-boot` rule; `ps5-kargs-restore` (the
+  image's kernel options after `rpm-ostree upgrade`); `ps5-first-boot` (2 GB VRAM); `ps5-grow-root` with
+  `cloud-utils-growpart`, the one package added.
+- **Wi-Fi and Bluetooth**: wpa_supplicant instead of iwd (the IW620 driver sees no networks with iwd), the IW620's
+  NetworkManager and driver settings, `ps5-wifi-repair` and `ps5-bt-revive` after a warm reboot, the MediaTek chip's
+  phantom interfaces off, USB power and wake rules, the PS5 Pro's own Bluetooth address (`ps5-bt-address`),
+  `ps5-bt-connectable`.
+- **The controller**: pairings from the PS5 system (`ps5-bt-import` with upstream's `ps5-bt-sync`), BlueZ settings
+  for the DualSense (`bt-mainconf.sh`), the Bluetooth HID module loaded at start, waking with the PS button.
+- **The kernel package's firmware staging**, without `ps5-stage-gpu-firmware` (it writes to `/usr`; the loader
+  brings the Pro's GPU firmware in the initrd).
+- **Steam's automount** leaves a mounted partition alone (`automount-skip-mounted.sh`, #126).
+- **Tools**: `ps5-report`, `ps5-m2-install`.
+
+### Optimizations for games
+
+- **RADV** rebuilt from Bazzite's Mesa version with Bazzite's own patches (`image/mesa/patches/0001` to `0003`) and
+  three for the PS5's GPU: the Pro's int8 matrix instructions and compute queue, the compute queue on the original
+  PS5 and Slim, and GFX1013 tuning. Details: [image/mesa/patches/README.md](../image/mesa/patches/README.md).
+- **DirectMesh**, a second RADV with Mesh shaders, as the session's Vulkan driver on the original PS5 and Slim
+  (`ps5-directmesh`, `60-ps5-directmesh`), and the Game Mode hook that keeps it off gamescope and restarts Game Mode
+  after a gamescope crash.
+- **Kernel options** (`kargs.d/10-ps5.toml`, each with its reason there) and **`ps5-perf`** (CPU boost, the Pro's
+  boost), **`ps5-swapfile`** below zram, **warm reboot** (`ps5-kexec`, `ps5-warm-reboot`, the reboot units, and a
+  `kexec` stand-in when kexec-tools isn't installed).
+
+### Bazzite parts that don't fit the PS5
+
+- Off: `bazzite-hardware-setup` (x86 kernel options), `bootloader-update` and greenboot (GRUB), composefs (the
+  kernel has no EROFS), Steam's OS update check (Bazzite's updater needs SELinux, which the PS5 kernel doesn't run),
+  `bazzite-rollback-helper` (it rebases to images without the PS5 kernel), `bazzite-steam-brand`.
+- Steam's OS Update Channel switches between this image's `:stable` and `:beta` (`os-branch-select`).
+- Identity: `os-release` and `image-info.json` name this image, its channel and where to get help.
+- The emergency and rescue shells open without a root password; SSH and the text consoles on tty2 to tty6 are on.
+- `ps5-bootc-channel` moves an install that follows a fixed release tag to `:stable`.
+
+## Pinned inputs
+
+Two builds of the same commit give the same system: nothing is fetched as "latest", and CI fails when a download
+doesn't match its checksum.
+
+| Pin | File |
+|---|---|
+| bootc-image-builder digest, kernel RPMs for Stable and Beta | `image/pins.env` |
+| Mesa version and commit, DirectMesh | `image/mesa/pins.env` |
+| Out-of-tree drivers | `image/kmods/modules.list` |
+| Pairing importer | `image/build_files/fetch-bt-sync.sh` |
+| Loader commit and payload SDK | `loader/pins.env` |
+| Kernel tag, rmux's patches, image builder, Wi-Fi driver | `kernel/build.sh` |
+
+Promoting a release (`tools/release.sh --promote vX.Y`) runs `pin-kernel.yml`, which pins its kernel RPM. Move the
+bootc-image-builder pin on purpose, in its own commit:
+
+```sh
+D=$(skopeo inspect docker://quay.io/centos-bootc/bootc-image-builder:latest --format '{{.Digest}}')
+sed -i "s|^BIB_IMAGE=.*|BIB_IMAGE=quay.io/centos-bootc/bootc-image-builder@$D|" image/pins.env
+```
+
+## Signing
+
+CI signs every pushed image with cosign when the `SIGNING_SECRET` secret is set. With
+`image/system_files/etc/pki/containers/ps5-bazzite-bootc.pub` in place, the image carries a containers policy that
+only accepts signed images from this repository, and CI refuses to push unsigned. A console checks signatures once it
+switches with `sudo bootc switch --enforce-container-sigpolicy ghcr.io/vivalavent/ps5-bazzite-bootc:stable`.
+
+```sh
+cosign generate-key-pair      # empty password; keep cosign.key private and out of git
+gh secret set SIGNING_SECRET --repo VivaLaVent/ps5-bazzite-deck < cosign.key
+install -Dm644 cosign.pub image/system_files/etc/pki/containers/ps5-bazzite-bootc.pub
+```
+
+Push the signing secret first and the public key in a later commit, so the image that starts enforcing is already
+signed.
+
+## Building by hand
+
+- Kernel: `bash kernel/build.sh` (git and Docker) leaves the RPM in `~/ps5-build-7.3/linux-bin/`.
+- Image: put that RPM in `image/rpm/`, run `bash image/build_files/fetch-bt-sync.sh`, then from the repository root
+  `podman build -f image/Containerfile .`.
+- Loader: `bash loader/build.sh` (clang-18, lld-18).
+
+## GitHub setup
+
+- Settings → Actions → General → Workflow permissions: *Read and write*.
+- Secrets: `SIGNING_SECRET` (cosign key) and three Discord webhooks: `DISCORD_RELEASES_WEBHOOK` (stable releases),
+  `DISCORD_PRERELEASE_WEBHOOK` (pre-releases) and `DISCORD_BOOTC_WEBHOOK` (releases and image builds, in
+  `#bazzite-bootc-testing`).
+- The image keeps its name, `ghcr.io/vivalavent/ps5-bazzite-bootc`, so consoles keep updating. Its package
+  settings → *Manage Actions access* → add ps5-bazzite-deck with the *Write* role.

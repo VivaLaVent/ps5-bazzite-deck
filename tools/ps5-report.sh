@@ -1,6 +1,6 @@
 #!/bin/bash
 # the filters the saved file goes through: functions, because the script is also run as bash <(curl ...), which
-# can't be read a second time; --mask and --edid run one on its own for bootc/tests/props
+# can't be read a second time; --mask, --edid and --kargs run one on its own for tests/props
 # Bluetooth and network addresses keep their maker part only (#121), however they are written: aa:bb:..,
 # BlueZ's dev_AA_BB_.. and aa-bb-..; also the terminal's colours and icon glyphs
 mask() { python3 -c '
@@ -217,7 +217,7 @@ echo "  Memory: $(grep -o '\[[a-z]*\]' /sys/kernel/mm/transparent_hugepage/enabl
 thp_sizes() { for d in /sys/kernel/mm/transparent_hugepage/hugepages-*kB; do [ -r "$d/$1" ] || continue; s=$(grep -o '\[[a-z_]*\]' "$d/$1"); [ "$s" = "[never]" ] || echo "${d##*hugepages-}$s"; done | sort -n | tr '\n' ' '; }
 echo "  Huge page sizes (mTHP): anon $(thp_sizes enabled)| shmem $(thp_sizes shmem_enabled)"
 echo "  HDMI: verde_hdcp=$(cat /sys/module/hdmi/parameters/verde_hdcp 2>/dev/null) flava3_hdcp=$(cat /sys/module/hdmi/parameters/flava3_hdcp 2>/dev/null) audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null)"
-# tsc=nowatchdog and the black screen at boot it brought (patches/ps5-black-screen-fix.patch)
+# tsc=nowatchdog and the black screen at boot it brought (kernel/patches/ps5-black-screen-fix.patch)
 echo "  Timers: clocksource $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null), high resolution $(sudo grep -m1 'hres_active' /proc/timer_list 2>/dev/null | grep -q ': *1' && echo on || echo off)"
 echo "  Boot picture: ps5_dentist_kick=$(cat /sys/module/amdgpu/parameters/ps5_dentist_kick 2>/dev/null) ps5_underflow_recovery=$(cat /sys/module/amdgpu/parameters/ps5_underflow_recovery 2>/dev/null)"
 k | grep -e 'display clock divider' -e 'underflowing' -e 'off/on failed' | last 6

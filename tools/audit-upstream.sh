@@ -4,23 +4,23 @@
 # loader/pins.env. Read-only; prints a Markdown report.
 set -uo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd); W=${1:-$(mktemp -d)}; mkdir -p "$W"
-PIN=$(sed -n 's/^git -C work\/ps5-linux-patches checkout -q \([0-9a-f]*\).*/\1/p' "$SRC/build.sh")
+PIN=$(sed -n 's/^git -C work\/ps5-linux-patches checkout -q \([0-9a-f]*\).*/\1/p' "$SRC/kernel/build.sh")
 
-echo "## Kernel: patches/ on rmux's newest branch"
+echo "## Kernel: kernel/patches on rmux's newest branch"
 git clone -q https://github.com/VivaLaVent/ps5-linux-patches-rmux "$W/rmux"
 HEAD=$(git -C "$W/rmux" rev-parse --short HEAD); BR=$(git -C "$W/rmux" branch --show-current)
-# the kernel build.sh builds when rmux's mirror names none
-REF=$(sed -n 's/^KERNEL_REF=\(.*\)/\1/p' "$W/rmux/build.cfg" 2>/dev/null); REF=${REF:-$(sed -n 's/^KERNEL_TAG=//p' "$SRC/build.sh")}
+# the kernel kernel/build.sh builds when rmux's mirror names none
+REF=$(sed -n 's/^KERNEL_REF=\(.*\)/\1/p' "$W/rmux/build.cfg" 2>/dev/null); REF=${REF:-$(sed -n 's/^KERNEL_TAG=//p' "$SRC/kernel/build.sh")}
 echo "rmux $BR at $HEAD (built on $PIN), kernel $REF; $(git -C "$W/rmux" rev-list --count "$PIN..HEAD" 2>/dev/null || echo "?") new commits"
 echo
 case "$REF" in v*.*.*) URL=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git;; *) URL=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git;; esac
 git clone -q --depth 1 --branch "$REF" "$URL" "$W/linux"
 if git -C "$W/linux" apply --exclude=Makefile --exclude=drivers/bluetooth/btusb.c --exclude=drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c --exclude=drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c --exclude=drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c --exclude=drivers/usb/host/xhci-ring.c "$W/rmux/linux.patch"; then
   echo "| patch | on $BR $HEAD |"; echo "|---|---|"
-  for p in $(grep -o '^[^# ]*\.patch' "$SRC/patches/series"); do
-    if git -C "$W/linux" apply --check "$SRC/patches/$p" 2>/dev/null; then git -C "$W/linux" apply "$SRC/patches/$p"; r="applies"
-    elif git -C "$W/linux" apply -R --check "$SRC/patches/$p" 2>/dev/null; then r="already upstream"
-    else r="**conflicts**: $(git -C "$W/linux" apply --check "$SRC/patches/$p" 2>&1 | sed -n 's/^error: patch failed: //p' | head -3 | tr '\n' ' ')"; fi
+  for p in $(grep -o '^[^# ]*\.patch' "$SRC/kernel/patches/series"); do
+    if git -C "$W/linux" apply --check "$SRC/kernel/patches/$p" 2>/dev/null; then git -C "$W/linux" apply "$SRC/kernel/patches/$p"; r="applies"
+    elif git -C "$W/linux" apply -R --check "$SRC/kernel/patches/$p" 2>/dev/null; then r="already upstream"
+    else r="**conflicts**: $(git -C "$W/linux" apply --check "$SRC/kernel/patches/$p" 2>&1 | sed -n 's/^error: patch failed: //p' | head -3 | tr '\n' ' ')"; fi
     echo "| $p | $r |"
   done
 else
@@ -40,9 +40,9 @@ for p in "$SRC"/loader/patches/*.patch; do
 done
 
 echo; echo "## Other pins"
-C=$(sed -n 's/^COMMIT=//p' "$SRC/tools/fetch-bt-sync.sh")
+C=$(sed -n 's/^COMMIT=//p' "$SRC/image/build_files/fetch-bt-sync.sh")
 git clone -q https://github.com/ps5-linux/ps5-linux-patches "$W/official"
-echo "- pairing importer (tools/fetch-bt-sync.sh): $(git -C "$W/official" rev-list --count "$C..HEAD" -- bluetooth 2>/dev/null || echo "?") new commits to bluetooth/ upstream"
-B=$(sed -n 's/^BUILDER_COMMIT=\([0-9a-f]*\).*/\1/p' "$SRC/build.sh")
+echo "- pairing importer (image/build_files/fetch-bt-sync.sh): $(git -C "$W/official" rev-list --count "$C..HEAD" -- bluetooth 2>/dev/null || echo "?") new commits to bluetooth/ upstream"
+B=$(sed -n 's/^BUILDER_COMMIT=\([0-9a-f]*\).*/\1/p' "$SRC/kernel/build.sh")
 git clone -q https://github.com/ps5-linux/ps5-linux-image "$W/builder"
-echo "- image builder (build.sh): $(git -C "$W/builder" rev-list --count "$B..HEAD" -- docker build_image.sh boot 2>/dev/null || echo "?") new commits to the kernel build"
+echo "- image builder (kernel/build.sh): $(git -C "$W/builder" rev-list --count "$B..HEAD" -- docker build_image.sh boot 2>/dev/null || echo "?") new commits to the kernel build"

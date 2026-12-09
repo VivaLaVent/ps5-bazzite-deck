@@ -42,17 +42,17 @@ jobs:
           R=$(ls rpm/*.rpm); N=$(basename "$R"); S=$(sha256sum "$R" | cut -d' ' -f1)
           pin() {
             sed -i -e "s|^$1KERNEL_REPO=.*|$1KERNEL_REPO=$GITHUB_REPOSITORY|" -e "s|^$1KERNEL_TAG=.*|$1KERNEL_TAG=$TAG|" \
-                   -e "s|^$1KERNEL_RPM=.*|$1KERNEL_RPM=$N|" -e "s|^$1KERNEL_SHA256=.*|$1KERNEL_SHA256=$S|" bootc/pins.env
+                   -e "s|^$1KERNEL_RPM=.*|$1KERNEL_RPM=$N|" -e "s|^$1KERNEL_SHA256=.*|$1KERNEL_SHA256=$S|" image/pins.env
           }
           newer() { [ "$(printf '%s\n%s\n' "${1#v}" "${2#v}" | sort -V | tail -1)" = "${1#v}" ]; }
-          . bootc/pins.env
+          . image/pins.env
           [ "$CHANNEL" = beta ] || pin ""
           if [ "$CHANNEL" = beta ] || newer "$TAG" "$BETA_KERNEL_TAG"; then pin BETA_; fi
           git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git diff --quiet bootc/pins.env; then echo "pins unchanged, no rebuild"; exit 0; fi
-          git commit -qm "pins: $CHANNEL kernel from $TAG" bootc/pins.env
+          if git diff --quiet image/pins.env; then echo "pins unchanged, no rebuild"; exit 0; fi
+          git commit -qm "pins: $CHANNEL kernel from $TAG" image/pins.env
           git pull -q --rebase && git push -q
-          gh workflow run bootc-build-image.yml --repo "$GITHUB_REPOSITORY" --ref main
+          gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref main
           # the disk image was built while this was a pre-release, so its installs follow :beta: build it again,
           # now for :stable (same image, the workflow picks the channel from the release's state)
-          [ "$CHANNEL" = beta ] || gh workflow run bootc-build-disk-image.yml --repo "$GITHUB_REPOSITORY" --ref main -f release="$TAG"
+          [ "$CHANNEL" = beta ] || gh workflow run disk-image.yml --repo "$GITHUB_REPOSITORY" --ref main -f release="$TAG"

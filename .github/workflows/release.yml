@@ -69,8 +69,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}
         run: |
-          # build.sh pins every source; with it and patches/ unchanged the RPM would be the same, minus 13 minutes
-          H=$(git ls-files build.sh patches | LC_ALL=C sort | xargs cat | sha256sum | cut -d' ' -f1)
+          # kernel/build.sh pins every source; with kernel/ unchanged the RPM would be the same, minus 13 minutes
+          # (build.sh and patches/ are where releases up to v3.4.6 kept them: same files, same order, same hash)
+          H=$(git ls-files kernel build.sh patches | LC_ALL=C sort | xargs cat | sha256sum | cut -d' ' -f1)
           mkdir -p out && rm -f out/*.rpm && echo "$H" > out/linux-ps5-kernel.inputs
           for t in $(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName -q '.[].tagName'); do
             [ "$t" != "$TAG" ] || continue
@@ -91,7 +92,8 @@ jobs:
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then D=$HOME/ps5-ci-kernel; else D=$RUNNER_TEMP/ps5-build; fi
           # the builder leaves root-owned files; the previous build goes through Docker
           [ ! -d "$D" ] || docker run --rm -v "$(dirname "$D")":/p alpine rm -rf "/p/$(basename "$D")"
-          REPO="$D" bash build.sh
+          B=kernel/build.sh; [ -f "$B" ] || B=build.sh
+          REPO="$D" bash "$B"
           cp "$D"/linux-bin/linux-ps5-*.rpm out/
       - name: Attach
         if: ${{ !inputs.resume }}
@@ -145,7 +147,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: ./.github/workflows/bootc-build-image.yml
+    uses: ./.github/workflows/image.yml
     with:
       tag: ${{ needs.meta.outputs.tag }}
       kernel_artifact: kernel-rpm
@@ -168,7 +170,7 @@ jobs:
     permissions:
       contents: write
       packages: read
-    uses: ./.github/workflows/bootc-build-disk-image.yml
+    uses: ./.github/workflows/disk-image.yml
     with:
       release: ${{ needs.meta.outputs.tag }}
 
@@ -201,7 +203,7 @@ jobs:
         run: |
           [ -n "$HOOK" ] || exit 0
           jq -n --arg tag "$TAG" --arg u "$URL" --arg repo "$GITHUB_REPOSITORY" '
-            {embeds: [{title: "New bootc release: \($tag)", url: $u, color: 3447003,
+            {embeds: [{title: "New release: \($tag)", url: $u, color: 3447003,
               description: "The disk image and `bazzite-bootc-loader-\($tag).elf` are attached to the release.\n\nNew install: extract the `.7z.001` with 7-Zip, flash the `.img` with balenaEtcher or `dd`, start it with the loader.\nAlready on bootc: switch to the Beta channel (Settings → System → OS Update Channel) or run `sudo bootc switch ghcr.io/vivalavent/ps5-bazzite-bootc:beta`, then restart and start with this release\u0027s loader (`sudo bootc rollback` goes back).\n\nReport results here with `sudo bootc status` and `ps5-report`.",
               footer: {text: "\($repo) • \($tag)"}}]}' |
             curl -sSf -H 'Content-Type: application/json' -d @- "$HOOK"

@@ -1,0 +1,38 @@
+# From the repository root: podman build -f image/Containerfile . (needs the linux-ps5 RPM in image/rpm/)
+ARG BASE_IMAGE=ghcr.io/ublue-os/bazzite-deck
+ARG BASE_TAG=stable
+
+FROM ${BASE_IMAGE}:${BASE_TAG} AS radv
+COPY image/mesa/ /mesa/
+RUN --mount=type=tmpfs,dst=/tmp bash /mesa/build-radv.sh /out
+
+FROM ${BASE_IMAGE}:${BASE_TAG} AS kmods
+COPY image/kmods/ /kmods/
+COPY image/rpm/ /kernel/
+RUN --mount=type=tmpfs,dst=/tmp bash /kmods/build-kmods.sh /out
+
+FROM scratch AS ctx
+COPY --from=radv /out/ /radv/
+COPY --from=kmods /out/ /kmods/
+COPY image/build_files/ /build_files/
+COPY image/rpm/ /kernel/
+COPY image/system_files/ /system_files/
+COPY tools/ps5-report.sh tools/ps5-m2-install.sh /deck/tools/
+
+FROM ${BASE_IMAGE}:${BASE_TAG}
+ARG BASE_IMAGE
+ARG BASE_TAG
+ARG IMAGE_VERSION=dev
+ARG LOADER=unknown
+ARG DECK=unknown
+ARG CHANNEL=stable
+LABEL org.opencontainers.image.version="${IMAGE_VERSION}" \
+      org.opencontainers.image.source="https://github.com/VivaLaVent/ps5-bazzite-deck"
+
+RUN --mount=type=bind,from=ctx,source=/,target=/ctx \
+    --mount=type=tmpfs,dst=/tmp \
+    BASE_IMAGE="${BASE_IMAGE}:${BASE_TAG}" IMAGE_VERSION="${IMAGE_VERSION}" LOADER="${LOADER}" DECK="${DECK}" CHANNEL="${CHANNEL}" \
+    /ctx/build_files/build.sh
+
+RUN --mount=type=tmpfs,target=/run --network=none \
+    bootc container lint

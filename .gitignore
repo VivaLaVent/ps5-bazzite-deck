@@ -1,12 +1,13 @@
-# build happens outside the repo (~/ps5-build-7.3); nothing large belongs here
+__pycache__/
+.hypothesis/
 *.img
 *.img.xz
-*.part-*
-__pycache__/
+*.raw
+cosign.key
 loader/output/
-output/
-work/
-# fetched at build time by tools/fetch-bt-sync.sh
-bootc/build_files/ps5-bt-sync
-# downloaded by the image build from the release
-bootc/build_files/bazzite-bootc-loader-*.elf
+image/disk/out/
+image/rpm/*
+!image/rpm/.gitkeep
+# fetched or downloaded while the image builds
+image/build_files/ps5-bt-sync
+image/build_files/bazzite-bootc-loader-*.elf
