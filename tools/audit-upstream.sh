@@ -15,7 +15,7 @@ echo "rmux $BR at $HEAD (built on $PIN), kernel $REF; $(git -C "$W/rmux" rev-lis
 echo
 case "$REF" in v*.*.*) URL=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git;; *) URL=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git;; esac
 git clone -q --depth 1 --branch "$REF" "$URL" "$W/linux"
-if git -C "$W/linux" apply --exclude=Makefile --exclude=drivers/bluetooth/btusb.c --exclude=drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c "$W/rmux/linux.patch"; then
+if git -C "$W/linux" apply --exclude=Makefile --exclude=drivers/bluetooth/btusb.c --exclude=drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c --exclude=drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c --exclude=drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c --exclude=drivers/usb/host/xhci-ring.c "$W/rmux/linux.patch"; then
   echo "| patch | on $BR $HEAD |"; echo "|---|---|"
   for p in $(grep -o '^[^# ]*\.patch' "$SRC/patches/series"); do
     if git -C "$W/linux" apply --check "$SRC/patches/$p" 2>/dev/null; then git -C "$W/linux" apply "$SRC/patches/$p"; r="applies"

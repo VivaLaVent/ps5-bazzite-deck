@@ -260,7 +260,7 @@ The EDID function was run on six synthetic EDIDs (the TCL case, RGB already set,
 colorimetry block, a truncated announcement). Not run on a console.
 ---
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
-index 52390f05c..2beed9fe2 100644
+index fb733a220..79bafacc0 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 @@ -88,10 +88,9 @@
@@ -500,7 +500,7 @@ index 52390f05c..2beed9fe2 100644
  	amdgpu_dm_ps5_usbc_stop(&adev->dm);
  #endif
  	amdgpu_dm_hpd_fini(adev);
-@@ -4194,6 +4286,12 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+@@ -4216,6 +4308,12 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
  			if (acrtc_state->freesync_vrr_info_changed)
  				bundle->stream_update.vrr_infopacket =
  					&acrtc_state->stream->vrr_infopacket;
@@ -513,7 +513,7 @@ index 52390f05c..2beed9fe2 100644
  		}
  	}
  
-@@ -5059,43 +5157,29 @@ static void amdgpu_dm_update_hdcp(struct drm_atomic_commit *state)
+@@ -5181,43 +5279,29 @@ static void amdgpu_dm_update_hdcp(struct drm_atomic_commit *state)
  }
  
  #ifdef CONFIG_X86_PS5
@@ -575,7 +575,7 @@ index 52390f05c..2beed9fe2 100644
  
  	for (i = 0; i < stream->audio_info.mode_count; i++) {
  		if (stream->audio_info.modes[i].channel_count > channels)
-@@ -5106,55 +5190,12 @@ static int dm_ps5_hdmi_enable(struct dc_stream_state *stream,
+@@ -5228,55 +5312,12 @@ static int dm_ps5_hdmi_enable(struct dc_stream_state *stream,
  	if (channels == 0)
  		channels = 2;
  
@@ -635,7 +635,7 @@ index 52390f05c..2beed9fe2 100644
  }
  #endif
  
-@@ -5260,6 +5301,136 @@ STATIC_IFN_KUNIT void dm_enable_per_frame_crtc_master_sync(struct dc_state *cont
+@@ -5382,6 +5423,136 @@ STATIC_IFN_KUNIT void dm_enable_per_frame_crtc_master_sync(struct dc_state *cont
  }
  EXPORT_IF_KUNIT(dm_enable_per_frame_crtc_master_sync);
  
@@ -772,7 +772,7 @@ index 52390f05c..2beed9fe2 100644
  /**
   * amdgpu_dm_atomic_commit_tail() - AMDgpu DM's commit tail implementation.
   * @state: The atomic state to commit
-@@ -5302,23 +5473,22 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5424,23 +5595,22 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  		    (old_crtc_state->active &&
  		    (!new_crtc_state->active ||
  		     drm_atomic_crtc_needs_modeset(new_crtc_state)))) {
@@ -809,7 +809,7 @@ index 52390f05c..2beed9fe2 100644
  			}
  		}
  	}
-@@ -5339,45 +5509,24 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5461,45 +5631,24 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  		if (new_crtc_state->active &&
  		    (!old_crtc_state->active ||
  		     drm_atomic_crtc_needs_modeset(new_crtc_state))) {
@@ -870,7 +870,7 @@ index 52390f05c..2beed9fe2 100644
  		}
  	}
  #endif
-@@ -5409,15 +5558,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5531,15 +5680,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  		dm_new_crtc_state = to_dm_crtc_state(new_crtc_state);
  		dm_old_crtc_state = to_dm_crtc_state(old_crtc_state);
  
@@ -886,8 +886,8 @@ index 52390f05c..2beed9fe2 100644
  		scaling_changed = is_scaling_state_different(dm_new_con_state,
  							     dm_old_con_state);
  
-@@ -5449,12 +5589,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
- 				= amdgpu_dm_get_output_color_space(&dm_new_crtc_state->stream->timing, new_con_state);
+@@ -5575,12 +5715,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 								 dm_new_crtc_state->stream->signal);
  
  			stream_update.output_color_space = &dm_new_crtc_state->stream->output_color_space;
 -#ifdef CONFIG_X86_PS5
@@ -899,7 +899,7 @@ index 52390f05c..2beed9fe2 100644
  		}
  
  		if (abm_changed) {
-@@ -5597,6 +5731,18 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5724,6 +5858,18 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  
  		if (dm_new_crtc_state->stream)
  			amdgpu_dm_commit_planes(state, dev, dm, crtc, wait_for_vblank);
@@ -918,7 +918,7 @@ index 52390f05c..2beed9fe2 100644
  	}
  
  	/* Enable writeback */
-@@ -5802,30 +5948,6 @@ static int dm_update_crtc_state(struct amdgpu_display_manager *dm,
+@@ -5929,30 +6075,6 @@ static int dm_update_crtc_state(struct amdgpu_display_manager *dm,
  			goto fail;
  		}
  
@@ -949,7 +949,7 @@ index 52390f05c..2beed9fe2 100644
  		/*
  		 * TODO: Check VSDB bits to decide whether this should
  		 * be enabled or not.
-@@ -6024,6 +6146,22 @@ static int dm_update_crtc_state(struct amdgpu_display_manager *dm,
+@@ -6151,6 +6273,22 @@ static int dm_update_crtc_state(struct amdgpu_display_manager *dm,
  	/* Update Freesync settings. */
  	amdgpu_dm_get_freesync_config_for_crtc(dm_new_crtc_state,
  				     dm_new_conn_state);
@@ -1082,7 +1082,7 @@ index ab32cc453..07d3e8812 100644
 +
  #endif /* __AMDGPU_DM_H__ */
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
-index 32b98290c..dc6f0b7e8 100644
+index 4fbec80c8..b61f8a774 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
 @@ -42,9 +42,6 @@
@@ -1095,7 +1095,7 @@ index 32b98290c..dc6f0b7e8 100644
  #include "amdgpu_dm_connector.h"
  #include "amdgpu_dm_plane.h"
  #include "amdgpu_dm_crtc.h"
-@@ -814,22 +811,6 @@ amdgpu_dm_get_output_color_space(const struct dc_crtc_timing *dc_crtc_timing,
+@@ -826,22 +823,6 @@ amdgpu_dm_get_output_color_space(const struct dc_crtc_timing *dc_crtc_timing,
  		break;
  	}
  
@@ -1118,7 +1118,7 @@ index 32b98290c..dc6f0b7e8 100644
  	return color_space;
  }
  EXPORT_IF_KUNIT(amdgpu_dm_get_output_color_space);
-@@ -904,117 +885,60 @@ bool dm_ps5_is_hdmi_connector(struct drm_connector *connector)
+@@ -916,117 +897,60 @@ bool dm_ps5_is_hdmi_connector(struct drm_connector *connector)
  	return link && link->ep_type == DISPLAY_ENDPOINT_PHY && !link->ps5_usbc;
  }
  
@@ -1269,7 +1269,7 @@ index 32b98290c..dc6f0b7e8 100644
  #endif
  
  STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
-@@ -1129,19 +1053,35 @@ STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
+@@ -1142,19 +1066,35 @@ STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
  
  #ifdef CONFIG_X86_PS5
  	dm_ps5_set_hdr_timing(timing_out, mode_in, connector_state);
@@ -1318,7 +1318,7 @@ index 32b98290c..dc6f0b7e8 100644
  	}
  #endif
  
-@@ -1721,6 +1661,28 @@ create_stream_for_sink(struct drm_connector *connector,
+@@ -1735,6 +1675,28 @@ create_stream_for_sink(struct drm_connector *connector,
  	if (recalculate_timing)
  		drm_mode_set_crtcinfo(&saved_mode, 0);
  
@@ -1347,7 +1347,7 @@ index 32b98290c..dc6f0b7e8 100644
  	/*
  	 * If scaling is enabled and refresh rate didn't change
  	 * we copy the vic and polarities of the old timings
-@@ -2135,12 +2097,8 @@ void amdgpu_dm_connector_funcs_reset(struct drm_connector *connector)
+@@ -2149,12 +2111,8 @@ void amdgpu_dm_connector_funcs_reset(struct drm_connector *connector)
  	if (!state)
  		return;
  
@@ -1361,7 +1361,7 @@ index 32b98290c..dc6f0b7e8 100644
  
  	kfree(old_state);
  
-@@ -2151,6 +2109,11 @@ void amdgpu_dm_connector_funcs_reset(struct drm_connector *connector)
+@@ -2165,6 +2123,11 @@ void amdgpu_dm_connector_funcs_reset(struct drm_connector *connector)
  	state->underscan_hborder = 0;
  	state->underscan_vborder = 0;
  	state->base.max_requested_bpc = 8;
@@ -1373,7 +1373,7 @@ index 32b98290c..dc6f0b7e8 100644
  	state->vcpi_slots = 0;
  	state->pbn = 0;
  
-@@ -2176,11 +2139,6 @@ amdgpu_dm_connector_atomic_duplicate_state(struct drm_connector *connector)
+@@ -2190,11 +2153,6 @@ amdgpu_dm_connector_atomic_duplicate_state(struct drm_connector *connector)
  		return NULL;
  
  	__drm_atomic_helper_connector_duplicate_state(connector, &new_state->base);
@@ -1385,7 +1385,7 @@ index 32b98290c..dc6f0b7e8 100644
  
  	new_state->freesync_capable = state->freesync_capable;
  	new_state->abm_level = state->abm_level;
-@@ -2194,15 +2152,6 @@ amdgpu_dm_connector_atomic_duplicate_state(struct drm_connector *connector)
+@@ -2208,15 +2166,6 @@ amdgpu_dm_connector_atomic_duplicate_state(struct drm_connector *connector)
  }
  EXPORT_IF_KUNIT(amdgpu_dm_connector_atomic_duplicate_state);
  
@@ -1401,7 +1401,7 @@ index 32b98290c..dc6f0b7e8 100644
  STATIC_IFN_KUNIT int
  amdgpu_dm_connector_late_register(struct drm_connector *connector)
  {
-@@ -2279,7 +2228,7 @@ static const struct drm_connector_funcs amdgpu_dm_connector_funcs = {
+@@ -2293,7 +2242,7 @@ static const struct drm_connector_funcs amdgpu_dm_connector_funcs = {
  	.fill_modes = drm_helper_probe_single_connector_modes,
  	.destroy = amdgpu_dm_connector_destroy,
  	.atomic_duplicate_state = amdgpu_dm_connector_atomic_duplicate_state,
@@ -1410,7 +1410,7 @@ index 32b98290c..dc6f0b7e8 100644
  	.atomic_set_property = amdgpu_dm_connector_atomic_set_property,
  	.atomic_get_property = amdgpu_dm_connector_atomic_get_property,
  	.late_register = amdgpu_dm_connector_late_register,
-@@ -2569,6 +2518,12 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
+@@ -2583,6 +2532,12 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
  			encoding_mask |= BIT(PIXEL_ENCODING_YCBCR420);
  	}
  
@@ -1423,7 +1423,7 @@ index 32b98290c..dc6f0b7e8 100644
  	/*
  	 * Build the set of bit depths to try, high-to-low. Start from the
  	 * atomic-requested cap and clear anything the sink cannot do:
-@@ -2589,6 +2544,11 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
+@@ -2603,6 +2558,11 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
  
  		if (bpc == 6 && is_hdmi_ep)
  			continue;
@@ -1435,7 +1435,7 @@ index 32b98290c..dc6f0b7e8 100644
  
  		if (info->bpc && bpc > info->bpc)
  			continue;
-@@ -2633,25 +2593,6 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
+@@ -2647,25 +2607,6 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
  				return NULL;
  			}
  
@@ -1461,7 +1461,7 @@ index 32b98290c..dc6f0b7e8 100644
  			dc_result = dc_validate_stream(adev->dm.dc, stream);
  
  			if (dc_result == DC_OK &&
-@@ -2702,9 +2643,13 @@ enum drm_mode_status amdgpu_dm_connector_mode_valid(struct drm_connector *connec
+@@ -2716,9 +2657,13 @@ enum drm_mode_status amdgpu_dm_connector_mode_valid(struct drm_connector *connec
  	struct amdgpu_dm_connector *aconnector = to_amdgpu_dm_connector(connector);
  
  #ifdef CONFIG_X86_PS5
@@ -1478,7 +1478,7 @@ index 32b98290c..dc6f0b7e8 100644
  		return MODE_ERROR;
  #endif
  
-@@ -2837,30 +2782,6 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
+@@ -2851,30 +2796,6 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
  	if (!crtc)
  		return 0;
  
@@ -1509,7 +1509,7 @@ index 32b98290c..dc6f0b7e8 100644
  	if (new_con_state->privacy_screen_sw_state != old_con_state->privacy_screen_sw_state) {
  		new_crtc_state = drm_atomic_get_crtc_state(state, crtc);
  		if (IS_ERR(new_crtc_state))
-@@ -2882,11 +2803,7 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
+@@ -2896,11 +2817,7 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
  		if (IS_ERR(new_crtc_state))
  			return PTR_ERR(new_crtc_state);
  
@@ -1522,7 +1522,7 @@ index 32b98290c..dc6f0b7e8 100644
  	}
  
  	if (!drm_connector_atomic_hdr_metadata_equal(old_con_state, new_con_state)) {
-@@ -2916,17 +2833,6 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
+@@ -2930,17 +2847,6 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
  			!new_con_state->hdr_output_metadata;
  	}
  
@@ -1540,7 +1540,7 @@ index 32b98290c..dc6f0b7e8 100644
  	return 0;
  }
  
-@@ -3359,50 +3265,6 @@ STATIC_IFN_KUNIT void amdgpu_dm_connector_add_freesync_modes(struct drm_connecto
+@@ -3373,50 +3279,6 @@ STATIC_IFN_KUNIT void amdgpu_dm_connector_add_freesync_modes(struct drm_connecto
  }
  EXPORT_IF_KUNIT(amdgpu_dm_connector_add_freesync_modes);
  
@@ -1591,7 +1591,7 @@ index 32b98290c..dc6f0b7e8 100644
  static int amdgpu_dm_connector_get_modes(struct drm_connector *connector)
  {
  	struct amdgpu_dm_connector *amdgpu_dm_connector =
-@@ -3434,13 +3296,13 @@ static int amdgpu_dm_connector_get_modes(struct drm_connector *connector)
+@@ -3448,13 +3310,13 @@ static int amdgpu_dm_connector_get_modes(struct drm_connector *connector)
  		}
  	} else {
  		amdgpu_dm_connector_ddc_get_modes(connector, drm_edid);
@@ -1609,7 +1609,7 @@ index 32b98290c..dc6f0b7e8 100644
  	}
  	amdgpu_dm_fbc_init(connector);
  
-@@ -3569,9 +3431,12 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+@@ -3583,9 +3445,12 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
  		break;
  	}
  
@@ -1622,7 +1622,7 @@ index 32b98290c..dc6f0b7e8 100644
  
  	if (connector_type == DRM_MODE_CONNECTOR_HDMIA
  		|| (connector_type == DRM_MODE_CONNECTOR_DisplayPort && !aconnector->mst_root))
-@@ -3587,22 +3452,35 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+@@ -3601,22 +3466,35 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
  				adev->mode_info.underscan_vborder_property,
  				0);
  
@@ -1664,7 +1664,7 @@ index 32b98290c..dc6f0b7e8 100644
  
  	if (connector_type == DRM_MODE_CONNECTOR_HDMIA) {
  		if (!drm_mode_create_hdmi_colorspace_property(&aconnector->base, supported_colorspaces))
-@@ -3923,6 +3801,22 @@ void dm_restore_drm_connector_state(struct drm_device *dev,
+@@ -3937,6 +3815,22 @@ void dm_restore_drm_connector_state(struct drm_device *dev,
  }
  
  #ifdef CONFIG_X86_PS5
@@ -1687,7 +1687,7 @@ index 32b98290c..dc6f0b7e8 100644
  void dm_ps5_hdmi_resetup_work_func(struct work_struct *work)
  {
  	struct amdgpu_display_manager *dm =
-@@ -3938,10 +3832,14 @@ void dm_ps5_hdmi_resetup_work_func(struct work_struct *work)
+@@ -3952,10 +3846,14 @@ void dm_ps5_hdmi_resetup_work_func(struct work_struct *work)
  
  	drm_connector_list_iter_begin(dev, &iter);
  	drm_for_each_connector_iter(connector, &iter) {
@@ -1703,7 +1703,7 @@ index 32b98290c..dc6f0b7e8 100644
  		acrtc = to_amdgpu_crtc(connector->encoder->crtc);
  		/* Nothing to set up again if the link didn't train. */
  		if (acrtc && to_dm_crtc_state(acrtc->base.state)->stream &&
-@@ -4318,6 +4216,61 @@ void amdgpu_dm_update_freesync_caps(struct drm_connector *connector,
+@@ -4332,6 +4230,61 @@ void amdgpu_dm_update_freesync_caps(struct drm_connector *connector,
  	    !sink->edid_caps.freesync_vcp_code)
  		freesync_capable = false;
  
@@ -2432,10 +2432,10 @@ index 0997e697e..000000000
 -	dm_ps5_recovery_report(recovery);
 -}
 diff --git a/drivers/gpu/drm/amd/display/dc/core/dc.c b/drivers/gpu/drm/amd/display/dc/core/dc.c
-index 2b6ed8302..08d7357e2 100644
+index 95110dd65..7955ca5d8 100644
 --- a/drivers/gpu/drm/amd/display/dc/core/dc.c
 +++ b/drivers/gpu/drm/amd/display/dc/core/dc.c
-@@ -1199,6 +1199,19 @@ static void disable_all_writeback_pipes_for_stream(
+@@ -1201,6 +1201,19 @@ static void disable_all_writeback_pipes_for_stream(
  		stream->writeback_info[i].wb_enabled = false;
  }
  
@@ -2455,7 +2455,7 @@ index 2b6ed8302..08d7357e2 100644
  static void apply_ctx_interdependent_lock(struct dc *dc,
  					  struct dc_state *context,
  					  struct dc_stream_state *stream,
-@@ -1467,6 +1480,8 @@ static void disable_dangling_plane(struct dc *dc, struct dc_state *context)
+@@ -1469,6 +1482,8 @@ static void disable_dangling_plane(struct dc *dc, struct dc_state *context)
  				dc_update_visual_confirm_color(dc, context, pipe);
  			}
  
@@ -2464,7 +2464,7 @@ index 2b6ed8302..08d7357e2 100644
  			if (dc->hwss.apply_ctx_for_surface) {
  				apply_ctx_interdependent_lock(dc, dc->current_state, old_stream, true);
  				dc->hwss.apply_ctx_for_surface(dc, old_stream, 0, dangling_context);
-@@ -2381,6 +2396,7 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
+@@ -2396,6 +2411,7 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
  	if (dc->res_pool->funcs->prepare_mcache_programming)
  		dc->res_pool->funcs->prepare_mcache_programming(dc, context);
  	if (dc->hwss.program_front_end_for_ctx) {
@@ -2472,7 +2472,7 @@ index 2b6ed8302..08d7357e2 100644
  		dc->hwss.interdependent_update_lock(dc, context, true);
  		dc->hwss.program_front_end_for_ctx(dc, context);
  
-@@ -4978,6 +4994,9 @@ static void commit_planes_for_stream(struct dc *dc,
+@@ -4993,6 +5009,9 @@ static void commit_planes_for_stream(struct dc *dc,
  	if (dc->hwseq->funcs.wait_for_pipe_update_if_needed)
  		dc->hwseq->funcs.wait_for_pipe_update_if_needed(dc, top_pipe_to_program, update_type < UPDATE_TYPE_FULL);
  
@@ -2483,7 +2483,7 @@ index 2b6ed8302..08d7357e2 100644
  		if (dc->hwss.subvp_pipe_control_lock)
  			dc->hwss.subvp_pipe_control_lock(dc, context, true, should_lock_all_pipes, NULL, subvp_prev_use);
 diff --git a/drivers/gpu/drm/amd/display/dc/link/link_dpms.c b/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
-index 25ec3d38a..b99c95008 100644
+index 39c375980..6c6ea87ea 100644
 --- a/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
 +++ b/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
 @@ -59,6 +59,11 @@

@@ -620,10 +620,10 @@ index 1b95ed25f..e7be5ccf5 100644
      }
  
 diff --git a/drivers/usb/host/xhci-ring.c b/drivers/usb/host/xhci-ring.c
-index 52c0d6e41..5c04d03ec 100644
+index 0cca706a9..ef5875ce2 100644
 --- a/drivers/usb/host/xhci-ring.c
 +++ b/drivers/usb/host/xhci-ring.c
-@@ -3097,8 +3097,7 @@ int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir,
+@@ -3148,8 +3148,7 @@ int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir,
  	int event_loop = 0;
  	int err = 0;
  	u64 temp;
@@ -633,7 +633,7 @@ index 52c0d6e41..5c04d03ec 100644
  
  	xhci_clear_interrupt_pending(ir);
  
-@@ -3142,26 +3141,15 @@ int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir,
+@@ -3193,26 +3192,15 @@ int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir,
  		if (err)
  			break;
  

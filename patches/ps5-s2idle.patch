@@ -40,7 +40,7 @@ index b206880d3..15df122ce 100644
  	enum pp_mp1_state               mp1_state;
  	struct amdgpu_doorbell_index doorbell_index;
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
-index 672337c0b..41a3119de 100644
+index 616b1fa9f..34fd18241 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
 @@ -2677,6 +2677,11 @@ static int amdgpu_pmops_suspend(struct device *dev)
@@ -70,7 +70,7 @@ index 672337c0b..41a3119de 100644
  		return 0;
  
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
-index 3ad47ef58..52390f05c 100644
+index c72dcae2b..fb733a220 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 @@ -1647,6 +1647,18 @@ static void dm_destroy_cached_state(struct amdgpu_device *adev)
@@ -443,10 +443,10 @@ index 375c83d7a..dff1ce8b2 100644
  
  module_pci_driver(spcie_driver);
 diff --git a/drivers/usb/host/xhci-hub.c b/drivers/usb/host/xhci-hub.c
-index 470bafe18..9202c9af2 100644
+index 55430b673..8a35fb417 100644
 --- a/drivers/usb/host/xhci-hub.c
 +++ b/drivers/usb/host/xhci-hub.c
-@@ -1285,6 +1285,8 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
+@@ -1291,6 +1291,8 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
  		/* FIXME: What new port features do we need to support? */
  		switch (wValue) {
  		case USB_PORT_FEAT_SUSPEND:
@@ -455,7 +455,7 @@ index 470bafe18..9202c9af2 100644
  			portsc = xhci_portsc_readl(port);
  			if ((portsc & PORT_PLS_MASK) != XDEV_U0) {
  				/* Resume the port to U0 first */
-@@ -1756,9 +1758,11 @@ int xhci_bus_suspend(struct usb_hcd *hcd)
+@@ -1762,9 +1764,11 @@ int xhci_bus_suspend(struct usb_hcd *hcd)
  			}
  			xhci_dbg(xhci, "port %d-%d not suspended\n",
  				 hcd->self.busnum, port_index + 1);
@@ -574,7 +574,7 @@ index 90d41d3dc..949e3558e 100755
  void salina_stop_xhci_poller(void);
 \ No newline at end of file
 diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
-index f874f0794..77f6edcc9 100644
+index 9dcf549fb..b56f6a057 100644
 --- a/drivers/usb/host/xhci.c
 +++ b/drivers/usb/host/xhci.c
 @@ -644,7 +644,7 @@ int xhci_run(struct usb_hcd *hcd)

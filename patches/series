@@ -1,5 +1,5 @@
-# One patch per part of the console, applied in this order on Linux 7.3.7 + rmux's shitshow linux.patch (without btusb.c and vcn_v2_0.c) (build.sh)
-ps5-rmux.patch                 # rmux's btusb, vcn_v2_0 and L2CAP changes, re-anchored for 7.3.6 and 7.3.7
+# One patch per part of the console, applied in this order on Linux 7.3.8 + rmux's shitshow linux.patch (without the files ps5-rmux.patch carries) (build.sh)
+ps5-rmux.patch                 # rmux's part of the files Linux 7.3.6 to 7.3.8 changed under his patch; the PS5 keeps CTA-861's RGB range default
 ps5-s2idle.patch               # suspend-to-idle (Dasloh, PR #4)
 ps5-display.patch              # the FLAVA3/VERDE display stack and HDMI chip: modes, 4K120, VRR, HDR, HDCP, EDID fixes, audio channels
 ps5-gpu.patch                  # GPU clock governor with a temperature limit; KFD TLB flush (#57, #77)
