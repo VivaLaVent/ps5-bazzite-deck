@@ -1,18 +1,18 @@
 #!/bin/bash
-# the filters the saved file goes through, also on their own for bootc/tests/props
-case "${1:-}" in
-  # Bluetooth and network addresses keep their maker part only (#121), however they are written: aa:bb:..,
-  # BlueZ's dev_AA_BB_.. and aa-bb-..; also the terminal's colours and icon glyphs
-  --mask) exec python3 -c '
+# the filters the saved file goes through: functions, because the script is also run as bash <(curl ...), which
+# can't be read a second time; --mask and --edid run one on its own for bootc/tests/props
+# Bluetooth and network addresses keep their maker part only (#121), however they are written: aa:bb:..,
+# BlueZ's dev_AA_BB_.. and aa-bb-..; also the terminal's colours and icon glyphs
+mask() { python3 -c '
 import re, sys
 t = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
 t = re.sub(r"\x1b\[[0-9;]*m", "", t)
 t = re.sub(r"([0-9A-Fa-f]{2}([:_-])[0-9A-Fa-f]{2}\2[0-9A-Fa-f]{2}\2)[0-9A-Fa-f]{2}\2[0-9A-Fa-f]{2}\2[0-9A-Fa-f]{2}",
            lambda m: m.group(1) + "xx" + m.group(2) + "xx" + m.group(2) + "xx", t)
 t = re.sub("[-\U000f0000-\U000ffffd] ", "", t)
-sys.stdout.buffer.write(t.encode("utf-8", "surrogateescape"))' ;;
-  # the display without its serial number (bytes 12-15 and its serial text), the checksum corrected (#121)
-  --edid) exec python3 -c '
+sys.stdout.buffer.write(t.encode("utf-8", "surrogateescape"))'; }
+# the display without its serial number (bytes 12-15 and its serial text), the checksum corrected (#121)
+edid() { python3 -c '
 import base64, sys
 e = bytearray(sys.stdin.buffer.read())
 if len(e) >= 128:
@@ -21,8 +21,8 @@ if len(e) >= 128:
         if e[i:i + 3] == bytes(3) and e[i + 3] == 0xff:
             e[i + 5:i + 18] = b"\n" + b" " * 12
     e[127] = -sum(e[:127]) & 0xff
-print(base64.b64encode(bytes(e)).decode())' ;;
-esac
+print(base64.b64encode(bytes(e)).decode())'; }
+case "${1:-}" in --mask) mask; exit ;; --edid) edid; exit ;; esac
 OUT=~/ps5-report-$(date +%Y%m%d-%H%M).txt
 sudo -v < /dev/tty || true
 # one source, or every line counts twice: dmesg while it still has the boot's start, else the journal
@@ -178,7 +178,7 @@ P=/sys/module/hdmi/parameters
 for c in /sys/class/drm/card*-*; do [ -f "$c/status" ] && echo "  ${c##*/}: $(cat "$c/status")$( [ "$(cat "$c/status")" = connected ] && echo ", modes: $(sort "$c/modes" | uniq -c | awk '{printf "%s(%s) ", $2, $1}')")"; done
 k | grep -e 'hdmi' -e 'PS5 VRR' -e 'FRL' -e 'EDID' -e 'ALLM' | grep -v -e 'switched on' | last 25
 echo "  counts: EDID announcements $(k | grep -ciE 'got real (hdmi )?edid'), re-arms $(k | grep -c 're-arm #'), ignored EDIDs $(k | grep -c 'EDID announcement')"
-[ -n "$CON" ] && echo "  EDID: $(sudo cat "/sys/class/drm/$CON/edid" 2>/dev/null | bash "${BASH_SOURCE[0]}" --edid 2>/dev/null)"
+[ -n "$CON" ] && echo "  EDID: $(sudo cat "/sys/class/drm/$CON/edid" 2>/dev/null | edid 2>/dev/null)"
 
 echo; echo "=== GPU"
 k | grep -i -e 'ring .* timeout' -e 'page fault' -e 'gpu reset' -e 'wedged' -e 'amdgpu.*error' | last 8
@@ -253,6 +253,6 @@ echo "  boot: $(systemd-analyze 2>/dev/null | head -1)"
 systemctl --failed --no-legend 2>/dev/null | head -8 | sed 's/^/  failed: /'
 } < /dev/null 2>&1 | tee "$OUT.tmp"   # btmgmt and friends read stdin: they would eat pasted lines
 # never the unfiltered copy: a failed filter saves nothing rather than the addresses
-bash "${BASH_SOURCE[0]}" --mask < "$OUT.tmp" > "$OUT" || { rm -f "$OUT"; echo "could not hide the addresses: nothing saved, copy the text above instead"; }
+mask < "$OUT.tmp" > "$OUT" && [ -s "$OUT" ] || { rm -f "$OUT"; echo "could not hide the addresses: nothing saved, copy the text above instead"; }
 rm -f "$OUT.tmp"
 echo; echo "saved to $OUT (paste the SUMMARY line in the tester list, the whole file in bug reports; the file hides your display's serial number and the last half of each Bluetooth or network address)"

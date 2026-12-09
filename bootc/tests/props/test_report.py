@@ -47,6 +47,14 @@ class Mask(unittest.TestCase):
         once = mask("".join(f + a + m for f, a, m in parts))
         self.assertEqual(mask(once), once)
 
+    def test_run_from_a_pipe(self):
+        """The release notes run it as bash <(curl ...): the script can't be read a second time, so a filter that
+        starts the script again gets an empty one and saves an empty file (a v3.4.6 draft did)."""
+        out = subprocess.run(["bash", "-c", 'bash <(cat "$1") --mask', "_", REPORT], input=b"addr AA:BB:CC:DD:EE:FF\n",
+                             capture_output=True, check=True, timeout=30).stdout
+        self.assertEqual(out, b"addr AA:BB:CC:xx:xx:xx\n")
+        self.assertNotIn("BASH_SOURCE", open(REPORT, encoding="utf-8").read())
+
     def test_colours_and_glyphs(self):
         self.assertEqual(mask("\x1b[1;32mok\x1b[0m  Wi-Fi"), "ok Wi-Fi")
 
