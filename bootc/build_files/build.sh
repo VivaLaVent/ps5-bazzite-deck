@@ -127,9 +127,8 @@ systemctl mask bootloader-update.service greenboot-healthcheck.service greenboot
 printf '[Unit]\nDescription=No greenboot rollbacks on the PS5\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\nRemainAfterExit=yes\n' \
     > /etc/systemd/system/greenboot-set-rollback-trigger.service
 
-dnf5 install -y --setopt=install_weak_deps=False \
-    cloud-utils-growpart plasma-systemmonitor ksystemstats \
-    kdiff3 gwenview ark okular spectacle chrony cpio
+# growpart for ps5-grow-root: Bazzite's image doesn't have it
+dnf5 install -y --setopt=install_weak_deps=False cloud-utils-growpart
 dnf5 clean all
 
 # --- image signature, once a public key ships in system_files

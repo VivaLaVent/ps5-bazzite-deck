@@ -8,6 +8,9 @@ Pre-release.
 - Boot splash (dirtymisfit): `plymouth.ignore-serial-consoles` in the image's kernel options. `console=ttyTitania0` counts as a serial console, so Plymouth showed boot text instead of Bazzite's splash. Installs get it with `bootc upgrade`, or from `ps5-kargs-restore` after `rpm-ostree upgrade`
 - `ps5-report`: one kargs.d entry can hold several options (Bazzite's `quiet rhgb`), so both were reported missing while on the command line (dirtymisfit); a value changed on purpose no longer counts as missing, as `ps5-kargs-restore` already saw it. The check is `ps5-report --kargs DIR CMDLINE`, with a property test
 - `ps5-report`: what crashed since the start (`coredumpctl`) and gamescope's last errors, for Game Mode falling back to the desktop
+- Image: only `cloud-utils-growpart` is added to Bazzite's packages (for `ps5-grow-root`). gwenview, kdiff3 and okular came from the ps5-linux-image Bazzite build's list of "Plasma utilities most people expect" and are gone (Flatpaks from Discover if wanted); plasma-systemmonitor, ksystemstats, ark, spectacle, chrony and cpio are Bazzite's own and stay
+- `ps5-amdgpu-reprobe` is gone: udev ends what a RUN program leaves running in the background when the event is done, so its delayed connector re-detection never ran
+- Bluetooth "connectable": one unit, `ps5-bt-connectable`, at every start of bluetoothd and whenever the adapter appears; the bluetooth.service drop-in that did the same is gone
 - Releases: the Discord post of a release carries its "What's new" again; it stopped at the Ko-fi notice above it, the page's first heading. A promoted release's page no longer opens with "Pre-release on top of"
 
 ## [v3.4.6] – 2026-12-09
