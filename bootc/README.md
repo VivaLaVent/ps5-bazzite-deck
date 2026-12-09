@@ -51,7 +51,7 @@ small `boot` partition has a `ROLLBACK.txt` that explains how to start the previ
 
 ## Boot options (cmdline.txt)
 
-On the console: `sudo rpm-ostree kargs --append=amdgpu.ps5_cu_unlock=3` (or `--delete=` to remove one), then restart.
+On the console: `sudo rpm-ostree kargs --append=amdgpu.ps5_cu_unlock=3` (or `--delete=` to remove one), then restart. After an upgrade with `rpm-ostree upgrade` the image's own options are added again at the next start by `ps5-kargs-restore`; one you deleted, or gave another value, stays as you left it.
 This is the Bazzite way: the option becomes part of the system and survives updates and rollbacks.
 
 From a PC, for example when the screen stays black: add the option at the end of the single line in `cmdline.txt`, on

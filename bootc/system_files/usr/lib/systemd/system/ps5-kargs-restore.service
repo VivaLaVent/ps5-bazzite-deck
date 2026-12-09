@@ -1,0 +1,12 @@
+[Unit]
+Description=Put back the image's kernel options that rpm-ostree upgrade dropped
+Documentation=file:///usr/bin/ps5-kargs-restore
+ConditionPathExists=/run/ostree-booted
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/bin/ps5-kargs-restore
+
+[Install]
+WantedBy=multi-user.target

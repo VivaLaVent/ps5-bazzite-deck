@@ -13,3 +13,4 @@ ps5-black-screen-fix.patch     # amdgpu.ps5_dentist_kick, amdgpu.ps5_underflow_r
 ps5-vcn-hevc-chroma.patch      # VCN 2.0.3: HEVC P-frame chroma with the VCN 2.0.2 SRAM layout (#115)
 ps5-gpu-reset.patch            # no full GPU reset on PS5 (official #81); GFX10 soft recovery that keeps the display (#118)
 ps5-s2idle-bt-wake.patch       # DualSense/Bluetooth PS-button wake from s2idle on Salina xHCI (#119)
+ps5-pt-gtt.patch               # GPU page tables may use system memory when VRAM is full, with an identity IOMMU domain (#127)

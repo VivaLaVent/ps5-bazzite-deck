@@ -59,6 +59,7 @@ for p in "$PATCHES"/mwifiex/*.patch; do [ ! -e "$p" ] || cp "$p" work/ps5-linux-
 # rmux's config with ours on top, every option set or added the same way (the builder's olddefconfig does the rest)
 C=work/ps5-linux-patches/.config
 cfg() { local o=${1%%=*}; o=${o#\# }; o=${o% is not set}; sed -i "/^$o=/d; /^# $o is not set$/d" "$C"; echo "$1" >> "$C"; }
+cfg '# CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT is not set'   # KHO's default scratch (~1.6 GiB of movable-only CMA) is unusable for GPU buffers; ps5-kexec needs no handover
 cfg 'CONFIG_LOCALVERSION="-viva"'
 cfg CONFIG_SUSPEND=y
 cfg 'CONFIG_LSM="landlock,lockdown,yama,integrity,apparmor,bpf"'
