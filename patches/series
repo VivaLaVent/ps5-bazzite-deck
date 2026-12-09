@@ -1,34 +1,17 @@
-# One patch per feature, applied in this order on Linux 7.3.7 + rmux's shitshow linux.patch (without btusb.c and vcn_v2_0.c) (build.sh)
-ps5-rmux-7.3.6.patch           # rmux's btusb and vcn_v2_0 changes against 7.3.6, with the flag 7.3.6 removed
-ps5-rmux-7.3.7.patch           # rmux's L2CAP encryption check for 7.3.7's connection flag bitmap
-ps5-s2idle.patch      # suspend-to-idle (Dasloh, PR #4)
-ps5-display.patch     # the FLAVA3/VERDE display stack: modes, 4K120, VRR, HDR, test switches, overlay sensors
-ps5-gpu.patch         # GPU clock governor with a temperature limit; KFD TLB flush (#57, #77)
-ps5-cpufreq.patch     # schedutil rate limit 10 ms; off on the Pro
-ps5-fan.patch         # the console's firmware fan control at an 80 °C target by default, kernel curve opt-in
-ps5-bluetooth.patch   # Pro, MediaTek (#71) and IW620 (#75) Bluetooth; Salina xHCI kept in D0 (#78)
-ps5-gpu-reset-guard.patch   # official #81: no full GPU reset on PS5 (it fails and takes the display down)
-ps5-salina-xhci.patch   # official #83: a burst of events no longer kills the Salina xHCI (Bluetooth); poller message quiet
-ps5-verde-hdmi.patch   # VERDE: HDR at 10/12 bpc, RGB range and 4K over FRL, all opt-in; VRR experimental (official #81, VERDE part)
-ps5-hdmi-manual-sync.patch   # FLAVA3: every manual timing as +H -V (75 Hz monitors, VESA modes; found by PS5-CachyOS)
-ps5-hdmi-audio-channels.patch  # hdmi.audio_channels: test switch for the audio channel count (off by default; #90, #93, #79)
-ps5-hdmi-rearm-changed.patch   # hdmi.rearm_changed: re-arm when the same TV re-announces a changed EDID (off by default)
-ps5-rtc.patch                  # the console clock (official ps5_rtc driver, wired into our Salina driver): correct time at boot (#91)
-ps5-hdmi-verde-hdcp.patch      # hdmi.verde_hdcp: the HDCP mode the PS5 OS sends on VERDE (off by default; from Slip, official c8fe83a)
+# One patch per part of the console, applied in this order on Linux 7.3.8 + rmux's shitshow linux.patch (without the files ps5-rmux.patch carries) (build.sh)
+ps5-rmux.patch                 # rmux's part of the files Linux 7.3.6 to 7.3.8 changed under his patch; the PS5 keeps CTA-861's RGB range default
+ps5-s2idle.patch               # suspend-to-idle (Dasloh, PR #4)
+ps5-display.patch              # the FLAVA3/VERDE display stack and HDMI chip: modes, 4K120, VRR, HDR, HDCP, EDID fixes, audio channels
+ps5-gpu.patch                  # GPU clock governor with a temperature limit; KFD TLB flush (#57, #77)
+ps5-cpufreq.patch              # schedutil rate limit 10 ms; off on the Pro
+ps5-fan.patch                  # the console's firmware fan control at an 80 °C target, the kernel curve on request
+ps5-bluetooth.patch            # Pro, MediaTek (#71) and IW620 (#75) Bluetooth; Salina xHCI kept in D0 (#78) and not killed by a burst (#83)
+ps5-rtc.patch                  # the console clock, read-only (official ps5_rtc, wired into our Salina driver): correct time at boot (#91, #111)
 ps5-mt7921-no-fw-ps.patch      # MT7921 firmware power saving off on the PS5 (official e59a883)
-ps5-hdmi-verde-switches.patch  # verde_link_check, verde_hotplug_guard, verde_hide_hdr, verde_vrr_msa (off by default; from Slip, official c8fe83a)
-ps5-hdmi-fixes-on.patch        # the fixes that were test switches, on by default (link check and VERDE VRR stay off)
-ps5-verde-4k60-tmds.patch      # VERDE 2160p60 back on TMDS so Game Mode keeps HDMI audio (FRL for it: hdmi.verde_frl_4k60)
-ps5-hdmi-verde-unplug.patch    # hdmi.verde_hotplug_guard: an unplug (0x01) clears the count, so a replug re-arms again (official c8fe83a)
-ps5-scanout-segment.patch      # amdgpu.ps5_scanout_segment: a VRAM window framebuffer pins can always clear for themselves (off by default; against "Failed to pin framebuffer")
-ps5-defaults-on.patch          # no opt-in switches: VERDE InfoFrames, deep colour, FRL, VRR and the scanout segment by default; 2160p60 over FRL removed
-ps5-black-screen-fix.patch     # amdgpu.ps5_dentist_kick, amdgpu.ps5_underflow_recovery: the black screen at boot with tsc=nowatchdog (display clock change the loader left pending; pipe left underflowing)
-ps5-flava3-hdcp.patch          # hdmi.flava3_hdcp: FLAVA3 HDCP off before each output start, and an HDCP failure (event 0x04) stopped and unmuted, as rmux's base driver (#97)
-ps5-flava3-hdcp-log.patch      # the event 0x04 recovery logs the result of each step (#97)
-ps5-hdmi-bt2020-rgb.patch      # hdmi.bt2020_rgb: BT.2020 RGB listed for a display with HDR10 and BT.2020 YCC only, so Game Mode offers HDR (#110)
-ps5-rtc-layout-log.patch       # the clock driver logs the header of a registry layout it doesn't know (#111)
-ps5-vcn-hevc-chroma.patch      # VCN 2.0.3: patch Navi 10 firmware IP-version check so HEVC P-frame chroma uses VCN 2.0.2 SRAM layout (#115)
-ps5-gpu-soft-reset.patch       # GFX10 SQ_CMD soft recovery, non-wedging KGQ reset, and display-preserving PS5 GC IP-block soft reset
-ps5-s2idle-bt-wake.patch       # DualSense/Bluetooth PS-button wake from s2idle on Salina xHCI
-ps5-rtc-read-only.patch        # ps5_rtc.write off by default; untested registry layouts (10.01, 12.20) read read-only (#111, #123)
-ps5-pt-gtt.patch              # Allow GPU page tables to use GTT when VRAM is full
+ps5-scanout-segment.patch      # amdgpu.ps5_scanout_segment=256: a VRAM window framebuffer pins can always clear for themselves
+ps5-black-screen-fix.patch     # amdgpu.ps5_dentist_kick, amdgpu.ps5_underflow_recovery: the black screen at boot with tsc=nowatchdog
+ps5-vcn-hevc-chroma.patch      # VCN 2.0.3: HEVC P-frame chroma with the VCN 2.0.2 SRAM layout (#115)
+ps5-gpu-reset.patch            # no full GPU reset on PS5 (official #81); GFX10 soft recovery that keeps the display (#118)
+ps5-s2idle-bt-wake.patch       # DualSense/Bluetooth PS-button wake from s2idle on Salina xHCI (#119)
+ps5-pt-gtt.patch               # GPU page tables may use system memory when VRAM is full, with an identity IOMMU domain (#127)
+ps5-override-tmds.patch        # hdmi.tmds_khz: a max TMDS clock in place of an EDID that under-reports it (niko86c, #133)

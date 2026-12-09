@@ -13,10 +13,10 @@ PS5 GPU: clock governor, KFD TLB flush
   PASID. Vulkan and games don't use KFD.
 ---
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
-index 1021dcc5f..52ab4c8d7 100644
+index 1b34a8d91..671e68cb2 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
-@@ -3746,9 +3746,8 @@ static int amdgpu_device_sys_interface_init(struct amdgpu_device *adev)
+@@ -3750,9 +3750,8 @@ static int amdgpu_device_sys_interface_init(struct amdgpu_device *adev)
  	/* A Pro without Viola firmware loses its SMU mailbox. */
  	if (adev->asic_type == CHIP_CYAN_SKILLFISH &&
  	    (!amdgpu_is_viola(adev) || amdgpu_ps5_viola_fw(adev)))
@@ -200,7 +200,7 @@ index ca77af701..759960c8d 100644
  obj-y += led/
 diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
 new file mode 100644
-index 000000000..22955f157
+index 000000000..8d4e98f9c
 --- /dev/null
 +++ b/drivers/ps5/gpufreq.c
 @@ -0,0 +1,332 @@
@@ -570,10 +570,10 @@ index fd5b38b9e..e225c6523 100644
  
  int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_mhz_max)
 diff --git a/include/linux/ps5.h b/include/linux/ps5.h
-index ab8704397..d3254ba2a 100755
+index 08a72be1f..388954d2d 100755
 --- a/include/linux/ps5.h
 +++ b/include/linux/ps5.h
-@@ -176,6 +176,7 @@ void mp1_viola_enable_wgps(void);
+@@ -195,6 +195,7 @@ void mp1_viola_enable_wgps(void);
  int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp);
  int ps5_mp1_query_gfxclk(u32 *mhz);
  int ps5_mp1_request_gfxclk(u32 mhz);

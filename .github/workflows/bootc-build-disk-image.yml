@@ -30,8 +30,10 @@ jobs:
 
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
-          sudo docker image prune -af >/dev/null; df -h /
+          # runners have had from 14 GB to over 100 GB free; clearing their SDKs takes two minutes, so only when short
+          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 50 ] || { sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+            sudo docker image prune -af >/dev/null; }
+          df -h /
 
       - name: Pull image
         id: img
@@ -71,7 +73,8 @@ jobs:
         run: |
           N=ps5-bazzite-deck-bootc-${{ steps.img.outputs.tag }}.img
           sudo mv out/image/disk.raw "out/$N"
-          cd out && sha256sum "$N" > "$N.sha256" && 7z a -v1900m -mx=5 "$N.7z" "$N" >/dev/null && sha256sum "$N".7z.* >> "$N.sha256"
+          # level 3, 7-Zip's fast mode: level 5 took 21 of the release's 62 minutes, 3 is about 2.5x quicker for ~10% more
+          cd out && sha256sum "$N" > "$N.sha256" && 7z a -v1900m -mx=3 "$N.7z" "$N" >/dev/null && sha256sum "$N".7z.* >> "$N.sha256"
 
       - name: Attach to the release
         env:

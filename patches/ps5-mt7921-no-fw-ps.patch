@@ -4,9 +4,10 @@ Unchanged from the official patches: "The internal PCIe MT7921 can bring down th
 firmware power saving is enabled." Applies to consoles whose Wi-Fi chip uses the mt7921 driver.
 ---
 diff --git a/drivers/net/wireless/mediatek/mt76/mt7921/init.c b/drivers/net/wireless/mediatek/mt76/mt7921/init.c
+index 49be2fa4e..654bab371 100644
 --- a/drivers/net/wireless/mediatek/mt76/mt7921/init.c
 +++ b/drivers/net/wireless/mediatek/mt76/mt7921/init.c
-@@ -207,8 +207,13 @@
+@@ -207,8 +207,13 @@ int mt7921_register_device(struct mt792x_dev *dev)
  	dev->pm.stats.last_wake_event = jiffies;
  	dev->pm.stats.last_doze_event = jiffies;
  

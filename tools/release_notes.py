@@ -4,6 +4,7 @@
   python3 tools/release_notes.py [tag ...] [--dry-run]
 """
 import json, os, re, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 REPO = "VivaLaVent/ps5-bazzite-deck"
 DISCORD = "https://discord.gg/RquF23vt7y"
@@ -55,6 +56,7 @@ def files_section(tag, assets):
                                             "the PS5 Pro GPU firmware, the Wi-Fi firmware and the console's Bluetooth pairings"),
         (f"bazzite-bootc-loader-{tag}.elf.sha256", "loader checksum"),
         (f"bazzite-bootc-loader-{tag}.elf.inputs", "what the loader was built from; an unchanged loader is reused by the next release"),
+        ("linux-ps5-kernel.inputs", "what the kernel was built from; an unchanged kernel is reused by the next release"),
     ] + [(a, "PS5 Linux kernel RPM (used by the bootc image build)") for a in sorted(assets) if a.endswith(".rpm")]
     vols = sorted(a for a in assets if re.fullmatch(rf"ps5-bazzite-deck-bootc-{re.escape(tag)}\.img\.7z\.\d{{3}}", a))
     lines = [f"- `ps5-bazzite-deck-bootc-{tag}.img.7z.*` – bootc disk image, 7-Zip multi-volume (extract from `.001`)"] if vols else []
@@ -94,37 +96,35 @@ def render(tag, tmp, stable=None, pre=None, prerelease=None):
     return "\n".join(p for p in parts if p)
 
 
-def main():
-    dry = "--dry-run" in sys.argv
-    OUT = tempfile.mkdtemp(prefix="release-notes-")
-    failed = []
-    stable, pre, prerelease = release_states()
-    for tag in [a for a in sys.argv[1:] if not a.startswith("--")] or tags():
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                notes = render(tag, tmp, stable, pre, prerelease)
-        except RuntimeError as e:
-            if "not found" in str(e).lower():
-                print(f"skip {tag}: no release")
-            else:
-                print(f"FAILED {tag}: {e}")
-                failed.append(tag)
-            continue
-        path = os.path.join(OUT, f"{tag}.md")
+def publish(tag, stable, pre, prerelease, out, dry):
+    """One page: (message, failed)."""
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = render(tag, tmp, stable, pre, prerelease)
+        path = os.path.join(out, f"{tag}.md")
         open(path, "w", encoding="utf-8").write(notes)
         if dry:
-            print(f"rendered {tag} -> {path}")
-            continue
-        try:
-            gh("release", "edit", tag, "--repo", REPO, "--notes-file", path)
-            print(f"updated {tag}")
-        except RuntimeError as e:
-            # a tag without a release is expected; any other failure has to fail the workflow (#121)
-            if "not found" in str(e).lower():
-                print(f"skip {tag}: no release")
-            else:
-                print(f"FAILED {tag}: {e}")
-                failed.append(tag)
+            return f"rendered {tag} -> {path}", False
+        gh("release", "edit", tag, "--repo", REPO, "--notes-file", path)
+        return f"updated {tag}", False
+    except RuntimeError as e:
+        # a tag without a release is expected; any other failure has to fail the workflow (#121)
+        if "not found" in str(e).lower():
+            return f"skip {tag}: no release", False
+        return f"FAILED {tag}: {e}", True
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    out = tempfile.mkdtemp(prefix="release-notes-")
+    stable, pre, prerelease = release_states()
+    todo = [a for a in sys.argv[1:] if not a.startswith("--")] or tags()
+    # pages are independent and each waits on two or three gh calls: one after another took a minute at every release
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(lambda t: publish(t, stable, pre, prerelease, out, dry), todo))
+    for msg, _ in results:
+        print(msg)
+    failed = [t for t, (_, bad) in zip(todo, results) if bad]
     if failed:
         sys.exit(f"release notes not updated: {' '.join(failed)}")
 

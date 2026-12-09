@@ -29,7 +29,7 @@ Tested with tsc=nowatchdog idle=halt, on one build: kick on, 4/4 boots clean (DE
 recovered at the first attempt. Recovery alone on v3.0.4: 9/9 boots with a picture, 5 recovered.
 ---
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
-index 36cb182..87bd926 100644
+index 79bafacc0..0f85d6a11 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 @@ -35,6 +35,10 @@
@@ -264,7 +264,7 @@ index 36cb182..87bd926 100644
  #endif
  
  	if (amdgpu_in_reset(adev)) {
-@@ -5455,6 +5652,9 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5577,6 +5774,9 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  	struct drm_connector_state *old_con_state = NULL, *new_con_state = NULL;
  	struct dm_crtc_state *dm_old_crtc_state, *dm_new_crtc_state;
  	int crtc_disable_count = 0;
@@ -274,7 +274,7 @@ index 36cb182..87bd926 100644
  
  	trace_amdgpu_dm_atomic_commit_tail_begin(state);
  
-@@ -5825,6 +6025,13 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+@@ -5950,6 +6150,13 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
  		pm_runtime_put_autosuspend(dev->dev);
  	pm_runtime_mark_last_busy(dev->dev);
  
@@ -289,7 +289,7 @@ index 36cb182..87bd926 100644
  }
  
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
-index 07d3e88..798a5f7 100644
+index 07d3e8812..798a5f720 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
 @@ -768,6 +768,10 @@ struct amdgpu_display_manager {
@@ -312,7 +312,7 @@ index 07d3e88..798a5f7 100644
  void amdgpu_dm_ps5_usbc_init(struct amdgpu_display_manager *dm);
  void amdgpu_dm_ps5_usbc_fini(struct amdgpu_display_manager *dm);
 diff --git a/drivers/gpu/drm/amd/display/dc/clk_mgr/dcn201/dcn201_clk_mgr.c b/drivers/gpu/drm/amd/display/dc/clk_mgr/dcn201/dcn201_clk_mgr.c
-index 953cd53..5d94c75 100644
+index 953cd5384..5d94c75ea 100644
 --- a/drivers/gpu/drm/amd/display/dc/clk_mgr/dcn201/dcn201_clk_mgr.c
 +++ b/drivers/gpu/drm/amd/display/dc/clk_mgr/dcn201/dcn201_clk_mgr.c
 @@ -72,6 +72,44 @@ static const struct clk_mgr_mask clk_mgr_mask = {

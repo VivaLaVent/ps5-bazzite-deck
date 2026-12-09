@@ -1,0 +1,557 @@
+PS5: GPU reset: no full reset (official #81), and soft recovery that keeps the display
+
+From ps5-gpu-reset-guard.patch:
+
+PS5: keep the full GPU reset off by default
+
+From the official ps5-linux-patches, b33e7c5 (#81), "ps5: keep the full gpu reset off by default":
+
+  the recovery check returns early on gpus without ras, so the existing cyan skillfish exclusion is never reached on
+  ps5. check the ps5 default before that return. per queue recovery stays on, and a failed queue reset no longer falls
+  through to the full reset, which does not work on ps5. explicit gpu_recovery=1 and other gpus are unchanged.
+
+  tested with gpu hangs on a ps5: queue resets cleared every hang without a full reset and kept the desktop, a failed
+  queue reset stopped recovery instead of escalating, and the next ring reset recovered the gpu
+
+Seen here on a PS5 Pro (BeamNG.drive through vkd3d, 15 November): "Ring gfx_0.0.0 reset failed", then "MODE1 reset",
+"ring kiq_0.2.1.0 test failed (-110)", "GPU Recovery Failed: -110", and the display stopped (pageflip timeouts) until a
+restart. The same five lines, which apply to rmux's tree unchanged; amdgpu_device.o compiles.
+
+From ps5-gpu-soft-reset.patch:
+
+PS5: working GFX10 soft recovery, non-wedging KGQ reset, and GC IP-block soft reset
+
+PS5 (Cyan Skillfish / GFX1013) has no PSP/SMU MODE1 reset, so ps5-gpu-reset-guard.patch
+keeps full GPU reset off by default. When a GFX/compute hang cannot be cleared by a
+per-queue reset (for example an illegal PM4 opcode wedging CP), stock amdgpu leaves KIQ
+wedged on WAIT_REG_MEM(mmCP_VMID_RESET), fails the ring reset, logs "GPU recovery
+disabled.", and enters an endless 2-second timeout loop that freezes Gamescope and
+prevents clean shutdown.
+
+Add three recovery tiers in gfx_v10_0.c without touching RLC, SDMA, or DCN/HDMI:
+
+1. Tier 1 (wave kill): wire gfx_v10_0_ring_soft_recovery() via mmSQ_CMD (CMD=0x03,
+   MODE=0x01, CHECK_VMID=1) on both GFX and compute rings so hung shader waves clear
+   in-place without resetting the ring.
+2. Tier 2 (safe per-queue reset): poll mqd->cp_gfx_hqd_active and mmCP_VMID_RESET from
+   the CPU in gfx_v10_0_reset_kgq() instead of queuing WAIT_REG_MEM on KIQ, flush/inv
+   HDP around VRAM MQD accesses, and clear ring->guilty_fence on reset_kgq/reset_kcq
+   error paths so Tier 3 ring backup does not return early.
+3. Tier 3 (PS5 GC IP-block soft reset): advertise AMDGPU_RESET_TYPE_IP_BLOCK_SOFT_RESET
+   on CONFIG_X86_PS5 (CHIP_CYAN_SKILLFISH + AMDGPU_FW_LOAD_DIRECT) and implement a
+   display-preserving GC soft reset in gfx_v10_0_soft_reset(): halt CP directly without
+   touching RLC (preserving the PS5 MP1/SMU handshake and Viola WGPs), pulse
+   GRBM_SOFT_RESET (CP|GFX|CPF|CPC|CPG), reset compute/KIQ HQD EOP/PQ registers with
+   RESET_FETCHER, clear stale MEC EOP ring buffers, flush HDP and VMID 0 GART TLB,
+   re-apply golden/CAM/constants state, unhalt CP_GFX before KGQ enable in
+   gfx_v10_0_cp_resume(adev, true), reset user GFXHUB VMIDs, and restore CP interrupt
+   enables via amdgpu_irq_update().
+
+Tested live on a PS5 (Oberon 1002:13fb, 7.3.7-viva) across Vulkan 256-wg shader hangs
+on GFX & Async Compute, SDMA/CP hangs, and back-to-back GFX/Compute bad-opcode CP
+wedges: 100% pass, GC soft reset completed in ~1.1 ms, Gamescope PIDs and HDMI DP-1
+stayed uninterrupted, and MP1/ps5-gpufreq stayed healthy.
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+index 671e68cb2..73e6b3630 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+@@ -4940,6 +4940,12 @@ bool amdgpu_device_should_recover_gpu(struct amdgpu_device *adev)
+ 	if (amdgpu_gpu_recovery == 0)
+ 		goto disabled;
+ 
++#ifdef CONFIG_X86_PS5
++	/* No PSP/SMU reset on PS5; only per-queue reset works. */
++	if (amdgpu_gpu_recovery == -1 && adev->asic_type == CHIP_CYAN_SKILLFISH)
++		goto disabled;
++#endif
++
+ 	/* Skip soft reset check in fatal error mode */
+ 	if (!amdgpu_ras_is_poison_mode_supported(adev))
+ 		return true;
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+index 621df344a..31112a0fa 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -5038,6 +5038,14 @@ static int gfx_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
+ 		adev->gfx.compute_supported_reset |= AMDGPU_RESET_TYPE_PER_QUEUE;
+ 		adev->gfx.gfx_supported_reset |= AMDGPU_RESET_TYPE_PER_QUEUE;
+ 	}
++#ifdef CONFIG_X86_PS5
++	if (!amdgpu_sriov_vf(adev) &&
++	    adev->asic_type == CHIP_CYAN_SKILLFISH &&
++	    adev->firmware.load_type == AMDGPU_FW_LOAD_DIRECT) {
++		adev->gfx.compute_supported_reset |= AMDGPU_RESET_TYPE_IP_BLOCK_SOFT_RESET;
++		adev->gfx.gfx_supported_reset |= AMDGPU_RESET_TYPE_IP_BLOCK_SOFT_RESET;
++	}
++#endif
+ 
+ 	r = amdgpu_gfx_kiq_init(adev, GFX10_MEC_HPD_SIZE, 0);
+ 	if (r) {
+@@ -6972,16 +6980,27 @@ static int gfx_v10_0_kgq_init_queue(struct amdgpu_ring *ring, bool reset)
+ 	return 0;
+ }
+ 
+-static int gfx_v10_0_cp_async_gfx_ring_resume(struct amdgpu_device *adev)
++static int gfx_v10_0_cp_async_gfx_ring_resume(struct amdgpu_device *adev,
++					      bool reset)
+ {
+ 	int r, i;
+ 
++	if (reset) {
++		WREG32_SOC15(GC, 0, mmCP_MAX_CONTEXT,
++			     adev->gfx.config.max_hw_contexts - 1);
++		WREG32_SOC15(GC, 0, mmCP_DEVICE_ID, 1);
++		gfx_v10_0_cp_gfx_enable(adev, true);
++	}
++
+ 	for (i = 0; i < adev->gfx.num_gfx_rings; i++) {
+-		r = gfx_v10_0_kgq_init_queue(&adev->gfx.gfx_ring[i], false);
++		r = gfx_v10_0_kgq_init_queue(&adev->gfx.gfx_ring[i], reset);
+ 		if (r)
+ 			return r;
+ 	}
+ 
++	if (reset)
++		amdgpu_device_flush_hdp(adev, NULL);
++
+ 	r = amdgpu_gfx_enable_kgq(adev, 0);
+ 	if (r)
+ 		return r;
+@@ -7219,21 +7238,24 @@ static int gfx_v10_0_kiq_init_register(struct amdgpu_ring *ring)
+ 	return 0;
+ }
+ 
+-static int gfx_v10_0_kiq_init_queue(struct amdgpu_ring *ring)
++static int gfx_v10_0_kiq_init_queue(struct amdgpu_ring *ring, bool reset)
+ {
+ 	struct amdgpu_device *adev = ring->adev;
+ 	struct v10_compute_mqd *mqd = ring->mqd_ptr;
+ 
+ 	gfx_v10_0_kiq_setting(ring);
+ 
+-	if (amdgpu_in_reset(adev)) { /* for GPU_RESET case */
++	if (amdgpu_in_reset(adev) || reset) { /* for GPU_RESET case */
+ 		/* reset MQD to a clean status */
+ 		if (adev->gfx.kiq[0].mqd_backup)
+ 			memcpy_toio(mqd, adev->gfx.kiq[0].mqd_backup, sizeof(*mqd));
+ 
+ 		/* reset ring buffer */
+ 		ring->wptr = 0;
++		if (ring->wptr_cpu_addr)
++			atomic64_set((atomic64_t *)ring->wptr_cpu_addr, 0);
+ 		amdgpu_ring_clear_ring(ring);
++		amdgpu_device_flush_hdp(adev, NULL);
+ 
+ 		mutex_lock(&adev->srbm_mutex);
+ 		nv_grbm_select(adev, ring->me, ring->pipe, ring->queue, 0);
+@@ -7287,13 +7309,13 @@ static int gfx_v10_0_kcq_init_queue(struct amdgpu_ring *ring, bool restore)
+ 	return 0;
+ }
+ 
+-static int gfx_v10_0_kiq_resume(struct amdgpu_device *adev)
++static int gfx_v10_0_kiq_resume(struct amdgpu_device *adev, bool reset)
+ {
+-	gfx_v10_0_kiq_init_queue(&adev->gfx.kiq[0].ring);
++	gfx_v10_0_kiq_init_queue(&adev->gfx.kiq[0].ring, reset);
+ 	return 0;
+ }
+ 
+-static int gfx_v10_0_kcq_resume(struct amdgpu_device *adev)
++static int gfx_v10_0_kcq_resume(struct amdgpu_device *adev, bool reset)
+ {
+ 	int i, r;
+ 
+@@ -7301,15 +7323,18 @@ static int gfx_v10_0_kcq_resume(struct amdgpu_device *adev)
+ 
+ 	for (i = 0; i < adev->gfx.num_compute_rings; i++) {
+ 		r = gfx_v10_0_kcq_init_queue(&adev->gfx.compute_ring[i],
+-					     false);
++					     reset);
+ 		if (r)
+ 			return r;
+ 	}
+ 
++	if (reset)
++		amdgpu_device_flush_hdp(adev, NULL);
++
+ 	return amdgpu_gfx_enable_kcq(adev, 0);
+ }
+ 
+-static int gfx_v10_0_cp_resume(struct amdgpu_device *adev)
++static int gfx_v10_0_cp_resume(struct amdgpu_device *adev, bool reset)
+ {
+ 	int r, i;
+ 	struct amdgpu_ring *ring;
+@@ -7328,11 +7353,11 @@ static int gfx_v10_0_cp_resume(struct amdgpu_device *adev)
+ 			return r;
+ 	}
+ 
+-	r = gfx_v10_0_kiq_resume(adev);
++	r = gfx_v10_0_kiq_resume(adev, reset);
+ 	if (r)
+ 		return r;
+ 
+-	r = gfx_v10_0_kcq_resume(adev);
++	r = gfx_v10_0_kcq_resume(adev, reset);
+ 	if (r)
+ 		return r;
+ 
+@@ -7341,7 +7366,7 @@ static int gfx_v10_0_cp_resume(struct amdgpu_device *adev)
+ 		if (r)
+ 			return r;
+ 	} else {
+-		r = gfx_v10_0_cp_async_gfx_ring_resume(adev);
++		r = gfx_v10_0_cp_async_gfx_ring_resume(adev, reset);
+ 		if (r)
+ 			return r;
+ 	}
+@@ -7605,7 +7630,7 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
+ 	    amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 2))
+ 		gfx_v10_0_tcp_harvest(adev);
+ 
+-	r = gfx_v10_0_cp_resume(adev);
++	r = gfx_v10_0_cp_resume(adev, false);
+ 	if (r)
+ 		return r;
+ 
+@@ -7721,11 +7746,135 @@ static int gfx_v10_0_wait_for_idle(struct amdgpu_ip_block *ip_block)
+ 	return -ETIMEDOUT;
+ }
+ 
++#ifdef CONFIG_X86_PS5
++/*
++ * Reset compute/KIQ HQD EOP and PQ registers directly. GRBM_SOFT_RESET can
++ * leave CP_HQD_EOP_RPTR / WPTR_MEM at pre-reset offsets while EOP_WPTR resets
++ * to 0, causing the EOP fetcher to read zeroed entries on the next RELEASE_MEM.
++ */
++static void gfx_v10_0_reset_hqd(struct amdgpu_ring *ring)
++{
++	struct amdgpu_device *adev = ring->adev;
++
++	nv_grbm_select(adev, ring->me, ring->pipe, ring->queue, 0);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_ACTIVE, 0);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_PQ_DOORBELL_CONTROL, 0);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_DEQUEUE_REQUEST, 0);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_PQ_RPTR, 0);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_PQ_WPTR_LO, 0);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_PQ_WPTR_HI, 0);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_EOP_CONTROL, 0);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_EOP_WPTR, 0);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_EOP_WPTR_MEM, 0);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_EOP_EVENTS, 0);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_EOP_RPTR,
++			    REG_SET_FIELD(0, CP_HQD_EOP_RPTR,
++					  RESET_FETCHER, 1));
++	WREG32_SOC15_NO_KIQ(GC, 0, mmCP_HQD_EOP_RPTR, 0);
++}
++#endif
++
+ static int gfx_v10_0_soft_reset(struct amdgpu_ip_block *ip_block)
+ {
+ 	u32 grbm_soft_reset = 0;
+ 	u32 tmp;
+ 	struct amdgpu_device *adev = ip_block->adev;
++#ifdef CONFIG_X86_PS5
++	unsigned int i;
++	int r;
++
++	if (adev->asic_type == CHIP_CYAN_SKILLFISH &&
++	    adev->firmware.load_type == AMDGPU_FW_LOAD_DIRECT) {
++		cancel_delayed_work_sync(&adev->gfx.idle_work);
++
++		/*
++		 * Halt CP directly without waiting on a wedged CP_STAT or
++		 * touching KIQ, and keep RLC running so PS5 MP1/SMU never
++		 * loses its RLC handshake.
++		 */
++		tmp = RREG32_SOC15_NO_KIQ(GC, 0, mmCP_ME_CNTL);
++		tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, ME_HALT, 1);
++		tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, PFP_HALT, 1);
++		tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, CE_HALT, 1);
++		WREG32_SOC15_NO_KIQ(GC, 0, mmCP_ME_CNTL, tmp);
++		gfx_v10_0_cp_compute_enable(adev, false);
++		gfx_v10_0_enable_gui_idle_interrupt(adev, false);
++
++		grbm_soft_reset =
++			REG_SET_FIELD(0, GRBM_SOFT_RESET, SOFT_RESET_CP, 1) |
++			REG_SET_FIELD(0, GRBM_SOFT_RESET, SOFT_RESET_GFX, 1) |
++			REG_SET_FIELD(0, GRBM_SOFT_RESET, SOFT_RESET_CPF, 1) |
++			REG_SET_FIELD(0, GRBM_SOFT_RESET, SOFT_RESET_CPC, 1) |
++			REG_SET_FIELD(0, GRBM_SOFT_RESET, SOFT_RESET_CPG, 1);
++
++		tmp = RREG32_SOC15_NO_KIQ(GC, 0, mmGRBM_SOFT_RESET);
++		tmp |= grbm_soft_reset;
++		dev_info(adev->dev, "GRBM_SOFT_RESET=0x%08X\n", tmp);
++		WREG32_SOC15_NO_KIQ(GC, 0, mmGRBM_SOFT_RESET, tmp);
++		tmp = RREG32_SOC15_NO_KIQ(GC, 0, mmGRBM_SOFT_RESET);
++
++		udelay(100);
++
++		tmp &= ~grbm_soft_reset;
++		WREG32_SOC15_NO_KIQ(GC, 0, mmGRBM_SOFT_RESET, tmp);
++		tmp = RREG32_SOC15_NO_KIQ(GC, 0, mmGRBM_SOFT_RESET);
++
++		/* Wait a little for things to settle down */
++		udelay(100);
++
++		mutex_lock(&adev->srbm_mutex);
++		for (i = 0; i < adev->gfx.num_compute_rings; i++)
++			gfx_v10_0_reset_hqd(&adev->gfx.compute_ring[i]);
++		gfx_v10_0_reset_hqd(&adev->gfx.kiq[0].ring);
++		nv_grbm_select(adev, 0, 0, 0, 0);
++		mutex_unlock(&adev->srbm_mutex);
++
++		/* Clear stale MEC EOP ring buffers before re-arming queues at rptr/wptr=0 */
++		if (adev->gfx.mec.hpd_eop_obj) {
++			void *hpd = NULL;
++			size_t mec_hpd_size = adev->gfx.num_compute_rings * GFX10_MEC_HPD_SIZE;
++
++			if (!amdgpu_bo_reserve(adev->gfx.mec.hpd_eop_obj, true)) {
++				if (!amdgpu_bo_kmap(adev->gfx.mec.hpd_eop_obj, &hpd)) {
++					memset(hpd, 0, mec_hpd_size);
++					amdgpu_bo_kunmap(adev->gfx.mec.hpd_eop_obj);
++				}
++				amdgpu_bo_unreserve(adev->gfx.mec.hpd_eop_obj);
++			}
++		}
++
++		/* Ensure VMID 0 GART TLB and HDP are clean before CP/KIQ fetches MQDs/rings */
++		amdgpu_device_flush_hdp(adev, NULL);
++		amdgpu_gmc_flush_gpu_tlb(adev, 0, AMDGPU_GFXHUB(0), 0);
++
++		if (!amdgpu_emu_mode)
++			gfx_v10_0_init_golden_registers(adev);
++
++		gfx_v10_0_disable_gpa_mode(adev);
++
++		if (!gfx_v10_0_check_grbm_cam_remapping(adev))
++			gfx_v10_0_setup_grbm_cam_remapping(adev);
++
++		gfx_v10_0_constants_init(adev);
++
++		r = gfx_v10_0_cp_resume(adev, true);
++		if (r)
++			return r;
++
++		/* Force GFXHUB VM flush for all user VMIDs */
++		for (i = 1; i < adev->vm_manager.id_mgr[AMDGPU_GFXHUB(0)].num_ids; i++)
++			amdgpu_vmid_reset(adev, AMDGPU_GFXHUB(0), i);
++
++		/* Restore CP interrupt enables cleared by GRBM_SOFT_RESET */
++		amdgpu_irq_update(adev, &adev->gfx.priv_reg_irq, 0);
++		amdgpu_irq_update(adev, &adev->gfx.priv_inst_irq, 0);
++		amdgpu_irq_update(adev, &adev->gfx.bad_op_irq, 0);
++		for (i = 0; i < adev->gfx.eop_irq.num_types; i++)
++			amdgpu_irq_update(adev, &adev->gfx.eop_irq, i);
++
++		return 0;
++	}
++#endif
+ 
+ 	/* GRBM_STATUS */
+ 	tmp = RREG32_SOC15(GC, 0, mmGRBM_STATUS);
+@@ -9601,6 +9750,23 @@ static void gfx_v10_ring_insert_nop(struct amdgpu_ring *ring, uint32_t num_nop)
+ 	amdgpu_ring_insert_nop(ring, num_nop - 1);
+ }
+ 
++static void gfx_v10_0_ring_soft_recovery(struct amdgpu_ring *ring,
++					 unsigned int vmid)
++{
++	struct amdgpu_device *adev = ring->adev;
++	uint32_t value = 0;
++
++	value = REG_SET_FIELD(value, SQ_CMD, CMD, 0x03);
++	value = REG_SET_FIELD(value, SQ_CMD, MODE, 0x01);
++	value = REG_SET_FIELD(value, SQ_CMD, CHECK_VMID, 1);
++	value = REG_SET_FIELD(value, SQ_CMD, VM_ID, vmid);
++	amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
++	mutex_lock(&adev->grbm_idx_mutex);
++	WREG32_SOC15_NO_KIQ(GC, 0, mmSQ_CMD, value);
++	mutex_unlock(&adev->grbm_idx_mutex);
++	amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
++}
++
+ static int gfx_v10_0_reset_kgq(struct amdgpu_ring *ring,
+ 			       unsigned int vmid,
+ 			       struct amdgpu_fence *timedout_fence)
+@@ -9608,25 +9774,25 @@ static int gfx_v10_0_reset_kgq(struct amdgpu_ring *ring,
+ 	struct amdgpu_device *adev = ring->adev;
+ 	struct amdgpu_kiq *kiq = &adev->gfx.kiq[0];
+ 	struct amdgpu_ring *kiq_ring = &kiq->ring;
++	struct v10_gfx_mqd *mqd = ring->mqd_ptr;
+ 	unsigned long flags;
++	unsigned int i;
+ 	u32 tmp;
+-	u64 addr;
+ 	int r;
+ 
+-	if (!kiq->pmf || !kiq->pmf->kiq_unmap_queues)
++	if (!kiq->pmf || !kiq->pmf->kiq_unmap_queues || !mqd)
+ 		return -EINVAL;
+ 
+ 	amdgpu_ring_reset_helper_begin(ring, timedout_fence);
+ 
+ 	spin_lock_irqsave(&kiq->ring_lock, flags);
+ 
+-	if (amdgpu_ring_alloc(kiq_ring, 5 + 7 + 7)) {
++	if (amdgpu_ring_alloc(kiq_ring, 5)) {
+ 		spin_unlock_irqrestore(&kiq->ring_lock, flags);
+-		return -ENOMEM;
++		r = -ENOMEM;
++		goto err;
+ 	}
+ 
+-	addr = amdgpu_bo_gpu_offset(ring->mqd_obj) +
+-		offsetof(struct v10_gfx_mqd, cp_gfx_hqd_active);
+ 	tmp = REG_SET_FIELD(0, CP_VMID_RESET, RESET_REQUEST, 1 << vmid);
+ 	if (ring->pipe == 0)
+ 		tmp = REG_SET_FIELD(tmp, CP_VMID_RESET, PIPE0_QUEUES, 1 << ring->queue);
+@@ -9635,37 +9801,58 @@ static int gfx_v10_0_reset_kgq(struct amdgpu_ring *ring,
+ 
+ 	gfx_v10_0_ring_emit_wreg(kiq_ring,
+ 				 SOC15_REG_OFFSET(GC, 0, mmCP_VMID_RESET), tmp);
+-	gfx_v10_0_wait_reg_mem(kiq_ring, 0, 1, 0,
+-			       lower_32_bits(addr), upper_32_bits(addr),
+-			       0, 1, 0x20);
+-	gfx_v10_0_ring_emit_reg_wait(kiq_ring,
+-				     SOC15_REG_OFFSET(GC, 0, mmCP_VMID_RESET), 0, 0xffffffff);
+ 	amdgpu_ring_commit(kiq_ring);
+ 	r = amdgpu_ring_test_ring(kiq_ring);
+ 	spin_unlock_irqrestore(&kiq->ring_lock, flags);
+ 	if (r)
+-		return r;
++		goto err;
++
++	/* Poll from CPU so a wedged GFX pipe cannot wedge KIQ on WAIT_REG_MEM */
++	for (i = 0; i < adev->usec_timeout; i++) {
++		amdgpu_device_invalidate_hdp(adev, NULL);
++		/* Order HDP read-cache invalidation before VRAM MQD read */
++		mb();
++		if (!(readl((void __iomem *)&mqd->cp_gfx_hqd_active) & 1) &&
++		    !RREG32_SOC15_NO_KIQ(GC, 0, mmCP_VMID_RESET))
++			break;
++		udelay(1);
++	}
++	if (i >= adev->usec_timeout) {
++		dev_err(adev->dev, "fail to wait on gfx hqd deactivate\n");
++		r = -ETIMEDOUT;
++		goto err;
++	}
+ 
+ 	r = gfx_v10_0_kgq_init_queue(ring, true);
+ 	if (r) {
+ 		DRM_ERROR("fail to init kgq\n");
+-		return r;
++		goto err;
+ 	}
++	amdgpu_device_flush_hdp(adev, NULL);
+ 
+ 	spin_lock_irqsave(&kiq->ring_lock, flags);
+ 
+ 	if (amdgpu_ring_alloc(kiq_ring, kiq->pmf->map_queues_size)) {
+ 		spin_unlock_irqrestore(&kiq->ring_lock, flags);
+-		return -ENOMEM;
++		r = -ENOMEM;
++		goto err;
+ 	}
+ 	kiq->pmf->kiq_map_queues(kiq_ring, ring);
+ 	amdgpu_ring_commit(kiq_ring);
+ 	r = amdgpu_ring_test_ring(kiq_ring);
+ 	spin_unlock_irqrestore(&kiq->ring_lock, flags);
+ 	if (r)
+-		return r;
++		goto err;
++
++	r = amdgpu_ring_reset_helper_end(ring, timedout_fence);
++	if (r)
++		goto err;
++
++	return 0;
+ 
+-	return amdgpu_ring_reset_helper_end(ring, timedout_fence);
++err:
++	ring->guilty_fence = NULL;
++	return r;
+ }
+ 
+ static int gfx_v10_0_reset_kcq(struct amdgpu_ring *ring,
+@@ -9687,7 +9874,8 @@ static int gfx_v10_0_reset_kcq(struct amdgpu_ring *ring,
+ 
+ 	if (amdgpu_ring_alloc(kiq_ring, kiq->pmf->unmap_queues_size)) {
+ 		spin_unlock_irqrestore(&kiq->ring_lock, flags);
+-		return -ENOMEM;
++		r = -ENOMEM;
++		goto err;
+ 	}
+ 
+ 	kiq->pmf->kiq_unmap_queues(kiq_ring, ring, RESET_QUEUES,
+@@ -9696,7 +9884,7 @@ static int gfx_v10_0_reset_kcq(struct amdgpu_ring *ring,
+ 	r = amdgpu_ring_test_ring(kiq_ring);
+ 	spin_unlock_irqrestore(&kiq->ring_lock, flags);
+ 	if (r)
+-		return r;
++		goto err;
+ 
+ 	/* make sure dequeue is complete*/
+ 	amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
+@@ -9714,28 +9902,38 @@ static int gfx_v10_0_reset_kcq(struct amdgpu_ring *ring,
+ 	amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
+ 	if (r) {
+ 		dev_err(adev->dev, "fail to wait on hqd deactivate\n");
+-		return r;
++		goto err;
+ 	}
+ 
+ 	r = gfx_v10_0_kcq_init_queue(ring, true);
+ 	if (r) {
+ 		dev_err(adev->dev, "fail to init kcq\n");
+-		return r;
++		goto err;
+ 	}
++	amdgpu_device_flush_hdp(adev, NULL);
+ 
+ 	spin_lock_irqsave(&kiq->ring_lock, flags);
+ 	if (amdgpu_ring_alloc(kiq_ring, kiq->pmf->map_queues_size)) {
+ 		spin_unlock_irqrestore(&kiq->ring_lock, flags);
+-		return -ENOMEM;
++		r = -ENOMEM;
++		goto err;
+ 	}
+ 	kiq->pmf->kiq_map_queues(kiq_ring, ring);
+ 	amdgpu_ring_commit(kiq_ring);
+ 	r = amdgpu_ring_test_ring(kiq_ring);
+ 	spin_unlock_irqrestore(&kiq->ring_lock, flags);
+ 	if (r)
+-		return r;
++		goto err;
++
++	r = amdgpu_ring_reset_helper_end(ring, timedout_fence);
++	if (r)
++		goto err;
+ 
+-	return amdgpu_ring_reset_helper_end(ring, timedout_fence);
++	return 0;
++
++err:
++	ring->guilty_fence = NULL;
++	return r;
+ }
+ 
+ static void gfx_v10_ip_print(struct amdgpu_ip_block *ip_block, struct drm_printer *p)
+@@ -9970,6 +10168,7 @@ static const struct amdgpu_ring_funcs gfx_v10_0_ring_funcs_gfx = {
+ 	.emit_reg_wait = gfx_v10_0_ring_emit_reg_wait,
+ 	.emit_reg_write_reg_wait = gfx_v10_0_ring_emit_reg_write_reg_wait,
+ 	.emit_mem_sync = gfx_v10_0_emit_mem_sync,
++	.soft_recovery = gfx_v10_0_ring_soft_recovery,
+ 	.reset = gfx_v10_0_reset_kgq,
+ 	.emit_cleaner_shader = gfx_v10_0_ring_emit_cleaner_shader,
+ 	.begin_use = gfx_v10_0_ring_begin_use,
+@@ -10010,6 +10209,7 @@ static const struct amdgpu_ring_funcs gfx_v10_0_ring_funcs_compute = {
+ 	.emit_reg_wait = gfx_v10_0_ring_emit_reg_wait,
+ 	.emit_reg_write_reg_wait = gfx_v10_0_ring_emit_reg_write_reg_wait,
+ 	.emit_mem_sync = gfx_v10_0_emit_mem_sync,
++	.soft_recovery = gfx_v10_0_ring_soft_recovery,
+ 	.reset = gfx_v10_0_reset_kcq,
+ 	.emit_cleaner_shader = gfx_v10_0_ring_emit_cleaner_shader,
+ 	.begin_use = gfx_v10_0_ring_begin_use,

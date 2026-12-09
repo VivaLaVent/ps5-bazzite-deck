@@ -55,6 +55,10 @@ check "an option the new image adds is added" "$(run H "$FULL")" "newkarg=1"
 # first run with no history restores what is missing
 rm -f "$D/state.json"
 check "no history: missing options are added" "$(run I "$(drop init_on_alloc=0 newkarg=1)")" "init_on_alloc=0 newkarg=1"
+# the deployment holding the restored option is replaced before it ever starts (another upgrade, rpm-ostree cleanup -p)
+run K "$(drop init_on_alloc=0 newkarg=1)" >/dev/null
+check "restored, never started, missing again on the next image: restored again, not taken for a user's removal" \
+    "$(run L "$(drop init_on_alloc=0 newkarg=1)")" "init_on_alloc=0 newkarg=1"
 # a failed rpm-ostree writes no state, so the next start tries again
 rm -f "$D/state.json"; printf '#!/bin/sh\nexit 1\n' > "$D/rpm-ostree"
 run J "$(drop init_on_alloc=0)" >/dev/null

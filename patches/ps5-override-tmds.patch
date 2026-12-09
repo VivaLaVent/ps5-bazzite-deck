@@ -1,0 +1,67 @@
+PS5: HDMI: hdmi.tmds_khz to override the EDID max TMDS clock (niko86c, #133)
+
+A display's EDID can under-report max_tmds_clock (commonly 300 MHz) while the
+panel and cable actually take 600 MHz. The driver gates every offered mode on
+max_tmds_clock, so those modes are never offered.
+
+hdmi.tmds_khz (kHz, default 0) replaces info->max_tmds_clock for mode
+selection and, for modes within that clock, clears their YCbCr 4:2:0-only
+classification so the RGB bridge path can use them. 0 = honour the EDID.
+600000 = 600 MHz, the driver's own ceiling; values under 25000 are ignored.
+
+Tested by niko86c on a FLAVA3 PS5 (13.20) with a Samsung TV whose EDID reports
+300 MHz and lists 3840x2160@60 as 4:2:0 only: with hdmi.tmds_khz=600000 the
+mode is offered and runs ("TMDS 600 MHz"). Not tested on VERDE.
+
+Fitted to the consolidated display patch (v3.4.6): the override sits in
+ps5_hdmi_add_modes after its declarations, with the lower bound added.
+---
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index f7570b377..356af11f0 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -2864,10 +2864,19 @@ static int ps5_add_mode(struct drm_connector *connector, struct drm_display_mode
+ 	return 1;
+ }
+ 
++/*
++ * Some displays report a lower max TMDS clock than they and the cable take (300 MHz on a TV that runs 4K60 at
++ * 594 MHz), and list those modes as YCbCr 4:2:0 only. For such a display only: nothing checks that it can do it.
++ */
++static uint tmds_khz;
++module_param(tmds_khz, uint, 0644);
++MODULE_PARM_DESC(tmds_khz, "Max TMDS clock in kHz in place of the EDID's, 25000 to 600000 (0 = the EDID's; from the next EDID)");
++
+ int ps5_hdmi_add_modes(struct drm_connector *connector)
+ {
+ 	struct drm_device *dev = connector->dev;
+ 	const struct drm_display_info *info = &connector->display_info;
++	unsigned int override = READ_ONCE(tmds_khz);
+ 	int tmds = info->max_tmds_clock ? info->max_tmds_clock : 340000;
+ 	int max_hz = info->monitor_range.max_vfreq;
+ 	bool has_1440 = false, has_2160 = false;
+@@ -2878,6 +2887,24 @@ int ps5_hdmi_add_modes(struct drm_connector *connector)
+ 	if (list_empty(&connector->probed_modes))
+ 		return 0;	/* no EDID */
+ 
++	if (override >= 25000) {
++		int vic;
++
++		tmds = min(override, 600000U);
++		connector->display_info.max_tmds_clock = tmds;
++		/* a 4:2:0-only mode within the new clock can go out as RGB */
++		for (vic = 1; vic < 256; vic++) {
++			if (!test_bit(vic, connector->display_info.hdmi.y420_vdb_modes))
++				continue;
++			m = drm_display_mode_from_cea_vic(dev, vic);
++			if (!m)
++				continue;
++			if (m->clock <= tmds)
++				clear_bit(vic, connector->display_info.hdmi.y420_vdb_modes);
++			drm_mode_destroy(dev, m);
++		}
++	}
++
+ 	list_for_each_entry(m, &connector->probed_modes, head) {
+ 		max_hz = max(max_hz, drm_mode_vrefresh(m));
+ 		if (m->vdisplay >= 1440 && m->hdisplay >= 2560)

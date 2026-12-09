@@ -1,7 +1,8 @@
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
+index cef4171b4..825282c23 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
-@@ -22,11 +22,26 @@
+@@ -22,12 +22,27 @@
   */
  
  #include <drm/drm_drv.h>
@@ -28,8 +29,8 @@ diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c b/drivers/gpu/drm/amd/amd
 +
  /*
   * amdgpu_vm_pt_cursor - state for for_each_amdgpu_vm_pt
-@@ -455,7 +470,12 @@
- 	else
+  */
+@@ -456,6 +471,11 @@ int amdgpu_vm_pt_create(struct amdgpu_device *adev, struct amdgpu_vm *vm,
  		bp.domain = AMDGPU_GEM_DOMAIN_GTT;
  
  	bp.domain = amdgpu_bo_get_preferred_domain(adev, bp.domain);
