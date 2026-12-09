@@ -70,6 +70,8 @@ check "save: backup GPT too" "$(cmp <(dd if="$IMG" bs=512 skip=$((4194304 - 1 - 
 check "save: on the system too" "$(cmp "$ESP/$TABLE" "$STATE/$TABLE" && echo same)" "same"
 check "save: size and serial recorded" "$(tr '\n' ' ' < "$ESP/$META")" "sectors=4194304 serial=$M2_SERIAL first=65536 backup_header=$((4194304 - 1 - 34224)) "
 check "save: note beside it" "$(grep -c -- '--restore-table' "$ESP/$NOTE")" "3"
+before=$(stat -c '%i %Y' "$ESP"/*); save_table "$IMG" "$ESP" "$STATE"
+check "save again, nothing changed: no file on the boot partition is rewritten" "$(stat -c '%i %Y' "$ESP"/*)" "$before"
 
 keep=$(sha256sum "$ESP/$TABLE")
 wipe; save_table "$IMG" "$ESP" "$STATE"; check "wiped table: save refuses" "$?" "1"

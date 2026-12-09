@@ -84,9 +84,11 @@ backup_header=$alt"
         mkdir -p "$d" 2>/dev/null || continue
         keep "$t" "$d/$TABLE"; [ ! -s "$b" ] || keep "$b" "$d/$BACKUP"
         [ "$(cat "$d/$META" 2>/dev/null)" = "$meta" ] || printf '%s\n' "$meta" > "$d/$META"
-        restore_steps "$disk" "$d" > "$d/$NOTE.new" && mv -f "$d/$NOTE.new" "$d/$NOTE"
+        # only when it changed: this runs at every start, and the boot partition is better left unwritten
+        restore_steps "$disk" "$d" > "$t.note" && { cmp -s "$t.note" "$d/$NOTE" ||
+            { cp "$t.note" "$d/$NOTE.new" && mv -f "$d/$NOTE.new" "$d/$NOTE"; }; }
     done
-    rm -f "$t" "$b"
+    rm -f "$t" "$b" "$t.note"
 }
 keep() {   # <new> <dest>: replaces dest when it differs, keeping the one before as .prev
     ! { [ -f "$2" ] && cmp -s "$1" "$2"; } || return 0
