@@ -16,8 +16,8 @@ Only the newest pre-release, while it's newer than the stable one, shows Known i
 page links to the current releases. `docs/release-notes/` keeps the sources of the pages that still change: the
 previous stable release and newer.
 
-Releases kept on GitHub: the current stable, the previous stable as the fallback, and open pre-releases. Git tags
-stay: `:stable` builds from the stable release's tag.
+Releases kept on GitHub: every stable release and the open pre-release; older pre-releases are deleted
+(`gh release delete vX.Y.Z --yes`). Git tags stay: `:stable` builds from the stable release's tag.
 
 Tests (`tests.yml`) run `tests/*.sh` and the property tests (`bash tests/props/run.sh`, about a minute) on every push
 and pull request.

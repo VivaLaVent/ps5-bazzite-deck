@@ -28,7 +28,7 @@ prep_wl() {
     mkdir -p "$BDIR" && tar -xzf "$W/$f" -C "$BDIR" || return 1
     for n in $(sed -n 's/^%patch -P *\([0-9]*\) .*/\1/p' "$src/wl-kmod.spec"); do
         p=$(sed -n "s/^Patch$n: *//p" "$src/wl-kmod.spec")
-        (cd "$BDIR" && GIT_DIR=/nonexistent git apply -p1 "$src/$p") || { echo "wl: $p doesn't apply"; return 2; }
+        (cd "$BDIR" && GIT_DIR=/nonexistent git apply --whitespace=nowarn -p1 "$src/$p") || { echo "wl: $p doesn't apply"; return 2; }
     done
 }
 
