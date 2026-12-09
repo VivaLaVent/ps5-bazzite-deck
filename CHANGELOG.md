@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.4.8] – unreleased
+## [v3.4.8] – 2026-12-09
 Pre-release.
 - Boot splash: Plymouth's theme is `spinner` instead of the default `bgrt`, which draws around the firmware's logo and showed a black screen on the PS5, which has none (dirtymisfit). On a 4K display the spinner is small
 
