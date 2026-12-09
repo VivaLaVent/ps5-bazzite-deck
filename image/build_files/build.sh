@@ -182,7 +182,6 @@ sed -i -e 's|^VARIANT_ID=.*|VARIANT_ID=ps5-bazzite-deck|' -e "s|^BUILD_ID=.*|BUI
     -e 's|^BUG_REPORT_URL=.*|BUG_REPORT_URL="https://github.com/VivaLaVent/ps5-bazzite-deck/issues"|' /usr/lib/os-release
 grep -qx 'VARIANT_ID=ps5-bazzite-deck' /usr/lib/os-release && grep -qx "BUILD_ID=\"${OSBUILD}\"" /usr/lib/os-release ||
     { echo 'os-release: VARIANT_ID or BUILD_ID not set'; exit 1; }
-[ ! -f /usr/bin/bazzite-steam-brand ] || printf '#!/bin/sh\nexit 0\n' > /usr/bin/bazzite-steam-brand
 # Bazzite's rebase helper moves to ublue-os images, which have no PS5 kernel
 [ ! -f /usr/bin/bazzite-rollback-helper ] || printf '#!/bin/sh\necho "Not on the PS5: use sudo bootc rollback, or Steam\x27s OS Update Channel"\nexit 1\n' > /usr/bin/bazzite-rollback-helper
 # no OS updates from Steam (updates are sudo bootc upgrade): its check always finds none

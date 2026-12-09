@@ -73,7 +73,7 @@ def files_section(tag, assets):
         (f"bazzite-bootc-loader-{tag}.elf.sha256", "loader checksum"),
         (f"bazzite-bootc-loader-{tag}.elf.inputs", "what the loader was built from; an unchanged loader is reused by the next release"),
         ("linux-ps5-kernel.inputs", "what the kernel was built from; an unchanged kernel is reused by the next release"),
-    ] + [(a, "PS5 Linux kernel RPM (used by the bootc image build)") for a in sorted(assets) if a.endswith(".rpm")]
+    ] + [(a, "PS5 Linux kernel RPM (used by the image build)") for a in sorted(assets) if a.endswith(".rpm")]
     vols = sorted(a for a in assets if re.fullmatch(rf"ps5-bazzite-deck-bootc-{re.escape(tag)}\.img\.7z\.\d{{3}}", a))
     lines = [f"- `ps5-bazzite-deck-bootc-{tag}.img.7z.*` – disk image, 7-Zip multi-volume (extract from `.001`)"] if vols else []
     lines += [f"- `{name}` – {desc}" for name, desc in known if name in assets]

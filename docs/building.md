@@ -67,7 +67,7 @@ stays under `ostree/`, with `ROLLBACK.txt` for starting it from a PC. The files 
 
 - Off: `bazzite-hardware-setup` (x86 kernel options), `bootloader-update` and greenboot (GRUB), composefs (the
   kernel has no EROFS), Steam's OS update check (Bazzite's updater needs SELinux, which the PS5 kernel doesn't run),
-  `bazzite-rollback-helper` (it rebases to images without the PS5 kernel), `bazzite-steam-brand`.
+  `bazzite-rollback-helper` (it rebases to images without the PS5 kernel).
 - Steam's OS Update Channel switches between this image's `:stable` and `:beta` (`os-branch-select`).
 - Identity: `os-release` and `image-info.json` name this image, its channel and where to get help.
 - The emergency and rescue shells open without a root password; SSH and the text consoles on tty2 to tty6 are on.

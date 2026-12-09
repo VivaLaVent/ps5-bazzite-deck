@@ -16,6 +16,12 @@ Only the newest pre-release, while it's newer than the stable one, shows Known i
 page links to the current releases. `docs/release-notes/` keeps the sources of the pages that still change: the
 previous stable release and newer.
 
+Releases kept on GitHub: the current stable, the previous stable as the fallback, and open pre-releases. Git tags
+stay: `:stable` builds from the stable release's tag.
+
+Tests (`tests.yml`) run `tests/*.sh` and the property tests (`bash tests/props/run.sh`, about a minute) on every push
+and pull request.
+
 Both images are also rebuilt every Monday with Bazzite's updates (or `gh workflow run image.yml`): `:stable` from the
 stable release's tag with `main`'s pins, `:beta` from `main`. A fix reaches Stable with the next stable release.
 

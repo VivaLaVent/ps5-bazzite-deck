@@ -1,6 +1,6 @@
 name: Release
 # A pushed tag vX.Y builds everything from this repo. The pre-release is public with its notes from the
-# start; files are added as they're built: kernel RPM, bootc disk image, loader.
+# start; files are added as they're built: kernel RPM, disk image, loader.
 # After a fix, start a fresh run (re-runs replay the old workflow file):  gh workflow run release.yml -f tag=vX.Y
 on:
   push:
@@ -204,7 +204,7 @@ jobs:
           [ -n "$HOOK" ] || exit 0
           jq -n --arg tag "$TAG" --arg u "$URL" --arg repo "$GITHUB_REPOSITORY" '
             {embeds: [{title: "New release: \($tag)", url: $u, color: 3447003,
-              description: "The disk image and `bazzite-bootc-loader-\($tag).elf` are attached to the release.\n\nNew install: extract the `.7z.001` with 7-Zip, flash the `.img` with balenaEtcher or `dd`, start it with the loader.\nAlready on bootc: switch to the Beta channel (Settings → System → OS Update Channel) or run `sudo bootc switch ghcr.io/vivalavent/ps5-bazzite-bootc:beta`, then restart and start with this release\u0027s loader (`sudo bootc rollback` goes back).\n\nReport results here with `sudo bootc status` and `ps5-report`.",
+              description: "The disk image and `bazzite-bootc-loader-\($tag).elf` are attached to the release.\n\nNew install: extract the `.7z.001` with 7-Zip, flash the `.img` with balenaEtcher or `dd`, start it with the loader.\nAlready installed: switch to the Beta channel (Settings → System → OS Update Channel) or run `sudo bootc switch ghcr.io/vivalavent/ps5-bazzite-bootc:beta`, then restart and start with this release\u0027s loader (`sudo bootc rollback` goes back).\n\nReport results here with `sudo bootc status` and `ps5-report`.",
               footer: {text: "\($repo) • \($tag)"}}]}' |
             curl -sSf -H 'Content-Type: application/json' -d @- "$HOOK"
       - name: Report missing parts

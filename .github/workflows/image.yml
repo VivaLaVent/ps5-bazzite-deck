@@ -41,11 +41,11 @@ jobs:
           cp image/pins.env "$RUNNER_TEMP/pins.env"
           . image/pins.env
           git checkout -q "$KERNEL_TAG"
-          if [ -d image ]; then cp "$RUNNER_TEMP/pins.env" image/pins.env; else cp "$RUNNER_TEMP/pins.env" bootc/pins.env; fi
+          if [ -f image/Containerfile ]; then cp "$RUNNER_TEMP/pins.env" image/pins.env; else cp "$RUNNER_TEMP/pins.env" bootc/pins.env; fi
       - name: Layout
         run: |
           # releases up to v3.4.6 (the stable channel builds the stable release's tree) kept the image in bootc/
-          if [ -d image ]; then
+          if [ -f image/Containerfile ]; then
             { echo D=image; echo RPMS=image/rpm; echo TESTS=tests; echo FETCH=image/build_files/fetch-bt-sync.sh; } >> "$GITHUB_ENV"
           else
             { echo D=bootc; echo RPMS=bootc/kernel; echo TESTS=bootc/tests; echo FETCH=tools/fetch-bt-sync.sh; } >> "$GITHUB_ENV"
