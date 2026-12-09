@@ -1,0 +1,50 @@
+PS5: HDMI: hdmi.tmds_khz to override the EDID max TMDS clock
+
+A display's EDID can under-report max_tmds_clock (commonly 300 MHz) while the
+panel and cable actually take 600 MHz. The driver gates every offered mode on
+max_tmds_clock and hard-caps at 600 MHz, so those modes are never offered even
+though the driver would allow them.
+
+hdmi.tmds_khz (kHz, default 0) overrides info->max_tmds_clock for mode
+selection and, for modes within that clock, clears their YCbCr 4:2:0-only
+classification so the RGB bridge path can use them. 0 = honour the EDID.
+600000 = 600 MHz. Values above 600000 are still rejected by the driver's own
+cap, so 600 MHz is the ceiling.
+
+Depends on ps5-display.patch (ps5_hdmi_add_modes / isHdmiModeValid).
+
+---
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -3415,5 +3415,8 @@
+ static bool sleep_mute = true;
+ module_param(sleep_mute, bool, 0644);
+ MODULE_PARM_DESC(sleep_mute, "Stay muted and leave HDR when the output goes down (default on; test switch)");
+ 
++static uint tmds_khz;
++module_param(tmds_khz, uint, 0644);
++MODULE_PARM_DESC(tmds_khz, "Override the EDID's max TMDS clock in kHz (0 = use the EDID; capped at 600 MHz)");
+ bool ps5_hdmi_sleep_mute(void)
+@@ -5192,4 +5195,20 @@ int ps5_hdmi_add_modes(struct drm_connector *connector)
+ 	struct drm_device *dev = connector->dev;
+ 	const struct drm_display_info *info = &connector->display_info;
+-	int tmds = info->max_tmds_clock ? info->max_tmds_clock : 340000;
++	int tmds = tmds_khz ? tmds_khz : (info->max_tmds_clock ? info->max_tmds_clock : 340000);
++
++	if (tmds_khz) {
++		int vic;
++		struct drm_display_mode *cea_mode;
++
++		connector->display_info.max_tmds_clock = tmds;
++		for (vic = 1; vic < 256; vic++) {
++			if (!test_bit(vic, connector->display_info.hdmi.y420_vdb_modes))
++				continue;
++			cea_mode = drm_display_mode_from_cea_vic(dev, vic);
++			if (cea_mode && cea_mode->clock <= tmds)
++				clear_bit(vic, connector->display_info.hdmi.y420_vdb_modes);
++			if (cea_mode)
++				drm_mode_destroy(dev, cea_mode);
++		}
++	}
+ 	int max_hz = info->monitor_range.max_vfreq;
