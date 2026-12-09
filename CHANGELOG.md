@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.4.7] – unreleased
+## [v3.4.7] – 2026-12-09
 Pre-release.
 - Repository by output: `kernel/` (build script and patches), `loader/`, `image/` (Containerfile, PS5 files, RADV, drivers, `disk/` for the disk image), `tools/` (what users run, and the release scripts), `tests/`, `docs/`. Gone: the `bootc/` folder and its README (the wiki has it), `tools/upstream-pr.sh` and `tools/repo-pr.sh` (nothing to send upstream). Workflows `image.yml` and `disk-image.yml`; the weekly `:stable` build still builds the stable release's older tree. `docs/building.md` lists everything the image changes in Bazzite Deck and why. The URLs people run (`tools/ps5-report.sh`, `tools/ps5-m2-install.sh`, `docs/m2-recovery.md`), the image name and the file names stay; `gpt-first-lba.py` moves to `tools/`. The kernel is built again once (one file less in its inputs), same sources
 - Loader: soniciso1's ps5-linux-loader `2b6c410` (from `18e3757`). The PS5 Pro on 13.60 uses its DDR5 as RAM: the e820 keeps only the hypervisor carveout reserved, found from the EFI memory map, and the console reports 17.44 GiB instead of 15.47 (measured there on a 13.60 Pro). System software 8.00 to 9.60 is supported for retail and devkit consoles (tested there on a 9.60 devkit). Our `0005` (the dumped files appended to the initrd) is upstream now and dropped; `0001` to `0003` apply unchanged, and the shellcode headers stay byte-identical to the unpatched build. The loader is built again instead of reused
