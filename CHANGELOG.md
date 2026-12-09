@@ -2,6 +2,10 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.4.8] – unreleased
+Pre-release.
+- Boot splash: Plymouth's theme is `spinner` instead of the default `bgrt`, which draws around the firmware's logo and showed a black screen on the PS5, which has none (dirtymisfit). On a 4K display the spinner is small
+
 ## [v3.4.7] – 2026-12-09
 Pre-release.
 - Repository by output: `kernel/` (build script and patches), `loader/`, `image/` (Containerfile, PS5 files, RADV, drivers, `disk/` for the disk image), `tools/` (what users run, and the release scripts), `tests/`, `docs/`. Gone: the `bootc/` folder and its README (the wiki has it), `tools/upstream-pr.sh` and `tools/repo-pr.sh` (nothing to send upstream). Workflows `image.yml` and `disk-image.yml`; the weekly `:stable` build still builds the stable release's older tree. `docs/building.md` lists everything the image changes in Bazzite Deck and why. The URLs people run (`tools/ps5-report.sh`, `tools/ps5-m2-install.sh`, `docs/m2-recovery.md`), the image name and the file names stay; `gpt-first-lba.py` moves to `tools/`. The kernel is built again once (one file less in its inputs), same sources
