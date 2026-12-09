@@ -2,7 +2,7 @@
 
 Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
-## [v3.4.6] – unreleased
+## [v3.4.6] – 2026-12-09
 Pre-release.
 - Kernel: Linux 7.3.8 (from 7.3.7). It changed three files under rmux's patch, so his part of `amdgpu_dm.c`, `amdgpu_dm_connector.c` and `xhci-ring.c` is now carried in `patches/ps5-rmux.patch`. 7.3.8 only defaults RGB to limited range on an HDMI signal; the PS5 sends DisplayPort into its HDMI chip, so the PS5's connector keeps the HDMI default and the range a TV gets on Automatic stays as it was. Its change that stops a link enable after a failure other than link training, and its FreeSync flip timing fix, are taken as they are. All 16 patches apply; every file they touch compiles, and so does the Wi-Fi driver against it. Not yet run on a console
 - Boot partition (jerkiz, #125): `ps5-bootc-sync` clears what an earlier run left and copies of deployments ostree no longer has first, writes the new kernel, initrd, `cmdline.txt` and its state next to the old ones and swaps them in together. Out of room, it keeps the previous set rather than a kernel and initrd from different versions, gives rollback copies up oldest first, and says to unpin deployments. Two earlier deployments with the same kernel (after `rpm-ostree kargs`) shared one rollback copy with the older one's options under both names in `ROLLBACK.txt`; the newer one is kept now, with its own
