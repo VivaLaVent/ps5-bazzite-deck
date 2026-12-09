@@ -7,18 +7,22 @@ PS5 fan: the console's firmware control, the kernel curve on request
 - no kernel emergency in firmware mode: the console handles its own temperature, as on the PS5 OS
 - a quiet table left by older kernels on consoles without a table in autoservo_param.h gets the
   controller values all retail tables share
+- reads of temp*_input and pwm1 are answered from a cache, the EMC asked at most once in 5 s per value: every
+  read sent its own ICC query, and a tool polling all hwmon devices could power the console off (official
+  ps5-linux-patches #76, da36fbe, fitted to this driver)
 ---
 diff --git a/drivers/ps5/fan.c b/drivers/ps5/fan.c
-index d5a077532..8e66527aa 100644
+index d5a077532..8b472b03c 100644
 --- a/drivers/ps5/fan.c
 +++ b/drivers/ps5/fan.c
-@@ -307,10 +307,19 @@ static inline unsigned int ps5_duty_to_pwm(unsigned int duty)
+@@ -307,10 +307,20 @@ static inline unsigned int ps5_duty_to_pwm(unsigned int duty)
  }
  
  #define PS5_SERVO_SIZE 0x6ae
 +#define PS5_SERVO_BLOCK 0x160
 +#define PS5_SERVO_RECORD 0x20
  #define PS5_CONTROL_INTERVAL msecs_to_jiffies(500)
++#define PS5_SYSFS_INTERVAL msecs_to_jiffies(5000)
  #define PS5_PWM_FULL 0
  #define PS5_PWM_MANUAL 1
  #define PS5_PWM_AUTO 2
@@ -32,7 +36,15 @@ index d5a077532..8e66527aa 100644
  
  struct ps5_fan_data {
  	struct device *dev;
-@@ -328,6 +337,9 @@ struct ps5_fan_data {
+@@ -323,11 +333,17 @@ struct ps5_fan_data {
+ 	u8 backup[PS5_SERVO_SIZE];
+ 	int temp[4];
+ 	int temp_error[4];
++	unsigned long temp_stamp[4];
++	unsigned int cached_duty;
++	unsigned long duty_stamp;
+ 	int filtered_temp;
+ 	unsigned int enable;
  	unsigned int manual_pwm;
  	unsigned int requested_pwm;
  	int wire_mode;
@@ -42,7 +54,7 @@ index d5a077532..8e66527aa 100644
  	bool running;
  	bool filtered_valid;
  	bool fault;
-@@ -460,6 +472,58 @@ static void ps5_fan_prepare_backup(struct ps5_fan_data *data)
+@@ -460,6 +476,58 @@ static void ps5_fan_prepare_backup(struct ps5_fan_data *data)
  	put_unaligned_le16(0, data->backup + 0x583);
  }
  
@@ -101,7 +113,7 @@ index d5a077532..8e66527aa 100644
  static bool ps5_fan_on_viola(void)
  {
  	struct pci_dev *pdev = NULL;
-@@ -541,11 +605,97 @@ static void ps5_fan_fallback(struct ps5_fan_data *data)
+@@ -541,12 +609,99 @@ static void ps5_fan_fallback(struct ps5_fan_data *data)
  				    ret);
  }
  
@@ -197,9 +209,43 @@ index d5a077532..8e66527aa 100644
 +	if (ret)
 +		goto failed;
  	data->temp_error[0] = ps5_fan_read_temp(0, &data->temp[0]);
++	data->temp_stamp[0] = jiffies;
  	ret = data->temp_error[0];
  	if (ret && data->enable == PS5_PWM_FULL) {
-@@ -678,7 +828,7 @@ static int ps5_fan_hwmon_write(struct device *dev, enum hwmon_sensor_types type,
+ 		data->fault = true;
+@@ -633,12 +788,27 @@ static int ps5_fan_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+ 	if (type == hwmon_pwm && attr == hwmon_pwm_enable) {
+ 		*value = data->enable;
+ 	} else if (type == hwmon_pwm && attr == hwmon_pwm_input) {
+-		ret = ps5_fan_read_duty(&duty);
++		/*
++		 * Each read sent its own ICC query to the EMC, and a monitoring tool that polls every hwmon device
++		 * can power the console off that way (official ps5-linux-patches #76, fixed there in da36fbe):
++		 * answered from a cache, the EMC is asked at most once per PS5_SYSFS_INTERVAL per value.
++		 */
++		if (!data->duty_stamp || time_after(jiffies, data->duty_stamp + PS5_SYSFS_INTERVAL)) {
++			ret = ps5_fan_read_duty(&duty);
++			if (!ret) {
++				data->cached_duty = duty;
++				data->duty_stamp = jiffies;
++			}
++		}
+ 		if (!ret)
+-			*value = ps5_duty_to_pwm(duty);
++			*value = ps5_duty_to_pwm(data->cached_duty);
+ 	} else if (type == hwmon_temp && attr == hwmon_temp_input) {
+-		ret = ps5_fan_read_temp(channel, &data->temp[channel]);
+-		data->temp_error[channel] = ret;
++		if (!data->temp_stamp[channel] ||
++		    time_after(jiffies, data->temp_stamp[channel] + PS5_SYSFS_INTERVAL)) {
++			data->temp_error[channel] = ps5_fan_read_temp(channel, &data->temp[channel]);
++			data->temp_stamp[channel] = jiffies;
++		}
++		ret = data->temp_error[channel];
+ 		if (!ret)
+ 			*value = data->temp[channel];
+ 	} else if (type == hwmon_temp && attr == hwmon_temp_fault) {
+@@ -678,7 +848,7 @@ static int ps5_fan_hwmon_write(struct device *dev, enum hwmon_sensor_types type,
  		goto out;
  	}
  	if (attr == hwmon_pwm_enable) {
@@ -208,7 +254,7 @@ index d5a077532..8e66527aa 100644
  			ret = -EINVAL;
  			goto out;
  		}
-@@ -880,7 +1030,7 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
+@@ -880,7 +1050,7 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
  		return -ENOMEM;
  	data->dev = &pdev->dev;
  	data->curve = ps5_fan_default_curve();
@@ -217,7 +263,7 @@ index d5a077532..8e66527aa 100644
  	data->wire_mode = -1;
  	mutex_init(&data->lock);
  	INIT_DELAYED_WORK(&data->work, ps5_fan_control_work);
-@@ -893,18 +1043,22 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
+@@ -893,18 +1063,22 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
  	ret = ps5_fan_snapshot(data);
  	if (ret)
  		return ret;
@@ -245,7 +291,7 @@ index d5a077532..8e66527aa 100644
  	ret = devm_add_action_or_reset(&pdev->dev, ps5_fan_hwmon_cleanup, data);
  	if (ret)
  		return ret;
-@@ -925,8 +1079,9 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
+@@ -925,8 +1099,9 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
  	if (IS_ERR(hwmon))
  		return PTR_ERR(hwmon);
  	schedule_delayed_work(&data->work, PS5_CONTROL_INTERVAL);
@@ -257,7 +303,7 @@ index d5a077532..8e66527aa 100644
  	return 0;
  }
  
-@@ -940,8 +1095,7 @@ static int ps5_fan_hwmon_suspend(struct device *dev)
+@@ -940,8 +1115,7 @@ static int ps5_fan_hwmon_suspend(struct device *dev)
  	mutex_unlock(&data->lock);
  	cancel_delayed_work_sync(&data->work);
  	mutex_lock(&data->lock);
@@ -267,7 +313,7 @@ index d5a077532..8e66527aa 100644
  	mutex_unlock(&data->lock);
  	if (ret) {
  		mutex_lock(&data->lock);
-@@ -958,14 +1112,10 @@ static int ps5_fan_hwmon_resume(struct device *dev)
+@@ -958,14 +1132,10 @@ static int ps5_fan_hwmon_resume(struct device *dev)
  	int ret;
  
  	mutex_lock(&data->lock);
@@ -283,7 +329,7 @@ index d5a077532..8e66527aa 100644
  	mutex_unlock(&data->lock);
  	schedule_delayed_work(&data->work, PS5_CONTROL_INTERVAL);
  	return ret;
-@@ -989,8 +1139,7 @@ static void ps5_fan_hwmon_shutdown(struct platform_device *pdev)
+@@ -989,8 +1159,7 @@ static void ps5_fan_hwmon_shutdown(struct platform_device *pdev)
  	mutex_unlock(&data->lock);
  	cancel_delayed_work_sync(&data->work);
  	mutex_lock(&data->lock);
