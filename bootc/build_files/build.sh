@@ -98,6 +98,7 @@ if [ ! -e /usr/sbin/kexec ]; then
     install -Dm755 "$CTX/build_files/kexec-shim" /usr/bin/kexec
 fi
 bash "$CTX/deck/tools/bt-mainconf.sh" /etc/bluetooth/main.conf
+bash "$CTX/deck/tools/automount-skip-mounted.sh"
 
 cp -a "$CTX/system_files/." /
 
