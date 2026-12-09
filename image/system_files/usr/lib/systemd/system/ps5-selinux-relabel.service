@@ -2,8 +2,8 @@
 Description=SELinux labels for files written while SELinux was off (once)
 DefaultDependencies=no
 ConditionSecurity=selinux
-ConditionPathExists=!/var/lib/ps5-bazzite-deck/selinux-labeled
-RequiresMountsFor=/var
+ConditionPathExists=!/var/lib/ps5-bazzite-deck/selinux-labeled-2
+RequiresMountsFor=/var /boot
 After=systemd-remount-fs.service ostree-remount.service
 Before=sysinit.target systemd-tmpfiles-setup.service systemd-journal-flush.service systemd-update-done.service
 Before=shutdown.target

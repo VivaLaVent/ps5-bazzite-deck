@@ -2,6 +2,11 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.4.9] – unreleased
+Pre-release.
+- SELinux: Decky Loader starts again. The one-time labelling reset `~/homebrew/services/PluginLoader` to the home folder's label, which a service may not run; it gets `bin_t`, as Bazzite's Decky installer gives it (doopz93). `/boot` is labelled too (systemd-logind was denied `/boot/loader`). The labelling runs once more on consoles that already did it (new marker `selinux-labeled-2`)
+- ps5-report: the "crashed since the start" line gave an awk syntax error (doopz93)
+
 ## [v3.4.8] – 2026-12-09
 Pre-release.
 - Boot splash: Plymouth's theme is `spinner` instead of the default `bgrt`, which draws around the firmware's logo and showed a black screen on the PS5, which has none (dirtymisfit). On a 4K display the spinner is small

@@ -255,10 +255,10 @@ echo "  driver and network settings changed in /etc: ${ETC:-none}"
 
 echo; echo "=== System"
 echo "  cmdline: $(cat /proc/cmdline)"
-echo "  SELinux: $(getenforce 2>/dev/null || echo 'not in this kernel')$([ -e /var/lib/ps5-bazzite-deck/selinux-labeled ] && echo ', labelled'), root: $(findmnt -no FSTYPE / 2>/dev/null)$(grep -qs composefs /proc/mounts && echo ' (composefs)')"
+echo "  SELinux: $(getenforce 2>/dev/null || echo 'not in this kernel')$([ -e /var/lib/ps5-bazzite-deck/selinux-labeled-2 ] && echo ', labelled'), root: $(findmnt -no FSTYPE / 2>/dev/null)$(grep -qs composefs /proc/mounts && echo ' (composefs)')"
 echo "  session: $(pgrep -a gamescope | head -1 | cut -c1-80)$(pgrep -a startplasma | head -1 | cut -c1-60)"
 # Game Mode falling back to the desktop: what crashed since the start, and gamescope's last complaints
-CRASHED=$(sudo coredumpctl -q --no-pager -S "$(uptime -s)" -F COREDUMP_EXE 2>/dev/null | sed 's#.*/##' | sort | uniq -c | sort -rn | head -5 | awk '{printf "%s%s (%d)", NR > 1 ? ", " : "", $2, $1}')
+CRASHED=$(sudo coredumpctl -q --no-pager -S "$(uptime -s)" -F COREDUMP_EXE 2>/dev/null | sed 's#.*/##' | sort | uniq -c | sort -rn | head -5 | awk '{printf "%s%s (%d)", (NR > 1 ? ", " : ""), $2, $1}')
 echo "  crashed since the start: ${CRASHED:-none}"
 sudo journalctl -b "_UID=$(id -u)" --no-pager -o cat 2>/dev/null | grep -i gamescope | grep -iE 'error|fail|abort|crash|segfault' | tail -6 | sed 's/^/  gamescope: /'
 echo "  boot: $(systemd-analyze 2>/dev/null | head -1)"
