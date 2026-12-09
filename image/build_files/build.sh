@@ -179,6 +179,10 @@ grep -qx 'VARIANT_ID=ps5-bazzite-deck' /usr/lib/os-release && grep -qx "BUILD_ID
 O=/usr/libexec/ogc/os-update
 [ ! -f "$O" ] || { sed -i '/^if ! command -v uupd/i exit 7' "$O"; grep -qx 'exit 7' "$O"; }
 
+# Plymouth's default theme (bgrt) draws around the firmware's logo, and the PS5 has none: a black screen until Game
+# Mode (dirtymisfit). spinner is the same animation with Bazzite's logo, without the firmware picture.
+if command -v plymouth-set-default-theme >/dev/null; then plymouth-set-default-theme spinner; else echo "::warning::no plymouth-set-default-theme: the boot splash stays black"; fi
+
 # --- initramfs last (amdgpu loads from it), as Bazzite's build-initramfs.sh
 mkdir -p /var/roothome   # /root links here; dracut fails without it
 cp /usr/lib/os-release /tmp/os-release

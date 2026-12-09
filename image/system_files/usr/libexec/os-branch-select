@@ -9,7 +9,7 @@ current() {
     ref=$(bootc status --format=json 2>/dev/null | jq -r '.spec.image.image // .status.booted.image.image.image // empty')
     [ "${ref##*:}" = beta ] && echo beta || echo rel
 }
-# runcon only works with SELinux active, which the PS5 kernel doesn't have
+# runcon only works with SELinux active: images up to v3.4.6 ran without it
 switch() {
     if selinuxenabled 2>/dev/null; then runcon system_u:unconfined_r:unconfined_t:s0 bootc switch "$IMG:$1"
     else bootc switch "$IMG:$1"; fi
