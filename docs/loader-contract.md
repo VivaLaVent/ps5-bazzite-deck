@@ -14,6 +14,7 @@ and in the release notes.
 | `initrd.img` | loader | its initramfs. The loader appends what it dumps (below) to it in memory: the PS5 Pro GPU firmware where amdgpu loads it, the Wi-Fi firmware and the pairing export under `/ps5`. `ps5-dumps` copies all of it to `/run/ps5` before the initramfs ends, in this table's layout; a warm reboot (`ps5-kexec`) appends the GPU firmware from there, since it starts without the loader |
 | `cmdline.txt` | loader | one line: the boot entry's options, then any options you added; yours are kept across updates |
 | `vram.txt` | loader | VRAM size in hex bytes: 2 GB (`0x80000000`), from the disk image and once on existing installs (`ps5-first-boot`) |
+| `lowmem_reclaim.txt` | loader | absent normally. Containing `tmr` on a 13.60 base or Slim retail console: the 1008 MiB at `0x01000000`–`0x3fffffff` that the loader keeps reserved becomes RAM, except the trusted memory regions (TMRs) inside it, which the loader reads at wake on every boot. If it can't read them, the range stays reserved. Not written by `ps5-bootc-sync`; delete it to go back |
 | `ostree/<id>/vmlinuz`, `initramfs.img`, `cmdline.txt` | you, for a manual rollback | the other deployments bootc keeps (normally the previous one); `<id>` is 12 hex characters |
 | `path-override.txt` | loader | absent normally. Its presence means a manual rollback: `bzImage=ostree/<id>/vmlinuz` and `initrd.img=ostree/<id>/initramfs.img`, and `ps5-bootc-sync` leaves the partition alone |
 | `ROLLBACK.txt` | you | how to start the previous deployment from a PC |
