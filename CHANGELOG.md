@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.4.9] – unreleased
+## [v3.4.9] – 2026-12-09
 Pre-release.
 - SELinux: Decky Loader starts again. The one-time labelling reset `~/homebrew/services/PluginLoader` to the home folder's label, which a service may not run; it gets `bin_t`, as Bazzite's Decky installer gives it (doopz93). `/boot` is labelled too (systemd-logind was denied `/boot/loader`). The labelling runs once more on consoles that already did it (new marker `selinux-labeled-2`)
 - ps5-report: the "crashed since the start" line gave an awk syntax error (doopz93)
