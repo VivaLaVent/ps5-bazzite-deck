@@ -2,6 +2,10 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.4.10] – unreleased
+Pre-release.
+- Loader back to soniciso1's `18e3757` with our four patches, as up to v3.4.6: `2b6c410` (v3.4.7 to v3.4.9) did not start Linux on a Slim on 11.20, which v3.4.6's loader does (wfelix). It is the second time `2b6c410` goes (v3.3.1: PS5 Pro on 13.60 and 12.00). With it go the Pro's DDR5 as RAM on 13.60 and 8.xx/9.xx support. The loader's inputs are byte-identical to v3.4.6's, so that release's ELF is reused: upstream no longer serves `18e3757`, so v3.4.6's release has to stay on GitHub while this loader is in use
+
 ## [v3.4.9] – 2026-12-09
 Pre-release.
 - SELinux: Decky Loader starts again. The one-time labelling reset `~/homebrew/services/PluginLoader` to the home folder's label, which a service may not run; it gets `bin_t`, as Bazzite's Decky installer gives it (doopz93). `/boot` is labelled too (systemd-logind was denied `/boot/loader`). The labelling runs once more on consoles that already did it (new marker `selinux-labeled-2`)
