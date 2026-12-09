@@ -4,6 +4,8 @@ Changes per release. Upstream versions are in each release's `VERSIONS.md`.
 
 ## [v3.4.7] – unreleased
 Pre-release.
+- Loader: soniciso1's ps5-linux-loader `2b6c410` (from `18e3757`). The PS5 Pro on 13.60 uses its DDR5 as RAM: the e820 keeps only the hypervisor carveout reserved, found from the EFI memory map, and the console reports 17.44 GiB instead of 15.47 (measured there on a 13.60 Pro). System software 8.00 to 9.60 is supported for retail and devkit consoles (tested there on a 9.60 devkit). Our `0005` (the dumped files appended to the initrd) is upstream now and dropped; `0001` to `0003` apply unchanged, and the shellcode headers stay byte-identical to the unpatched build. The loader is built again instead of reused
+- Boot splash (dirtymisfit): `plymouth.ignore-serial-consoles` in the image's kernel options. `console=ttyTitania0` counts as a serial console, so Plymouth showed boot text instead of Bazzite's splash. Installs get it with `bootc upgrade`, or from `ps5-kargs-restore` after `rpm-ostree upgrade`
 - `ps5-report`: one kargs.d entry can hold several options (Bazzite's `quiet rhgb`), so both were reported missing while on the command line (dirtymisfit); a value changed on purpose no longer counts as missing, as `ps5-kargs-restore` already saw it. The check is `ps5-report --kargs DIR CMDLINE`, with a property test
 - `ps5-report`: what crashed since the start (`coredumpctl`) and gamescope's last errors, for Game Mode falling back to the desktop
 

@@ -47,8 +47,9 @@ check "a missing second console= is restored" "$(run G "$(drop console=tty0)")" 
 # an option the new image adds, which the old command line never had
 python3 -I - "$D" <<'PY'
 import sys; d=sys.argv[1]
-t=open(d+"/kargs.d/10-ps5.toml").read().replace('"init_on_alloc=0"]','"init_on_alloc=0", "newkarg=1"]')
-open(d+"/kargs.d/10-ps5.toml","w").write(t)
+t=open(d+"/kargs.d/10-ps5.toml").read()
+assert t.count('"]\n') == 1
+open(d+"/kargs.d/10-ps5.toml","w").write(t.replace('"]\n', '", "newkarg=1"]\n'))
 PY
 check "an option the new image adds is added" "$(run H "$FULL")" "newkarg=1"
 

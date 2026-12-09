@@ -33,4 +33,4 @@ Promote a tested pre-release with `bash tools/release.sh --promote vX.Y[.Z]`: it
 
 The kernel is only rebuilt when `build.sh` or a file in `patches/` changes; otherwise the RPM of the release built from the same files is reused (`linux-ps5-kernel.inputs`), which saves the kernel's 13 minutes.
 
-The loader is only rebuilt when `loader/pins.env`, `loader/build.sh` or a file in `loader/patches/` changes; otherwise the last release's ELF is reused. A rebuild needs the pinned commit from `LOADER_REPO`, and soniciso1's repository no longer has `18e3757` (its history was rewritten in November 2026): leave those files byte-identical, comments included, until `LOADER_REPO` points at a repository that has the commit.
+The loader is only rebuilt when `loader/pins.env`, `loader/build.sh` or a file in `loader/patches/` changes; otherwise the last release's ELF is reused. A rebuild needs the pinned commit from `LOADER_REPO`. If that repository rewrites its history again (soniciso1's did in November 2026, dropping `18e3757`), leave those files byte-identical, comments included, until the pin names a commit it has.
