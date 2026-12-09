@@ -35,8 +35,9 @@ stays under `ostree/`, with `ROLLBACK.txt` for starting it from a PC. The files 
 - **Kernel**: the PS5 kernel replaces Bazzite's, with the same packages removed and the initramfs built as Bazzite
   builds it, plus two dracut modules: `ps5-dumps` (the firmware and pairings the loader puts in the initrd, to
   `/run/ps5`) and `ps5-ostree-path` (a deployment under the other `boot.N` on M.2 installs). Bazzite's out-of-tree
-  drivers went with its kernel; `image/kmods/` builds them again for ours (`modules.list`). The GPU's `cyan_skillfish`
-  firmware is stored unpacked, because amdgpu writes into it on the PS5.
+  drivers went with its kernel; `image/kmods/` builds every one of them again for ours (`modules.list`). SELinux and
+  composefs as on Bazzite, with `ps5-selinux-relabel` labelling once what earlier images wrote without SELinux. The
+  GPU's `cyan_skillfish` firmware is stored unpacked, because amdgpu writes into it on the PS5.
 - **Boot partition**: `ps5-bootc-sync`, `boot-efi.mount` and the `/dev/ps5-boot` rule; `ps5-kargs-restore` (the
   image's kernel options after `rpm-ostree upgrade`); `ps5-first-boot` (2 GB VRAM); `ps5-grow-root` with
   `cloud-utils-growpart`, the one package added.
@@ -65,9 +66,9 @@ stays under `ostree/`, with `ROLLBACK.txt` for starting it from a PC. The files 
 
 ### Bazzite parts that don't fit the PS5
 
-- Off: `bazzite-hardware-setup` (x86 kernel options), `bootloader-update` and greenboot (GRUB), composefs (the
-  kernel has no EROFS), Steam's OS update check (Bazzite's updater needs SELinux, which the PS5 kernel doesn't run),
-  `bazzite-rollback-helper` (it rebases to images without the PS5 kernel).
+- Off: `bazzite-hardware-setup` (x86 kernel options), `bootloader-update` and greenboot (GRUB), Steam's OS update
+  check (updates are `sudo bootc upgrade`; Bazzite's updater needs SELinux, on the PS5 since v3.4.7, so this can come
+  back once that is confirmed), `bazzite-rollback-helper` (it rebases to images without the PS5 kernel).
 - Steam's OS Update Channel switches between this image's `:stable` and `:beta` (`os-branch-select`).
 - Identity: `os-release` and `image-info.json` name this image, its channel and where to get help.
 - The emergency and rescue shells open without a root password; SSH and the text consoles on tty2 to tty6 are on.

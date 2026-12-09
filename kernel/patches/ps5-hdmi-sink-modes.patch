@@ -1,0 +1,134 @@
+PS5 HDMI: the sink's own 1440p timings on VERDE, and the range limit as the TMDS clock (from PS5-CachyOS)
+
+Ported from abrocoma's PS5-CachyOS patches 0007 and 0008 into our display stack.
+
+- hdmi.verde_1440p_high (default on): VERDE's 1440p setup takes the timing from the DP stream, so the
+  sink's own 1440p timings are offered too, not only the bridge's 2720-wide ones: 1440p144 and 165 on
+  monitors. Within the sink's TMDS clock, and above 340 MHz only when the sink does scrambling.
+  PS5-CachyOS tested 1440p120 and 144 on a Slim (its issue #11).
+- hdmi.range_clock (default on): an EDID without a max TMDS clock was held to 165 MHz. The range limits
+  descriptor's max pixel clock (at most 340 MHz) is used instead, for the VERDE 1440p timings above and
+  for VERDE's deep colour limit. FLAVA3 had no 165 MHz cap on its manual timings, and the manual sync fix
+  of 0007 is already in ps5-display.patch.
+
+Compiles with W=1 on 7.3.8 with the full series; not run on a console here.
+---
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 356af11f0..4afed4a6c 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -132,6 +132,8 @@ static u8 dp_polarity;
+ static u8 dp_ch_swap;
+ static bool scrambling;
+ static bool sink_scdc;		/* the sink's EDID has an HDMI Forum VSDB with SCDC */
++static unsigned int sink_range_khz;	/* max pixel clock of the EDID's range limits descriptor, 0 without one */
++static unsigned int sink_tmds_khz;	/* the sink's TMDS limit at the last probe (ps5_sink_tmds_khz()) */
+ 
+ static u8 last_edid_id[10];
+ 
+@@ -2054,6 +2056,19 @@ static void initVerdeStatus(u8 status)
+ 	i2c_exec();
+ }
+ 
++/* The base block's range limits descriptor: its max pixel clock in kHz, 0 without one */
++static unsigned int edid_range_khz(const u8 *e, int len)
++{
++	int d;
++
++	if (len < 128)
++		return 0;
++	for (d = 54; d <= 108; d += 18)
++		if (!e[d] && !e[d + 1] && e[d + 3] == 0xfd)
++			return e[d + 9] * 10000;
++	return 0;
++}
++
+ /* status 0: no reset requests, the writes initVerde() always made */
+ static void initVerde(void)
+ {
+@@ -2776,6 +2791,40 @@ u32 getHdmiDpAudioN(u32 default_n)
+ }
+ EXPORT_SYMBOL(getHdmiDpAudioN);
+ 
++/*
++ * Monitors whose EDID has no max TMDS clock were held to 165 MHz, which drops 1080p75 (174.5 MHz) and the like.
++ * The range limits descriptor names the most the monitor takes; without scrambling at most 340 MHz (PS5-CachyOS).
++ */
++static bool range_clock = true;
++module_param(range_clock, bool, 0644);
++MODULE_PARM_DESC(range_clock, "Without a max TMDS clock in the EDID, up to the range limit's max pixel clock (at most 340 MHz) instead of 165 MHz (default on)");
++
++static unsigned int ps5_sink_tmds_khz(const struct drm_display_info *info)
++{
++	unsigned int khz = READ_ONCE(sink_range_khz);
++
++	if (info->max_tmds_clock)
++		return info->max_tmds_clock;
++	if (!READ_ONCE(range_clock) || !khz)
++		return 165000;
++	return clamp(khz, 165000U, 340000U);
++}
++
++/*
++ * VERDE's 1440p setup takes the timing from the DP stream, so the sink's own 1440p timings work too: 1440p144 on
++ * monitors, which the bridge's 2720-wide timing doesn't reach. Tested on a Slim by PS5-CachyOS (abrocoma).
++ */
++static bool verde_1440p_high = true;
++module_param(verde_1440p_high, bool, 0644);
++MODULE_PARM_DESC(verde_1440p_high, "VERDE: the sink's own 1440p timings, e.g. 1440p144, within its TMDS clock (default on)");
++
++/* Exactly one hsync and one vsync polarity */
++static bool hdmi_sync_plain(const struct drm_display_mode *mode)
++{
++	return hweight32(mode->flags & (DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC)) == 1 &&
++	       hweight32(mode->flags & (DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC)) == 1;
++}
++
+ /* Above 340 MHz the bridge scrambles at a 1/40 clock ratio, as for 4K60 */
+ static bool hdmi_mode_is_hi_rate(const struct drm_display_mode *mode)
+ {
+@@ -2799,6 +2848,10 @@ bool isHdmiModeValid(const struct drm_display_mode *mode, int force_1080p)
+ 		return false;
+ 	if (hdmi_mode_is_preset(mode))
+ 		return true;
++	if (hdmi_ic_type == HDMI_IC_TYPE_VERDE && mode->hdisplay == 2560 && mode->vdisplay == 1440)
++		return READ_ONCE(verde_1440p_high) && !vic && hdmi_sync_plain(mode) &&
++		       mode->hsync_end > mode->hsync_start && mode->vsync_end > mode->vsync_start &&
++		       mode->clock <= READ_ONCE(sink_tmds_khz) && (!hdmi_mode_is_hi_rate(mode) || sink_scdc);
+ 	/* other 1440p timings only above 340 MHz, as in rmux's tree; below, the bridge's own (2720 total) */
+ 	if (mode->hdisplay == 2560 && mode->vdisplay == 1440 && !hdmi_mode_is_hi_rate(mode))
+ 		return false;
+@@ -2905,6 +2958,7 @@ int ps5_hdmi_add_modes(struct drm_connector *connector)
+ 		}
+ 	}
+ 
++	WRITE_ONCE(sink_tmds_khz, ps5_sink_tmds_khz(info));
+ 	list_for_each_entry(m, &connector->probed_modes, head) {
+ 		max_hz = max(max_hz, drm_mode_vrefresh(m));
+ 		if (m->vdisplay >= 1440 && m->hdisplay >= 2560)
+@@ -3076,7 +3130,7 @@ EXPORT_SYMBOL(ps5_hdmi_verde_frl_deep);
+ /*
+  * Highest bpc amdgpu may try for @mode; FLAVA3 keeps the requested value. On VERDE the HDMI side runs at
+  * the sink's TMDS clock: 8/10/12 bpc RGB need clock, clock * 1.25 and clock * 1.5, capped at 600 MHz, at
+- * 340 MHz without SCDC scrambling (a missing max TMDS clock means 165 MHz). Without verde_deep_colour it is
++ * 340 MHz without SCDC scrambling (a missing max TMDS clock: ps5_sink_tmds_khz()). Without verde_deep_colour it is
+  * 8, except 2160p60 over FRL (verde_frl), which keeps the request up to 12.
+  */
+ unsigned int ps5_hdmi_bpc_limit(const struct drm_display_mode *mode,
+@@ -3095,7 +3149,7 @@ unsigned int ps5_hdmi_bpc_limit(const struct drm_display_mode *mode,
+ 		return min(requested, 12U);
+ 	if (!READ_ONCE(verde_deep_colour))
+ 		return min(requested, 8U);
+-	khz = min(info->max_tmds_clock ?: 165000, 600000);
++	khz = min(ps5_sink_tmds_khz(info), 600000U);
+ 	if (!info->hdmi.scdc.supported || !info->hdmi.scdc.scrambling.supported)
+ 		khz = min(khz, 340000U);
+ 	for (bpc = 12; bpc > 8; bpc -= 2)
+@@ -3494,6 +3548,7 @@ void hdmi_notification_handler(struct icc_msg *msg)
+ 			}
+ 			drm_edid_free(old);
+ 			sink_scdc = edid_has_scdc(&msg->data[4], length);
++			WRITE_ONCE(sink_range_khz, edid_range_khz(&msg->data[4], length));
+ 			WRITE_ONCE(sink_hf_vrr, edid_hf_vrr(&msg->data[4], length));
+ 			ps5_vrr_save_edid(msg);
+ 			pr_info("got real edid\n");

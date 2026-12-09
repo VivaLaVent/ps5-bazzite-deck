@@ -1,0 +1,27 @@
+name: Kmods check
+# Temporary, removed before the merge: the image's kmods stage against the v3.4.6 kernel, in Bazzite's image.
+on:
+  push:
+    branches: [work/v3.4.7]
+    paths: [image/kmods/**, .github/workflows/kmods-check.yml]
+
+jobs:
+  kmods:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache; df -h /
+      - name: Kernel RPM
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v3.4.6 --repo "$GITHUB_REPOSITORY" -p 'linux-ps5-*.rpm' -D image/rpm
+      - name: Build
+        run: |
+          # these three need kernel options that come with v3.4.7's kernel (ACPI EC, battery hooks, videobuf2 SG)
+          sed -i '/^\(system76-driver\|ayaneo-platform\|sc0710\) /d' image/kmods/modules.list
+          podman build -f image/Containerfile --target kmods -t kmods .
+          podman run --rm kmods sh -c 'cat /out/VERSION; find /out -name "*.ko" | sort'

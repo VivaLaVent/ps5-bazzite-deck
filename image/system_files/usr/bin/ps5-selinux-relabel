@@ -1,0 +1,13 @@
+#!/bin/sh
+# Images up to v3.4.6 ran a kernel without SELinux, so what was written since the install (Wi-Fi networks, users,
+# Steam) has no label, and SELinux keeps services like NetworkManager away from unlabeled files. At the first start
+# with SELinux: label /etc and /var once, permissive meanwhile. /usr and /boot come labeled with the image.
+# Again after using a v3.4.6 or older deployment: sudo rm the marker below, then restart.
+M=/var/lib/ps5-bazzite-deck/selinux-labeled
+was=$(getenforce)
+echo "ps5-selinux-relabel: labelling /etc and /var once (SELinux $was)" > /dev/kmsg
+[ "$was" = Enforcing ] && setenforce 0
+restorecon -R -x -T 0 /etc /var 2>&1 | tail -5
+[ "$was" = Enforcing ] && setenforce 1
+mkdir -p "${M%/*}" && touch "$M"
+echo "ps5-selinux-relabel: done, SELinux $(getenforce)" > /dev/kmsg

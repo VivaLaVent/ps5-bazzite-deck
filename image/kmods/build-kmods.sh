@@ -1,8 +1,7 @@
 #!/bin/bash
-# Bazzite's out-of-tree modules are built for its kernel and go with it (build.sh removes kmod-*); the ones for
-# games and streaming are built here for ours (modules.list), against the build tree in our kernel package.
-# Each is optional: when its source is gone, its tag no longer names the pinned commit or it doesn't build,
-# the image is built without it and a warning. VERSION in the output names what is in.
+# Bazzite's out-of-tree modules are built for its kernel and go with it (build.sh removes kmod-*); every one of them
+# is built here for ours (modules.list), against the build tree in our kernel package. A driver whose source is
+# gone is left out with a warning; one that no longer compiles stops the build. VERSION in the output names what is in.
 set -euo pipefail
 OUT=$1
 M=$(dirname "$(readlink -f "$0")")
@@ -16,22 +15,40 @@ B=$W/usr/lib/modules/$KVER/build
 [ -f "$B/Module.symvers" ] || none "no build tree in the kernel package"
 dnf5 -y install --setopt=install_weak_deps=False gcc make >/dev/null || none "gcc and make didn't install"
 
-# name repo tag commit dir module...; every failure returns 1 (errexit is off inside an if)
+# RPM Fusion's wl-kmod: Broadcom's tarball (RPM Fusion's copy first, checked against its sources file), then the
+# spec's patches in the spec's order. 1: source not available, 2: a patch no longer applies.
+prep_wl() {
+    local src=$1 f=hybrid-v35_64-nodebug-pcoem-6_30_223_271.tar.gz md5 n p
+    md5=$(awk -v f="$f" '$2 == f {print $1}' "$src/sources")
+    [ -n "$md5" ] || return 1
+    curl -fsSL --retry 3 -o "$W/$f" "https://pkgs.rpmfusion.org/repo/pkgs/nonfree/wl-kmod/$f/$md5/$f" ||
+        curl -fsSL --retry 3 -o "$W/$f" "https://docs.broadcom.com/docs-and-downloads/docs/linux_sta/$f" || return 1
+    echo "$md5  $W/$f" | md5sum -c --quiet || return 1
+    BDIR=$W/wl
+    mkdir -p "$BDIR" && tar -xzf "$W/$f" -C "$BDIR" || return 1
+    for n in $(sed -n 's/^%patch -P *\([0-9]*\) .*/\1/p' "$src/wl-kmod.spec"); do
+        p=$(sed -n "s/^Patch$n: *//p" "$src/wl-kmod.spec")
+        (cd "$BDIR" && GIT_DIR=/nonexistent git apply -p1 "$src/$p") || { echo "wl: $p doesn't apply"; return 2; }
+    done
+}
+
+# name repo tag commit dir module...: fetched at the pinned commit (the tag is what VERSION shows)
 build() {
-    local name=$1 repo=$2 tag=$3 commit=$4 dir=$5 src=$W/src/$1 m
+    local name=$1 repo=$2 tag=$3 commit=$4 dir=$5 src=$W/src/$1 m rc
     shift 5
-    git clone -q --depth 1 --branch "$tag" --recurse-submodules --shallow-submodules \
-        "https://github.com/$repo" "$src" 2>/dev/null || { echo "$name: $repo $tag not available"; return 1; }
-    [ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || { echo "$name: $tag is no longer $commit"; return 1; }
-    make -C "$B" M="$src/$dir" modules > "$W/$name.log" 2>&1 || { tail -15 "$W/$name.log"; echo "$name: does not build"; return 2; }
+    { git init -q "$src" && git -C "$src" fetch -q --depth 1 "https://github.com/$repo" "$commit" &&
+        git -C "$src" checkout -q FETCH_HEAD; } 2>/dev/null || { echo "$name: $repo $commit not available"; return 1; }
+    # only the submodules the module itself needs (Looking Glass's others aren't all on GitHub)
+    git -C "$src" submodule -q update --init --depth 1 -- "$dir" 2>/dev/null || { echo "$name: submodules not available"; return 1; }
+    BDIR=$src/$dir
+    if declare -F "prep_$name" >/dev/null; then
+        "prep_$name" "$src" || { rc=$?; echo "$name: not prepared"; return "$rc"; }
+    fi
+    make -C "$B" M="$BDIR" modules > "$W/$name.log" 2>&1 || { tail -15 "$W/$name.log"; echo "$name: does not build"; return 2; }
     mkdir -p "$OUT/$name" || return 1
     for m in "$@"; do
-        install -m644 "$src/$dir/$m.ko" "$OUT/$name/" || return 1
+        install -m644 "$BDIR/$m.ko" "$OUT/$name/" || return 2
     done
-    if [ "$name" = xpadneo ]; then
-        install -m644 -t "$OUT/$name" "$src"/hid-xpadneo/etc-udev-rules.d/*.rules \
-            "$src"/hid-xpadneo/etc-modprobe.d/*.conf || return 1
-    fi
 }
 
 grep -v '^[[:space:]]*#' "$M/modules.list" | while read -r name repo tag commit dir mods; do
@@ -42,7 +59,6 @@ grep -v '^[[:space:]]*#' "$M/modules.list" | while read -r name repo tag commit 
     else
         rc=$?
         rm -rf "${OUT:?}/${name:?}"
-        # a driver whose source is gone is left out; one that no longer compiles stops the build (a kernel change broke it)
         if [ "$rc" = 2 ]; then echo "::error::$name $tag doesn't build against this kernel"; touch "$W/failed"; continue; fi
         echo "::warning::$name $tag left out of the image (source not available)"
     fi

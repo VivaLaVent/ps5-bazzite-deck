@@ -39,15 +39,11 @@ rm -f /etc/systemd/system/ps5-stage-gpu-firmware.service /etc/systemd/system/mul
 rm -f /etc/systemd/system/bluetooth.service.wants/ps5-bt-sync.service
 
 # out-of-tree modules built for this kernel (kmods/modules.list): Bazzite's own went with its kernel.
-# Their udev rules and options come with Bazzite's packages, which are not kmod-*; xpadneo, not in Bazzite, brings its own.
+# Their udev rules, options and user-space parts come with Bazzite's packages, which are not kmod-*.
 for d in "$CTX"/kmods/*/; do
     [ -d "$d" ] || continue
     install -Dm644 -t "/usr/lib/modules/$KVER/extra/$(basename "$d")" "$d"*.ko
 done
-if [ -d "$CTX/kmods/xpadneo" ]; then
-    install -Dm644 -t /usr/lib/udev/rules.d "$CTX"/kmods/xpadneo/*.rules
-    install -Dm644 -t /usr/lib/modprobe.d "$CTX"/kmods/xpadneo/*.conf
-fi
 # Bazzite blacklists the kernel's hid_logitech for new-lg4ff: keep the two together, or Logitech wheels have no driver
 if [ -d "$CTX/kmods/new-lg4ff" ]; then
     grep -qsx 'blacklist hid_logitech' /usr/lib/modprobe.d/new-lg4ff.conf || echo 'blacklist hid_logitech' > /usr/lib/modprobe.d/new-lg4ff.conf
@@ -106,7 +102,7 @@ systemctl enable \
     boot-efi.mount ps5-bootc-sync.service ps5-grow-root.service ps5-kargs-restore.service \
     ps5-bt-connectable.service ps5-bt-pro-addr.service \
     ps5-bt-revive.service ps5-bt-import.service ps5-perf.service ps5-first-boot.service \
-    ps5-wifi-repair.service ps5-bootc-channel.service ps5-swapfile.service \
+    ps5-wifi-repair.service ps5-bootc-channel.service ps5-swapfile.service ps5-selinux-relabel.service \
     sshd.service
 # The Game Mode hook (/etc/gamescope-session-plus/sessions.d/steam) relies on these in Bazzite's session script
 for k in CLIENT_CONFIG_DIR_ETC post_gamescope_start gamescope_pid; do
@@ -155,14 +151,9 @@ directmesh=$(cat "$CTX/radv/directmesh/VERSION" 2>/dev/null || echo none)
 kmods=$(sed -z 's/\n/, /g; s/, $//' "$CTX/kmods/VERSION" 2>/dev/null || echo none)
 EOF
 
-# no EROFS in the PS5 kernel, so no composefs: ostree bind-mounts the deployment
-C=/usr/lib/ostree/prepare-root.conf
-if grep -q '^\[composefs\]' "$C" 2>/dev/null; then
-    sed -i '/^\[composefs\]/,/^\[/ s/^enabled *=.*/enabled = no/' "$C"
-else
-    printf '[composefs]\nenabled = no\n' >> "$C"
-fi
-cat "$C"
+# composefs and SELinux as Bazzite has them; the kernel has EROFS and SELinux since v3.4.7
+grep -A2 '^\[composefs\]' /usr/lib/ostree/prepare-root.conf || echo "::warning::no [composefs] in prepare-root.conf"
+grep -qx 'SELINUX=enforcing' /etc/selinux/config || echo "::warning::SELinux is not enforcing in Bazzite's /etc/selinux/config"
 
 # --- identity: "deck" in image-name keeps Bazzite's deck setup; Steam's own branding
 I=/usr/share/ublue-os/image-info.json

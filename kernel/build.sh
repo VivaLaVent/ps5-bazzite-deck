@@ -62,7 +62,9 @@ cfg() { local o=${1%%=*}; o=${o#\# }; o=${o% is not set}; sed -i "/^$o=/d; /^# $
 cfg '# CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT is not set'   # KHO's default scratch (~1.6 GiB of movable-only CMA) is unusable for GPU buffers; ps5-kexec needs no handover
 cfg 'CONFIG_LOCALVERSION="-viva"'
 cfg CONFIG_SUSPEND=y
-cfg 'CONFIG_LSM="landlock,lockdown,yama,integrity,apparmor,bpf"'
+cfg 'CONFIG_LSM="landlock,lockdown,yama,integrity,selinux,bpf"'   # SELinux as on Bazzite (rmux's list started AppArmor)
+cfg CONFIG_EROFS_FS=y                   # composefs, as on Bazzite: an EROFS image over overlayfs, mounted from the initrd
+cfg CONFIG_OVERLAY_FS=y
 cfg CONFIG_DEBUG_INFO_BTF=y
 cfg CONFIG_USB_AUTOSUSPEND_DELAY=-1
 cfg CONFIG_LOG_BUF_SHIFT=20
@@ -73,6 +75,12 @@ cfg CONFIG_MT7921E=m
 cfg '# CONFIG_PS5_GPUFREQ is not set'   # rmux's GPU clock driver: replaced by upstream's governor (drivers/ps5/gpufreq.c)
 cfg CONFIG_NF_CONNTRACK_NETBIOS_NS=m    # firewalld's samba-client service
 for o in LOGITECH_FF LOGIRUMBLEPAD2_FF LOGIG940_FF LOGIWHEELS_FF; do cfg "CONFIG_$o=y"; done   # wheel force feedback
+# what Bazzite's out-of-tree drivers link against (image/kmods): ACPI EC and battery hooks (System76, AYANEO), and
+# videobuf2's scatter-gather helper (Elgato's sc0710), which only drivers select: tw68 is the smallest that does
+cfg CONFIG_ACPI_EC=y
+cfg CONFIG_ACPI_BATTERY=m
+cfg CONFIG_MEDIA_PCI_SUPPORT=y
+cfg CONFIG_VIDEO_TW68=m
 git clone -q --branch "$KERNEL_TAG" --depth 1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git work/linux73
 # rmux's patch without the files Linux 7.3.6 and 7.3.8 changed under it: patches/ps5-rmux.patch carries his part of them
 AMD=drivers/gpu/drm/amd
@@ -87,7 +95,7 @@ git -C work/linux73 -c user.name=ps5-bazzite-deck -c user.email=ps5-bazzite-deck
 git -C work/linux73 -c user.name=ps5-bazzite-deck -c user.email=ps5-bazzite-deck@users.noreply.github.com tag -f -a "$KERNEL_TAG" -m "$KERNEL_TAG with PS5 patches"
 cp work/ps5-linux-patches/.config work/linux73/.config
 cp -r work/ps5-linux-patches work/linux73/ps5-linux-patches
-grep -E '^CONFIG_LSM=|^CONFIG_DEBUG_INFO_BTF=|^CONFIG_MT7921E=|^CONFIG_MODULE_ALLOW_BTF_MISMATCH=|^CONFIG_NF_CONNTRACK_NETBIOS_NS=|^CONFIG_RTC_HCTOSYS=' work/linux73/.config
+grep -E '^CONFIG_LSM=|^CONFIG_DEBUG_INFO_BTF=|^CONFIG_MT7921E=|^CONFIG_MODULE_ALLOW_BTF_MISMATCH=|^CONFIG_NF_CONNTRACK_NETBIOS_NS=|^CONFIG_RTC_HCTOSYS=|^CONFIG_EROFS_FS=|^CONFIG_ACPI_EC=' work/linux73/.config
 
 echo "==> 4. kernel package"
 ./build_image.sh --kernel-only --distro bazzite-deck --kernel "$PWD/work/linux73"
