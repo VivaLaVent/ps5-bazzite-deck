@@ -43,7 +43,11 @@ jobs:
         run: |
           REF=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ps5-bazzite-bootc
           # an image of another release labelled as this one would be worse than no image (#121)
-          sudo podman pull "$REF:$RELEASE" || { echo "::error::$REF:$RELEASE not found"; exit 1; }
+          for i in 1 2 3; do
+            sudo podman pull "$REF:$RELEASE" && break
+            [ "$i" != 3 ] || { echo "::error::$REF:$RELEASE could not be pulled"; exit 1; }
+            sleep $((i * 30))
+          done
           REF=$REF:$RELEASE
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
           # installs follow :beta from a pre-release and :stable from a release, not the fixed tag
