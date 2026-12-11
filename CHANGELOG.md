@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.4.12] – unreleased
+## [v3.4.12] – 2026-12-11
 Maintenance pre-release. Reuses v3.4.11's loader and kernel unchanged, so the image behaves the same.
 - A `LICENSE` file (BSD Zero Clause, the most permissive terms) for the project's own scripts and tooling. The patches under `loader/`, `kernel/` and `image/mesa/` stay under their upstream projects' licenses
 - Release tooling: the post to the removed `#bazzite-bootc-testing` Discord channel is gone from the workflows (it only failed on a 404); the stable and pre-release posts are unchanged
