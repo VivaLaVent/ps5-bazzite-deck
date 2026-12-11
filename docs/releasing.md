@@ -33,8 +33,8 @@ kernel RPM and the `:vX.Y.Z` image and redoes the disk image and loader.
 - The kernel only when a file in `kernel/` changes; otherwise the RPM of the release built from the same files is
   reused (`linux-ps5-kernel.inputs`), which saves its 13 minutes. It's named `<version>-viva` (`7.3.8-viva`).
 - The loader only when a file in `loader/` changes (`*.elf.inputs`). A rebuild needs the pinned commit from
-  `LOADER_REPO`: if that repository rewrites its history again (soniciso1's did in November 2026), leave `loader/`
-  byte-identical, comments included, until the pin names a commit it has.
+  `LOADER_REPO`: if that repository rewrites its history, leave `loader/` byte-identical, comments included, until the
+  pin names a commit it has.
 
 ## X.Y releases rebase
 

@@ -2,6 +2,10 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.4.10] – unreleased
+Pre-release.
+- Loader: moved from soniciso1's fork to the community `ps5-linux-loader` (rmuxwashere `badfe48`) with our patches 0001 to 0003. soniciso1's `2b6c410` (v3.4.7 to v3.4.9) handed the PS5 Pro's DDR5 to Linux as RAM, but the console keeps writing there, so it corrupted the drive (#135, Spadfinn), and it did not start a Slim on 11.20 (wfelix). The community loader reserves that range, as the loader up to v3.4.6 did. With it go the Pro's extra 2 GB (back to about 15.5 GB) and 8.xx/9.xx support; the Pro GPU firmware, Wi-Fi, Bluetooth pairings and 10.xx to 13.60 are unchanged. Delta's opt-in reclaim (merged as #134) is dropped with that base; it can return against a loader that reserves the live TMRs
+
 ## [v3.4.9] – 2026-12-09
 Pre-release.
 - SELinux: Decky Loader starts again. The one-time labelling reset `~/homebrew/services/PluginLoader` to the home folder's label, which a service may not run; it gets `bin_t`, as Bazzite's Decky installer gives it (doopz93). `/boot` is labelled too (systemd-logind was denied `/boot/loader`). The labelling runs once more on consoles that already did it (new marker `selinux-labeled-2`)
