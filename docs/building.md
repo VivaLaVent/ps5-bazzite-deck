@@ -22,7 +22,8 @@ drive's FAT partition, as it always has. bootc writes its boot entries to `/boot
 system. `ps5-bootc-sync` copies the default entry's kernel and initramfs to the FAT partition and writes
 `cmdline.txt` from its options, at every start (so a `bootc rollback` takes effect) and at shutdown, after ostree
 has written the entry for a staged update. Options added to `cmdline.txt` by hand are kept. The previous deployment
-stays under `ostree/`, with `ROLLBACK.txt` for starting it from a PC. The files and who writes them:
+stays under `ostree/`, with `ROLLBACK.txt` for starting it from a PC. After two starts in a row that end in the
+initramfs emergency shell, `ps5-rollback` does that by itself (below). The files and who writes them:
 [loader-contract.md](loader-contract.md).
 
 ## What the image changes
@@ -33,11 +34,18 @@ stays under `ostree/`, with `ROLLBACK.txt` for starting it from a PC. The files 
 ### PS5 hardware
 
 - **Kernel**: the PS5 kernel replaces Bazzite's, with the same packages removed and the initramfs built as Bazzite
-  builds it, plus two dracut modules: `ps5-dumps` (the firmware and pairings the loader puts in the initrd, to
-  `/run/ps5`) and `ps5-ostree-path` (a deployment under the other `boot.N` on M.2 installs). Bazzite's out-of-tree
+  builds it, plus three dracut modules: `ps5-dumps` (the firmware and pairings the loader puts in the initrd, to
+  `/run/ps5`), `ps5-ostree-path` (a deployment under the other `boot.N` on M.2 installs) and `ps5-rollback` (the
+  automatic rollback, from the emergency hook). Bazzite's out-of-tree
   drivers went with its kernel; `image/kmods/` builds every one of them again for ours (`modules.list`). SELinux and
   composefs as on Bazzite, with `ps5-selinux-relabel` labelling once what earlier images wrote without SELinux. The
   GPU's `cyan_skillfish` firmware is stored unpacked, because amdgpu writes into it on the PS5.
+- **Automatic rollback** (#114): bootc has no bootloader to count failed starts with on the PS5 (greenboot is
+  off, below), and the emergency shell has no `bootc`. `ps5-rollback` runs only when a start has ended in that
+  shell: the second time in a row it points the loader at the previous deployment as `ROLLBACK.txt` describes and
+  starts it with kexec (`ps5-kexec-load`, built with the drivers because the image has no compiler).
+  `ps5-boot-success` (`ps5-bootc-sync --confirm-boot`) then makes the running deployment the default. If the
+  previous deployment fails as well, the rollback is undone.
 - **Boot partition**: `ps5-bootc-sync`, `boot-efi.mount` and the `/dev/ps5-boot` rule; `ps5-kargs-restore` (the
   image's kernel options after `rpm-ostree upgrade`); `ps5-first-boot` (2 GB VRAM); `ps5-grow-root` with
   `cloud-utils-growpart`, the one package added.

@@ -1,11 +1,11 @@
 [Unit]
-Description=PS5: clear the failed-boot counter once the system is up
-RequiresMountsFor=/boot
-After=boot-efi.mount
+Description=PS5: this start works (clears failed-start records, finishes an automatic rollback)
+# late on purpose: the system has to be up for the start to count as working
+After=ps5-bootc-sync.service systemd-user-sessions.service network.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/ps5-boot-success
+ExecStart=-/usr/bin/ps5-bootc-sync --confirm-boot --cmdline /proc/cmdline
 
 [Install]
 WantedBy=multi-user.target

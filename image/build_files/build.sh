@@ -44,9 +44,12 @@ for d in "$CTX"/kmods/*/; do
     [ -d "$d" ] || continue
     install -Dm644 -t "/usr/lib/modules/$KVER/extra/$(basename "$d")" "$d"*.ko
 done
-# the initramfs rollback helper (90ps5-rollback) is built in the kmods stage; ships as a plain binary
-if [ -f "$CTX/kmods/ps5-kexec-load" ]; then install -Dm755 "$CTX/kmods/ps5-kexec-load" /usr/bin/ps5-kexec-load
-else echo "::warning::ps5-kexec-load missing: M.2 auto-rollback falls back to the loader path-override only"; fi
+# for the initramfs (90ps5-rollback), built with the modules because this stage has no compiler
+if [ -f "$CTX/kmods/ps5-kexec-load" ]; then
+    install -Dm755 "$CTX/kmods/ps5-kexec-load" /usr/bin/ps5-kexec-load
+else
+    echo "::warning::no ps5-kexec-load: an automatic rollback needs the loader run again"
+fi
 # Bazzite blacklists the kernel's hid_logitech for new-lg4ff: keep the two together, or Logitech wheels have no driver
 if [ -d "$CTX/kmods/new-lg4ff" ]; then
     grep -qsx 'blacklist hid_logitech' /usr/lib/modprobe.d/new-lg4ff.conf || echo 'blacklist hid_logitech' > /usr/lib/modprobe.d/new-lg4ff.conf
@@ -197,7 +200,7 @@ DRACUT_NO_XATTR=1 dracut --no-hostonly --reproducible --zstd --add ostree --add 
 # the listing goes to a file: piped, grep -q closes the pipe at its match and pipefail turns that into a failure
 lsinitrd "/usr/lib/modules/$KVER/initramfs.img" > /tmp/initramfs.list
 for w in ostree-prepare-root.service.wants/ps5-ostree-path.service initrd.target.wants/ps5-dumps.service \
-    dracut-initqueue.service.wants/ps5-rollback.service; do
+    hooks/emergency/20-ps5-rollback-hook.sh usr/bin/ps5-rollback; do
     grep -q "$w" /tmp/initramfs.list || { echo "initramfs without $w"; exit 1; }
 done
 cp /tmp/os-release /usr/lib/os-release

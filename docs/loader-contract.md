@@ -15,8 +15,9 @@ and in the release notes.
 | `cmdline.txt` | loader | one line: the boot entry's options, then any options you added; yours are kept across updates |
 | `vram.txt` | loader | VRAM size in hex bytes: 2 GB (`0x80000000`), from the disk image and once on existing installs (`ps5-first-boot`) |
 | `ostree/<id>/vmlinuz`, `initramfs.img`, `cmdline.txt` | you, for a manual rollback | the other deployments bootc keeps (normally the previous one); `<id>` is 12 hex characters |
-| `path-override.txt` | loader | absent normally. Its presence means a manual rollback: `bzImage=ostree/<id>/vmlinuz` and `initrd.img=ostree/<id>/initramfs.img`, and `ps5-bootc-sync` leaves the partition alone |
+| `path-override.txt` | loader | absent normally. Its presence means a rollback, by hand or automatic: `bzImage=ostree/<id>/vmlinuz` and `initrd.img=ostree/<id>/initramfs.img`, and `ps5-bootc-sync` leaves the partition alone |
 | `ROLLBACK.txt` | you | how to start the previous deployment from a PC |
+| `ps5-auto-rollback.txt` | `ps5-rollback` (initramfs), `ps5-bootc-sync --confirm-boot` | absent normally. First line: `failed N` (N starts in a row ended in the emergency shell), `rolled-back <id>` (the second one wrote `path-override.txt` and `cmdline.txt.bak` as `ROLLBACK.txt` describes) or `gave-up` (the previous deployment failed too and the rollback was undone). Removed by the next start that reaches the system, which after a rollback also runs `bootc rollback` and removes `path-override.txt`. A `path-override.txt` without this file is yours and is never touched |
 | `lib/` | Linux, after `/run/ps5` | Wi-Fi and PS5 Pro GPU firmware the loader dumps next to the `initrd.img` it loaded |
 | `ps5-bt-sync.json` | `ps5-bt-import`, after `/run/ps5` | written by the loader at every start next to the `initrd.img` it loaded: the PS5 system's active Bluetooth pairings, with their keys. Imported into BlueZ and deleted before Bluetooth starts; deleted without import while the Linux-only Bluetooth address is on |
 | `.ps5-bootc-sync.json` | `ps5-bootc-sync` | which deployment the root files belong to, and the options it wrote |

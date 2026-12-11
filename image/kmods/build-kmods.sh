@@ -15,8 +15,7 @@ B=$W/usr/lib/modules/$KVER/build
 [ -f "$B/Module.symvers" ] || none "no build tree in the kernel package"
 dnf5 -y install --setopt=install_weak_deps=False gcc make >/dev/null || none "gcc and make didn't install"
 
-# A tiny userspace helper for the initramfs rollback (90ps5-rollback): kexec into the previous deployment.
-# The final image has no compiler, so it is built here and ships as a plain binary alongside the modules.
+# not a module: 90ps5-rollback's kexec helper for the initramfs, built here because the image itself has no compiler
 gcc -O2 -Wall -o "$OUT/ps5-kexec-load" "$M/ps5-kexec-load.c" || { echo "::error::ps5-kexec-load did not build"; exit 1; }
 
 # RPM Fusion's wl-kmod: Broadcom's tarball (RPM Fusion's copy first, checked against its sources file), then the

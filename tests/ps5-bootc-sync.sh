@@ -97,3 +97,55 @@ check "missing boot partition tells user to plug in USB and sync" "$(grep -c 'pl
 check "missing boot partition still warns when booted from an older entry" "$(grep -c 'older deployment' <<< "$OUT")" 1
 RC=0; OUT=$(python3 -I "$SYNC" --boot "$B" --esp "$T/missing" --is-current 2>&1) || RC=$?
 check "missing boot partition: --is-current exits non-zero quietly" "$RC/$(printf '%s' "$OUT" | wc -c)" "1/0"
+RC=0; OUT=$(python3 -I "$SYNC" --boot "$B" --esp "$T/missing" --confirm-boot 2>&1) || RC=$?
+check "missing boot partition: --confirm-boot is quiet and fine" "$RC/$(printf '%s' "$OUT" | wc -c)" "0/0"
+
+# --confirm-boot: the start reached the system. What ps5-rollback recorded in the initramfs is closed here.
+rm -rf "${B:?}/loader/entries"/* "${E:?}"/*
+deployment a 1; sync; deployment b 2; sync
+echo "$(cat "$E/cmdline.txt") mine=1" > "$E/cmdline.txt"; sync
+R=$E/ps5-auto-rollback.txt
+opts() { sed -n 's/^options //p' "$B/loader/entries/ostree-$1.conf"; }
+# stands in for bootc: "rollback" makes a the default, as ostree does by swapping the entries' versions and boot.N
+cat > "$T/bootc" <<E
+#!/bin/sh
+echo "\$*" >> "$T/bootc-calls"
+[ ! -e "$T/bootc-fails" ] || exit 1
+sed -i 's/^version 1/version 3/; s|/ostree/boot.0/|/ostree/boot.1/|' "$B/loader/entries/ostree-a.conf"
+E
+chmod +x "$T/bootc"
+confirm() { opts "$1" > "$T/running"; PS5_BOOTC=$T/bootc python3 -I "$SYNC" --boot "$B" --esp "$E" --confirm-boot --cmdline "$T/running" >/dev/null; }
+calls() { if [ -e "$T/bootc-calls" ]; then wc -l < "$T/bootc-calls"; else echo 0; fi; }
+snap() { (cd "$E" && find . -type f -exec md5sum {} + | sort | md5sum); }
+
+before=$(snap); confirm b
+check "nothing recorded: nothing written, bootc not called" "$([ "$before" = "$(snap)" ] && echo same) $(calls)" "same 0"
+echo "failed 1" > "$R"; confirm b
+check "one failed start, then a working one: record cleared" "$([ -e "$R" ] && echo there || echo gone) $(calls)" "gone 0"
+echo "gave-up" > "$R"; confirm b
+check "gave up, then a working start: record cleared, the default stays" "$([ -e "$R" ] && echo there || echo gone) $(cat "$E/bzImage")" "gone kernel-b"
+
+# what ps5-rollback leaves after rolling back to a
+rolled() { cp "$E/cmdline.txt" "$E/cmdline.txt.bak"; cp "$E/ostree/aaaaaaaaaaaa/cmdline.txt" "$E/cmdline.txt"
+    printf 'bzImage=ostree/aaaaaaaaaaaa/vmlinuz\ninitrd.img=ostree/aaaaaaaaaaaa/initramfs.img\n' > "$E/path-override.txt"
+    echo "rolled-back aaaaaaaaaaaa" > "$R"; }
+rolled; touch "$T/bootc-fails"; RC=0; confirm a || RC=$?
+check "bootc rollback fails: the rollback stays as it is" "$RC $([ -e "$E/path-override.txt" ] && echo kept) $(head -n1 "$R") $(cat "$E/bzImage")" "1 kept rolled-back aaaaaaaaaaaa kernel-b"
+rm "$T/bootc-fails" "$T/bootc-calls"; confirm a
+check "rolled back and running a: bootc rollback, once" "$(cat "$T/bootc-calls")" rollback
+check "a is what the loader starts now, without path-override.txt" "$(cat "$E/bzImage") $([ -e "$E/path-override.txt" ] && echo there || echo gone)" "kernel-a gone"
+check "record and cmdline.txt.bak are gone" "$(find "$E" -maxdepth 1 \( -name 'ps5-auto-rollback*' -o -name '*.bak' \) | wc -l)" 0
+check "cmdline.txt is a's, with the user's option" "$(grep -c 'boot.1/default/a.* mine=1' "$E/cmdline.txt")" 1
+check "b, the one that didn't start, is the copy kept" "$(ls "$E/ostree")" bbbbbbbbbbbb
+check "the partition is current again" "$(cur)" yes
+before=$(snap); rm "$T/bootc-calls"; confirm a
+check "the next working start changes nothing" "$([ "$before" = "$(snap)" ] && echo same) $(calls)" "same 0"
+
+# rolled back, but the default is what runs (bootc rollback already done by hand): only the partition is put back
+sed -i 's/^version 3/version 1/' "$B/loader/entries/ostree-a.conf"; sync
+check "b is the default again" "$(cat "$E/bzImage")" kernel-b
+rolled; confirm b
+check "default running after a rollback: no bootc call, partition back to normal" "$(calls) $(cat "$E/bzImage") $([ -e "$E/path-override.txt" ] && echo there || echo gone) $(grep -c mine=1 "$E/cmdline.txt")" "0 kernel-b gone 1"
+touch "$E/path-override.txt"; before=$(snap); confirm b
+check "a manual rollback (no record) is never touched" "$([ "$before" = "$(snap)" ] && echo same)" same
+rm "$E/path-override.txt"

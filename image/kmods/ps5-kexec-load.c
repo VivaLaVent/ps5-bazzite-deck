@@ -1,15 +1,12 @@
-// ps5-kexec-load: load the previous deployment and kexec into it, for an automatic M.2 rollback from the
-// initramfs (90ps5-rollback). It does what ps5-kexec's Python "load" does, without Python, so it can run in
-// the dracut emergency path where no interpreter is present: it re-appends the loader-injected PS5 Pro GPU
-// firmware to the initrd in memory (the loader provides firmware the stock initrd does not carry), calls
-// kexec_file_load, and on success triggers the kexec reboot. On any failure it returns non-zero and changes
-// nothing, so the caller falls back to a normal reboot and the loader boots the previous deployment from the
-// path-override.txt written before this ran.
+// ps5-kexec-load: start another deployment's kernel with kexec, from the initramfs (90ps5-rollback).
+// ps5-kexec does this for a warm reboot, in Python, which the initramfs doesn't have. Like it, this appends the
+// PS5 Pro GPU firmware to the initrd in memory: the loader adds it to the initrd it starts, and kexec starts
+// without the loader. Any failure returns non-zero with nothing changed, and the caller restarts the console.
 //
 // Usage: ps5-kexec-load <kernel> <initrd> <cmdline-file> <firmware-root>
-//   firmware-root holds lib/firmware/amdgpu/viola_<part>.bin (for example /usr, where the loader places them
-//   in the initramfs, or /run/ps5). If the firmware is absent the initrd is loaded unchanged, as ps5-kexec does.
-// Set PS5_KEXEC_DUMP=<path> to write the composed initrd there and exit 0 instead of calling kexec, for tests.
+//   firmware-root holds lib/firmware/amdgpu/viola_<part>.bin (/usr in the initramfs). Without all of them the
+//   initrd is used as it is, as ps5-kexec does (every console but the Pro).
+// PS5_KEXEC_DUMP=<path> writes the initrd it would start to that file and exits without kexec, for the tests.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -56,7 +53,7 @@ static void bpad(struct buf *b) {
         bput(b, &z, 1);
 }
 
-// One newc (cpio) entry, matching ps5-kexec: header, NUL-terminated name, pad to 4, data, pad to 4.
+// one newc (cpio) entry, laid out as in ps5-kexec
 static void cpio_entry(struct buf *b, unsigned ino, unsigned mode, const char *name,
                        const unsigned char *data, size_t dlen) {
     size_t nl = strlen(name) + 1;
@@ -106,8 +103,8 @@ static unsigned char *readall(const char *path, size_t *out) {
     return p;
 }
 
-// Returns an fd positioned at 0 to hand kexec_file_load: the plain initrd when the firmware is absent, or a
-// memfd holding the initrd with the PS5 Pro GPU firmware appended as a newc archive.
+// An fd at offset 0 for kexec_file_load: the initrd itself without the firmware, or a memfd holding the initrd
+// with the firmware appended as a newc archive.
 static int build_initrd(const char *initrd, const char *fwroot) {
     char paths[8][512];
     int have = 1;
@@ -150,25 +147,19 @@ static int build_initrd(const char *initrd, const char *fwroot) {
     free(base);
     free(a.p);
 
-    const char *dump = getenv("PS5_KEXEC_DUMP");
-    if (dump && *dump) {
-        int fd = open(dump, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0 || write(fd, out.p, out.len) != (ssize_t)out.len)
-            die("dump");
-        close(fd);
-        free(out.p);
-        return -2; // signals the caller to exit 0 without kexec
-    }
-
     int mfd = memfd_create("initrd", 0);
     if (mfd < 0) {
         free(out.p);
         return -1;
     }
-    if (write(mfd, out.p, out.len) != (ssize_t)out.len) {
-        close(mfd);
-        free(out.p);
-        return -1;
+    for (size_t done = 0; done < out.len;) {
+        ssize_t w = write(mfd, out.p + done, out.len - done);
+        if (w <= 0) {
+            close(mfd);
+            free(out.p);
+            return -1;
+        }
+        done += (size_t)w;
     }
     free(out.p);
     lseek(mfd, 0, SEEK_SET);
@@ -213,11 +204,24 @@ int main(int argc, char **argv) {
         return 1;
     }
     int ifd = build_initrd(initrd, fwroot);
-    if (ifd == -2) // PS5_KEXEC_DUMP path: initrd written, nothing to boot
-        return 0;
     if (ifd < 0) {
         fprintf(stderr, "ps5-kexec-load: initrd %s: %s\n", initrd, strerror(errno));
         return 1;
+    }
+    const char *dump = getenv("PS5_KEXEC_DUMP");
+    if (dump && *dump) {
+        // the tests' way out, before anything is loaded: what would be started goes to a file instead
+        int ofd = open(dump, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        char blk[65536];
+        ssize_t r;
+        if (ofd < 0)
+            die("dump");
+        while ((r = read(ifd, blk, sizeof blk)) > 0)
+            if (write(ofd, blk, (size_t)r) != r)
+                die("dump");
+        close(ofd);
+        printf("%s\n", cmd);
+        return 0;
     }
     long r = syscall(__NR_kexec_file_load, kfd, ifd, (unsigned long)clen, cmd, 0UL);
     if (r != 0) {

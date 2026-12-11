@@ -14,7 +14,7 @@ Not affiliated with Bazzite, Universal Blue or Sony. Ask here or on Discord, not
 - [Releases](https://github.com/VivaLaVent/ps5-bazzite-deck/releases): use the one marked **Latest**; **Pre-release** builds are for testing
 - [Changelog](CHANGELOG.md)
 - Fresh installs log in as **ps5** / **ps5**, and SSH is on: change the password with `passwd` after the first start
-- Updates: `sudo bootc upgrade`; back: `sudo bootc rollback`. Steam's OS Update Channel switches between Stable and Beta
+- Updates: `sudo bootc upgrade`; back: `sudo bootc rollback` (by itself after two starts in a row that end in the emergency shell). Steam's OS Update Channel switches between Stable and Beta
 
 ## This repository
 
