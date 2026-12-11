@@ -1,0 +1,18 @@
+#!/bin/sh
+# Clears the failed-boot counter that 90ps5-rollback keeps on the boot partition, so the count only reflects boots in a
+# row that never reached the running system. Runs from ps5-boot-success.service once multi-user is up, by which point
+# the M.2 root is mounted and the boot that #114 would strand has clearly not happened. Fail-safe: a missing partition
+# or counter is a no-op. Testable with PS5_ESP (a directory in place of the mounted boot partition) and PS5_LOG.
+set -eu
+LOG=${PS5_LOG:-/dev/kmsg}
+log() { echo "ps5-boot-success: $*" > "$LOG" 2>/dev/null || true; }
+for esp in "${PS5_ESP:-}" /boot/efi /efi; do
+    [ -n "$esp" ] || continue
+    [ -d "$esp" ] || continue
+    [ -e "$esp/ps5-bootcount" ] || continue
+    printf '0\n' > "$esp/ps5-bootcount" 2>/dev/null || continue
+    sync 2>/dev/null || true
+    log "boot reached multi-user, failed-boot count reset"
+    exit 0
+done
+exit 0
