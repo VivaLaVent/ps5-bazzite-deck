@@ -12,6 +12,13 @@ set -eu
 THRESHOLD=${PS5_ROLLBACK_THRESHOLD:-2}
 LOG=${PS5_LOG:-/dev/kmsg}
 log() { echo "ps5-rollback: $*" > "$LOG" 2>/dev/null || true; }
+# A reboot that does not rely on any one tool being in the initramfs: the path-override.txt is already on disk,
+# so getting the console to restart is all that is left. PS5_REBOOT overrides the whole thing for tests.
+reboot_now() {
+    if [ -n "${PS5_REBOOT:-}" ]; then eval "$PS5_REBOOT"; return; fi
+    reboot -f 2>/dev/null || systemctl --force reboot 2>/dev/null || {
+        echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true; echo b > /proc/sysrq-trigger 2>/dev/null || true; }
+}
 
 esp=${PS5_ESP:-}
 mounted=
@@ -61,6 +68,24 @@ printf 'bzImage=ostree/%s/vmlinuz\ninitrd.img=ostree/%s/initramfs.img\n' "$id" "
 cp "$prev/cmdline.txt" "$esp/cmdline.txt"
 printf '0\n' > "$C"
 sync 2>/dev/null || true
-log "rolled back to the previous deployment (ostree/$id) after $n failed boots; rebooting"
-cleanup; trap - EXIT
-${PS5_REBOOT:-reboot -f}
+log "rolling back to the previous deployment (ostree/$id) after $n failed boots"
+
+# Prefer an automatic recovery: copy the previous deployment off the boot partition, release the partition, and
+# kexec straight into it, so the console does not have to pass back through its menu and the loader. If that is
+# unavailable (no helper, kexec_file_load fails, an older kernel), fall through to a normal reboot: the loader
+# reads the path-override.txt written just above and boots the previous deployment after one manual relaunch.
+# The firmware the loader injected lives at /usr in the initramfs, which ps5-kexec-load re-appends to the initrd.
+stage=${PS5_KEXEC_DIR:-/run/ps5-rollback-boot}
+if mkdir -p "$stage" 2>/dev/null &&
+    cp "$prev/vmlinuz" "$stage/vmlinuz" 2>/dev/null &&
+    cp "$prev/initramfs.img" "$stage/initramfs.img" 2>/dev/null &&
+    cp "$prev/cmdline.txt" "$stage/cmdline.txt" 2>/dev/null; then
+    cleanup; trap - EXIT   # release the boot partition before kexec
+    "${PS5_KEXEC:-/usr/bin/ps5-kexec-load}" \
+        "$stage/vmlinuz" "$stage/initramfs.img" "$stage/cmdline.txt" "${PS5_FWROOT:-/usr}" || true
+    log "automatic kexec unavailable, rebooting for the loader to pick up the rollback"
+else
+    log "could not stage the previous deployment for kexec, rebooting for the loader to pick it up"
+    cleanup; trap - EXIT
+fi
+reboot_now

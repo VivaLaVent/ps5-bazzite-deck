@@ -44,6 +44,9 @@ for d in "$CTX"/kmods/*/; do
     [ -d "$d" ] || continue
     install -Dm644 -t "/usr/lib/modules/$KVER/extra/$(basename "$d")" "$d"*.ko
 done
+# the initramfs rollback helper (90ps5-rollback) is built in the kmods stage; ships as a plain binary
+if [ -f "$CTX/kmods/ps5-kexec-load" ]; then install -Dm755 "$CTX/kmods/ps5-kexec-load" /usr/bin/ps5-kexec-load
+else echo "::warning::ps5-kexec-load missing: M.2 auto-rollback falls back to the loader path-override only"; fi
 # Bazzite blacklists the kernel's hid_logitech for new-lg4ff: keep the two together, or Logitech wheels have no driver
 if [ -d "$CTX/kmods/new-lg4ff" ]; then
     grep -qsx 'blacklist hid_logitech' /usr/lib/modprobe.d/new-lg4ff.conf || echo 'blacklist hid_logitech' > /usr/lib/modprobe.d/new-lg4ff.conf
