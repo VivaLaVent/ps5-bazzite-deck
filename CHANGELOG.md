@@ -2,6 +2,12 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5] – unreleased
+Candidate for Stable: v3.4.6 to v3.4.12 together, for the consoles on v3.4.5. The loader (the official `14276a7` with `0001` to `0005`) and the kernel (Linux 7.3.8, the same series) are v3.4.11's, reused. The upstream audit an X.Y release starts with found nothing newer: the official loader, Linux 7.3, rmux's patch, Mesa 26.3 and the Wi-Fi driver are at the pinned commits.
+- Automatic rollback: a previous deployment older than v3.4.10 has no `ps5-bootc-sync --confirm-boot`, so after a rollback to one (v3.4.5, the step Stable makes) `path-override.txt` stays, and the console keeps starting that deployment through every later update. `ps5-auto-rollback.txt` now says so and gives the last step of `ROLLBACK.txt`
+- Automatic rollback: a `rolled-back` record without `path-override.txt` (that last step done by hand, on a version that doesn't remove the record) counts as no record. It was read as a previous deployment that failed too, and the next failed start gave up instead of counting from one
+- Open: VRR at 4K120 reported broken after the update from v3.4.9 to v3.4.11 and working again after a rollback (wixxzblu). Model and cause unknown
+
 ## [v3.4.12] – 2026-12-11
 Maintenance pre-release. Reuses v3.4.11's loader and kernel unchanged, so the image behaves the same.
 - A `LICENSE` file (BSD Zero Clause, the most permissive terms) for the project's own scripts and tooling. The patches under `loader/`, `kernel/` and `image/mesa/` stay under their upstream projects' licenses
