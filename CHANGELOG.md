@@ -5,6 +5,7 @@ Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/
 ## [v3.4.11] – 2026-12-11
 Pre-release.
 - Loader built from source again, from the official `ps5-linux-loader` at `14276a7` (28 November: soniciso1's PS5 Pro GPU firmware offsets and the Bluetooth export, backported by MastaG in #107) with `0001` to `0003` and `0005` unchanged. Its memory map keeps the PS5 Pro's DDR5 reserved, as `badfe48` did and as the v3.4.6 loader did; #107 changed only the file lookup, the Bluetooth export and the firmware offsets, not that map. v3.3.1 to v3.4.6 and v3.4.10 could only reuse the ELF built from soniciso1's `18e3757`, whose source commit is gone from GitHub, so no loader patch could ship. This is a fresh build and has not run on a console
+- Boot partition (#126): Steam's drive automounter ran `fsck.fat` on the mounted boot partition at every start and wrote to it (clearing the dirty bit the vfat mount sets). The `/dev/ps5-boot` udev rule now marks it `UDISKS_IGNORE`, so the automounter leaves it alone; `boot-efi.mount` still mounts it
 - Loader: Delta's low-memory reclaim is back (`0004`, #134), unchanged and opt-in. With `lowmem_reclaim.txt` containing `tmr` on the boot partition, a 13.60 base or Slim gets the 1008 MiB at `0x01000000` that the loader keeps reserved as RAM, minus the trusted memory regions the loader reads at every wake. v3.4.10 had dropped it with the loader it was written on
 
 ## [v3.4.10] – 2026-12-11
