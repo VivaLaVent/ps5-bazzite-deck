@@ -1,6 +1,6 @@
 # What the loader reads from the USB drive
 
-bazzite-bootc-loader ([the community ps5-linux-loader](https://github.com/rmuxwashere/ps5-linux-loader) + `loader/patches`) doesn't know about bootc. It looks for
+bazzite-bootc-loader ([soniciso1's ps5-linux-loader](https://github.com/soniciso1/ps5-linux-loader) + `loader/patches`) doesn't know about bootc. It looks for
 fixed file names on the USB drive's FAT partition (the EFI partition of this image, labelled `boot`), in
 `/mnt/usb0/` to `/mnt/usb3/` and their `PS5/Linux/` subfolders, then in `/data/PS5/Linux/` on the console's
 own storage. Everything below is written by
