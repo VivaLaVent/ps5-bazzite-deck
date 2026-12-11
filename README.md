@@ -30,3 +30,7 @@ Not affiliated with Bazzite, Universal Blue or Sony. Ask here or on Discord, not
 ## Community
 
 [Discord](https://discord.gg/RquF23vt7y) (help in `#bazzite-problems`) · [Ko-fi](https://ko-fi.com/vivalavent) · [Credits](https://wiki.ps5-linux.eu/credits)
+
+## License
+
+The project's own scripts and tooling are under the [BSD Zero Clause License](LICENSE), the most permissive terms, no attribution required. The patches under `loader/`, `kernel/` and `image/mesa/` are modifications of their upstream projects (the ps5-linux loader, the Linux kernel, Mesa) and stay under those projects' licenses.
