@@ -190,6 +190,26 @@ restore_steps() {   # <disk> <dir>...: prints what to do when the M.2 install is
     echo "sectors, never the PS5's first $FIRST_LBA. Then: sudo blkid $NVME should say LABEL=\"$LABEL\"."
 }
 
+# SELinux never lets a label be taken off a file, and rsync -X tries exactly that on the copy of a file that has no
+# label here (written before v3.4.7, when the kernel had no SELinux): the new file got one from the M.2's filesystem.
+# Those messages, and the exit code 23 they alone end in, leave a complete copy. Anything else stops.
+copy_root() {   # <source> <destination>
+    local log rc=0 nolabel='removexattr\(.*"security\.selinux"\) failed: Permission denied'
+    command -v rsync >/dev/null || { cp -a "$1/." "$2/"; return; }
+    log=$(mktemp -p /run 2>/dev/null || mktemp)
+    rsync -aHAX --numeric-ids --info=progress2 "$1/" "$2/" 2> "$log" || rc=$?
+    if [ "$rc" = 23 ] && grep -qE "$nolabel" "$log" &&
+        ! grep -vE "$nolabel" "$log" | grep -qv '^rsync error: some files/attrs were not transferred'; then
+        echo "$(grep -cE "$nolabel" "$log") files without an SELinux label keep the one the M.2's filesystem gave them."
+        rc=0
+    else
+        grep -vE "$nolabel" "$log" >&2 || true
+    fi
+    rm -f "$log"
+    [ "$rc" = 0 ] || echo "STOP: the copy to the M.2 failed (rsync exit code $rc)"
+    return "$rc"
+}
+
 [ "${1-}" = --functions-only ] && return 0 2>/dev/null
 [ "$EUID" -eq 0 ] || { echo "Run with sudo"; exit 1; }
 E=; for d in /efi /boot/efi; do [ -f "$d/cmdline.txt" ] && { E=$d; break; }; done
@@ -296,11 +316,7 @@ mount --bind "$ROOTMP" "$SRC"
 mount -o remount,bind,ro "$SRC"
 mount "$NVME" "$DST"
 echo "Copying, 10 to 30 minutes..."
-if command -v rsync >/dev/null; then
-    rsync -aHAX --numeric-ids --info=progress2 "$SRC/" "$DST/"
-else
-    cp -a "$SRC/." "$DST/"
-fi
+copy_root "$SRC" "$DST"
 sync
 save_table "$NVME_DISK" "$E" "$M2_STATE" || echo "No partition table to save from $NVME_DISK"
 

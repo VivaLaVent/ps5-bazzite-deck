@@ -130,6 +130,33 @@ mke2fs -q -t ext4 -L bazzite-bootc-m2 "$T/ours.img" 16M; mke2fs -q -t ext4 -L da
 m2_is_ours "$T/ours.img"; check "label: ours is saved" "$?" "0"
 m2_is_ours "$T/other.img"; check "label: another drive's partition is not" "$?" "1"
 
+# The copy with SELinux on (srandmaude, v3.4.9): rsync -X can't take the label off the copy of a file that has none
+# here, and ended in exit code 23 before the boot files were updated.
+B=$T/bin; mkdir -p "$B" "$T/csrc" "$T/cdst"
+fake_rsync() {   # <exit code> <stderr line>...
+    local rc=$1 l; shift
+    { echo '#!/bin/bash'; for l in "$@"; do printf 'echo %q >&2\n' "$l"; done; echo "exit $rc"; } > "$B/rsync"; chmod +x "$B/rsync"
+}
+copy() { PATH="$B:$PATH" copy_root "$T/csrc" "$T/cdst" 2>&1; }
+NOLABEL='rsync_xal_set: fremovexattr("/mnt/ps5-m2-dst/ostree/repo/objects/00/aa.file","security.selinux") failed: Permission denied (13)'
+OLDFORM='rsync: [receiver] rsync_xal_set: lremovexattr("/mnt/ps5-m2-dst/etc/x","security.selinux") failed: Permission denied (13)'
+END23='rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1338) [sender=3.5.2]'
+IOERR='rsync: [sender] read errors mapping "/mnt/ps5-m2-src/var/x": Input/output error (5)'
+KEEP="files without an SELinux label keep the one the M.2's filesystem gave them."
+fake_rsync 0; out=$(copy); check "copy: a clean rsync" "$?:$out" "0:"
+fake_rsync 23 "$NOLABEL" "$OLDFORM" "$END23"; out=$(copy)
+check "copy: only labels that can't be taken off: complete" "$?:$out" "0:2 $KEEP"
+fake_rsync 23 "$NOLABEL" "$IOERR" "$END23"; out=$(copy)
+check "copy: another error among them stops, and is shown" "$?:$out" "23:$IOERR
+$END23
+STOP: the copy to the M.2 failed (rsync exit code 23)"
+fake_rsync 23 "$END23"; out=$(copy)
+check "copy: exit code 23 without a label message stops" "$?:$(echo "$out" | tail -1)" "23:STOP: the copy to the M.2 failed (rsync exit code 23)"
+fake_rsync 12 "$NOLABEL"; out=$(copy)
+check "copy: another exit code stops" "$?:$out" "12:STOP: the copy to the M.2 failed (rsync exit code 12)"
+fake_rsync 23 "$NOLABEL" 'rsync_xal_set: fremovexattr("/mnt/ps5-m2-dst/a","user.comment") failed: Permission denied (13)' "$END23"; out=$(copy)
+check "copy: another attribute that can't be removed stops" "$?" "23"
+
 if [ "$EUID" -ne 0 ]; then
     out=$(bash "$S" 2>&1); rc=$?
     check "without root: refuses" "$rc:$out" "1:Run with sudo"
