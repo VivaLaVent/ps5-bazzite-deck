@@ -61,6 +61,29 @@ def to_restore(base, cmdline, image, state):
             if not (k in old_base and not satisfied(k, old_base, old_cmd))]
 
 
+def retired_args(tokens, policy):
+    return [t for t in tokens if t in policy.get("tokens", ()) or
+            t.partition("=")[0] in policy.get("keys", ())]
+
+
+def load_retired_policy(root):
+    try:
+        with open(os.path.join(root, "usr/share/ps5-bazzite-deck/retired-kargs.json")) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def default_kargs(rpm_ostree):
+    return subprocess.run([rpm_ostree, "kargs"], capture_output=True,
+                          text=True, check=True).stdout.split()
+
+
+def migration_flags(args, policy):
+    # Preserve the order and multiplicity: repeated old tokens must all go.
+    return [f"--delete-if-present={k}" for k in retired_args(args, policy)]
+
+
 def booted_image(rpm_ostree):
     out = subprocess.run([rpm_ostree, "status", "--json"], capture_output=True, text=True, check=True).stdout
     return next(d["checksum"] for d in json.loads(out)["deployments"] if d.get("booted"))
@@ -73,10 +96,12 @@ def main():
     ap.add_argument("--state", default=STATE)
     ap.add_argument("--image", help="id of the booted image; default: rpm-ostree's booted checksum")
     ap.add_argument("--rpm-ostree", default="rpm-ostree")
+    ap.add_argument("--policy-root", default="/", help="root containing the retired argument policy")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
-    base = image_kargs(a.kargs_dir)
+    policy = load_retired_policy(a.policy_root)
+    base = [k for k in image_kargs(a.kargs_dir) if not retired_args([k], policy)]
     cmdline = open(a.cmdline).read().split()
     image = a.image or booted_image(a.rpm_ostree)
     try:
@@ -85,22 +110,42 @@ def main():
         state = None
 
     add = to_restore(base, cmdline, image, state)
-    if add:
-        log("restoring " + " ".join(add))
+    delete = []
+    if policy:
+        if a.image is None:
+            # rpm-ostree kargs edits the default, not necessarily the booted deployment.
+            # Do not edit an already staged update or rollback with the booted image's policy.
+            deployments = json.loads(subprocess.run([a.rpm_ostree, "status", "--json"],
+                                     capture_output=True, text=True, check=True).stdout)["deployments"]
+            if not deployments or not deployments[0].get("booted"):
+                log("pending deployment present; deferring argument migration")
+                return 0
+            delete = migration_flags(default_kargs(a.rpm_ostree), policy)
+        else:
+            # Explicit test image / synthetic command line.
+            delete = migration_flags(cmdline, policy)
+    if add or delete:
+        if add:
+            log("restoring " + " ".join(add))
+        if delete:
+            log("retiring " + " ".join(k.split("=", 1)[1] for k in delete))
         if a.dry_run:
             return 0
-        r = subprocess.run([a.rpm_ostree, "kargs"] + [f"--append-if-missing={k}" for k in add])
+        r = subprocess.run([a.rpm_ostree, "kargs"] + delete + [f"--append-if-missing={k}" for k in add])
         if r.returncode:
             # no state is written, so the next start tries again
             log(f"rpm-ostree kargs failed ({r.returncode})")
             return 1
-        log("added; they apply from the next start")
+        if delete and a.image is None and retired_args(default_kargs(a.rpm_ostree), policy):
+            log("retired arguments still present after migration; not recording success")
+            return 1
+        log("kernel arguments updated; they apply from the next start")
     if not a.dry_run:
         os.makedirs(os.path.dirname(a.state), exist_ok=True)
         with open(a.state + ".new", "w") as f:
             # with what was just added: if that deployment is replaced before it starts (another upgrade, a
             # cleanup), the next image must not take these for options the user removed
-            json.dump({"image": image, "base": base, "cmdline": cmdline + add}, f)
+            json.dump({"image": image, "base": base, "cmdline": [k for k in cmdline if not retired_args([k], policy)] + add}, f)
         os.replace(a.state + ".new", a.state)
     return 0
 

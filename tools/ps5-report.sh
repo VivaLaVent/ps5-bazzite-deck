@@ -208,7 +208,14 @@ if [ "$MODEL" = "PS5 Pro" ]; then
 fi
 k | grep -o -m2 -e 'VRAM: [0-9]*M.*' -e 'GTT: [0-9]*M.*' | sed 's/^/  /'
 journalctl -b -u ps5-first-boot --no-pager -o cat 2>/dev/null | tail -3 | sed 's/^/  /'
-command -v ps5-perf >/dev/null && ps5-perf status | sed 's/^/  /'
+if [ -x /usr/bin/ps5-perf ]; then
+  sudo /usr/bin/ps5-perf status | sed 's/^/  /'
+elif command -v ps5-perf >/dev/null; then
+  ps5-perf status | sed 's/^/  /'
+fi
+IDLE=$(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null)
+STATES=$(cat /sys/devices/system/cpu/cpu0/cpuidle/state*/name 2>/dev/null | tr '\n' ' ')
+echo "  CPU idle: driver ${IDLE:-unavailable}, states ${STATES:-none}"
 command -v ps5-directmesh >/dev/null && echo "  $(ps5-directmesh status)"
 S=$(cat /sys/module/amdgpu/parameters/ps5_scanout_segment 2>/dev/null)
 echo "  Framebuffer segment (amdgpu.ps5_scanout_segment): ${S:-not in this kernel} MiB"

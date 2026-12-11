@@ -1,0 +1,3124 @@
+diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
+index 5da046a..fc1e73a 100644
+--- a/drivers/cpufreq/ps5-cpufreq.c
++++ b/drivers/cpufreq/ps5-cpufreq.c
+@@ -6,6 +6,12 @@
+ #include <linux/module.h>
+ #include <linux/pci.h>
+ #include <linux/ps5.h>
++#include <linux/kernel_stat.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/slab.h>
++#include <linux/tick.h>
++#include <linux/workqueue.h>
+ 
+ #define PS5_SMU_MSG_SET_PSTATE		0x0b
+ 
+@@ -35,18 +41,339 @@ static struct cpufreq_frequency_table ps5_freq_table[] = {
+ 	{ .frequency = CPUFREQ_TABLE_END },
+ };
+ 
++/* One ordinary cpufreq governor, not a second owner of policy->cur. Work
++ * holds policy->rwsem for the existing synchronous target/notification path.
++ * trylock is essential: governor stop can hold rwsem while cancelling work. */
++#define DEMAND_SAMPLE_MS 100
++#define DEMAND_ADMIT_MS 300
++#define DEMAND_RELEASE_MS 10000
++#define DEMAND_LIGHT_DOWN_MS 400
++#define DEMAND_RETRY_MS 2500
++#define DEMAND_INVALID_MS 3000
++
++struct demand_cpu_sample {
++	u64 busy, wall;
++	bool valid;
++};
++
++struct demand_demand {
++	unsigned int peak, mean, gpu, valid_cpus, online_cpus;
++	bool valid;
++};
++
++struct demand_policy {
++	struct delayed_work work;
++	struct cpufreq_policy *policy;
++	bool running, last_valid;
++	u64 last_ms, high_ms, low_ms, down_ms, retry_after, invalid_since;
++	unsigned int light_khz;
++	struct demand_cpu_sample sample[];
++};
++
++static struct cpufreq_governor oberon_governor;
++static bool demand_registered;
++
++/* Use the same cumulative busy accounting underlying /proc/stat.  A
++ * common monotonic interval avoids per-CPU NO_HZ idle/wall mismatches.
++ * Guest time is already included in user/nice. Treat quantization overshoot
++ * as busy (not invalid and never as idle). Rebase on rollback or long gaps. */
++static struct demand_demand demand_sample_cpu(struct demand_policy *g)
++{
++	struct demand_demand d = {};
++	unsigned int cpu, total = 0;
++	u64 wall = ktime_get_ns();
++
++	for_each_cpu(cpu, g->policy->cpus) {
++		struct demand_cpu_sample *s = &g->sample[cpu];
++		struct kernel_cpustat stats;
++		u64 busy, dt, db;
++		unsigned int pct;
++
++		if (!cpu_online(cpu)) {
++			s->valid = false;
++			continue;
++		}
++		d.online_cpus++;
++		kcpustat_cpu_fetch(&stats, cpu);
++		busy = stats.cpustat[CPUTIME_USER] + stats.cpustat[CPUTIME_NICE] +
++		       stats.cpustat[CPUTIME_SYSTEM] + stats.cpustat[CPUTIME_IRQ] +
++		       stats.cpustat[CPUTIME_SOFTIRQ] + stats.cpustat[CPUTIME_STEAL];
++		if (s->valid && wall > s->wall && busy >= s->busy &&
++		    wall - s->wall <= 500 * NSEC_PER_MSEC) {
++			dt = wall - s->wall;
++			db = min(busy - s->busy, dt);
++			pct = div64_u64(100 * db, dt);
++			d.peak = max(d.peak, pct);
++			total += pct;
++			d.valid_cpus++;
++		}
++		s->busy = busy;
++		s->wall = wall;
++		s->valid = true;
++	}
++	d.valid = d.online_cpus && d.valid_cpus == d.online_cpus;
++	d.mean = d.valid_cpus ? total / d.valid_cpus : 0;
++	return d;
++}
++
++/* Pure decision logic. Durations are elapsed time, not sample counts.
++ * Invalid demand does not masquerade as idle or authorize a new entry.
++ * Thermal/readiness revocation always takes precedence over hysteresis. */
++static unsigned int demand_choose(struct demand_policy *g, struct demand_demand d,
++			       struct ps5_demand_snapshot s, u64 now, bool allow)
++{
++	u64 dt = g->last_ms && now > g->last_ms ? now - g->last_ms : 0;
++	unsigned int light = 800000;
++	bool high, low, valid = d.valid && s.valid;
++	bool previous_valid = g->last_valid;
++
++	g->last_ms = now;
++	g->last_valid = valid;
++	if (valid)
++		g->invalid_since = 0;
++	else if (!g->invalid_since)
++		g->invalid_since = now;
++	if (dt > 500) {
++		g->high_ms = g->low_ms = g->down_ms = 0;
++		dt = 0;
++	} else if (!valid) {
++		/* Pause idle evidence for a short accounting gap. Never
++		 * count the missing interval or admit from it. */
++		g->high_ms = g->down_ms = 0;
++		dt = 0;
++	} else if (!previous_valid) {
++		dt = 0;
++	}
++	if (!allow || !s.ready) {
++		g->high_ms = g->low_ms = 0;
++		if (s.boost) {
++			g->retry_after = now + DEMAND_RETRY_MS;
++			g->light_khz = 1600000;
++			return g->light_khz;
++		}
++	}
++	if (!valid && g->invalid_since &&
++	    now - g->invalid_since >= DEMAND_INVALID_MS) {
++		g->low_ms = 0;
++		/* Unknown demand must not pin a high-power mode indefinitely.
++		 * This is a distinct fault fallback, NOT an inferred idle sample. */
++		g->retry_after = now + DEMAND_RETRY_MS;
++		g->light_khz = 1600000;
++		return g->light_khz;
++	}
++	if (s.boost && allow && s.ready && !valid)
++		return 3500000; /* tolerate a short missing sample */
++	if (d.valid) {
++		high = d.peak >= 75 || d.mean >= 35 || d.gpu >= 50;
++		low = d.peak < 35 && d.mean < 15 && d.gpu < 15;
++		g->high_ms = valid && high && allow && s.ready ? g->high_ms + dt : 0;
++		g->low_ms = valid && low ? g->low_ms + dt : 0;
++		if (s.boost && allow && s.ready && g->low_ms < DEMAND_RELEASE_MS)
++			return 3500000;
++		if (s.boost) {
++			g->retry_after = now + DEMAND_RETRY_MS;
++			g->high_ms = 0;
++		}
++		if (allow && s.ready && now >= g->retry_after &&
++		    g->high_ms >= DEMAND_ADMIT_MS)
++			return 3500000;
++		if (d.peak >= 75 || d.mean >= 35 || d.gpu >= 50)
++			light = 3200000;
++		else if (d.peak >= 50 || d.mean >= 20 || d.gpu >= 30)
++			light = 2560000;
++		else if (d.peak >= 25 || d.mean >= 10 || d.gpu >= 15)
++			light = 1600000;
++	} else {
++		/* Do not infer low workload from a missing sample. */
++		light = g->light_khz;
++	}
++	if (light >= g->light_khz) {
++		g->light_khz = light;
++		g->down_ms = 0;
++	} else {
++		g->down_ms += dt;
++		if (g->down_ms >= DEMAND_LIGHT_DOWN_MS) {
++			g->light_khz = light;
++			g->down_ms = 0;
++		}
++	}
++	return g->light_khz;
++}
++
++static void demand_work(struct work_struct *work)
++{
++	struct demand_policy *g = container_of(to_delayed_work(work), struct demand_policy, work);
++	struct cpufreq_policy *p = g->policy;
++	struct ps5_demand_snapshot s;
++	struct demand_demand d;
++	unsigned int target, resolved;
++	u64 now;
++	bool allow;
++	int ret, idx;
++
++	if (!READ_ONCE(g->running))
++		return;
++	if (!down_write_trylock(&p->rwsem))
++		goto requeue;
++	if (!g->running || p->governor != &oberon_governor)
++		goto unlock;
++	ps5_mp1_demand_snapshot(&s);
++	if (s.suspended)
++		goto unlock;
++	if (p->min > 3200000) {
++		/* There is no host P-state for an explicit minimum above P0.
++		 * Do not use a nominal boost entry to evade safety admission. */
++		if (s.boost)
++			ps5_mp1_clock_disable_boost();
++		pr_warn_ratelimited("Oberon: unsupported minimum above P0\n");
++		goto unlock;
++	}
++	d = demand_sample_cpu(g);
++	/* GPU telemetry may be stale at boot or reset. Allow CPU-only host
++	 * scaling, but never admit autonomous mode without both samples. */
++	d.gpu = s.valid ? s.gpu_busy : 0;
++	allow = cpufreq_boost_enabled() && p->boost_enabled &&
++		p->max >= 3500000 && p->min <= 3200000;
++	now = div_u64(ktime_get_ns(), NSEC_PER_MSEC);
++	if (!s.boost && p->cur > 3200000) {
++		/* A thermal callback may have revoked ownership since the last
++		 * cpufreq transition. Reconcile the nominal policy before retry. */
++		g->retry_after = now + DEMAND_RETRY_MS;
++		g->high_ms = 0;
++		g->light_khz = 1600000;
++	}
++	target = demand_choose(g, d, s, now, allow);
++	ps5_mp1_cpu_demand(&(struct ps5_cpu_demand) {
++		.peak = d.peak, .mean = d.mean, .valid_cpus = d.valid_cpus,
++		.online_cpus = d.online_cpus, .valid = d.valid && s.valid,
++		.high_ms = g->high_ms, .low_ms = g->low_ms,
++		.invalid_ms = g->invalid_since ? now - g->invalid_since : 0,
++		.target_khz = target, .allow = allow,
++	});
++	/* Normal cpufreq bounds and synchronous ACK semantics are retained.
++	 * NEED_UPDATE_LIMITS ensures a stale nominal cur cannot hide a retry;
++	 * the MP1 layer suppresses already acknowledged duplicate requests. */
++	target = clamp(target, p->min, p->max);
++	resolved = cpufreq_driver_resolve_freq(p, target);
++	idx = cpufreq_frequency_table_get_index(p, resolved);
++	if (idx >= 0 && p->cur == resolved &&
++	    ((s.boost && p->freq_table[idx].driver_data == PS5_PSTATE_BOOST) ||
++	     (!s.boost && s.pstate >= 0 &&
++	      p->freq_table[idx].driver_data == s.pstate)))
++		goto unlock;
++	ret = __cpufreq_driver_target(p, target, CPUFREQ_RELATION_L);
++	if (ret && target > 3200000) {
++		g->retry_after = now + DEMAND_RETRY_MS;
++		g->high_ms = 0;
++		pr_info_ratelimited("Oberon: BOOST not admitted (%d)\n", ret);
++	}
++unlock:
++	up_write(&p->rwsem);
++requeue:
++	if (READ_ONCE(g->running))
++		queue_delayed_work(system_freezable_power_efficient_wq, &g->work,
++				   msecs_to_jiffies(DEMAND_SAMPLE_MS));
++}
++
++static int demand_init(struct cpufreq_policy *policy)
++{
++	struct demand_policy *g;
++
++	if (!ps5_mp1_autonomous_available() || policy->freq_table != ps5_freq_table)
++		return -ENODEV;
++	g = kzalloc(struct_size(g, sample, nr_cpu_ids), GFP_KERNEL);
++	if (!g)
++		return -ENOMEM;
++	g->policy = policy;
++	g->light_khz = 800000;
++	INIT_DELAYED_WORK(&g->work, demand_work);
++	policy->governor_data = g;
++	return 0;
++}
++
++static int demand_start(struct cpufreq_policy *policy)
++{
++	struct demand_policy *g = policy->governor_data;
++
++	memset(g->sample, 0, nr_cpu_ids * sizeof(*g->sample));
++	g->last_ms = g->high_ms = g->low_ms = g->down_ms = g->retry_after = 0;
++	g->invalid_since = 0;
++	g->last_valid = false;
++	g->light_khz = clamp(policy->cur, 800000U, 3200000U);
++	ps5_mp1_demand_set_governor(true);
++	WRITE_ONCE(g->running, true);
++	queue_delayed_work(system_freezable_power_efficient_wq, &g->work,
++			   msecs_to_jiffies(DEMAND_SAMPLE_MS));
++	return 0;
++}
++
++static void demand_stop(struct cpufreq_policy *policy)
++{
++	struct demand_policy *g = policy->governor_data;
++
++	WRITE_ONCE(g->running, false);
++	cancel_delayed_work_sync(&g->work);
++	ps5_mp1_demand_set_governor(false);
++	/* Governor handoff/suspend must never leave autonomous ownership in
++	 * place for an unrelated governor. Do not fake a successful exit. */
++	if (ps5_mp1_clock_disable_boost())
++		pr_warn("Oberon: governor stop could not release BOOST\n");
++}
++
++static void demand_free(struct cpufreq_policy *policy)
++{
++	kfree(policy->governor_data);
++	policy->governor_data = NULL;
++}
++
++static void demand_limits(struct cpufreq_policy *policy)
++{
++	/* Called with policy serialization by cpufreq; apply explicit caps
++	 * immediately instead of waiting for the demand sampling loop. */
++	if (policy->max < 3500000 || policy->min > 3200000) {
++		if (ps5_mp1_clock_disable_boost())
++			pr_warn("Oberon: could not apply CPU ceiling\n");
++		if (policy->min > 3200000)
++			return;
++		if (policy->cur > 3200000)
++			__cpufreq_driver_target(policy, min(policy->max, 3200000U),
++						CPUFREQ_RELATION_H);
++	}
++	cpufreq_policy_apply_limits(policy);
++}
++
++static struct cpufreq_governor oberon_governor = {
++	.name = "oberon",
++	.owner = THIS_MODULE,
++	.flags = CPUFREQ_GOV_DYNAMIC_SWITCHING,
++	.init = demand_init,
++	.start = demand_start,
++	.stop = demand_stop,
++	.exit = demand_free,
++	.limits = demand_limits,
++};
++
+ static int ps5_cpufreq_set_pstate(u32 pstate)
+ {
+ 	u32 arg = PS5_CORE_MASK_ALL | FIELD_PREP(PS5_PSTATE_MASK, pstate);
+ 
++	if (ps5_mp1_clock_active())
++		return ps5_mp1_clock_set_cpu(pstate);
+ 	return ps5_mp1_send(PS5_SMU_MSG_SET_PSTATE, arg, NULL);
+ }
+ 
+ static int ps5_cpufreq_target_index(struct cpufreq_policy *policy,
+ 				    unsigned int index)
+ {
+-	u32 pstate = ps5_freq_table[index].driver_data;
++	u32 pstate = policy->freq_table[index].driver_data;
+ 
++	/* Every legacy boost OPP maps to the same 3500 MHz UM window. A
++	 * smaller explicit ceiling must not be silently exceeded. */
++	if (ps5_mp1_demand_active() && pstate == PS5_PSTATE_BOOST &&
++	    (policy->max < 3500000 || policy->min > 3200000))
++		return -EINVAL;
++	if (ps5_mp1_clock_active())
++		return ps5_mp1_clock_set_cpu(pstate);
+ 	if (pstate == 0xff)
+ 		return mp1_boost_enter(PS5_CPU_MHZ_FLOOR, PS5_CPU_MHZ_CEIL,
+ 					PS5_GPU_MHZ_FLOOR, PS5_GPU_MHZ_CEIL);
+@@ -56,6 +383,12 @@ static int ps5_cpufreq_target_index(struct cpufreq_policy *policy,
+ 
+ static int ps5_cpufreq_set_boost(struct cpufreq_policy *policy, int state)
+ {
++	if (ps5_mp1_clock_active() && !state) {
++		int ret = ps5_mp1_clock_disable_boost();
++
++		if (ret)
++			return ret;
++	}
+ 	policy->cpuinfo.max_freq = (state ? PS5_CPU_MHZ_CEIL : PS5_CPU_MHZ_FLOOR) * 1000;
+ 
+ 	return 0;
+@@ -76,7 +409,7 @@ static int ps5_cpufreq_cpu_init(struct cpufreq_policy *policy)
+ 	 * Every change is a mailbox request to MP1. From the latency alone schedutil would re-evaluate every
+ 	 * 75 us: hundreds of requests a second at idle, its kthread the busiest task, the cores never at the floor.
+ 	 */
+-	policy->transition_delay_us = 10 * USEC_PER_MSEC;
++	policy->transition_delay_us = (ps5_mp1_clock_active() ? 50 : 10) * USEC_PER_MSEC;
+ 	policy->boost_supported = true;
+ 	policy->cur = PS5_CPU_MHZ_FLOOR * 1000;
+ 
+@@ -96,24 +429,52 @@ static struct cpufreq_driver ps5_cpufreq_driver = {
+ static int __init ps5_cpufreq_init(void)
+ {
+ 	struct pci_dev *pdev = NULL;
++	bool candidate = false;
++	int ret;
+ 
+-	while ((pdev = pci_get_class(PCI_CLASS_DISPLAY_VGA << 8, pdev))) {
++	while ((pdev = pci_get_device(PCI_VENDOR_ID_ATI, PCI_ANY_ID, pdev))) {
+ 		/* The Pro's MP1 never answers P-state requests: the mailbox stays busy, GPU clocks included */
+-		if (pdev->vendor == PCI_VENDOR_ID_ATI && ps5_is_viola(pdev->device)) {
++		if (ps5_is_viola(pdev->device)) {
+ 			pci_dev_put(pdev);
+ 			pr_info("PS5 Pro: CPU clock control left to the firmware\n");
+ 			return -ENODEV;
+ 		}
++		if (ps5_oberon_gpu_id(pdev->device))
++			candidate = true;
++	}
++	if (candidate) {
++		pdev = pci_get_device(0x104d, 0x9107, NULL);
++		candidate = pdev != NULL;
++		pci_dev_put(pdev);
+ 	}
++	if (!candidate)
++		return cpufreq_register_driver(&ps5_cpufreq_driver);
+ 
+-	pr_info("Strawberry was here\n");
+-	return cpufreq_register_driver(&ps5_cpufreq_driver);
++	/* Register independently of MP1 probe order. demand_init() checks
++	 * readiness and the PS5 frequency table when selected. Keep boost
++	 * disabled until explicitly enabled after selecting the governor. */
++	ret = cpufreq_register_governor(&oberon_governor);
++	if (ret) {
++		pr_warn("Oberon: governor registration failed: %d\n", ret);
++	} else {
++		demand_registered = true;
++		ps5_cpufreq_driver.flags |= CPUFREQ_NEED_UPDATE_LIMITS;
++		pr_info("Oberon: demand governor registered; select oberon\n");
++	}
++	ret = cpufreq_register_driver(&ps5_cpufreq_driver);
++	if (ret && demand_registered) {
++		cpufreq_unregister_governor(&oberon_governor);
++		demand_registered = false;
++	}
++	return ret;
+ }
+ module_init(ps5_cpufreq_init);
+ 
+ static void __exit ps5_cpufreq_exit(void)
+ {
+ 	cpufreq_unregister_driver(&ps5_cpufreq_driver);
++	if (demand_registered)
++		cpufreq_unregister_governor(&oberon_governor);
+ }
+ module_exit(ps5_cpufreq_exit);
+ 
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 0f85d6a..cec7619 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -697,37 +697,110 @@ static ssize_t ps5_gpu_busy_percent_show(struct device *d, struct device_attribu
+ static struct device_attribute ps5_dev_attr_gpu_busy =
+ 	__ATTR(gpu_busy_percent, 0444, ps5_gpu_busy_percent_show, NULL);
+ 
+-/* No SMU sensors here either: report the die's one sensor (Tctl, as k10temp) as GPU edge temperature. */
++/* The existing PCI-parented AMDGPU hwmon exposes the existing checked
++ * GFX rail sensor path, not PPT/socket/board power. The standalone rail
++ * device remains for CPU measurements and compatibility. */
++static bool ps5_gfx_clock_supported(struct amdgpu_device *adev);
++
++static bool ps5_gfx_rail_supported(struct amdgpu_device *adev)
++{
++	return ps5_gfx_clock_supported(adev) && ps5_mp1_rail_monitor_supported();
++}
+ 
+ static umode_t ps5_hwmon_is_visible(const void *data, enum hwmon_sensor_types type,
+ 				    u32 attr, int channel)
+ {
+-	return type == hwmon_temp && (attr == hwmon_temp_input || attr == hwmon_temp_label) ?
+-	       0444 : 0;
++	if (channel != 0)
++		return 0;
++	if (type == hwmon_temp)
++		return (attr == hwmon_temp_input || attr == hwmon_temp_label) ? 0444 : 0;
++	if (type == hwmon_pwm)
++		return attr == hwmon_pwm_input &&
++			ps5_gfx_clock_supported((struct amdgpu_device *)data) ? 0444 : 0;
++	if (!ps5_gfx_rail_supported((struct amdgpu_device *)data))
++		return 0;
++	switch (type) {
++	case hwmon_power:
++		return (attr == hwmon_power_input || attr == hwmon_power_label) ? 0444 : 0;
++	case hwmon_in:
++		return (attr == hwmon_in_input || attr == hwmon_in_label) ? 0444 : 0;
++	case hwmon_curr:
++		return (attr == hwmon_curr_input || attr == hwmon_curr_label) ? 0444 : 0;
++	default:
++		return 0;
++	}
+ }
+ 
+ static int ps5_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+ 			  u32 attr, int channel, long *val)
+ {
+-	int t, ret;
++	struct amdgpu_device *adev = dev_get_drvdata(dev);
++	long vals[3];
++	int t, ret, index;
+ 
+-	if (type != hwmon_temp || attr != hwmon_temp_input)
++	if (channel != 0)
+ 		return -EOPNOTSUPP;
+-	ret = ps5_soc_temp(&t);
++	if (type == hwmon_temp && attr == hwmon_temp_input) {
++		ret = ps5_soc_temp(&t);
++		if (!ret)
++			*val = t;
++		return ret;
++	}
++	if (type == hwmon_pwm && attr == hwmon_pwm_input) {
++		int (*read_pwm)(long *value);
++
++		if (!ps5_gfx_clock_supported(adev))
++			return -EOPNOTSUPP;
++		if (adev->no_hw_access || adev->in_suspend || amdgpu_in_reset(adev))
++			return -EAGAIN;
++		/* Optional provider, no forced load or hard module dependency. */
++		read_pwm = symbol_get(ps5_fan_read_pwm_cached);
++		if (!read_pwm)
++			return -ENODATA;
++		ret = read_pwm(val);
++		symbol_put(ps5_fan_read_pwm_cached);
++		return ret;
++	}
++	if (!ps5_gfx_rail_supported(adev))
++		return -EOPNOTSUPP;
++	if (adev->no_hw_access || adev->in_suspend || amdgpu_in_reset(adev))
++		return -EAGAIN;
++	if (type == hwmon_power && attr == hwmon_power_input)
++		index = 0;
++	else if (type == hwmon_in && attr == hwmon_in_input)
++		index = 1;
++	else if (type == hwmon_curr && attr == hwmon_curr_input)
++		index = 2;
++	else
++		return -EOPNOTSUPP;
++	ret = ps5_mp1_read_gfx_rail(vals);
+ 	if (!ret)
+-		*val = t;
++		*val = vals[index];
+ 	return ret;
+ }
+ 
+ static int ps5_hwmon_read_string(struct device *dev, enum hwmon_sensor_types type,
+ 				 u32 attr, int channel, const char **str)
+ {
+-	*str = "edge";
++	if (!ps5_hwmon_is_visible(dev_get_drvdata(dev), type, attr, channel))
++		return -EOPNOTSUPP;
++	if (type == hwmon_temp && attr == hwmon_temp_label)
++		*str = "edge";
++	else if ((type == hwmon_power && attr == hwmon_power_label) ||
++		 (type == hwmon_in && attr == hwmon_in_label) ||
++		 (type == hwmon_curr && attr == hwmon_curr_label))
++		*str = "GFX";
++	else
++		return -EOPNOTSUPP;
+ 	return 0;
+ }
+ 
+ static const struct hwmon_channel_info * const ps5_hwmon_info[] = {
+ 	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL),
++	HWMON_CHANNEL_INFO(power, HWMON_P_INPUT | HWMON_P_LABEL),
++	HWMON_CHANNEL_INFO(in, HWMON_I_INPUT | HWMON_I_LABEL),
++	HWMON_CHANNEL_INFO(curr, HWMON_C_INPUT | HWMON_C_LABEL),
++	HWMON_CHANNEL_INFO(pwm, HWMON_PWM_INPUT),
+ 	NULL
+ };
+ 
+@@ -742,6 +815,62 @@ static const struct hwmon_chip_info ps5_hwmon_chip = {
+ 	.info = ps5_hwmon_info,
+ };
+ 
++/* Extend the existing PCI-parented amdgpu hwmon, not a second device.
++ * Keep the usual AMDGPU ABI (Hz) and leave devfreq policy untouched.
++ */
++static bool ps5_gfx_clock_supported(struct amdgpu_device *adev)
++{
++	return adev && adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
++	       ps5_oberon_gpu_id(adev->pdev->device) &&
++	       !amdgpu_ps5_viola_fw(adev) &&
++	       amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3);
++}
++
++static ssize_t ps5_freq1_input_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct amdgpu_device *adev = dev_get_drvdata(dev);
++	u32 mhz;
++	int ret;
++
++	if (!ps5_gfx_clock_supported(adev))
++		return -EOPNOTSUPP;
++	if (adev->no_hw_access || adev->in_suspend || amdgpu_in_reset(adev))
++		return -EAGAIN;
++	ret = ps5_mp1_read_gfxclk_cached(&mhz);
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "%u\n", mhz * 1000000U);
++}
++static ssize_t ps5_freq1_label_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "sclk\n");
++}
++static struct device_attribute ps5_freq1_input =
++	__ATTR(freq1_input, 0444, ps5_freq1_input_show, NULL);
++static struct device_attribute ps5_freq1_label =
++	__ATTR(freq1_label, 0444, ps5_freq1_label_show, NULL);
++static struct attribute *ps5_clock_attrs[] = {
++	&ps5_freq1_input.attr,
++	&ps5_freq1_label.attr,
++	NULL,
++};
++static umode_t ps5_clock_visible(struct kobject *kobj, struct attribute *attr,
++				int index)
++{
++	return ps5_gfx_clock_supported(dev_get_drvdata(kobj_to_dev(kobj))) ?
++		attr->mode : 0;
++}
++static const struct attribute_group ps5_clock_group = {
++	.attrs = ps5_clock_attrs,
++	.is_visible = ps5_clock_visible,
++};
++static const struct attribute_group *ps5_clock_groups[] = {
++	&ps5_clock_group,
++	NULL,
++};
++
+ static struct device *ps5_hwmon;
+ #endif
+ 
+@@ -1102,8 +1231,8 @@ static int amdgpu_dm_init(struct amdgpu_device *adev)
+ 		int t;
+ 
+ 		if (!ps5_soc_temp(&t)) {
+-			ps5_hwmon = hwmon_device_register_with_info(adev->dev, "amdgpu", NULL,
+-								     &ps5_hwmon_chip, NULL);
++			ps5_hwmon = hwmon_device_register_with_info(adev->dev, "amdgpu", adev,
++								     &ps5_hwmon_chip, ps5_clock_groups);
+ 			if (IS_ERR(ps5_hwmon))
+ 				ps5_hwmon = NULL;
+ 		}
+diff --git a/drivers/ps5/fan.c b/drivers/ps5/fan.c
+index 8b472b0..c4c145c 100644
+--- a/drivers/ps5/fan.c
++++ b/drivers/ps5/fan.c
+@@ -322,6 +322,14 @@ static unsigned int target = 80;
+ module_param(target, uint, 0444);
+ MODULE_PARM_DESC(target, "Firmware control SoC target in C, 40 to Sony's (default 80; 0 = Sony's)");
+ 
++/* Monitor reads share a five-second cache; control-loop samples stay direct. */
++struct ps5_fan_monitor_sample {
++	unsigned long expires;
++	long value;
++	int error;
++	bool valid;
++};
++
+ struct ps5_fan_data {
+ 	struct device *dev;
+ 
+@@ -333,9 +341,7 @@ struct ps5_fan_data {
+ 	u8 backup[PS5_SERVO_SIZE];
+ 	int temp[4];
+ 	int temp_error[4];
+-	unsigned long temp_stamp[4];
+-	unsigned int cached_duty;
+-	unsigned long duty_stamp;
++	struct ps5_fan_monitor_sample monitor_pwm, monitor_temp[4];
+ 	int filtered_temp;
+ 	unsigned int enable;
+ 	unsigned int manual_pwm;
+@@ -351,6 +357,11 @@ struct ps5_fan_data {
+ 	bool suspended;
+ };
+ 
++/* The optional GPU hwmon consumer holds this lock across data->lock.
++ * Cleanup unpublishes before taking data->lock, preventing stale pointers. */
++static DEFINE_MUTEX(ps5_fan_monitor_lock);
++static struct ps5_fan_data *ps5_fan_monitor;
++
+ static int ps5_fan_message(u8 service, u16 type, u16 length,
+ 			   const void *request, size_t request_size,
+ 			   void *reply, size_t reply_size)
+@@ -423,6 +434,63 @@ static int ps5_fan_read_duty(unsigned int *duty)
+ 	return *duty <= 1024 ? 0 : -EPROTO;
+ }
+ 
++static bool ps5_fan_monitor_fresh(struct ps5_fan_monitor_sample *s)
++{
++	return s->valid && time_before(jiffies, s->expires);
++}
++
++static void ps5_fan_monitor_store(struct ps5_fan_monitor_sample *s,
++				  int ret, long value)
++{
++	s->error = ret;
++	if (!ret)
++		s->value = value;
++	s->expires = jiffies + PS5_SYSFS_INTERVAL;
++	s->valid = true;
++}
++
++static void ps5_fan_monitor_invalidate(struct ps5_fan_data *data)
++{
++	data->monitor_pwm.valid = false;
++	memset(data->monitor_temp, 0, sizeof(data->monitor_temp));
++}
++
++static int ps5_fan_cached_pwm_locked(struct ps5_fan_data *data, long *value)
++{
++	struct ps5_fan_monitor_sample *s = &data->monitor_pwm;
++	unsigned int duty = 0;
++	int ret;
++
++	lockdep_assert_held(&data->lock);
++	if (data->suspended)
++		return -EAGAIN;
++	if (!ps5_fan_monitor_fresh(s)) {
++		ret = ps5_fan_read_duty(&duty);
++		ps5_fan_monitor_store(s, ret, ret ? 0 : ps5_duty_to_pwm(duty));
++	}
++	if (!s->error)
++		*value = s->value;
++	return s->error;
++}
++
++/* Read-only console fan PWM duty, 0..255, not tachometer RPM. */
++int ps5_fan_read_pwm_cached(long *value)
++{
++	struct ps5_fan_data *data;
++	int ret = -ENODATA;
++
++	mutex_lock(&ps5_fan_monitor_lock);
++	data = ps5_fan_monitor;
++	if (data) {
++		mutex_lock(&data->lock);
++		ret = ps5_fan_cached_pwm_locked(data, value);
++		mutex_unlock(&data->lock);
++	}
++	mutex_unlock(&ps5_fan_monitor_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ps5_fan_read_pwm_cached);
++
+ static int ps5_fan_set_mode(struct ps5_fan_data *data, int mode)
+ {
+ 	u8 request[4] = { 0, mode };
+@@ -701,7 +769,8 @@ static int ps5_fan_update_locked(struct ps5_fan_data *data)
+ 	if (ret)
+ 		goto failed;
+ 	data->temp_error[0] = ps5_fan_read_temp(0, &data->temp[0]);
+-	data->temp_stamp[0] = jiffies;
++	ps5_fan_monitor_store(&data->monitor_temp[0], data->temp_error[0],
++			      data->temp[0]);
+ 	ret = data->temp_error[0];
+ 	if (ret && data->enable == PS5_PWM_FULL) {
+ 		data->fault = true;
+@@ -781,41 +850,36 @@ static int ps5_fan_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+ 			      u32 attr, int channel, long *value)
+ {
+ 	struct ps5_fan_data *data = dev_get_drvdata(dev);
+-	unsigned int duty;
+-	int ret = 0;
++	struct ps5_fan_monitor_sample *s;
++	int ret = 0, temp = 0;
+ 
+ 	mutex_lock(&data->lock);
+-	if (type == hwmon_pwm && attr == hwmon_pwm_enable) {
++	if (data->suspended) {
++		ret = -EAGAIN;
++	} else if (type == hwmon_pwm && attr == hwmon_pwm_enable) {
+ 		*value = data->enable;
+ 	} else if (type == hwmon_pwm && attr == hwmon_pwm_input) {
+-		/*
+-		 * Each read sent its own ICC query to the EMC, and a monitoring tool that polls every hwmon device
+-		 * can power the console off that way (official ps5-linux-patches #76, fixed there in da36fbe):
+-		 * answered from a cache, the EMC is asked at most once per PS5_SYSFS_INTERVAL per value.
+-		 */
+-		if (!data->duty_stamp || time_after(jiffies, data->duty_stamp + PS5_SYSFS_INTERVAL)) {
+-			ret = ps5_fan_read_duty(&duty);
+-			if (!ret) {
+-				data->cached_duty = duty;
+-				data->duty_stamp = jiffies;
+-			}
+-		}
+-		if (!ret)
+-			*value = ps5_duty_to_pwm(data->cached_duty);
++		ret = ps5_fan_cached_pwm_locked(data, value);
+ 	} else if (type == hwmon_temp && attr == hwmon_temp_input) {
+-		if (!data->temp_stamp[channel] ||
+-		    time_after(jiffies, data->temp_stamp[channel] + PS5_SYSFS_INTERVAL)) {
+-			data->temp_error[channel] = ps5_fan_read_temp(channel, &data->temp[channel]);
+-			data->temp_stamp[channel] = jiffies;
++		if (channel < 0 || channel >= ARRAY_SIZE(data->monitor_temp)) {
++			ret = -EINVAL;
++			goto out;
+ 		}
+-		ret = data->temp_error[channel];
++		s = &data->monitor_temp[channel];
++		if (!ps5_fan_monitor_fresh(s)) {
++			ret = ps5_fan_read_temp(channel, &temp);
++			data->temp_error[channel] = ret;
++			ps5_fan_monitor_store(s, ret, temp);
++		}
++		ret = s->error;
+ 		if (!ret)
+-			*value = data->temp[channel];
++			*value = s->value;
+ 	} else if (type == hwmon_temp && attr == hwmon_temp_fault) {
+ 		*value = !!data->temp_error[channel];
+ 	} else {
+ 		ret = -EOPNOTSUPP;
+ 	}
++out:
+ 	mutex_unlock(&data->lock);
+ 	return ret;
+ }
+@@ -1027,8 +1091,13 @@ static void ps5_fan_hwmon_cleanup(void *arg)
+ 	struct ps5_fan_data *data = arg;
+ 	int ret;
+ 
++	mutex_lock(&ps5_fan_monitor_lock);
++	if (ps5_fan_monitor == data)
++		ps5_fan_monitor = NULL;
++	mutex_unlock(&ps5_fan_monitor_lock);
+ 	mutex_lock(&data->lock);
+ 	data->suspended = true;
++	ps5_fan_monitor_invalidate(data);
+ 	mutex_unlock(&data->lock);
+ 	cancel_delayed_work_sync(&data->work);
+ 	ret = icc_fan_update_param(data->original);
+@@ -1098,6 +1167,9 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
+ 						     ps5_curve_groups);
+ 	if (IS_ERR(hwmon))
+ 		return PTR_ERR(hwmon);
++	mutex_lock(&ps5_fan_monitor_lock);
++	ps5_fan_monitor = data;
++	mutex_unlock(&ps5_fan_monitor_lock);
+ 	schedule_delayed_work(&data->work, PS5_CONTROL_INTERVAL);
+ 	dev_info(&pdev->dev, "firmware fan control, target %u C (Sony's %u C); pwm1_enable 3 firmware, 2 curve: %s\n",
+ 		 ps5_fan_target(data),
+@@ -1112,6 +1184,7 @@ static int ps5_fan_hwmon_suspend(struct device *dev)
+ 
+ 	mutex_lock(&data->lock);
+ 	data->suspended = true;
++	ps5_fan_monitor_invalidate(data);
+ 	mutex_unlock(&data->lock);
+ 	cancel_delayed_work_sync(&data->work);
+ 	mutex_lock(&data->lock);
+@@ -1134,6 +1207,7 @@ static int ps5_fan_hwmon_resume(struct device *dev)
+ 	mutex_lock(&data->lock);
+ 	data->wire_mode = -1;
+ 	data->filtered_valid = false;
++	ps5_fan_monitor_invalidate(data);
+ 	data->suspended = false;
+ 	ret = ps5_fan_update_locked(data);
+ 	mutex_unlock(&data->lock);
+@@ -1156,6 +1230,7 @@ static void ps5_fan_hwmon_shutdown(struct platform_device *pdev)
+ 
+ 	mutex_lock(&data->lock);
+ 	data->suspended = true;
++	ps5_fan_monitor_invalidate(data);
+ 	mutex_unlock(&data->lock);
+ 	cancel_delayed_work_sync(&data->work);
+ 	mutex_lock(&data->lock);
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index 8d4e98f..24cfed4 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -2,11 +2,14 @@
+ /* PS5 GPU clock via SMU RequestGfxclk on amdgpu's busy time, capped to hold the SoC at temp_limit. */
+ 
+ #include <linux/devfreq.h>
++#include <linux/jiffies.h>
+ #include <linux/moduleparam.h>
+ #include <linux/mutex.h>
+ #include <linux/pci.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
++#include <linux/pm_qos.h>
++#include <linux/math64.h>
+ #include <linux/ps5.h>
+ #include <linux/ratelimit.h>
+ #include <linux/units.h>
+@@ -22,6 +25,8 @@
+ #define PS5_THERMAL_COOL_MS	1000	/* 20 C or more under the limit */
+ #define PS5_THERMAL_GAIN	5	/* MHz per C off target, per poll */
+ #define PS5_LIMIT_DEADBAND_MHZ	25
++#define THERMAL_HOLD_MARGIN_MC	2000
++#define BOOST_ADMISSION_BOUNDARY_MC	90000
+ 
+ #define PS5_THM_TCON_CUR_TMP	0x00059800
+ #define PS5_CUR_TEMP_SHIFT	21
+@@ -42,6 +47,12 @@ struct ps5_gpufreq {
+ 	int mhz;		/* clock set, 0 if unknown */
+ 	bool opp_only;		/* SMU rejected a clock between OPPs */
+ 	bool stopped;
++	unsigned long clock_ready_until; /* expires without a healthy thermal sample */
++	unsigned long boost_hold_until; /* GPU policy lease, independent of temperature */
++	struct devfreq *demand_df;
++	const struct devfreq_governor *demand_ondemand;
++	u64 demand_busy;
++	ktime_t demand_stamp;
+ };
+ 
+ #undef MODULE_PARAM_PREFIX
+@@ -59,7 +70,7 @@ static const struct kernel_param_ops temp_limit_ops = {
+ 	.get = param_get_uint,
+ };
+ module_param_cb(temp_limit, &temp_limit_ops, &temp_limit, 0644);
+-MODULE_PARM_DESC(temp_limit, "Hottest SoC temperature allowed, in C (50-95, default 85)");
++MODULE_PARM_DESC(temp_limit, "HOST thermal regulation target in C (50-95, default 85)");
+ 
+ static struct devfreq_simple_ondemand_data ps5_gpufreq_ondemand = {
+ 	.upthreshold = 70,
+@@ -84,11 +95,38 @@ int ps5_soc_temp(int *millidegrees)
+ }
+ EXPORT_SYMBOL(ps5_soc_temp);
+ 
++/* Only the original simple_ondemand governor and an unconstrained Default
++ * window are eligible. Read QoS independently of the demand OPP. Never take
++ * df->lock under gf->lock (devfreq callbacks use the opposite order). */
++static bool demand_gpu_window_allowed(struct ps5_gpufreq *gf)
++{
++	struct devfreq *df = READ_ONCE(gf->demand_df);
++	struct dev_pm_opp *opp;
++	unsigned long f = PS5_GPU_MAX_MHZ * HZ_PER_MHZ;
++	s32 max_khz, min_khz;
++
++	if (!df || READ_ONCE(df->governor) != gf->demand_ondemand ||
++	    READ_ONCE(df->scaling_max_freq) < f ||
++	    READ_ONCE(df->scaling_min_freq) > 2000UL * HZ_PER_MHZ)
++		return false;
++	max_khz = dev_pm_qos_read_value(gf->dev, DEV_PM_QOS_MAX_FREQUENCY);
++	min_khz = dev_pm_qos_read_value(gf->dev, DEV_PM_QOS_MIN_FREQUENCY);
++	if (max_khz < PS5_GPU_MAX_MHZ * 1000 || min_khz > 2000000)
++		return false;
++	opp = dev_pm_opp_find_freq_floor(gf->dev, &f);
++	if (IS_ERR(opp))
++		return false;
++	dev_pm_opp_put(opp);
++	return f == PS5_GPU_MAX_MHZ * HZ_PER_MHZ;
++}
++
+ static void ps5_gpufreq_apply(struct ps5_gpufreq *gf)
+ {
+ 	int want = gf->want / HZ_PER_MHZ;
+-	int mhz = min(want, gf->limit);
++	int cap = gf->limit;
++	int mhz = min(want, cap);
+ 	int ret;
++	bool issue = true, autonomous = false;
+ 
+ 	lockdep_assert_held(&gf->lock);
+ 	if (gf->opp_only && mhz < want) {
+@@ -100,14 +138,35 @@ static void ps5_gpufreq_apply(struct ps5_gpufreq *gf)
+ 			mhz = f / HZ_PER_MHZ;
+ 		}
+ 	}
+-	/* Deadband while the limit binds. */
+-	if (gf->limit < want && gf->mhz && gf->mhz <= want &&
++	/* Deadband while the limit binds. The clock policy still publishes eligibility on
++	 * unchanged targets, without sending redundant firmware requests. */
++	if (cap < want && gf->mhz && gf->mhz <= want &&
+ 	    abs(mhz - gf->mhz) < PS5_LIMIT_DEADBAND_MHZ)
++		issue = false;
++	if (mhz == gf->mhz)
++		issue = false;
++	if (gf->stopped)
+ 		return;
+-	if (mhz == gf->mhz || gf->stopped)
+-		return;
+-
+-	ret = ps5_mp1_request_gfxclk(mhz);
++	if (ps5_mp1_clock_active()) {
++		unsigned long ready = cap == gf->max_mhz ? gf->clock_ready_until : 0;
++		unsigned long hold = gf->boost_hold_until;
++
++		if (ps5_mp1_demand_active() && !demand_gpu_window_allowed(gf))
++			ready = hold = 0;
++		ret = ps5_mp1_clock_gpu_apply(mhz, ready, hold,
++					  &issue, &autonomous);
++		if (autonomous) {
++			/* Firmware owns the clock; this cache is not a measurement. */
++			gf->mhz = 0;
++			return;
++		}
++		if (!issue && !ret)
++			return;
++	} else {
++		if (!issue)
++			return;
++		ret = ps5_mp1_request_gfxclk(mhz);
++	}
+ 	if (!ret) {
+ 		gf->mhz = mhz;
+ 	} else if (ret == -EINVAL) {
+@@ -119,6 +178,7 @@ static void ps5_gpufreq_apply(struct ps5_gpufreq *gf)
+ 		dev_err(gf->dev, "SMU not responding (%d), scaling stopped\n",
+ 			ret);
+ 		gf->stopped = true;
++		ps5_mp1_clock_gpu_invalidate();
+ 	}
+ }
+ 
+@@ -145,6 +205,22 @@ static int ps5_gpufreq_cur_freq(struct device *dev, unsigned long *freq)
+ 	struct ps5_gpufreq *gf = dev_get_drvdata(dev);
+ 	int mhz = READ_ONCE(gf->mhz);
+ 
++	/* The original Oberon policy uses the same checked clock
++	 * sample as amdgpu hwmon. Do not claim an OPP target is measured.
++	 * The internal governor uses its nominal target only when sampling fails. */
++	if (ps5_mp1_demand_active()) {
++		u32 actual_mhz;
++		int ret;
++
++		if (READ_ONCE(gf->stopped))
++			return -EAGAIN;
++		ret = ps5_mp1_read_gfxclk_cached(&actual_mhz);
++		if (ret)
++			return ret;
++		*freq = (unsigned long)actual_mhz * HZ_PER_MHZ;
++		return 0;
++	}
++
+ 	*freq = mhz ? mhz * HZ_PER_MHZ : READ_ONCE(gf->want);
+ 	return 0;
+ }
+@@ -156,7 +232,8 @@ static int ps5_gpufreq_status(struct device *dev,
+ 	u64 busy = gf->busy_ns(dev->parent);
+ 	ktime_t now = ktime_get();
+ 
+-	ps5_gpufreq_cur_freq(dev, &stat->current_frequency);
++	if (ps5_gpufreq_cur_freq(dev, &stat->current_frequency))
++		stat->current_frequency = READ_ONCE(gf->want);
+ 	stat->busy_time = busy - gf->busy;
+ 	stat->total_time = ktime_to_ns(ktime_sub(now, gf->stamp));
+ 	gf->busy = busy;
+@@ -164,7 +241,34 @@ static int ps5_gpufreq_status(struct device *dev,
+ 	return 0;
+ }
+ 
+-/* Integral control: settles at the clock that holds temp_limit. */
++/* Independent utilization sample: not a clock request, and still works
++ * when devfreq's ordinary target is ignored under firmware ownership. */
++static void demand_gpu_sample(struct ps5_gpufreq *gf)
++{
++	ktime_t now = ktime_get();
++	u64 busy = gf->busy_ns(gf->dev->parent);
++	s64 elapsed = ktime_to_ns(ktime_sub(now, gf->demand_stamp));
++	bool valid = elapsed > 0 && elapsed <= 750 * NSEC_PER_MSEC &&
++		busy >= gf->demand_busy && busy - gf->demand_busy <= (u64)elapsed + 2 * NSEC_PER_MSEC && !gf->stopped;
++	unsigned int pct = valid ? min_t(u64, 100, div64_u64((busy - gf->demand_busy) * 100, elapsed)) : 0;
++
++	gf->demand_stamp = now;
++	gf->demand_busy = busy;
++	ps5_mp1_demand_gpu_sample(pct, valid);
++}
++
++/* Preserve existing HOST admission and adaptive-target margins. These
++ * temperatures do not revoke an acknowledged BOOST session. */
++static int boost_admission_boundary(int target, bool power_policy)
++{
++	if (power_policy && (!ps5_mp1_thermal_adaptive_enabled() ||
++			     !ps5_mp1_extended_thermal_limits()))
++		return min(target, 85000);
++	return power_policy ? (target < 85000 ? target : BOOST_ADMISSION_BOUNDARY_MC) :
++		target - THERMAL_HOLD_MARGIN_MC;
++}
++
++/* HOST integral control and BOOST allowance regulation are distinct. */
+ static void ps5_gpufreq_thermal(struct work_struct *work)
+ {
+ 	static DEFINE_RATELIMIT_STATE(rs, 60 * HZ, 1);
+@@ -172,26 +276,51 @@ static void ps5_gpufreq_thermal(struct work_struct *work)
+ 					      struct ps5_gpufreq, thermal);
+ 	int target = READ_ONCE(temp_limit) * 1000;
+ 	unsigned int delay = PS5_THERMAL_MS;
+-	int temp, limit;
+-
+-	if (!ps5_soc_temp(&temp)) {
+-		if (temp < target - 20000)
+-			delay = PS5_THERMAL_COOL_MS;
+-		mutex_lock(&gf->lock);
+-		limit = gf->limit;
+-		/* Start from the running clock. */
+-		if (temp > target && gf->mhz && limit > gf->mhz)
+-			limit = gf->mhz;
+-		limit += (target - temp) * PS5_THERMAL_GAIN / 1000;
+-		limit = clamp(limit, PS5_GPU_MIN_MHZ, gf->max_mhz);
+-		if (limit < gf->limit && gf->limit == gf->max_mhz &&
+-		    __ratelimit(&rs))
+-			dev_info(gf->dev, "SoC at %d C, limiting the clock\n",
+-				 temp / 1000);
+-		gf->limit = limit;
+-		ps5_gpufreq_apply(gf);
+-		mutex_unlock(&gf->lock);
++	int temp, limit, ret;
++	struct ps5_demand_snapshot s = {};
++	bool power_policy = ps5_mp1_power_active();
++	int admission_target = power_policy ? boost_admission_boundary(target, true) : target;
++
++	ret = ps5_soc_temp(&temp);
++	if (!ret && temp < target - 20000 && !ps5_mp1_demand_active())
++		delay = PS5_THERMAL_COOL_MS;
++	mutex_lock(&gf->lock);
++	if (ps5_mp1_demand_active()) {
++		demand_gpu_sample(gf);
++		ps5_mp1_demand_snapshot(&s);
++		/* Retention represents a live GPU worker, not thermal admission.
++		 * Explicit GPU constraints are still checked in gpufreq_apply. */
++		gf->boost_hold_until = !gf->stopped ?
++			jiffies + msecs_to_jiffies(2000) : 0;
+ 	}
++	if (!ret) {
++		if (s.boost) {
++			if (power_policy && s.governor && s.ready && !gf->stopped &&
++			    demand_gpu_window_allowed(gf))
++				ps5_mp1_power_tick(temp, admission_target);
++		} else {
++			limit = gf->limit;
++			if (temp > target && gf->mhz && limit > gf->mhz)
++				limit = gf->mhz;
++			limit += (target - temp) * PS5_THERMAL_GAIN / 1000;
++			limit = clamp(limit, PS5_GPU_MIN_MHZ, gf->max_mhz);
++			if (limit < gf->limit && gf->limit == gf->max_mhz &&
++			    __ratelimit(&rs))
++				dev_info(gf->dev, "SoC at %d C, limiting the clock\n",
++					 temp / 1000);
++			gf->limit = limit;
++		}
++	}
++	if (ps5_mp1_clock_active()) {
++		/* No fresh HOST admission on a failed temperature read. Already
++		 * acknowledged BOOST retains its GPU lease; no power update uses
++		 * an invalid temperature. Firmware faults remain checked. */
++		gf->clock_ready_until = !ret && temp < admission_target - 5000 &&
++			gf->limit == gf->max_mhz ? jiffies + msecs_to_jiffies(2000) : 0;
++	}
++	if (!ret || ps5_mp1_clock_active())
++		ps5_gpufreq_apply(gf);
++	mutex_unlock(&gf->lock);
+ 	queue_delayed_work(system_freezable_power_efficient_wq, &gf->thermal,
+ 			   msecs_to_jiffies(delay));
+ }
+@@ -228,6 +357,17 @@ void ps5_gpufreq_resync(void)
+ 
+ static void ps5_gpufreq_forget(void *data)
+ {
++	struct ps5_gpufreq *gf = data;
++
++	if (ps5_mp1_clock_active()) {
++		mutex_lock(&gf->lock);
++		gf->stopped = true;
++		gf->clock_ready_until = 0;
++		gf->boost_hold_until = 0;
++		WRITE_ONCE(gf->demand_df, NULL);
++		ps5_mp1_clock_gpu_invalidate();
++		mutex_unlock(&gf->lock);
++	}
+ 	WRITE_ONCE(ps5_gpufreq_one, NULL);
+ }
+ 
+@@ -282,6 +422,14 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
+ 				     &ps5_gpufreq_ondemand);
+ 	if (IS_ERR(df))
+ 		return dev_err_probe(dev, PTR_ERR(df), "devfreq failed\n");
++	if (ps5_mp1_demand_active()) {
++		mutex_lock(&gf->lock);
++		gf->demand_ondemand = READ_ONCE(df->governor);
++		gf->demand_busy = gf->busy_ns(dev->parent);
++		gf->demand_stamp = ktime_get();
++		WRITE_ONCE(gf->demand_df, df);
++		mutex_unlock(&gf->lock);
++	}
+ 
+ 	INIT_DELAYED_WORK(&gf->thermal, ps5_gpufreq_thermal);
+ 	ret = devm_add_action_or_reset(dev, ps5_gpufreq_stop_thermal, gf);
+@@ -289,7 +437,7 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
+ 		return ret;
+ 	queue_delayed_work(system_freezable_power_efficient_wq, &gf->thermal, 0);
+ 
+-	ret = devm_add_action_or_reset(dev, ps5_gpufreq_forget, NULL);
++	ret = devm_add_action_or_reset(dev, ps5_gpufreq_forget, gf);
+ 	if (ret)
+ 		return ret;
+ 	WRITE_ONCE(ps5_gpufreq_one, gf);
+@@ -305,6 +453,11 @@ static int ps5_gpufreq_resume(struct device *dev)
+ 	struct ps5_gpufreq *gf = dev_get_drvdata(dev);
+ 
+ 	mutex_lock(&gf->lock);
++	ps5_mp1_clock_gpu_invalidate();
++	gf->clock_ready_until = 0;
++	gf->boost_hold_until = 0;
++	gf->demand_stamp = ktime_get();
++	gf->demand_busy = gf->busy_ns(dev->parent);
+ 	gf->mhz = 0;
+ 	mutex_unlock(&gf->lock);
+ 	return 0;
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index e225c65..621e2a2 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -3,6 +3,16 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/debugfs.h>
++#include <linux/ktime.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/hwmon.h>
++#include <linux/jiffies.h>
++#include <linux/pci.h>
++#include <linux/reboot.h>
++#include <linux/suspend.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mutex.h>
+ #include <linux/delay.h>
+@@ -438,20 +448,22 @@ static const struct bapm_param_set bapm_param_set_3 = {
+ 	}
+ };
+ 
+-static u32 pcirc_smn_read(u32 reg)
++static int pcirc_smn_read(u32 reg, u32 *val)
+ {
+-	u32 val = 0;
+-	if (amd_smn_read(0, reg, &val)) {
+-		panic("amd_smn_read failed");
+-	}
+-	return val;
++	int ret = amd_smn_read(0, reg, val);
++
++	if (ret)
++		pr_err_ratelimited("SMN read failed: %d\n", ret);
++	return ret ? -EIO : 0;
+ }
+ 
+-static void pcirc_smn_write(u32 reg, u32 val)
++static int pcirc_smn_write(u32 reg, u32 val)
+ {
+-	if (amd_smn_write(0, reg, val)) {
+-		panic("amd_smn_write failed");
+-	}
++	int ret = amd_smn_write(0, reg, val);
++
++	if (ret)
++		pr_err_ratelimited("SMN write failed: %d\n", ret);
++	return ret ? -EIO : 0;
+ }
+ 
+ /* init, amdgpu, gpufreq, sleep and ioctls all send: one at a time. */
+@@ -460,7 +472,7 @@ static DEFINE_MUTEX(mp1_mbox_mutex);
+ 
+ /*
+  * Sleep entry sends with IRQs off (icc_power_suspend): poll for the lock
+- * there instead of sleeping, and send anyway after 2 s. NULL if not taken.
++ * there instead of sleeping. NULL if not taken; callers must fail closed.
+  */
+ static struct mutex *mp1_mbox_lock(void)
+ {
+@@ -482,45 +494,262 @@ DEFINE_FREE(mp1_mbox_unlock, struct mutex *, if (_T) mutex_unlock(_T))
+ 
+ static int mp1fw_waitmsg(u32 reg, u8 msgid)
+ {
+-        int timeout = 0;
++	int timeout = 0, ret;
++	u32 val;
++
++	for (;;) {
++		ret = pcirc_smn_read(reg, &val);
++		if (ret)
++			return ret;
++		if (val)
++			break;
++		udelay(10);
++		if (++timeout == 200000)
++			return -EBUSY;
++	}
+ 
+-        while (!pcirc_smn_read(reg)) {
+-                udelay(10);
+-                if (++timeout == 200000) {
+-                        return 1;
+-                }
+-        }
++	if (timeout >= 10000)
++		pr_err("[MP1] wait %d msec (msgid=0x%X)\n",
++		       timeout / 100, msgid);
+ 
+-        if (timeout >= 10000) {
+-                pr_err("[MP1] wait %d msec (msgid=0x%X)\n", timeout / 100, msgid);
+-                return 0;
+-        }
++	return 0;
++}
+ 
+-        return 0;
++/* Clock ownership and diagnostics are serialized by mp1_mbox_mutex. */
++static bool clock_policy_active, clock_faulted, clock_suspended;
++static bool clock_power_tuning, clock_first_entry_verified;
++static bool clock_legacy_entry_denied;
++
++bool ps5_mp1_autonomous_available(void)
++{
++	return READ_ONCE(clock_policy_active) && !READ_ONCE(clock_faulted);
+ }
++EXPORT_SYMBOL_GPL(ps5_mp1_autonomous_available);
+ 
+-static int mp1fw_sendmsg(struct mp1_msg *msg, u8 msgid)
++static int clock_supported_get(char *buf, const struct kernel_param *kp)
+ {
+-	struct mutex *lock __free(mp1_mbox_unlock) = mp1_mbox_lock();
++	return sprintf(buf, "%c\n", ps5_mp1_autonomous_available() ? 'Y' : 'N');
++}
++/* A capability, never a boot-time or runtime activation switch. */
++static const struct kernel_param_ops oberon_supported_ops = {
++	.get = clock_supported_get,
++};
++module_param_cb(oberon_supported, &oberon_supported_ops, &clock_policy_active, 0444);
++MODULE_PARM_DESC(oberon_supported, "Checked Oberon autonomous clock policy available");
++static const struct kernel_param_ops clock_power_tuning_ops = { .get = param_get_bool };
++module_param_cb(oberon_power_tuning_supported, &clock_power_tuning_ops, &clock_power_tuning, 0444);
++MODULE_PARM_DESC(oberon_power_tuning_supported, "Rail-qualified adjustable graphics allowance available");
++static bool demand_governor_running;
++/* Bounded budget controller for the checked, rail-qualified demand governor.
++ * All qualified non-Pro boards expose the same experimental operator ceiling. */
++#define GFX_ALLOWANCE_STOCK_MW 173000U
++#define GFX_ALLOWANCE_EXPERIMENTAL_MAX_MW 225000U /* Experimental operator ceiling; stock default unchanged. */
++#define GFX_ALLOWANCE_MIN_MW 60000U
++#define POWER_SAMPLE_COUNT 10
++#define POWER_HOT_MS 3000
++static unsigned int oberon_boost_target_c = 85;
++static unsigned int oberon_graphics_max_mw = GFX_ALLOWANCE_STOCK_MW;
++static unsigned int clock_power_limit_mw = GFX_ALLOWANCE_STOCK_MW;
++static bool clock_extended_thermal;
++static const struct kernel_param_ops clock_power_limit_ops = { .get = param_get_uint };
++module_param_cb(oberon_graphics_limit_mw, &clock_power_limit_ops, &clock_power_limit_mw, 0444);
++MODULE_PARM_DESC(oberon_graphics_limit_mw, "Read-only hardware-qualified graphics allowance ceiling in mW");
++
++bool ps5_mp1_extended_thermal_limits(void)
++{
++	return READ_ONCE(clock_extended_thermal);
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_extended_thermal_limits);
++static bool oberon_adaptive_power = true;
+ 
+-	if (mp1fw_waitmsg(MP1_C2PMSG_90, msgid)) {
+-		pr_err("[MP1ERROR] : %s: Error : busy msgid=0x%X, arg=0x%08X\n", __func__, msgid, msg->arg);
+-		return -EBUSY;
++static int thermal_adaptive_set(const char *val, const struct kernel_param *kp)
++{
++	if (system_state < SYSTEM_RUNNING)
++		return param_set_bool(val, kp);
++	guard(mutex)(&mp1_mbox_mutex);
++	if (!clock_power_tuning || !ps5_mp1_autonomous_available())
++		return -ENODEV;
++	return param_set_bool(val, kp);
++}
++static const struct kernel_param_ops thermal_adaptive_ops = {
++	.set = thermal_adaptive_set, .get = param_get_bool,
++};
++module_param_cb(oberon_adaptive_power, &thermal_adaptive_ops, &oberon_adaptive_power, 0644);
++MODULE_PARM_DESC(oberon_adaptive_power, "Routine adaptive graphics allowance regulation (default Y)");
++
++bool ps5_mp1_thermal_adaptive_enabled(void)
++{
++	return READ_ONCE(oberon_adaptive_power);
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_thermal_adaptive_enabled);
++
++/* Serialize operator configuration with the checked owner and budget tick.
++ * Changes are requests; only acknowledged transactions change active budget. */
++static int power_target_set(const char *val, const struct kernel_param *kp)
++{
++	if (system_state < SYSTEM_RUNNING)
++		return param_set_uint_minmax(val, kp, 70, 85);
++	guard(mutex)(&mp1_mbox_mutex);
++	if (!clock_power_tuning || !ps5_mp1_autonomous_available())
++		return -ENODEV;
++	return param_set_uint_minmax(val, kp, 70, 85);
++}
++static int power_max_set(const char *val, const struct kernel_param *kp)
++{
++	if (system_state < SYSTEM_RUNNING)
++		return param_set_uint_minmax(val, kp, GFX_ALLOWANCE_MIN_MW, GFX_ALLOWANCE_EXPERIMENTAL_MAX_MW);
++	guard(mutex)(&mp1_mbox_mutex);
++	if (!clock_power_tuning || !ps5_mp1_autonomous_available())
++		return -ENODEV;
++	return param_set_uint_minmax(val, kp, GFX_ALLOWANCE_MIN_MW, clock_power_limit_mw);
++}
++static const struct kernel_param_ops power_target_ops = {
++	.set = power_target_set, .get = param_get_uint,
++};
++static const struct kernel_param_ops power_max_ops = {
++	.set = power_max_set, .get = param_get_uint,
++};
++module_param_cb(oberon_boost_target_c, &power_target_ops, &oberon_boost_target_c, 0644);
++MODULE_PARM_DESC(oberon_boost_target_c, "BOOST thermal regulation target in C (70-85, default 85)");
++module_param_cb(oberon_graphics_max_mw, &power_max_ops, &oberon_graphics_max_mw, 0644);
++MODULE_PARM_DESC(oberon_graphics_max_mw, "Requested graphics allowance in mW (60000 to hardware-qualified limit, stock default 173000)");
++static struct power_control {
++	u32 budget_mw, average_mw, samples[POWER_SAMPLE_COUNT];
++	u32 observed_ceiling_mw;
++	bool manual_raise_pending;
++	unsigned int pos, valid, filled;
++	unsigned long next_sample, next_adjust, last_sample, hot_since;
++	int target_mc, temp_mc, last_decision_mc;
++	unsigned int last_reason;
++	bool seeded;
++} budget_ctl = { .budget_mw = GFX_ALLOWANCE_STOCK_MW };
++static unsigned int power_updates;
++static int power_last_error;
++
++bool ps5_mp1_power_active(void)
++{
++	return READ_ONCE(clock_power_tuning) && ps5_mp1_demand_active();
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_power_active);
++
++static void power_reset_locked(void)
++{
++	lockdep_assert_held(&mp1_mbox_mutex);
++	memset(&budget_ctl, 0, sizeof(budget_ctl));
++	budget_ctl.budget_mw = GFX_ALLOWANCE_STOCK_MW;
++}
++static struct ps5_cpu_demand cpu_demand;
++static unsigned int demand_gpu_busy;
++static unsigned long demand_gpu_sample_until;
++static bool clock_pm_registered;
++static int clock_pstate = -1;
++static unsigned long clock_gpu_ready_until;
++static bool clock_gpu_ready, clock_gpu_needs_set;
++enum clock_owner { CLOCK_OWNER_UNKNOWN, CLOCK_OWNER_HOST, CLOCK_OWNER_BOOST };
++static enum clock_owner clock_owner;
++
++bool ps5_mp1_clock_active(void)
++{
++	return READ_ONCE(clock_policy_active);
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_clock_active);
++
++bool ps5_mp1_demand_active(void)
++{
++	return ps5_mp1_clock_active();
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_demand_active);
++
++static bool oberon_mbox_stats;
++module_param_named(oberon_mbox_stats, oberon_mbox_stats, bool, 0444);
++MODULE_PARM_DESC(oberon_mbox_stats, "Observe Oberon MP1 transaction counts and durations");
++
++struct mp1_stats_stat {
++	u64 attempts, issued, ok, errors;
++	u64 service_ns, service_max_ns, wait_ns, wait_max_ns;
++};
++struct mp1_stats_sample {
++	u64 wait_ns;
++	bool issued;
++};
++static struct mp1_stats_stat mp1_stats[2][256];
++static bool mp1_stats_active;
++static struct dentry *mp1_stats_dir;
++
++static void mp1_stats_record(struct mp1_stats_stat *s,
++			   const struct mp1_stats_sample *sample,
++			   u64 elapsed, int ret)
++{
++	s->attempts++;
++	s->issued += sample->issued;
++	if (ret)
++		s->errors++;
++	else
++		s->ok++;
++	s->service_ns += elapsed;
++	if (elapsed > s->service_max_ns)
++		s->service_max_ns = elapsed;
++	s->wait_ns += sample->wait_ns;
++	if (sample->wait_ns > s->wait_max_ns)
++		s->wait_max_ns = sample->wait_ns;
++}
++
++static int mp1_stats_waitmsg(u32 reg, u8 msgid, struct mp1_stats_sample *sample)
++{
++	u64 start;
++	int ret;
++
++	if (!sample)
++		return mp1fw_waitmsg(reg, msgid);
++	start = ktime_get_ns();
++	ret = mp1fw_waitmsg(reg, msgid);
++	sample->wait_ns += ktime_get_ns() - start;
++	return ret;
++}
++
++static int mp1fw_sendmsg_transport_locked(struct mp1_msg *msg, u8 msgid,
++					 struct mp1_stats_sample *sample)
++{
++	u32 resp, resp_val;
++	int ret;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++
++	ret = mp1_stats_waitmsg(MP1_C2PMSG_90, msgid, sample);
++	if (ret) {
++		pr_err("[MP1ERROR] : %s: pre-send wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
++		return ret;
+ 	}
+ 
+-	pcirc_smn_write(MP1_C2PMSG_90, 0);
+-	pcirc_smn_write(MP1_C2PMSG_82, msg->arg);
+-	if (msg->extra == 1)
+-		pcirc_smn_write(MP1_C2PMSG_81, msg->extra_arg);
+-	pcirc_smn_write(MP1_C2PMSG_66, msgid);
++	ret = pcirc_smn_write(MP1_C2PMSG_90, 0);
++	if (ret)
++		return ret;
++	ret = pcirc_smn_write(MP1_C2PMSG_82, msg->arg);
++	if (ret)
++		return ret;
++	if (msg->extra == 1) {
++		ret = pcirc_smn_write(MP1_C2PMSG_81, msg->extra_arg);
++		if (ret)
++			return ret;
++	}
++	ret = pcirc_smn_write(MP1_C2PMSG_66, msgid);
++	if (ret)
++		return ret;
++	if (sample)
++		sample->issued = true;
+ 
+-	if (mp1fw_waitmsg(MP1_C2PMSG_90, msgid)) {
+-		pr_err("[MP1ERROR] : %s: Error : retry over msgid=0x%X, arg=0x%08X\n", __func__, msgid, msg->arg);
+-		return -EBUSY;
++	ret = mp1_stats_waitmsg(MP1_C2PMSG_90, msgid, sample);
++	if (ret) {
++		pr_err("[MP1ERROR] : %s: completion wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
++		return ret;
+ 	}
+ 
+-	u32 resp = pcirc_smn_read(MP1_C2PMSG_90);
+-	u32 resp_val = pcirc_smn_read(MP1_C2PMSG_82);
++	ret = pcirc_smn_read(MP1_C2PMSG_90, &resp);
++	if (ret)
++		return ret;
++	ret = pcirc_smn_read(MP1_C2PMSG_82, &resp_val);
++	if (ret)
++		return ret;
+ 	if (resp != 1) {
+ 		pr_err("[MP1ERROR] : %s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
+ 		return -EINVAL;
+@@ -532,23 +761,66 @@ static int mp1fw_sendmsg(struct mp1_msg *msg, u8 msgid)
+ 	return 0;
+ }
+ 
+-static int mp1fw_test_sendmsg(struct mp1_msg *msg, uint8_t msgid)
++
++static int mp1fw_sendmsg_locked(struct mp1_msg *msg, u8 msgid)
+ {
+-	guard(mutex)(&mp1_mbox_mutex);
++	struct mp1_stats_sample sample = {};
++	u64 start;
++	int ret;
+ 
+-	if (mp1fw_waitmsg(MP1_C2PMSG_96, msgid)) {
+-		printk("[MP1ERROR] : %s: Error : busy msgid=0x%X, arg=0x%08X\n", __func__, msgid, msg->arg);
++	if (!READ_ONCE(mp1_stats_active))
++		return mp1fw_sendmsg_transport_locked(msg, msgid, NULL);
++	start = ktime_get_ns();
++	ret = mp1fw_sendmsg_transport_locked(msg, msgid, &sample);
++	mp1_stats_record(&mp1_stats[0][msgid], &sample,
++		       ktime_get_ns() - start, ret);
++	return ret;
++}
++static int mp1fw_sendmsg(struct mp1_msg *msg, u8 msgid)
++{
++	struct mutex *lock __free(mp1_mbox_unlock) = mp1_mbox_lock();
++
++	if (!lock)
+ 		return -EBUSY;
++
++	return mp1fw_sendmsg_locked(msg, msgid);
++}
++
++static int mp1fw_test_sendmsg_transport_locked(struct mp1_msg *msg, u8 msgid,
++					 struct mp1_stats_sample *sample)
++{
++	u32 resp, resp_val;
++	int ret;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++
++	ret = mp1_stats_waitmsg(MP1_C2PMSG_96, msgid, sample);
++	if (ret) {
++		printk("[MP1ERROR] : %s: pre-send wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
++		return ret;
+ 	}
+-	pcirc_smn_write(MP1_C2PMSG_96, 0);
+-	pcirc_smn_write(MP1_C2PMSG_98, msg->arg);
+-	pcirc_smn_write(MP1_C2PMSG_72, msgid);
+-	if (mp1fw_waitmsg(MP1_C2PMSG_96, msgid)) {
+-		printk("[MP1ERROR] : %s: retry over msgid=0x%X, arg=0x%08X\n", __func__, msgid, msg->arg);
+-		return -EBUSY;
++	ret = pcirc_smn_write(MP1_C2PMSG_96, 0);
++	if (ret)
++		return ret;
++	ret = pcirc_smn_write(MP1_C2PMSG_98, msg->arg);
++	if (ret)
++		return ret;
++	ret = pcirc_smn_write(MP1_C2PMSG_72, msgid);
++	if (ret)
++		return ret;
++	if (sample)
++		sample->issued = true;
++	ret = mp1_stats_waitmsg(MP1_C2PMSG_96, msgid, sample);
++	if (ret) {
++		printk("[MP1ERROR] : %s: completion wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
++		return ret;
+ 	}
+-	u32 resp = pcirc_smn_read(MP1_C2PMSG_96);
+-	u32 resp_val = pcirc_smn_read(MP1_C2PMSG_98);
++	ret = pcirc_smn_read(MP1_C2PMSG_96, &resp);
++	if (ret)
++		return ret;
++	ret = pcirc_smn_read(MP1_C2PMSG_98, &resp_val);
++	if (ret)
++		return ret;
+ 	if ((msgid != 0x75 && resp != 1) || (msgid == 0x75 && resp != 1 && resp != 0xf8)) {
+ 		printk("[MP1ERROR] : %s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
+ 		return -EINVAL;
+@@ -560,6 +832,27 @@ static int mp1fw_test_sendmsg(struct mp1_msg *msg, uint8_t msgid)
+ 	return 0;
+ }
+ 
++
++static int mp1fw_test_sendmsg_locked(struct mp1_msg *msg, u8 msgid)
++{
++	struct mp1_stats_sample sample = {};
++	u64 start;
++	int ret;
++
++	if (!READ_ONCE(mp1_stats_active))
++		return mp1fw_test_sendmsg_transport_locked(msg, msgid, NULL);
++	start = ktime_get_ns();
++	ret = mp1fw_test_sendmsg_transport_locked(msg, msgid, &sample);
++	mp1_stats_record(&mp1_stats[1][msgid], &sample,
++		       ktime_get_ns() - start, ret);
++	return ret;
++}
++static int mp1fw_test_sendmsg(struct mp1_msg *msg, uint8_t msgid)
++{
++	guard(mutex)(&mp1_mbox_mutex);
++	return mp1fw_test_sendmsg_locked(msg, msgid);
++}
++
+ static int mp1_set_wc_cpu(int mode)
+ {
+ 	struct mp1_msg msg = {};
+@@ -572,7 +865,8 @@ static int mp1_get_wc_cpu(int *mode)
+ 	struct mp1_msg msg = {};
+ 	int ret;
+ 	ret = mp1fw_test_sendmsg(&msg, 0x9c);
+-	*mode = msg.resp_val;
++	if (!ret)
++		*mode = msg.resp_val;
+ 	return ret;
+ }
+ 
+@@ -605,18 +899,46 @@ int mp1_set_sleep_entry(void)
+ }
+ EXPORT_SYMBOL(mp1_set_sleep_entry);
+ 
+-static int mp1_universal_mode_enter(u32 *params)
++static int mp1_universal_mode_request_locked(u32 *params)
+ {
+ 	struct mp1_msg msg = {};
+ 	int ret;
+ 
+-	pcirc_smn_write(MP1_C2PMSG_56, params[1]);
+-	pcirc_smn_write(MP1_C2PMSG_57, params[2]);
+-	pcirc_smn_write(MP1_C2PMSG_58, params[3]);
+-	pcirc_smn_write(MP1_C2PMSG_59, params[4]);
++	lockdep_assert_held(&mp1_mbox_mutex);
++
++	ret = pcirc_smn_write(MP1_C2PMSG_56, params[1]);
++	if (ret)
++		return ret;
++	ret = pcirc_smn_write(MP1_C2PMSG_57, params[2]);
++	if (ret)
++		return ret;
++	ret = pcirc_smn_write(MP1_C2PMSG_58, params[3]);
++	if (ret)
++		return ret;
++	ret = pcirc_smn_write(MP1_C2PMSG_59, params[4]);
++	if (ret)
++		return ret;
+ 
+ 	msg.arg = params[0];
+-	ret = mp1fw_sendmsg(&msg, PPSMC_MSG_UniversalModeEntry);
++	return mp1fw_sendmsg_locked(&msg, PPSMC_MSG_UniversalModeEntry);
++}
++
++static int mp1_universal_mode_request(u32 *params)
++{
++	struct mutex *lock __free(mp1_mbox_unlock) = mp1_mbox_lock();
++
++	if (!lock)
++		return -EBUSY;
++	if (clock_policy_active || clock_legacy_entry_denied)
++		return -EBUSY;
++	return mp1_universal_mode_request_locked(params);
++}
++
++static int mp1_universal_mode_enter(u32 *params)
++{
++	int ret = mp1_universal_mode_request(params);
++
++	/* Resync outside the mailbox lock: gpufreq can send MP1 requests. */
+ 	ps5_gpufreq_resync();
+ 	return ret;
+ }
+@@ -644,6 +966,401 @@ int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_m
+ }
+ EXPORT_SYMBOL_GPL(mp1_boost_enter);
+ 
++/* Do not infer a hardware state after a failed transaction. In particular,
++ * never issue a P-state request until Universal Mode exit is acknowledged. */
++static int clock_exit_locked(void)
++{
++	struct mp1_msg msg = {};
++	int ret;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	if (clock_owner == CLOCK_OWNER_HOST)
++		return 0;
++	ret = mp1fw_sendmsg_locked(&msg, PPSMC_MSG_UniversalModeExit);
++	clock_pstate = -1;
++	clock_gpu_ready = false;
++	clock_gpu_needs_set = true;
++	clock_owner = ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_HOST;
++	if (ret)
++		clock_faulted = true;
++	return ret;
++}
++
++static int clock_host_locked(unsigned int pstate)
++{
++	struct mp1_msg msg = { .arg = (pstate << 16) | 0xff };
++	int ret;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	power_reset_locked();
++	ret = clock_exit_locked();
++	if (ret)
++		return ret;
++	if (clock_pstate == (int)pstate)
++		return 0;
++	ret = mp1fw_sendmsg_locked(&msg, 0x0b);
++	clock_pstate = ret ? -1 : (int)pstate;
++	if (ret)
++		clock_faulted = true;
++	return ret;
++}
++
++static bool clock_gpu_admissible_locked(void)
++{
++	return !clock_faulted && clock_gpu_ready && time_before(jiffies, clock_gpu_ready_until);
++}
++
++/* The existing read-only clock query is also an admission sanity check. */
++static int clock_query_checked_locked(u32 *mhz)
++{
++	struct mp1_msg msg = {};
++	int ret;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	ret = mp1fw_sendmsg_locked(&msg, PPSMC_MSG_QueryGfxclk);
++	if (ret)
++		return ret;
++	if (msg.resp_val < 500 || msg.resp_val > GPU_MHZ_MAX)
++		return -ERANGE;
++	*mhz = msg.resp_val;
++	return 0;
++}
++
++/* This entry uses exactly the existing Default parameters; no new budgets,
++ * clock ceilings or test-mailbox operations. GPU eligibility is established
++ * by its live thermal governor, not inferred from requested CPU frequency. */
++int ps5_mp1_clock_set_cpu(unsigned int pstate)
++{
++	u32 params[] = { 0, 0x449cd, (GPU_MHZ_MIN << 16) | CPU_MHZ_MIN,
++		(GPU_MHZ_MAX << 16) | CPU_MHZ_MAX, 0x25c6a3c8 };
++	u32 entry_budget = GFX_ALLOWANCE_STOCK_MW;
++	int ret;
++
++	if (!ps5_mp1_clock_active() || (pstate > 7 && pstate != PS5_PSTATE_BOOST))
++		return -EINVAL;
++	guard(mutex)(&mp1_mbox_mutex);
++	if (clock_suspended)
++		return -EBUSY;
++	if (pstate != PS5_PSTATE_BOOST)
++		return clock_host_locked(pstate);
++	if (clock_faulted || !clock_gpu_admissible_locked())
++		return -EAGAIN;
++	if (clock_owner == CLOCK_OWNER_BOOST)
++		return 0;
++	power_reset_locked();
++	ret = clock_exit_locked();
++	if (ret)
++		return ret;
++	if (ps5_mp1_power_active()) {
++		/* Every entry is bounded by stock; higher allowances use
++		 * the checked, staged feedback controller after admission. */
++		entry_budget = min(oberon_graphics_max_mw, GFX_ALLOWANCE_STOCK_MW);
++		params[4] = (params[4] & ~GENMASK(17, 0)) | entry_budget;
++	}
++	ret = mp1_universal_mode_request_locked(params);
++	clock_pstate = -1;
++	clock_gpu_needs_set = true;
++	clock_owner = ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_BOOST;
++	if (!ret && !clock_first_entry_verified) {
++		u32 mhz;
++
++		ret = clock_query_checked_locked(&mhz);
++		clock_first_entry_verified = !ret;
++	}
++	if (ret) {
++		clock_faulted = true;
++		pr_warn("Oberon: entry or clock validation failed (%d); autonomous mode blocked\n", ret);
++		/* Recover HOST only after the existing checked exit. */
++		clock_host_locked(5);
++		return ret;
++	}
++	if (ps5_mp1_power_active()) {
++		budget_ctl.budget_mw = entry_budget;
++		budget_ctl.observed_ceiling_mw = oberon_graphics_max_mw;
++		pr_info("Oberon: entry allowance %u mW acknowledged\n", budget_ctl.budget_mw);
++	}
++	pr_info("Oberon: BOOST acknowledged\n");
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_clock_set_cpu);
++
++int ps5_mp1_clock_disable_boost(void)
++{
++	guard(mutex)(&mp1_mbox_mutex);
++	if (clock_owner != CLOCK_OWNER_HOST)
++		return clock_host_locked(5);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_clock_disable_boost);
++
++/* Called under the GPU driver's lock, then the mailbox lock (one-way order).
++ * Stand down only while its actual target is the admitted Default ceiling.
++ * Explicit GPU constraints require an acknowledged HOST transition before
++ * a GPU clock request. A deferred request is not an acknowledgement. */
++int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
++			 unsigned long hold_until,
++			 bool *issue, bool *autonomous)
++{
++	struct mp1_msg msg = { .arg = mhz };
++	bool eligible;
++	int ret = 0, fallback;
++
++	*autonomous = false;
++	if (!ps5_mp1_clock_active())
++		return -EINVAL;
++	guard(mutex)(&mp1_mbox_mutex);
++	/* Choose the retention lease under the ownership lock, never from
++	 * a stale caller-side snapshot. Host admission keeps the 5C margin. */
++	/* Resume invalidates ownership until the CPU path confirms HOST.
++	 * Do not send clock requests, or publish readiness, in that interval. */
++	if (clock_suspended || clock_owner == CLOCK_OWNER_UNKNOWN) {
++		clock_gpu_ready = false;
++		clock_gpu_ready_until = 0;
++		clock_gpu_needs_set = true;
++		*issue = false;
++		return clock_faulted ? -EIO : 0;
++	}
++	if (ps5_mp1_demand_active() && demand_governor_running && clock_owner == CLOCK_OWNER_BOOST)
++		ready_until = hold_until;
++	/* Retention follows the GPU policy lease; HOST admission also uses temperature. */
++	eligible = !clock_faulted && ((ps5_mp1_demand_active() && demand_governor_running) ||
++		    mhz == GPU_MHZ_MAX) && ready_until &&
++		time_before(jiffies, ready_until) && !clock_suspended;
++	if (clock_owner == CLOCK_OWNER_BOOST && eligible) {
++		clock_gpu_ready = true;
++		clock_gpu_ready_until = ready_until;
++		*autonomous = true;
++		return 0;
++	}
++	if (clock_owner == CLOCK_OWNER_BOOST) {
++		clock_gpu_ready = false;
++		fallback = clock_host_locked(5);
++		if (fallback) {
++			pr_warn("Oberon: conservative CPU fallback failed: %d; GPU request withheld\n",
++				 fallback);
++			clock_gpu_ready_until = 0;
++			clock_gpu_needs_set = true;
++			*issue = false;
++			return -EIO;
++		}
++		pr_info("Oberon: BOOST released for GPU policy\n");
++		*issue = true;
++	}
++	/* Final invariant, under the same mutex as the checked exit. */
++	if (clock_owner != CLOCK_OWNER_HOST || clock_suspended) {
++		clock_gpu_ready = false;
++		clock_gpu_ready_until = 0;
++		clock_gpu_needs_set = true;
++		*issue = false;
++		return clock_faulted ? -EIO : 0;
++	}
++	if (clock_gpu_needs_set)
++		*issue = true;
++	if (*issue) {
++		ret = mp1fw_sendmsg_locked(&msg, PPSMC_MSG_RequestGfxclk);
++		clock_gpu_needs_set = !!ret;
++	}
++	clock_gpu_ready = !ret && eligible && clock_owner == CLOCK_OWNER_HOST;
++	clock_gpu_ready_until = clock_gpu_ready ? ready_until : 0;
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_clock_gpu_apply);
++
++void ps5_mp1_demand_gpu_sample(unsigned int busy, bool valid)
++{
++	if (!ps5_mp1_demand_active())
++		return;
++	guard(mutex)(&mp1_mbox_mutex);
++	demand_gpu_busy = min(busy, 100U);
++	demand_gpu_sample_until = valid && !clock_suspended ?
++		jiffies + msecs_to_jiffies(750) : 0;
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_demand_gpu_sample);
++
++void ps5_mp1_demand_set_governor(bool running)
++{
++	guard(mutex)(&mp1_mbox_mutex);
++	demand_governor_running = running;
++	memset(&cpu_demand, 0, sizeof(cpu_demand));
++
++	/* Readiness must be re-established under the new ownership policy. */
++	clock_gpu_ready = false;
++	clock_gpu_needs_set = true;
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_demand_set_governor);
++
++void ps5_mp1_demand_snapshot(struct ps5_demand_snapshot *s)
++{
++	guard(mutex)(&mp1_mbox_mutex);
++	s->boost = clock_owner == CLOCK_OWNER_BOOST;
++	s->ready = clock_gpu_admissible_locked() && !clock_faulted && !clock_suspended;
++	s->valid = demand_gpu_sample_until && time_before(jiffies, demand_gpu_sample_until);
++	s->gpu_busy = demand_gpu_busy;
++	s->pstate = clock_owner == CLOCK_OWNER_HOST ? clock_pstate : -1;
++	s->suspended = clock_suspended;
++	s->governor = demand_governor_running;
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_demand_snapshot);
++
++void ps5_mp1_cpu_demand(const struct ps5_cpu_demand *d)
++{
++	guard(mutex)(&mp1_mbox_mutex);
++	cpu_demand = *d;
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_cpu_demand);
++
++/* Device loss/resume invalidates admission; never use stale readiness. */
++void ps5_mp1_clock_gpu_invalidate(void)
++{
++	if (!ps5_mp1_clock_active())
++		return;
++	guard(mutex)(&mp1_mbox_mutex);
++	clock_gpu_ready = false;
++	demand_gpu_sample_until = 0;
++	clock_gpu_needs_set = true;
++	if (clock_owner == CLOCK_OWNER_BOOST && clock_host_locked(5))
++		pr_warn("Oberon: GPU invalidation fallback failed\n");
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_clock_gpu_invalidate);
++
++static int clock_pm_event(struct notifier_block *nb, unsigned long action,
++			void *unused)
++{
++	int ret;
++
++	guard(mutex)(&mp1_mbox_mutex);
++	switch (action) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++	case PM_RESTORE_PREPARE:
++		clock_gpu_ready = false;
++		demand_gpu_sample_until = 0;
++		ret = clock_host_locked(5);
++		if (ret)
++			return notifier_from_errno(ret);
++		clock_suspended = true;
++		break;
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++	case PM_POST_RESTORE:
++		clock_owner = CLOCK_OWNER_UNKNOWN;
++		clock_pstate = -1;
++		clock_gpu_ready = false;
++		demand_gpu_sample_until = 0;
++		clock_gpu_needs_set = true;
++		clock_suspended = false;
++		break;
++	}
++	return NOTIFY_OK;
++}
++static struct notifier_block clock_pm_nb = { .notifier_call = clock_pm_event };
++
++static int clock_policy_show(struct seq_file *m, void *unused)
++{
++	guard(mutex)(&mp1_mbox_mutex);
++	seq_printf(m, "active %d\nowner %s\npstate %d\ngpu_ready %d\nfaulted %d\nsuspended %d\n",
++		clock_policy_active, clock_owner == CLOCK_OWNER_BOOST ? "boost" :
++		clock_owner == CLOCK_OWNER_HOST ? "host" : "unknown", clock_pstate,
++		clock_gpu_admissible_locked(), clock_faulted, clock_suspended);
++	seq_printf(m, "demand_policy_active %d\noberon_governor %d\ngpu_demand_valid %d\ngpu_busy_pct %u\n",
++		ps5_mp1_demand_active(), demand_governor_running, !!demand_gpu_sample_until &&
++		time_before(jiffies, demand_gpu_sample_until), demand_gpu_busy);
++	seq_printf(m, "cpu_peak_pct %u\ncpu_mean_pct %u\n"
++		   "cpu_valid_count %u\ncpu_online_count %u\ndemand_valid %d\n"
++		   "high_demand_ms %llu\nlow_demand_ms %llu\ninvalid_demand_ms %llu\n"
++		   "demand_target_khz %u\nboost_allowed %d\n",
++		   cpu_demand.peak, cpu_demand.mean,
++		   cpu_demand.valid_cpus, cpu_demand.online_cpus, cpu_demand.valid,
++		   cpu_demand.high_ms, cpu_demand.low_ms, cpu_demand.invalid_ms,
++		   cpu_demand.target_khz, cpu_demand.allow);
++	seq_printf(m, "power_policy_active %d\nactive_graphics_allowance_mw %u\naverage_gpu_rail_power_mw %u\n"
++		   "power_valid_samples %u\npower_seeded %d\npower_target_mc %d\n"
++		   "power_temperature_mc %d\npower_updates %u\npower_last_error %d\n",
++		   ps5_mp1_power_active(), budget_ctl.budget_mw, budget_ctl.average_mw,
++		   budget_ctl.valid, budget_ctl.seeded, budget_ctl.target_mc, budget_ctl.temp_mc,
++		   power_updates, power_last_error);
++	seq_printf(m, "requested_graphics_allowance_mw %u\nrequested_temperature_target_mc %u\n"
++		   "last_power_decision_temperature_mc %d\nlast_power_decision_reason %u\n",
++		   oberon_graphics_max_mw, oberon_boost_target_c * 1000,
++		   budget_ctl.last_decision_mc, budget_ctl.last_reason);
++	seq_printf(m, "adaptive_power_enabled %d\n", oberon_adaptive_power);
++	seq_printf(m, "graphics_allowance_raise_pending %d\n", budget_ctl.manual_raise_pending);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(clock_policy);
++
++/* The temperature margin for new BOOST admission is independently qualified. */
++static bool mp1_extended_thermal_board(void)
++{
++	struct pci_dev *gpu;
++	bool supported;
++
++	gpu = pci_get_device(PCI_VENDOR_ID_ATI, 0x13da, NULL);
++	if (!gpu)
++		gpu = pci_get_device(PCI_VENDOR_ID_ATI, 0x13dc, NULL);
++	if (gpu) {
++		pci_dev_put(gpu);
++		return false;
++	}
++	gpu = pci_get_device(PCI_VENDOR_ID_ATI, 0x13fb, NULL);
++	supported = gpu && !gpu->revision;
++	pci_dev_put(gpu);
++	return supported;
++}
++
++static bool clock_candidate(void)
++{
++	struct pci_dev *gpu = NULL, *southbridge;
++	bool candidate = false;
++
++	while ((gpu = pci_get_device(PCI_VENDOR_ID_ATI, PCI_ANY_ID, gpu))) {
++		if (ps5_is_viola(gpu->device)) {
++			pci_dev_put(gpu);
++			return false;
++		}
++		candidate |= ps5_oberon_gpu_id(gpu->device);
++	}
++	if (!candidate)
++		return false;
++	southbridge = pci_get_device(0x104d, 0x9107, NULL);
++	candidate = southbridge != NULL;
++	pci_dev_put(southbridge);
++	if (!candidate)
++		pr_warn("Oberon: PS5 southbridge unavailable; autonomous mode disabled\n");
++	return candidate;
++}
++
++static void clock_enable(int exit_ret)
++{
++	u32 mhz;
++	int ret;
++
++	if (!clock_candidate())
++		return;
++	clock_legacy_entry_denied = true;
++	if (!IS_ENABLED(CONFIG_PM_SLEEP) || !IS_ENABLED(CONFIG_DEBUG_FS)) {
++		pr_warn("Oberon: required kernel facilities unavailable; autonomous mode disabled\n");
++		return;
++	}
++	ret = register_pm_notifier(&clock_pm_nb);
++	if (ret) {
++		pr_warn("Oberon: PM notifier unavailable; autonomous mode disabled\n");
++		return;
++	}
++	clock_pm_registered = true;
++	guard(mutex)(&mp1_mbox_mutex);
++	clock_owner = exit_ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_HOST;
++	ret = exit_ret ?: clock_query_checked_locked(&mhz);
++	clock_faulted = !!ret;
++	/* The separate rail monitor must complete its firmware and ownership
++	 * checks before adjustable allowance support is published. */
++	WRITE_ONCE(clock_policy_active, true);
++	if (ret)
++		pr_warn("Oberon: initial clock qualification failed (%d); autonomous mode blocked\n", ret);
++	else
++		pr_info("Oberon: checked clock policy available\n");
++}
++
+ static int mp1_bapm_set_gfx_cacw(int index, int weight)
+ {
+ 	struct mp1_msg msg = {};
+@@ -775,6 +1492,9 @@ int ps5_mp1_request_gfxclk(u32 mhz)
+ {
+ 	struct mp1_msg msg = { .arg = mhz };
+ 
++	/* The audited thermal/devfreq driver uses the checked clock API. */
++	if (ps5_mp1_clock_active())
++		return -EBUSY;
+ 	return mp1fw_sendmsg(&msg, PPSMC_MSG_RequestGfxclk);
+ }
+ EXPORT_SYMBOL(ps5_mp1_request_gfxclk);
+@@ -784,6 +1504,10 @@ int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp)
+ 	struct mp1_msg msg = { .arg = arg };
+ 	int ret;
+ 
++	if (ps5_mp1_clock_active() &&
++	    (msgid == 0x0b || msgid == PPSMC_MSG_UniversalModeEntry ||
++	     msgid == PPSMC_MSG_UniversalModeExit || msgid == PPSMC_MSG_RequestGfxclk))
++		return -EBUSY;
+ 	ret = mp1fw_sendmsg(&msg, msgid);
+ 	if (!ret && resp)
+ 		*resp = msg.resp_val;
+@@ -837,6 +1561,9 @@ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	case MP1_BOOST_ENTER:
+ 	{
+ 		u32 params[5];
++
++		if (ps5_mp1_clock_active())
++			return -EBUSY;
+ 		params[0] = 0x0;
+ 		params[1] = 0x449cd;
+ 		params[2] = (GPU_MHZ_MIN << 16) | CPU_MHZ_MIN;
+@@ -846,6 +1573,8 @@ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	}
+ 
+ 	case MP1_BOOST_EXIT:
++		if (ps5_mp1_clock_active())
++			return -EBUSY;
+ 		return mp1_universal_mode_exit();
+ 
+ 	case MP1_GET_SMU_VERSION:
+@@ -879,12 +1608,866 @@ static struct miscdevice mp1_misc_device = {
+ 	.fops = &mp1_fops,
+ };
+ 
++#if IS_REACHABLE(CONFIG_HWMON)
++/* Rail reporting; no clock, voltage or BAPM policy changes. */
++
++
++#define MP1_TELEMETRY_START 0x1b
++#define MP1_TELEMETRY_STOP  0x1c
++#define MP1_TELEMETRY_BASE  0x3b109b0
++#define MP1_TELEMETRY_FRESH_MS 1000
++
++/* All state and SMN reads are serialized by the existing MP1 mutex. */
++static struct device *mp1_hwmon;
++static bool telemetry_supported;
++static bool telemetry_owned, telemetry_uncertain, telemetry_restart;
++static bool telemetry_notifiers;
++struct mp1_rail_sample {
++	u32 raw[3];
++	unsigned long changed;
++	bool seen, changed_once;
++};
++static struct mp1_rail_sample telemetry_samples[2];
++
++/* Share a short, on-demand snapshot between the two hwmon frontends.
++ * Policy feedback still calls telemetry_sample directly. */
++#define MP1_RAIL_CACHE_MS 100
++struct mp1_rail_cache {
++	long vals[3];
++	unsigned long expires;
++	bool valid;
++};
++static struct mp1_rail_cache telemetry_cache[2];
++
++/* On-demand actual GFX query, independent of requested devfreq policy.
++ * Same checked mailbox and opt-in reporting lifecycle as the rail monitor.
++ * No timer, no policy write, no unbounded polling after an error.
++ */
++#define MP1_GFX_CACHE_MS 250
++static bool gfx_clock_attempted, gfx_clock_valid, gfx_clock_blocked;
++static unsigned long gfx_clock_next;
++static u32 gfx_clock_mhz;
++
++int ps5_mp1_read_gfxclk_cached(u32 *mhz)
++{
++	u32 actual;
++	int ret = -ENODATA;
++
++	if (!mutex_trylock(&mp1_mbox_mutex))
++		return -EAGAIN;
++	if (gfx_clock_blocked || clock_faulted ||
++	    (clock_power_tuning ? (!telemetry_owned || telemetry_uncertain) :
++	     !ps5_mp1_autonomous_available()))
++		goto out;
++	if (gfx_clock_attempted && time_before(jiffies, gfx_clock_next)) {
++		if (gfx_clock_valid) {
++			*mhz = gfx_clock_mhz;
++			ret = 0;
++		}
++		goto out;
++	}
++	gfx_clock_attempted = true;
++	gfx_clock_valid = false;
++	ret = clock_query_checked_locked(&actual);
++	gfx_clock_next = jiffies + msecs_to_jiffies(MP1_GFX_CACHE_MS);
++	if (ret) {
++		gfx_clock_blocked = true;
++		if (clock_policy_active) {
++			clock_faulted = true;
++			clock_gpu_ready = false;
++			if (clock_owner == CLOCK_OWNER_BOOST)
++				clock_host_locked(5);
++		}
++		pr_warn("Oberon: invalid GFX clock query (%d); autonomous mode blocked until reinitialization\n", ret);
++		goto out;
++	}
++	gfx_clock_mhz = actual;
++	gfx_clock_valid = true;
++	*mhz = gfx_clock_mhz;
++out:
++	mutex_unlock(&mp1_mbox_mutex);
++	return ret;
++}
++
++
++static int telemetry_read_raw(int rail, u32 raw[3])
++{
++	int i, ret;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	for (i = 0; i < 3; i++) {
++		ret = pcirc_smn_read(MP1_TELEMETRY_BASE + rail * 24 + i * 4,
++				     &raw[i]);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++/* Nonnegative finite IEEE binary32 to integer units, without kernel FP. */
++static int telemetry_scale(u32 raw, u32 scale, u32 limit, long *val)
++{
++	u32 exp = (raw >> 23) & 0xff;
++	u64 mant;
++	int shift;
++
++	if ((raw & BIT(31)) || exp == 255)
++		return -ENODATA;
++	if (!exp) {
++		*val = 0; /* zero and subnormal round to zero at these scales */
++		return 0;
++	}
++	mant = (u64)((raw & 0x7fffff) | BIT(23)) * scale;
++	shift = 150 - exp;
++	/* Values >= 2^23 are impossible for all these physical channels. */
++	if (shift <= 0)
++		return -ERANGE;
++	mant = shift >= 64 ? 0 : (mant >> shift);
++	if (mant > limit)
++		return -ERANGE;
++	*val = mant;
++	return 0;
++}
++
++static int telemetry_sample(int rail, long vals[3])
++{
++	struct mp1_rail_sample *s = &telemetry_samples[rail];
++	u32 raw[3], again[3];
++	u64 product, difference;
++	int ret;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	if (!telemetry_owned || telemetry_uncertain)
++		return -ENODATA;
++	ret = telemetry_read_raw(rail, raw);
++	if (ret)
++		goto invalid;
++	ret = telemetry_read_raw(rail, again);
++	if (ret)
++		goto invalid;
++	/* Reject a torn sample rather than interpreting it as a sensor value. */
++	if (memcmp(raw, again, sizeof(raw))) {
++		ret = -EAGAIN;
++		goto invalid;
++	}
++	ret = telemetry_scale(raw[0], 1000000, 250000000, &vals[0]);
++	if (ret)
++		goto invalid;
++	ret = telemetry_scale(raw[1], 1000, 2000, &vals[1]);
++	if (ret)
++		goto invalid;
++	ret = telemetry_scale(raw[2], 1000, 250000, &vals[2]);
++	if (ret)
++		goto invalid;
++	if (!vals[1]) {
++		ret = -ENODATA;
++		goto invalid;
++	}
++	/* mV * mA = uW. Loose consistency check, not a calibration. */
++	product = (u64)vals[1] * vals[2];
++	difference = product > vals[0] ? product - vals[0] : vals[0] - product;
++	if (difference > (u64)vals[0] / 20 + 100000) {
++		ret = -ENODATA;
++		goto invalid;
++	}
++	if (!s->seen || memcmp(s->raw, raw, sizeof(raw))) {
++		s->changed_once = s->seen;
++		s->seen = true;
++		s->changed = jiffies;
++		memcpy(s->raw, raw, sizeof(raw));
++	}
++	/* No firmware sequence number: require observed change, not just reads. */
++	if (!s->changed_once || time_after(jiffies, s->changed +
++					msecs_to_jiffies(MP1_TELEMETRY_FRESH_MS)))
++		return -ENODATA;
++	return 0;
++invalid:
++	memset(s, 0, sizeof(*s));
++	telemetry_cache[rail].valid = false;
++	return ret;
++}
++
++/* Both hwmon frontends use this cache under the existing ownership mutex.
++ * Do not extend freshness beyond the source's existing one-second check.
++ * Failed reads are never substituted with old or zero values. */
++static int telemetry_hwmon_sample_locked(int rail, long vals[3])
++{
++	struct mp1_rail_sample *s = &telemetry_samples[rail];
++	struct mp1_rail_cache *c = &telemetry_cache[rail];
++	int ret;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	if (!telemetry_owned || telemetry_uncertain)
++		return -ENODATA;
++	if (c->valid && time_before(jiffies, c->expires) && s->changed_once &&
++	    !time_after(jiffies, s->changed + msecs_to_jiffies(MP1_TELEMETRY_FRESH_MS))) {
++		memcpy(vals, c->vals, sizeof(c->vals));
++		return 0;
++	}
++	c->valid = false;
++	ret = telemetry_sample(rail, vals);
++	if (ret)
++		return ret;
++	memcpy(c->vals, vals, sizeof(c->vals));
++	c->expires = jiffies + msecs_to_jiffies(MP1_RAIL_CACHE_MS);
++	c->valid = true;
++	return 0;
++}
++
++bool ps5_mp1_rail_monitor_supported(void)
++{
++	return READ_ONCE(telemetry_supported);
++}
++
++/* Read-only existing GFX rail tuple: microwatts, millivolts, milliamps. */
++int ps5_mp1_read_gfx_rail(long vals[3])
++{
++	guard(mutex)(&mp1_mbox_mutex);
++	return telemetry_hwmon_sample_locked(0, vals);
++}
++
++/* The measured rail and the native graphics budget field may not be
++ * identical quantities. Treat this as a bounded experiment, not a calibrated
++ * power limit. The stock allowance remains the default; higher allowances are experimental.
++ * Only use the existing checked exit/entry path under the ownership lock. */
++static int power_apply_locked(u32 budget)
++{
++	u32 params[] = { 0, 0x449cd, (GPU_MHZ_MIN << 16) | CPU_MHZ_MIN,
++		(GPU_MHZ_MAX << 16) | CPU_MHZ_MAX, 0x25c6a3c8 };
++	unsigned long lease = clock_gpu_ready_until;
++	int ret;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	if (budget < GFX_ALLOWANCE_MIN_MW || budget > oberon_graphics_max_mw ||
++	    clock_owner != CLOCK_OWNER_BOOST || clock_faulted || clock_suspended ||
++	    !clock_gpu_admissible_locked())
++		return -EAGAIN;
++	if (budget == budget_ctl.budget_mw)
++		return 0;
++	params[4] = (params[4] & ~GENMASK(17, 0)) | budget;
++	ret = clock_exit_locked();
++	if (!ret) {
++		ret = mp1_universal_mode_request_locked(params);
++		clock_owner = ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_BOOST;
++	}
++	if (ret) {
++		power_last_error = ret;
++		clock_faulted = true;
++		/* Existing checked recovery. Never issue P-state until exit ACK. */
++		clock_host_locked(5);
++		pr_warn("Oberon: power update failed (%d); auto BOOST blocked\n", ret);
++		return ret;
++	}
++	clock_gpu_ready = true;
++	clock_gpu_ready_until = lease;
++	clock_pstate = -1;
++	budget_ctl.budget_mw = budget;
++	power_updates++;
++	return 0;
++}
++
++/* Reason 1 = operator ceiling, 2 = sustained heat, 3 = cool recovery,
++ * 4 = cool low-GPU-demand recovery. No launcher/session inference. */
++static u32 power_next_budget(u32 current_mw, u32 ceiling, int temp, int target,
++			   bool sustained_hot, bool low_gpu, bool adaptive, unsigned int *reason)
++{
++	*reason = 0;
++	if (current_mw > ceiling) {
++		*reason = 1;
++		return ceiling;
++	}
++	/* Fixed allowance suppresses routine heat-driven decrements only.
++	 * An upward change is still staged and requires cool, valid samples.
++	 * Native firmware protection is unchanged. */
++	if (adaptive && temp >= target && sustained_hot && current_mw > GFX_ALLOWANCE_MIN_MW) {
++		*reason = 2;
++		return max(GFX_ALLOWANCE_MIN_MW, current_mw - 5000);
++	}
++	if (temp <= target - 1000 && current_mw < ceiling) {
++		*reason = low_gpu ? 4 : 3;
++		return min(ceiling, current_mw + (low_gpu ? 10000U : 5000U));
++	}
++	return current_mw;
++}
++
++/* Only expedite an
++ * increase to the stock allowance, when already at the old ceiling and
++ * otherwise qualified by the existing cool/valid-feedback gates. */
++static u32 operator_budget(u32 current_mw, u32 ceiling, int temp, int target,
++			      bool pending, u32 normal, unsigned int *reason)
++{
++	u32 safe_ceiling = min(ceiling, GFX_ALLOWANCE_STOCK_MW);
++
++	if (pending && current_mw < safe_ceiling && temp <= target - 1000 &&
++	    normal >= current_mw) {
++		*reason = 5;
++		return safe_ceiling;
++	}
++	return normal;
++}
++
++int ps5_mp1_power_tick(int temp, int safety_target)
++{
++	long vals[3];
++	u32 sum = 0, sample = 0, budget, old;
++	unsigned int i, reason;
++	int ret, target;
++	bool low_gpu, sustained_hot;
++
++	if (!ps5_mp1_power_active())
++		return 0;
++	guard(mutex)(&mp1_mbox_mutex);
++	if (!demand_governor_running || clock_owner != CLOCK_OWNER_BOOST ||
++	    clock_faulted || clock_suspended || !clock_gpu_admissible_locked())
++		return 0;
++	if (budget_ctl.observed_ceiling_mw != oberon_graphics_max_mw) {
++		budget_ctl.manual_raise_pending = oberon_graphics_max_mw > budget_ctl.observed_ceiling_mw &&
++			budget_ctl.budget_mw == budget_ctl.observed_ceiling_mw &&
++			budget_ctl.budget_mw < GFX_ALLOWANCE_STOCK_MW;
++		budget_ctl.observed_ceiling_mw = oberon_graphics_max_mw;
++	}
++	target = min((int)oberon_boost_target_c * 1000, safety_target - 5000);
++	if (target != budget_ctl.target_mc || temp < target)
++		budget_ctl.hot_since = 0;
++	budget_ctl.target_mc = target;
++	budget_ctl.temp_mc = temp;
++	if (budget_ctl.next_sample && time_before(jiffies, budget_ctl.next_sample))
++		return 0;
++	if (budget_ctl.last_sample && time_after(jiffies, budget_ctl.last_sample + msecs_to_jiffies(1000))) {
++		memset(budget_ctl.samples, 0, sizeof(budget_ctl.samples));
++		budget_ctl.pos = budget_ctl.filled = 0;
++		budget_ctl.hot_since = 0;
++	}
++	budget_ctl.last_sample = jiffies;
++	budget_ctl.next_sample = jiffies + msecs_to_jiffies(500);
++	/* Preserve checked rail feedback; measured watts are not allowance. */
++	if (!telemetry_sample(0, vals) && vals[0] >= 1000000)
++		sample = vals[0] / 1000;
++	budget_ctl.samples[budget_ctl.pos++ % POWER_SAMPLE_COUNT] = sample;
++	budget_ctl.pos %= POWER_SAMPLE_COUNT;
++	budget_ctl.filled = min(budget_ctl.filled + 1, (unsigned int)POWER_SAMPLE_COUNT);
++	budget_ctl.valid = 0;
++	for (i = 0; i < POWER_SAMPLE_COUNT; i++) {
++		if (budget_ctl.samples[i]) {
++			sum += budget_ctl.samples[i];
++			budget_ctl.valid++;
++		}
++	}
++	budget_ctl.average_mw = budget_ctl.valid ? sum / budget_ctl.valid : 0;
++	if (!sample || budget_ctl.filled < POWER_SAMPLE_COUNT || budget_ctl.valid < 8) {
++		budget_ctl.hot_since = 0;
++		return 0;
++	}
++	if (temp >= target && !budget_ctl.hot_since)
++		budget_ctl.hot_since = jiffies;
++	sustained_hot = budget_ctl.hot_since && time_after_eq(jiffies,
++		budget_ctl.hot_since + msecs_to_jiffies(POWER_HOT_MS));
++	if (budget_ctl.next_adjust && time_before(jiffies, budget_ctl.next_adjust))
++		return 0;
++	low_gpu = demand_gpu_sample_until && time_before(jiffies, demand_gpu_sample_until) &&
++		demand_gpu_busy < 15;
++	old = budget_ctl.budget_mw;
++	budget = power_next_budget(old, oberon_graphics_max_mw, temp, target,
++				 sustained_hot, low_gpu, oberon_adaptive_power, &reason);
++	budget = operator_budget(old, oberon_graphics_max_mw, temp, target,
++				     budget_ctl.manual_raise_pending, budget, &reason);
++	if (budget == old)
++		return 0;
++	budget_ctl.next_adjust = jiffies + msecs_to_jiffies(5000);
++	ret = power_apply_locked(budget);
++	if (!ret) {
++		if (reason == 5 || budget < old || budget >= oberon_graphics_max_mw)
++			budget_ctl.manual_raise_pending = false;
++		budget_ctl.seeded = true;
++		budget_ctl.last_decision_mc = temp;
++		budget_ctl.last_reason = reason;
++		pr_info("Oberon: allowance %u -> %u mW, reason=%u temp=%d target=%d busy=%u low_gpu=%d\n",
++			old, budget, reason, temp, target, demand_gpu_busy, low_gpu);
++	}
++	return ret;
++}
++
++static umode_t telemetry_visible(const void *data, enum hwmon_sensor_types type,
++				 u32 attr, int channel)
++{
++	return 0444;
++}
++
++static int telemetry_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++				u32 attr, int channel, long *val)
++{
++	long vals[3];
++	int ret, index;
++
++	if (channel < 0 || channel > 1)
++		return -EINVAL;
++	switch (type) {
++	case hwmon_power: index = 0; break;
++	case hwmon_in: index = 1; break;
++	case hwmon_curr: index = 2; break;
++	default: return -EOPNOTSUPP;
++	}
++	guard(mutex)(&mp1_mbox_mutex);
++	ret = telemetry_hwmon_sample_locked(channel, vals);
++	if (!ret)
++		*val = vals[index];
++	return ret;
++}
++
++static int telemetry_hwmon_label(struct device *dev, enum hwmon_sensor_types type,
++				u32 attr, int channel, const char **str)
++{
++	if (channel < 0 || channel > 1)
++		return -EINVAL;
++	*str = channel ? "CPU" : "GFX";
++	return 0;
++}
++
++static const struct hwmon_ops telemetry_hwmon_ops = {
++	.is_visible = telemetry_visible,
++	.read = telemetry_hwmon_read,
++	.read_string = telemetry_hwmon_label,
++};
++static const struct hwmon_channel_info * const telemetry_channels[] = {
++	HWMON_CHANNEL_INFO(power, HWMON_P_INPUT | HWMON_P_LABEL,
++			   HWMON_P_INPUT | HWMON_P_LABEL),
++	HWMON_CHANNEL_INFO(in, HWMON_I_INPUT | HWMON_I_LABEL,
++			   HWMON_I_INPUT | HWMON_I_LABEL),
++	HWMON_CHANNEL_INFO(curr, HWMON_C_INPUT | HWMON_C_LABEL,
++			   HWMON_C_INPUT | HWMON_C_LABEL),
++	NULL
++};
++/* Experimental diagnostic, not a standard hwmon instantaneous frequency.
++ * Read only on demand, on the same known firmware profile as rail reporting.
++ * The test mailbox results are clocks associated with a DF P-state; neither
++ * an actual frequency counter nor an effective GDDR data rate.
++ */
++#define MP1_QUERY_DF_PSTATE 0x13
++#define MP1_DF_FCLK_PROFILE 0x38
++#define MP1_DF_UCLK_PROFILE 0x39
++static bool df_clock_attempted, df_clock_blocked;
++static unsigned long df_clock_next;
++/* Snapshot of the last successful explicit diagnostic, never an actual
++ * instantaneous memory clock. Readers must not initiate mailbox traffic.
++ */
++#define MP1_DF_CACHE_MS 30000
++static struct {
++	u32 state, fclk, uclk;
++	unsigned long sampled;
++	bool valid;
++} df_clock_cache;
++
++
++static ssize_t df_clock_profile_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct mp1_msg msg = {};
++	u32 state, fclk, uclk;
++	ssize_t ret;
++
++	/* Don't queue extra diagnostic traffic behind normal clock management. */
++	if (!mutex_trylock(&mp1_mbox_mutex))
++		return -EAGAIN;
++	if (!telemetry_owned || telemetry_uncertain || df_clock_blocked) {
++		ret = -ENODATA;
++		goto out;
++	}
++	if (df_clock_attempted && time_before(jiffies, df_clock_next)) {
++		ret = -EAGAIN;
++		goto out;
++	}
++	df_clock_attempted = true;
++	df_clock_cache.valid = false;
++	ret = mp1fw_sendmsg_locked(&msg, MP1_QUERY_DF_PSTATE);
++	if (ret)
++		goto failed;
++	state = msg.resp_val;
++	/* Only states 2 and 3 have corresponding observed native profiles. */
++	if (state != 2 && state != 3) {
++		ret = sysfs_emit(buf, "state=%u profile=unqualified\n", state);
++		goto limit;
++	}
++	msg = (struct mp1_msg){ .arg = state };
++	ret = mp1fw_test_sendmsg_locked(&msg, MP1_DF_FCLK_PROFILE);
++	if (ret)
++		goto failed;
++	fclk = msg.resp_val;
++	msg = (struct mp1_msg){ .arg = state };
++	ret = mp1fw_test_sendmsg_locked(&msg, MP1_DF_UCLK_PROFILE);
++	if (ret)
++		goto failed;
++	uclk = msg.resp_val;
++	msg = (struct mp1_msg){};
++	ret = mp1fw_sendmsg_locked(&msg, MP1_QUERY_DF_PSTATE);
++	if (ret)
++		goto failed;
++	if (state != msg.resp_val) {
++		ret = -EAGAIN;
++		goto limit;
++	}
++	/* Don't advertise unexpected values as qualified frequencies. */
++	if ((state == 2 && fclk == 750 && uclk == 425) ||
++	    (state == 3 && fclk == 1200 && uclk == 875)) {
++		df_clock_cache.state = state;
++		df_clock_cache.fclk = fclk;
++		df_clock_cache.uclk = uclk;
++		df_clock_cache.sampled = jiffies;
++		df_clock_cache.valid = true;
++		ret = sysfs_emit(buf, "state=%u fclk_profile_mhz=%u uclk_profile_mhz=%u\n",
++				 state, fclk, uclk);
++	} else {
++		ret = sysfs_emit(buf, "state=%u profile=unqualified raw_a=%u raw_b=%u\n",
++				 state, fclk, uclk);
++	}
++	goto limit;
++failed:
++	/* No automatic retries following any transport failure. */
++	df_clock_blocked = true;
++	pr_warn("Oberon DF clock profile: query failed: %zd; disabled until driver reinitialization\n", ret);
++limit:
++	df_clock_next = jiffies + msecs_to_jiffies(1000);
++out:
++	mutex_unlock(&mp1_mbox_mutex);
++	return ret;
++}
++
++/* Public, cache-only snapshot. Age is since the last explicit observation,
++ * not a firmware sample timestamp or a guarantee of current DF residency.
++ */
++static ssize_t df_clock_profile_cached_show(struct device *dev,
++					    struct device_attribute *attr, char *buf)
++{
++	unsigned long now;
++	ssize_t ret = -ENODATA;
++
++	if (!mutex_trylock(&mp1_mbox_mutex))
++		return -EAGAIN;
++	now = jiffies;
++	if (!telemetry_owned || telemetry_uncertain || df_clock_blocked ||
++	    !df_clock_cache.valid)
++		goto out;
++	if (time_after_eq(now, df_clock_cache.sampled +
++			  msecs_to_jiffies(MP1_DF_CACHE_MS))) {
++		df_clock_cache.valid = false;
++		goto out;
++	}
++	ret = sysfs_emit(buf,
++			 "state=%u fclk_profile_mhz=%u uclk_profile_mhz=%u age_ms=%u\n",
++			 df_clock_cache.state, df_clock_cache.fclk, df_clock_cache.uclk,
++			 jiffies_to_msecs(now - df_clock_cache.sampled));
++out:
++	mutex_unlock(&mp1_mbox_mutex);
++	return ret;
++}
++
++/* Root-only, explicit read; no timer or background polling. */
++static DEVICE_ATTR(df_clock_profile, 0400, df_clock_profile_show, NULL);
++static DEVICE_ATTR_RO(df_clock_profile_cached);
++static struct attribute *telemetry_extra_attrs[] = {
++	&dev_attr_df_clock_profile.attr,
++	&dev_attr_df_clock_profile_cached.attr,
++	NULL,
++};
++static const struct attribute_group telemetry_extra_group = {
++	.attrs = telemetry_extra_attrs,
++};
++static const struct attribute_group *telemetry_extra_groups[] = {
++	&telemetry_extra_group,
++	NULL,
++};
++
++static const struct hwmon_chip_info telemetry_chip = {
++	.ops = &telemetry_hwmon_ops,
++	.info = telemetry_channels,
++};
++
++static int telemetry_start(void)
++{
++	struct mp1_msg msg = {};
++	u32 raw[3];
++	int rail, pass, ret;
++
++	guard(mutex)(&mp1_mbox_mutex);
++	if (telemetry_uncertain || telemetry_owned)
++		return -EBUSY;
++	/* Known firmware profile only. Do not infer support from a nearby SKU. */
++	ret = mp1fw_sendmsg_locked(&msg, PPSMC_MSG_GetSmuVersion);
++	if (ret || msg.resp_val != 0x00335a00)
++		return ret ?: -EOPNOTSUPP;
++	msg = (struct mp1_msg){};
++	ret = mp1fw_sendmsg_locked(&msg, 0x03); /* GetDriverIfVersion */
++	if (ret || msg.resp_val != 8)
++		return ret ?: -EOPNOTSUPP;
++	/* Zero readings alone cannot prove ownership. Refuse existing reports;
++	 * opt-in is restricted to the tested, dedicated Linux configuration.
++	 */
++	for (pass = 0; pass < 2; pass++) {
++		for (rail = 0; rail < 2; rail++) {
++			ret = telemetry_read_raw(rail, raw);
++			if (ret)
++				return ret;
++			if (raw[0] || raw[1] || raw[2])
++				return -EBUSY;
++		}
++		if (!pass)
++			msleep(25);
++	}
++	msg = (struct mp1_msg){ .arg = 0x41 };
++	ret = mp1fw_sendmsg_locked(&msg, MP1_TELEMETRY_START);
++	if (ret) {
++		/* Timeout/error after submission leaves firmware state ambiguous. */
++		telemetry_uncertain = true;
++		return ret;
++	}
++	memset(telemetry_samples, 0, sizeof(telemetry_samples));
++	memset(telemetry_cache, 0, sizeof(telemetry_cache));
++	df_clock_cache.valid = false;
++	gfx_clock_valid = false;
++	gfx_clock_attempted = false;
++	telemetry_owned = true;
++	pr_info("Oberon telemetry: reporting start acknowledged\n");
++	return 0;
++}
++
++static int telemetry_stop(void)
++{
++	struct mp1_msg msg = {};
++	int ret;
++
++	guard(mutex)(&mp1_mbox_mutex);
++	df_clock_cache.valid = false;
++	gfx_clock_valid = false;
++	gfx_clock_attempted = false;
++	if (telemetry_uncertain)
++		return -EIO;
++	if (!telemetry_owned)
++		return 0;
++	ret = mp1fw_sendmsg_locked(&msg, MP1_TELEMETRY_STOP);
++	telemetry_owned = false;
++	memset(telemetry_samples, 0, sizeof(telemetry_samples));
++	memset(telemetry_cache, 0, sizeof(telemetry_cache));
++	if (ret) {
++		telemetry_uncertain = true;
++		pr_warn("Oberon telemetry: stop failed: %d; state unknown\n", ret);
++	} else {
++		pr_info("Oberon telemetry: reporting stop acknowledged\n");
++	}
++	return ret;
++}
++
++static int telemetry_pm_event(struct notifier_block *nb, unsigned long action,
++			      void *unused)
++{
++	int ret;
++
++	switch (action) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++	case PM_RESTORE_PREPARE:
++		/* Read state while holding the same mutex as sysfs readers. */
++		mutex_lock(&mp1_mbox_mutex);
++		telemetry_restart = telemetry_owned;
++		mutex_unlock(&mp1_mbox_mutex);
++		ret = telemetry_stop();
++		if (ret) {
++			telemetry_restart = false;
++			return notifier_from_errno(ret);
++		}
++		break;
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++	case PM_POST_RESTORE:
++		if (telemetry_restart) {
++			telemetry_restart = false;
++			ret = telemetry_start();
++			if (ret)
++				pr_warn("Oberon telemetry: resume start refused: %d\n", ret);
++		}
++		break;
++	}
++	return NOTIFY_OK;
++}
++static struct notifier_block telemetry_pm_nb = { .notifier_call = telemetry_pm_event };
++
++static int telemetry_reboot_event(struct notifier_block *nb, unsigned long action,
++				  void *unused)
++{
++	telemetry_stop();
++	return NOTIFY_DONE;
++}
++static struct notifier_block telemetry_reboot_nb = { .notifier_call = telemetry_reboot_event };
++
++static void telemetry_init(void)
++{
++	int ret;
++
++	/* IDs alone cannot qualify the telemetry protocol. telemetry_start()
++	 * still requires the exact known SMU/interface profile, idle report
++	 * buffer and acknowledged ownership before publishing any sensors. */
++	if (!clock_candidate() || mp1_viola)
++		return;
++	ret = register_pm_notifier(&telemetry_pm_nb);
++	if (ret)
++		goto fail;
++	ret = register_reboot_notifier(&telemetry_reboot_nb);
++	if (ret) {
++		unregister_pm_notifier(&telemetry_pm_nb);
++		goto fail;
++	}
++	telemetry_notifiers = true;
++	ret = telemetry_start();
++	if (ret)
++		goto fail;
++	mp1_hwmon = hwmon_device_register_with_info(mp1_misc_device.this_device,
++						   "oberon_rails", NULL,
++						   &telemetry_chip, telemetry_extra_groups);
++	if (IS_ERR(mp1_hwmon)) {
++		ret = PTR_ERR(mp1_hwmon);
++		mp1_hwmon = NULL;
++		telemetry_stop();
++		goto fail;
++	}
++	WRITE_ONCE(telemetry_supported, true);
++	/* Every matching non-Pro board with the known rail protocol may use
++	 * the experimental allowance range. Stock remains the default.
++	 * Thermal retention qualification is independent of that range. */
++	if (ps5_mp1_autonomous_available()) {
++		guard(mutex)(&mp1_mbox_mutex);
++		clock_power_limit_mw = GFX_ALLOWANCE_EXPERIMENTAL_MAX_MW;
++		WRITE_ONCE(clock_extended_thermal, mp1_extended_thermal_board());
++		if (oberon_graphics_max_mw > clock_power_limit_mw) {
++			pr_warn("Oberon: requested allowance clamped to %u mW on this board\n",
++				clock_power_limit_mw);
++			oberon_graphics_max_mw = clock_power_limit_mw;
++		}
++		WRITE_ONCE(clock_power_tuning, true);
++		pr_info("Oberon: checked power policy available, ceiling %u mW\n",
++			clock_power_limit_mw);
++	}
++	return;
++fail:
++	/* Keep notifiers if state is ambiguous so suspend fails closed. */
++	if (telemetry_notifiers && !telemetry_uncertain) {
++		unregister_reboot_notifier(&telemetry_reboot_nb);
++		unregister_pm_notifier(&telemetry_pm_nb);
++		telemetry_notifiers = false;
++	}
++	pr_warn("Oberon telemetry unavailable: %d\n", ret);
++}
++
++static void telemetry_exit(void)
++{
++	if (telemetry_notifiers) {
++		unregister_reboot_notifier(&telemetry_reboot_nb);
++		unregister_pm_notifier(&telemetry_pm_nb);
++	}
++	if (mp1_hwmon)
++		hwmon_device_unregister(mp1_hwmon);
++	if (telemetry_owned)
++		telemetry_stop();
++}
++#else
++bool ps5_mp1_rail_monitor_supported(void)
++{
++	return false;
++}
++int ps5_mp1_read_gfx_rail(long vals[3])
++{
++	return -EOPNOTSUPP;
++}
++int ps5_mp1_read_gfxclk_cached(u32 *mhz)
++{
++	return -EOPNOTSUPP;
++}
++int ps5_mp1_power_tick(int temp, int safety_target)
++{
++	return 0;
++}
++static inline void telemetry_init(void) { }
++static inline void telemetry_exit(void) { }
++#endif
++
++EXPORT_SYMBOL_GPL(ps5_mp1_rail_monitor_supported);
++EXPORT_SYMBOL_GPL(ps5_mp1_read_gfx_rail);
++EXPORT_SYMBOL(ps5_mp1_read_gfxclk_cached);
++EXPORT_SYMBOL_GPL(ps5_mp1_power_tick);
++
++static int mp1_stats_show(struct seq_file *m, void *unused)
++{
++	struct mp1_stats_stat (*snapshot)[256];
++	u64 stamp;
++	int channel, id;
++
++	snapshot = kvmalloc(sizeof(mp1_stats), GFP_KERNEL);
++	if (!snapshot)
++		return -ENOMEM;
++	mutex_lock(&mp1_mbox_mutex);
++	memcpy(snapshot, mp1_stats, sizeof(mp1_stats));
++	stamp = ktime_get_ns();
++	mutex_unlock(&mp1_mbox_mutex);
++
++	seq_printf(m, "snapshot_mono_ns %llu\n", (unsigned long long)stamp);
++	seq_puts(m, "channel id attempts issued ok errors service_ns service_max_ns wait_ns wait_max_ns\n");
++	for (channel = 0; channel < 2; channel++) {
++		for (id = 0; id < 256; id++) {
++			const struct mp1_stats_stat *v = &snapshot[channel][id];
++
++			if (!v->attempts)
++				continue;
++			seq_printf(m, "%s 0x%02x %llu %llu %llu %llu %llu %llu %llu %llu\n",
++				   channel ? "test" : "main", id,
++				   (unsigned long long)v->attempts,
++				   (unsigned long long)v->issued,
++				   (unsigned long long)v->ok,
++				   (unsigned long long)v->errors,
++				   (unsigned long long)v->service_ns,
++				   (unsigned long long)v->service_max_ns,
++				   (unsigned long long)v->wait_ns,
++				   (unsigned long long)v->wait_max_ns);
++		}
++	}
++	kvfree(snapshot);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mp1_stats);
++
++static void mp1_stats_enable(void)
++{
++	if (oberon_mbox_stats && IS_ENABLED(CONFIG_DEBUG_FS) && clock_candidate())
++		WRITE_ONCE(mp1_stats_active, true);
++}
++
++static void mp1_publish_diagnostics(void)
++{
++	struct dentry *file;
++
++	if (!READ_ONCE(mp1_stats_active) && !ps5_mp1_clock_active())
++		return;
++	mp1_stats_dir = debugfs_create_dir("ps5_mp1", NULL);
++	if (IS_ERR_OR_NULL(mp1_stats_dir)) {
++		mp1_stats_dir = NULL;
++		WRITE_ONCE(mp1_stats_active, false);
++		return;
++	}
++	if (ps5_mp1_clock_active())
++		debugfs_create_file("clock_policy", 0400, mp1_stats_dir, NULL,
++				    &clock_policy_fops);
++	if (READ_ONCE(mp1_stats_active)) {
++		file = debugfs_create_file("stats", 0400, mp1_stats_dir, NULL,
++					   &mp1_stats_fops);
++		if (IS_ERR_OR_NULL(file))
++			WRITE_ONCE(mp1_stats_active, false);
++	}
++}
++
+ static int __init mp1_init(void)
+ {
+ 	int ret;
+ 	int mode = 0;
+ 
+-	mp1_universal_mode_exit();
++	mp1_stats_enable();
++	ret = mp1_universal_mode_exit();
++	clock_enable(ret);
+ 
+ 	pr_info("Set BAPM params\n");
+ 	mp1_get_wc_cpu(&mode);
+@@ -894,14 +2477,27 @@ static int __init mp1_init(void)
+ 	mp1_set_bapm_param_set_all(&bapm_param_set_2);
+ 
+ 	ret = misc_register(&mp1_misc_device);
+-	if (ret)
++	if (ret) {
++		WRITE_ONCE(mp1_stats_active, false);
++		WRITE_ONCE(clock_policy_active, false);
++		if (clock_pm_registered)
++			unregister_pm_notifier(&clock_pm_nb);
+ 		return ret;
++	}
+ 
++	telemetry_init();
++	mp1_publish_diagnostics();
+ 	return 0;
+ }
+ 
+ static void __exit mp1_exit(void)
+ {
++	WRITE_ONCE(mp1_stats_active, false);
++	WRITE_ONCE(clock_policy_active, false);
++	if (clock_pm_registered)
++		unregister_pm_notifier(&clock_pm_nb);
++	debugfs_remove_recursive(mp1_stats_dir);
++	telemetry_exit();
+ 	misc_deregister(&mp1_misc_device);
+ 	mp1_universal_mode_exit();
+ }
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 313fd00..54fd22b 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -19,6 +19,17 @@ static inline bool ps5_is_viola(u16 device)
+ 	return device == 0x13da || device == 0x13dc;
+ }
+ 
++/* Non-Pro PS5 GPU IDs; individual features still check their own IP/firmware. */
++static inline bool ps5_oberon_gpu_id(u16 device)
++{
++	return device == 0x13fb || device == 0x13fc || device == 0x13db;
++}
++
++static inline bool ps5_gpu_id(u16 device)
++{
++	return ps5_oberon_gpu_id(device) || ps5_is_viola(device);
++}
++
+ struct pci_dev;
+ 
+ struct hdmi_drm_infoframe;
+@@ -184,6 +195,36 @@ int mp1_set_sleep_entry(void);
+ int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_mhz_max);
+ int mp1_boost_exit(void);
+ 
++#define PS5_PSTATE_BOOST 0xff
++bool ps5_mp1_clock_active(void);
++bool ps5_mp1_autonomous_available(void);
++int ps5_mp1_clock_set_cpu(unsigned int pstate);
++int ps5_mp1_clock_disable_boost(void);
++int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
++			 unsigned long hold_until,
++			 bool *issue, bool *autonomous);
++void ps5_mp1_clock_gpu_invalidate(void);
++
++struct ps5_demand_snapshot {
++	bool boost, ready, valid, suspended, governor;
++	unsigned int gpu_busy;
++	int pstate;
++};
++bool ps5_mp1_demand_active(void);
++void ps5_mp1_demand_gpu_sample(unsigned int busy, bool valid);
++void ps5_mp1_demand_snapshot(struct ps5_demand_snapshot *s);
++void ps5_mp1_demand_set_governor(bool running);
++struct ps5_cpu_demand {
++	unsigned int peak, mean, valid_cpus, online_cpus, target_khz;
++	bool valid, allow;
++	u64 high_ms, low_ms, invalid_ms;
++};
++void ps5_mp1_cpu_demand(const struct ps5_cpu_demand *d);
++bool ps5_mp1_power_active(void);
++int ps5_mp1_power_tick(int temp, int safety_target);
++bool ps5_mp1_thermal_adaptive_enabled(void);
++bool ps5_mp1_extended_thermal_limits(void);
++
+ extern struct mutex ps5_mp1_q0_lock;
+ 
+ ktime_t amdgpu_ps5_get_gfx_busy_ns(struct pci_dev *pdev);
+@@ -196,6 +237,10 @@ void ps5_mp1_viola_init(void);
+ void mp1_viola_enable_wgps(void);
+ int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp);
+ int ps5_mp1_query_gfxclk(u32 *mhz);
++int ps5_mp1_read_gfxclk_cached(u32 *mhz);
++bool ps5_mp1_rail_monitor_supported(void);
++int ps5_mp1_read_gfx_rail(long vals[3]);
++int ps5_fan_read_pwm_cached(long *value);
+ int ps5_mp1_request_gfxclk(u32 mhz);
+ void ps5_gpufreq_resync(void);
+ int ps5_soc_temp(int *millidegrees);

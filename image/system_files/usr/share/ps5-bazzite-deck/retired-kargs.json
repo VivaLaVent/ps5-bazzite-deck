@@ -1,0 +1,15 @@
+{
+  "tokens": ["idle=halt", "cpufreq.default_governor=oberon"],
+  "keys": [
+    "mp1.oberon_telemetry",
+    "amdgpu.ps5_c10_sdma_mgcg",
+    "oberon_c12_acpi",
+    "amdgpu.ps5_c13_ram_gart",
+    "amdgpu.ps5_c14_hdp_uncached",
+    "mp1.oberon_c15_mbox_stats",
+    "mp1.oberon_c15_host_clocks",
+    "mp1.oberon_c16_clock_policy",
+    "mp1.oberon_c17_auto_policy",
+    "mp1.oberon_c19_power_policy"
+  ]
+}

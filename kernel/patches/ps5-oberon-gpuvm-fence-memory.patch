@@ -1,0 +1,342 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_fence.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_fence.c
+index 725efa3..2386288 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_fence.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_fence.c
+@@ -593,6 +593,7 @@ int amdgpu_fence_driver_init_ring(struct amdgpu_ring *ring)
+ 	ring->fence_drv.sync_seq = 0;
+ 	atomic_set(&ring->fence_drv.last_seq, 0);
+ 	ring->fence_drv.initialized = false;
++	ring->fence_drv.irq_ref = false;
+ 
+ 	timer_setup(&ring->fence_drv.fallback_timer, amdgpu_fence_fallback, 0);
+ 
+@@ -687,11 +688,24 @@ void amdgpu_fence_driver_hw_fini(struct amdgpu_device *adev)
+ 		if (r)
+ 			amdgpu_fence_driver_force_completion(ring, NULL);
+ 
+-		if (!drm_dev_is_unplugged(adev_to_drm(adev)) &&
+-		    ring->fence_drv.irq_src &&
+-		    amdgpu_fence_need_ring_interrupt_restore(ring))
+-			amdgpu_irq_put(adev, ring->fence_drv.irq_src,
+-				       ring->fence_drv.irq_type);
++		if (ring->fence_drv.irq_ref &&
++		    amdgpu_fence_need_ring_interrupt_restore(ring)) {
++			if (!drm_dev_is_unplugged(adev_to_drm(adev))) {
++				bool released;
++
++				r = amdgpu_irq_put_with_ref(adev, ring->fence_drv.irq_src,
++							    ring->fence_drv.irq_type,
++							    &released);
++				if (released)
++					ring->fence_drv.irq_ref = false;
++				if (r)
++					dev_warn(adev->dev, "ring %s fence IRQ put failed: %d\n",
++						 ring->name, r);
++			} else {
++				/* No hardware access after unplug. */
++				ring->fence_drv.irq_ref = false;
++			}
++		}
+ 
+ 		timer_delete_sync(&ring->fence_drv.fallback_timer);
+ 	}
+@@ -756,7 +770,7 @@ void amdgpu_fence_driver_sw_fini(struct amdgpu_device *adev)
+  */
+ void amdgpu_fence_driver_hw_init(struct amdgpu_device *adev)
+ {
+-	int i;
++	int i, r;
+ 
+ 	for (i = 0; i < AMDGPU_MAX_RINGS; i++) {
+ 		struct amdgpu_ring *ring = adev->rings[i];
+@@ -765,10 +779,15 @@ void amdgpu_fence_driver_hw_init(struct amdgpu_device *adev)
+ 			continue;
+ 
+ 		/* enable the interrupt */
+-		if (ring->fence_drv.irq_src &&
+-		    amdgpu_fence_need_ring_interrupt_restore(ring))
+-			amdgpu_irq_get(adev, ring->fence_drv.irq_src,
+-				       ring->fence_drv.irq_type);
++		if (ring->fence_drv.irq_src && !ring->fence_drv.irq_ref &&
++		    amdgpu_fence_need_ring_interrupt_restore(ring)) {
++			r = amdgpu_irq_get_with_ref(adev, ring->fence_drv.irq_src,
++						    ring->fence_drv.irq_type,
++						    &ring->fence_drv.irq_ref);
++			if (r)
++				dev_warn(adev->dev, "ring %s fence IRQ get failed: %d\n",
++					 ring->name, r);
++		}
+ 	}
+ }
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_irq.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_irq.c
+index 95cceed..a0cb59a 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_irq.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_irq.c
+@@ -609,21 +609,12 @@ void amdgpu_irq_gpu_reset_resume_helper(struct amdgpu_device *adev)
+ 	}
+ }
+ 
+-/**
+- * amdgpu_irq_get - enable interrupt
+- *
+- * @adev: amdgpu device pointer
+- * @src: interrupt source pointer
+- * @type: type of interrupt
+- *
+- * Enables specified type of interrupt on the specified source (all ASICs).
+- *
+- * Returns:
+- * 0 on success or error code otherwise
+- */
+-int amdgpu_irq_get(struct amdgpu_device *adev, struct amdgpu_irq_src *src,
+-		   unsigned int type)
++/* Report ownership separately from the hardware enable result. */
++int amdgpu_irq_get_with_ref(struct amdgpu_device *adev,
++			    struct amdgpu_irq_src *src, unsigned int type,
++			    bool *acquired)
+ {
++	*acquired = false;
+ 	if (!adev->irq.installed)
+ 		return -ENOENT;
+ 
+@@ -633,14 +624,17 @@ int amdgpu_irq_get(struct amdgpu_device *adev, struct amdgpu_irq_src *src,
+ 	if (!src->enabled_types || !src->funcs->set)
+ 		return -EINVAL;
+ 
+-	if (atomic_inc_return(&src->enabled_types[type]) == 1)
++	if (atomic_inc_return(&src->enabled_types[type]) == 1) {
++		*acquired = true;
+ 		return amdgpu_irq_update(adev, src, type);
++	}
+ 
++	*acquired = true;
+ 	return 0;
+ }
+ 
+ /**
+- * amdgpu_irq_put - disable interrupt
++ * amdgpu_irq_get - enable interrupt
+  *
+  * @adev: amdgpu device pointer
+  * @src: interrupt source pointer
+@@ -651,9 +645,20 @@ int amdgpu_irq_get(struct amdgpu_device *adev, struct amdgpu_irq_src *src,
+  * Returns:
+  * 0 on success or error code otherwise
+  */
+-int amdgpu_irq_put(struct amdgpu_device *adev, struct amdgpu_irq_src *src,
++int amdgpu_irq_get(struct amdgpu_device *adev, struct amdgpu_irq_src *src,
+ 		   unsigned int type)
+ {
++	bool acquired;
++
++	return amdgpu_irq_get_with_ref(adev, src, type, &acquired);
++}
++
++/* Report whether this call consumed a reference, even if disable fails. */
++int amdgpu_irq_put_with_ref(struct amdgpu_device *adev,
++			    struct amdgpu_irq_src *src, unsigned int type,
++			    bool *released)
++{
++	*released = false;
+ 	/* When the threshold is reached,the interrupt source may not be enabled.return -EINVAL */
+ 	if (amdgpu_ras_is_rma(adev) && !amdgpu_irq_enabled(adev, src, type))
+ 		return -EINVAL;
+@@ -670,12 +675,35 @@ int amdgpu_irq_put(struct amdgpu_device *adev, struct amdgpu_irq_src *src,
+ 	if (WARN_ON(!amdgpu_irq_enabled(adev, src, type)))
+ 		return -EINVAL;
+ 
+-	if (atomic_dec_and_test(&src->enabled_types[type]))
++	if (atomic_dec_and_test(&src->enabled_types[type])) {
++		*released = true;
+ 		return amdgpu_irq_update(adev, src, type);
++	}
+ 
++	*released = true;
+ 	return 0;
+ }
+ 
++/**
++ * amdgpu_irq_put - disable interrupt
++ *
++ * @adev: amdgpu device pointer
++ * @src: interrupt source pointer
++ * @type: type of interrupt
++ *
++ * Enables specified type of interrupt on the specified source (all ASICs).
++ *
++ * Returns:
++ * 0 on success or error code otherwise
++ */
++int amdgpu_irq_put(struct amdgpu_device *adev, struct amdgpu_irq_src *src,
++		   unsigned int type)
++{
++	bool released;
++
++	return amdgpu_irq_put_with_ref(adev, src, type, &released);
++}
++
+ /**
+  * amdgpu_irq_enabled - check whether interrupt is enabled or not
+  *
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_irq.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_irq.h
+index af72405..ec5d911 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_irq.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_irq.h
+@@ -138,8 +138,14 @@ int amdgpu_irq_update(struct amdgpu_device *adev, struct amdgpu_irq_src *src,
+ 		      unsigned type);
+ int amdgpu_irq_get(struct amdgpu_device *adev, struct amdgpu_irq_src *src,
+ 		   unsigned type);
++int amdgpu_irq_get_with_ref(struct amdgpu_device *adev,
++			    struct amdgpu_irq_src *src, unsigned int type,
++			    bool *acquired);
+ int amdgpu_irq_put(struct amdgpu_device *adev, struct amdgpu_irq_src *src,
+ 		   unsigned type);
++int amdgpu_irq_put_with_ref(struct amdgpu_device *adev,
++			    struct amdgpu_irq_src *src, unsigned int type,
++			    bool *released);
+ bool amdgpu_irq_enabled(struct amdgpu_device *adev, struct amdgpu_irq_src *src,
+ 			unsigned type);
+ void amdgpu_irq_gpu_reset_resume_helper(struct amdgpu_device *adev);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.h
+index 1f8cb0e..f3206d5 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.h
+@@ -120,6 +120,7 @@ struct amdgpu_fence_driver {
+ 	uint32_t			sync_seq;
+ 	atomic_t			last_seq;
+ 	bool				initialized;
++	bool				irq_ref;
+ 	struct amdgpu_irq_src		*irq_src;
+ 	unsigned			irq_type;
+ 	struct timer_list		fallback_timer;
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index 33ed753..9432b3a 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -1051,6 +1051,8 @@ int amdgpu_vm_update_pdes(struct amdgpu_device *adev,
+ 		amdgpu_vm_bo_idle(entry);
+ 
+ error:
++	if (r && vm->update_funcs->abort)
++		vm->update_funcs->abort(&params);
+ 	drm_dev_exit(idx);
+ 	return r;
+ }
+@@ -1263,6 +1265,8 @@ int amdgpu_vm_update_range(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 	amdgpu_vm_pt_free_list(adev, &params);
+ 
+ error_free:
++	if (r && vm->update_funcs->abort)
++		vm->update_funcs->abort(&params);
+ 	kfree(tlb_cb);
+ 	amdgpu_vm_eviction_unlock(vm);
+ 	drm_dev_exit(idx);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+index 7e60c77..0518837 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+@@ -332,6 +332,8 @@ struct amdgpu_vm_update_funcs {
+ 	int (*update)(struct amdgpu_vm_update_params *p,
+ 		      struct amdgpu_bo_vm *bo, uint64_t pe, uint64_t addr,
+ 		      unsigned count, uint32_t incr, uint64_t flags);
++	/* Release only an unsubmitted update, if any. */
++	void (*abort)(struct amdgpu_vm_update_params *p);
+ 	int (*commit)(struct amdgpu_vm_update_params *p,
+ 		      struct dma_fence **fence);
+ };
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
+index 825282c..6f33766 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
+@@ -404,11 +404,11 @@ int amdgpu_vm_pt_clear(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 	if (!drm_dev_enter(adev_to_drm(adev), &idx))
+ 		return -ENODEV;
+ 
++	memset(&params, 0, sizeof(params));
+ 	r = vm->update_funcs->map_table(vmbo);
+ 	if (r)
+ 		goto exit;
+ 
+-	memset(&params, 0, sizeof(params));
+ 	params.adev = adev;
+ 	params.vm = vm;
+ 	params.immediate = immediate;
+@@ -439,6 +439,8 @@ int amdgpu_vm_pt_clear(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 
+ 	r = vm->update_funcs->commit(&params, &vm->last_update);
+ exit:
++	if (r && vm->update_funcs->abort)
++		vm->update_funcs->abort(&params);
+ 	drm_dev_exit(idx);
+ 	return r;
+ }
+@@ -499,6 +501,8 @@ int amdgpu_vm_pt_create(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 	return amdgpu_bo_create_vm(adev, &bp, vmbo);
+ }
+ 
++static void amdgpu_vm_pt_free(struct amdgpu_vm_bo_base *entry);
++
+ /**
+  * amdgpu_vm_pt_alloc - Allocate a specific page table
+  *
+@@ -546,7 +550,7 @@ static int amdgpu_vm_pt_alloc(struct amdgpu_device *adev,
+ 	return 0;
+ 
+ error_free_pt:
+-	amdgpu_bo_unref(&pt_bo);
++	amdgpu_vm_pt_free(entry);
+ 	return r;
+ }
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_sdma.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_sdma.c
+index 652266e..98040a5 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_sdma.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_sdma.c
+@@ -64,6 +64,16 @@ static int amdgpu_vm_sdma_alloc_job(struct amdgpu_vm_update_params *p,
+ 	return 0;
+ }
+ 
++static void amdgpu_vm_sdma_abort(struct amdgpu_vm_update_params *p)
++{
++	if (!p->job)
++		return;
++
++	amdgpu_job_free(p->job);
++	p->job = NULL;
++	p->num_dw_left = 0;
++}
++
+ /**
+  * amdgpu_vm_sdma_prepare - prepare SDMA command submission
+  *
+@@ -87,10 +97,8 @@ static int amdgpu_vm_sdma_prepare(struct amdgpu_vm_update_params *p,
+ 		return 0;
+ 
+ 	r = amdgpu_sync_push_to_job(sync, p->job);
+-	if (r) {
+-		p->num_dw_left = 0;
+-		amdgpu_job_free(p->job);
+-	}
++	if (r)
++		amdgpu_vm_sdma_abort(p);
+ 	return r;
+ }
+ 
+@@ -121,6 +129,9 @@ static int amdgpu_vm_sdma_commit(struct amdgpu_vm_update_params *p,
+ 
+ 	WARN_ON(ib->length_dw > p->num_dw_left);
+ 	f = amdgpu_job_submit(p->job);
++	/* The scheduler now owns the job. */
++	p->job = NULL;
++	p->num_dw_left = 0;
+ 
+ 	if (p->unlocked) {
+ 		struct dma_fence *tmp = dma_fence_get(f);
+@@ -305,5 +316,6 @@ const struct amdgpu_vm_update_funcs amdgpu_vm_sdma_funcs = {
+ 	.map_table = amdgpu_vm_sdma_map_table,
+ 	.prepare = amdgpu_vm_sdma_prepare,
+ 	.update = amdgpu_vm_sdma_update,
++	.abort = amdgpu_vm_sdma_abort,
+ 	.commit = amdgpu_vm_sdma_commit
+ };

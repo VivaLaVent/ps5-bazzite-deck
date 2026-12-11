@@ -1,0 +1,822 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+index 002fae3..5680d83 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+@@ -23,10 +23,28 @@
+  *
+  */
+ #include <linux/firmware.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5.h>
++#endif
+ #include "amdgpu.h"
+ #include "amdgpu_gfx.h"
+ #include "amdgpu_rlc.h"
+ 
++/* Use checked transactions on compatible non-Pro PS5 GFX IP.
++ * Other IPs retain their entry/exit semantics. Callers may sleep.
++ */
++static bool oberon_rlc_transactions(struct amdgpu_device *adev)
++{
++#ifdef CONFIG_X86_PS5
++	return adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
++	       ps5_oberon_gpu_id(adev->pdev->device) &&
++	       !amdgpu_ps5_viola_fw(adev) &&
++	       amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3);
++#else
++	return false;
++#endif
++}
++
+ /**
+  * amdgpu_gfx_rlc_enter_safe_mode - Set RLC into safe mode
+  *
+@@ -35,21 +53,35 @@
+  *
+  * Set RLC enter into safe mode if RLC is enabled and haven't in safe mode.
+  */
+-void amdgpu_gfx_rlc_enter_safe_mode(struct amdgpu_device *adev, int xcc_id)
++int amdgpu_gfx_rlc_enter_safe_mode(struct amdgpu_device *adev, int xcc_id)
+ {
++	int r;
++
++	if (adev->gfx.rlc.safe_mode_uncertain[xcc_id])
++		return -EIO;
+ 	if (adev->gfx.rlc.in_safe_mode[xcc_id])
+-		return;
++		return 0;
+ 
+-	/* if RLC is not enabled, do nothing */
++	/* If RLC is not enabled, preserve the existing no-op contract. */
+ 	if (!adev->gfx.rlc.funcs->is_rlc_enabled(adev))
+-		return;
++		return 0;
+ 
+ 	if (adev->cg_flags &
+ 	    (AMD_CG_SUPPORT_GFX_CGCG | AMD_CG_SUPPORT_GFX_MGCG |
+ 	     AMD_CG_SUPPORT_GFX_3D_CGCG)) {
+-		adev->gfx.rlc.funcs->set_safe_mode(adev, xcc_id);
++		if (oberon_rlc_transactions(adev) &&
++		    adev->gfx.rlc.funcs->set_safe_mode_checked) {
++			r = adev->gfx.rlc.funcs->set_safe_mode_checked(adev, xcc_id);
++			if (r) {
++				adev->gfx.rlc.safe_mode_uncertain[xcc_id] = true;
++				return r;
++			}
++		} else {
++			adev->gfx.rlc.funcs->set_safe_mode(adev, xcc_id);
++		}
+ 		adev->gfx.rlc.in_safe_mode[xcc_id] = true;
+ 	}
++	return 0;
+ }
+ 
+ /**
+@@ -60,21 +92,154 @@ void amdgpu_gfx_rlc_enter_safe_mode(struct amdgpu_device *adev, int xcc_id)
+  *
+  * Set RLC exit safe mode if RLC is enabled and have entered into safe mode.
+  */
+-void amdgpu_gfx_rlc_exit_safe_mode(struct amdgpu_device *adev, int xcc_id)
++int amdgpu_gfx_rlc_exit_safe_mode(struct amdgpu_device *adev, int xcc_id)
+ {
+-	if (!(adev->gfx.rlc.in_safe_mode[xcc_id]))
+-		return;
++	int r;
++
++	if (adev->gfx.rlc.safe_mode_uncertain[xcc_id])
++		return -EIO;
++	if (!adev->gfx.rlc.in_safe_mode[xcc_id])
++		return 0;
+ 
+-	/* if RLC is not enabled, do nothing */
++	/* Preserve the existing no-op contract for other IP backends. */
+ 	if (!adev->gfx.rlc.funcs->is_rlc_enabled(adev))
+-		return;
++		return 0;
+ 
+ 	if (adev->cg_flags &
+ 	    (AMD_CG_SUPPORT_GFX_CGCG | AMD_CG_SUPPORT_GFX_MGCG |
+ 	     AMD_CG_SUPPORT_GFX_3D_CGCG)) {
+-		adev->gfx.rlc.funcs->unset_safe_mode(adev, xcc_id);
++		if (oberon_rlc_transactions(adev) &&
++		    adev->gfx.rlc.funcs->unset_safe_mode_checked) {
++			r = adev->gfx.rlc.funcs->unset_safe_mode_checked(adev, xcc_id);
++			if (r) {
++				adev->gfx.rlc.safe_mode_uncertain[xcc_id] = true;
++				return r;
++			}
++		} else {
++			adev->gfx.rlc.funcs->unset_safe_mode(adev, xcc_id);
++		}
+ 		adev->gfx.rlc.in_safe_mode[xcc_id] = false;
+ 	}
++	return 0;
++}
++
++/* The checked helper intentionally retains the disabled-RLC no-op.
++ * Never interpret that no-op as release of a previously acknowledged hold.
++ */
++static int oberon_rlc_check_held(struct amdgpu_device *adev, int xcc_id)
++{
++	if (adev->gfx.rlc.safe_mode_uncertain[xcc_id])
++		return -EIO;
++	if (adev->gfx.rlc.in_safe_mode[xcc_id] &&
++	    !adev->gfx.rlc.funcs->is_rlc_enabled(adev)) {
++		adev->gfx.rlc.safe_mode_uncertain[xcc_id] = true;
++		return -EIO;
++	}
++	return 0;
++}
++
++static int oberon_rlc_release(struct amdgpu_device *adev, int xcc_id)
++{
++	int r = oberon_rlc_check_held(adev, xcc_id);
++
++	if (r)
++		return r;
++	r = amdgpu_gfx_rlc_exit_safe_mode(adev, xcc_id);
++	if (!r && adev->gfx.rlc.in_safe_mode[xcc_id]) {
++		adev->gfx.rlc.safe_mode_uncertain[xcc_id] = true;
++		return -EIO;
++	}
++	return r;
++}
++
++/* Success owns the mutex until end_transaction, even if no handshake
++ * is needed. Stable P-state holds are logical owners, not held mutexes.
++ */
++int amdgpu_gfx_rlc_begin_transaction(struct amdgpu_device *adev, int xcc_id,
++                                    bool block_stable)
++{
++	int r;
++
++	if (!oberon_rlc_transactions(adev))
++		return amdgpu_gfx_rlc_enter_safe_mode(adev, xcc_id);
++	if (xcc_id != 0)
++		return -EINVAL;
++
++	mutex_lock(&adev->gfx.rlc.oberon_safe_mode_lock);
++	r = oberon_rlc_check_held(adev, xcc_id);
++	if (r)
++		goto unlock;
++	if (adev->gfx.rlc.oberon_stable_owner && block_stable) {
++		r = -EBUSY;
++		goto unlock;
++	}
++	if (!adev->gfx.rlc.oberon_stable_owner &&
++	    adev->gfx.rlc.in_safe_mode[xcc_id]) {
++		adev->gfx.rlc.safe_mode_uncertain[xcc_id] = true;
++		r = -EIO;
++		goto unlock;
++	}
++	r = amdgpu_gfx_rlc_enter_safe_mode(adev, xcc_id);
++	if (!r)
++		return 0;
++unlock:
++	mutex_unlock(&adev->gfx.rlc.oberon_safe_mode_lock);
++	return r;
++}
++
++int amdgpu_gfx_rlc_end_transaction(struct amdgpu_device *adev, int xcc_id)
++{
++	int r;
++
++	if (!oberon_rlc_transactions(adev))
++		return amdgpu_gfx_rlc_exit_safe_mode(adev, xcc_id);
++
++	lockdep_assert_held(&adev->gfx.rlc.oberon_safe_mode_lock);
++	r = oberon_rlc_check_held(adev, xcc_id);
++	if (!r && !adev->gfx.rlc.oberon_stable_owner)
++		r = oberon_rlc_release(adev, xcc_id);
++	mutex_unlock(&adev->gfx.rlc.oberon_safe_mode_lock);
++	return r;
++}
++
++/* The NV stable-mode callback also changes perfmon/ASPM. Keep the same
++ * mutex until it completes those existing operations. Never hold a mutex
++ * across separate stable-mode entry/exit invocations.
++ */
++int amdgpu_gfx_rlc_stable_begin(struct amdgpu_device *adev, bool enter)
++{
++	int r;
++
++	if (!oberon_rlc_transactions(adev))
++		return enter ? amdgpu_gfx_rlc_enter_safe_mode(adev, 0) :
++			       amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
++
++	mutex_lock(&adev->gfx.rlc.oberon_safe_mode_lock);
++	r = oberon_rlc_check_held(adev, 0);
++	if (r)
++		goto unlock;
++	if (!adev->gfx.rlc.oberon_stable_owner && adev->gfx.rlc.in_safe_mode[0]) {
++		adev->gfx.rlc.safe_mode_uncertain[0] = true;
++		r = -EIO;
++		goto unlock;
++	}
++	if (enter != adev->gfx.rlc.oberon_stable_owner) {
++		r = enter ? amdgpu_gfx_rlc_enter_safe_mode(adev, 0) :
++			    oberon_rlc_release(adev, 0);
++		if (r)
++			goto unlock;
++		adev->gfx.rlc.oberon_stable_owner = enter;
++	}
++	return 0;
++unlock:
++	mutex_unlock(&adev->gfx.rlc.oberon_safe_mode_lock);
++	return r;
++}
++
++void amdgpu_gfx_rlc_stable_end(struct amdgpu_device *adev)
++{
++	if (oberon_rlc_transactions(adev))
++		mutex_unlock(&adev->gfx.rlc.oberon_safe_mode_lock);
+ }
+ 
+ /**
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h
+index 959d60c..6dfff6a 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h
+@@ -24,6 +24,7 @@
+ #ifndef __AMDGPU_RLC_H__
+ #define __AMDGPU_RLC_H__
+ 
++#include <linux/mutex.h>
+ #include "clearstate_defs.h"
+ 
+ #define AMDGPU_MAX_RLC_INSTANCES	8
+@@ -235,6 +236,8 @@ struct amdgpu_rlc_funcs {
+ 	bool (*is_rlc_enabled)(struct amdgpu_device *adev);
+ 	void (*set_safe_mode)(struct amdgpu_device *adev, int xcc_id);
+ 	void (*unset_safe_mode)(struct amdgpu_device *adev, int xcc_id);
++	int (*set_safe_mode_checked)(struct amdgpu_device *adev, int xcc_id);
++	int (*unset_safe_mode_checked)(struct amdgpu_device *adev, int xcc_id);
+ 	int  (*init)(struct amdgpu_device *adev);
+ 	u32  (*get_csb_size)(struct amdgpu_device *adev);
+ 
+@@ -307,6 +310,10 @@ struct amdgpu_rlc {
+ 
+ 	/* safe mode for updating CG/PG state */
+ 	bool in_safe_mode[AMDGPU_MAX_RLC_INSTANCES];
++	bool safe_mode_uncertain[AMDGPU_MAX_RLC_INSTANCES];
++	/* Original Oberon: serialize temporary operations and stable owner. */
++	struct mutex oberon_safe_mode_lock;
++	bool oberon_stable_owner;
+ 	const struct amdgpu_rlc_funcs *funcs;
+ 	const struct amdgpu_rlc_reg_funcs *reg_funcs;
+ 
+@@ -370,8 +377,13 @@ struct amdgpu_rlc {
+ 	struct amdgpu_rlcg_reg_access_ctrl reg_access_ctrl[AMDGPU_MAX_RLC_INSTANCES];
+ };
+ 
+-void amdgpu_gfx_rlc_enter_safe_mode(struct amdgpu_device *adev, int xcc_id);
+-void amdgpu_gfx_rlc_exit_safe_mode(struct amdgpu_device *adev, int xcc_id);
++int amdgpu_gfx_rlc_enter_safe_mode(struct amdgpu_device *adev, int xcc_id);
++int amdgpu_gfx_rlc_exit_safe_mode(struct amdgpu_device *adev, int xcc_id);
++int amdgpu_gfx_rlc_begin_transaction(struct amdgpu_device *adev, int xcc_id,
++                                    bool block_stable);
++int amdgpu_gfx_rlc_end_transaction(struct amdgpu_device *adev, int xcc_id);
++int amdgpu_gfx_rlc_stable_begin(struct amdgpu_device *adev, bool enter);
++void amdgpu_gfx_rlc_stable_end(struct amdgpu_device *adev);
+ int amdgpu_gfx_rlc_init_sr(struct amdgpu_device *adev, u32 dws);
+ int amdgpu_gfx_rlc_init_csb(struct amdgpu_device *adev);
+ int amdgpu_gfx_rlc_init_cpt(struct amdgpu_device *adev);
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+index 31112a0..0c74884 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -3867,8 +3867,11 @@ static void gfx_v10_0_kiq_reset_hw_queue(struct amdgpu_ring *kiq_ring, uint32_t
+ 	unsigned i;
+ 	uint32_t tmp;
+ 
+-	/* enter save mode */
+-	amdgpu_gfx_rlc_enter_safe_mode(adev, xcc_id);
++	/* Do not touch queue registers after a failed safe-mode entry. */
++	if (amdgpu_gfx_rlc_begin_transaction(adev, xcc_id, false)) {
++		dev_err(adev->dev, "RLC safe mode unavailable for queue reset\n");
++		return;
++	}
+ 	mutex_lock(&adev->srbm_mutex);
+ 	nv_grbm_select(adev, me_id, pipe_id, queue_id, 0);
+ 
+@@ -3908,7 +3911,8 @@ static void gfx_v10_0_kiq_reset_hw_queue(struct amdgpu_ring *kiq_ring, uint32_t
+ 	nv_grbm_select(adev, 0, 0, 0, 0);
+ 	mutex_unlock(&adev->srbm_mutex);
+ 	/* exit safe mode */
+-	amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
++	if (amdgpu_gfx_rlc_end_transaction(adev, xcc_id))
++		dev_err(adev->dev, "RLC safe mode exit failed after queue reset\n");
+ }
+ 
+ static const struct kiq_pm4_funcs gfx_v10_0_kiq_pm4_funcs = {
+@@ -8055,6 +8059,7 @@ static int gfx_v10_0_early_init(struct amdgpu_ip_block *ip_block)
+ {
+ 	struct amdgpu_device *adev = ip_block->adev;
+ 
++	mutex_init(&adev->gfx.rlc.oberon_safe_mode_lock);
+ 	adev->gfx.funcs = &gfx_v10_0_gfx_funcs;
+ 
+ 	/* PS5 Pro with Viola firmware: 2 SE x 2 SH x 8 WGPs = 64 CUs.
+@@ -8112,13 +8117,14 @@ static bool gfx_v10_0_is_rlc_enabled(struct amdgpu_device *adev)
+ 	return (REG_GET_FIELD(rlc_cntl, RLC_CNTL, RLC_ENABLE_F32)) ? true : false;
+ }
+ 
+-static void gfx_v10_0_set_safe_mode(struct amdgpu_device *adev, int xcc_id)
++static int gfx_v10_0_safe_mode(struct amdgpu_device *adev, bool enter, bool wait)
+ {
+ 	uint32_t data;
+ 	unsigned int i;
+ 
+ 	data = RLC_SAFE_MODE__CMD_MASK;
+-	data |= (1 << RLC_SAFE_MODE__MESSAGE__SHIFT);
++	if (enter)
++		data |= (1 << RLC_SAFE_MODE__MESSAGE__SHIFT);
+ 
+ 	switch (amdgpu_ip_version(adev, GC_HWIP, 0)) {
+ 	case IP_VERSION(10, 3, 0):
+@@ -8131,7 +8137,9 @@ static void gfx_v10_0_set_safe_mode(struct amdgpu_device *adev, int xcc_id)
+ 	case IP_VERSION(10, 3, 7):
+ 		WREG32_SOC15(GC, 0, mmRLC_SAFE_MODE_Sienna_Cichlid, data);
+ 
+-		/* wait for RLC_SAFE_MODE */
++		/* Preserve the legacy non-waiting exit outside checked transactions. */
++		if (!wait)
++			return 0;
+ 		for (i = 0; i < adev->usec_timeout; i++) {
+ 			if (!REG_GET_FIELD(RREG32_SOC15(GC, 0, mmRLC_SAFE_MODE_Sienna_Cichlid),
+ 					   RLC_SAFE_MODE, CMD))
+@@ -8142,7 +8150,9 @@ static void gfx_v10_0_set_safe_mode(struct amdgpu_device *adev, int xcc_id)
+ 	default:
+ 		WREG32_SOC15(GC, 0, mmRLC_SAFE_MODE, data);
+ 
+-		/* wait for RLC_SAFE_MODE */
++		/* Preserve the legacy non-waiting exit outside checked transactions. */
++		if (!wait)
++			return 0;
+ 		for (i = 0; i < adev->usec_timeout; i++) {
+ 			if (!REG_GET_FIELD(RREG32_SOC15(GC, 0, mmRLC_SAFE_MODE),
+ 					   RLC_SAFE_MODE, CMD))
+@@ -8151,28 +8161,31 @@ static void gfx_v10_0_set_safe_mode(struct amdgpu_device *adev, int xcc_id)
+ 		}
+ 		break;
+ 	}
++	if (i == adev->usec_timeout) {
++		dev_err(adev->dev, "RLC safe mode %s timed out\n", enter ? "entry" : "exit");
++		return -ETIMEDOUT;
++	}
++	return 0;
+ }
+ 
+-static void gfx_v10_0_unset_safe_mode(struct amdgpu_device *adev, int xcc_id)
++static int gfx_v10_0_set_safe_mode_checked(struct amdgpu_device *adev, int xcc_id)
+ {
+-	uint32_t data;
++	return gfx_v10_0_safe_mode(adev, true, true);
++}
+ 
+-	data = RLC_SAFE_MODE__CMD_MASK;
+-	switch (amdgpu_ip_version(adev, GC_HWIP, 0)) {
+-	case IP_VERSION(10, 3, 0):
+-	case IP_VERSION(10, 3, 2):
+-	case IP_VERSION(10, 3, 1):
+-	case IP_VERSION(10, 3, 4):
+-	case IP_VERSION(10, 3, 5):
+-	case IP_VERSION(10, 3, 6):
+-	case IP_VERSION(10, 3, 3):
+-	case IP_VERSION(10, 3, 7):
+-		WREG32_SOC15(GC, 0, mmRLC_SAFE_MODE_Sienna_Cichlid, data);
+-		break;
+-	default:
+-		WREG32_SOC15(GC, 0, mmRLC_SAFE_MODE, data);
+-		break;
+-	}
++static int gfx_v10_0_unset_safe_mode_checked(struct amdgpu_device *adev, int xcc_id)
++{
++	return gfx_v10_0_safe_mode(adev, false, true);
++}
++
++static void gfx_v10_0_set_safe_mode(struct amdgpu_device *adev, int xcc_id)
++{
++	gfx_v10_0_set_safe_mode_checked(adev, xcc_id);
++}
++
++static void gfx_v10_0_unset_safe_mode(struct amdgpu_device *adev, int xcc_id)
++{
++	gfx_v10_0_safe_mode(adev, false, false);
+ }
+ 
+ static void gfx_v10_0_update_medium_grain_clock_gating(struct amdgpu_device *adev,
+@@ -8500,7 +8513,11 @@ static void gfx_v10_0_apply_medium_grain_clock_gating_workaround(struct amdgpu_d
+ static int gfx_v10_0_update_gfx_clock_gating(struct amdgpu_device *adev,
+ 					    bool enable)
+ {
+-	amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
++	int r;
++
++	r = amdgpu_gfx_rlc_begin_transaction(adev, 0, enable);
++	if (r)
++		return r;
+ 
+ 	if (enable) {
+ 		/* enable FGCG firstly*/
+@@ -8542,9 +8559,7 @@ static int gfx_v10_0_update_gfx_clock_gating(struct amdgpu_device *adev,
+ 	     AMD_CG_SUPPORT_GFX_3D_CGLS))
+ 		gfx_v10_0_enable_gui_idle_interrupt(adev, enable);
+ 
+-	amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
+-
+-	return 0;
++	return amdgpu_gfx_rlc_end_transaction(adev, 0);
+ }
+ 
+ static void gfx_v10_0_update_spm_vmid_internal(struct amdgpu_device *adev,
+@@ -8643,19 +8658,22 @@ static void gfx_v10_cntl_power_gating(struct amdgpu_device *adev, bool enable)
+ 	}
+ }
+ 
+-static void gfx_v10_cntl_pg(struct amdgpu_device *adev, bool enable)
++static int gfx_v10_cntl_pg(struct amdgpu_device *adev, bool enable)
+ {
+-	amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
++	int r = amdgpu_gfx_rlc_begin_transaction(adev, 0, enable);
+ 
++	if (r)
++		return r;
+ 	gfx_v10_cntl_power_gating(adev, enable);
+-
+-	amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
++	return amdgpu_gfx_rlc_end_transaction(adev, 0);
+ }
+ 
+ static const struct amdgpu_rlc_funcs gfx_v10_0_rlc_funcs = {
+ 	.is_rlc_enabled = gfx_v10_0_is_rlc_enabled,
+ 	.set_safe_mode = gfx_v10_0_set_safe_mode,
+ 	.unset_safe_mode = gfx_v10_0_unset_safe_mode,
++	.set_safe_mode_checked = gfx_v10_0_set_safe_mode_checked,
++	.unset_safe_mode_checked = gfx_v10_0_unset_safe_mode_checked,
+ 	.init = gfx_v10_0_rlc_init,
+ 	.get_csb_size = gfx_v10_0_get_csb_size,
+ 	.get_csb_buffer = gfx_v10_0_get_csb_buffer,
+@@ -8670,6 +8688,8 @@ static const struct amdgpu_rlc_funcs gfx_v10_0_rlc_funcs_sriov = {
+ 	.is_rlc_enabled = gfx_v10_0_is_rlc_enabled,
+ 	.set_safe_mode = gfx_v10_0_set_safe_mode,
+ 	.unset_safe_mode = gfx_v10_0_unset_safe_mode,
++	.set_safe_mode_checked = gfx_v10_0_set_safe_mode_checked,
++	.unset_safe_mode_checked = gfx_v10_0_unset_safe_mode_checked,
+ 	.init = gfx_v10_0_rlc_init,
+ 	.get_csb_size = gfx_v10_0_get_csb_size,
+ 	.get_csb_buffer = gfx_v10_0_get_csb_buffer,
+@@ -8686,6 +8706,7 @@ static int gfx_v10_0_set_powergating_state(struct amdgpu_ip_block *ip_block,
+ {
+ 	struct amdgpu_device *adev = ip_block->adev;
+ 	bool enable = (state == AMD_PG_STATE_GATE);
++	int r;
+ 
+ 	if (amdgpu_sriov_vf(adev))
+ 		return 0;
+@@ -8707,7 +8728,9 @@ static int gfx_v10_0_set_powergating_state(struct amdgpu_ip_block *ip_block,
+ 		if (!enable)
+ 			amdgpu_gfx_off_ctrl(adev, false);
+ 
+-		gfx_v10_cntl_pg(adev, enable);
++		r = gfx_v10_cntl_pg(adev, enable);
++		if (r)
++			return r;
+ 
+ 		if (enable)
+ 			amdgpu_gfx_off_ctrl(adev, true);
+@@ -8739,9 +8762,8 @@ static int gfx_v10_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
+ 	case IP_VERSION(10, 3, 6):
+ 	case IP_VERSION(10, 3, 3):
+ 	case IP_VERSION(10, 3, 7):
+-		gfx_v10_0_update_gfx_clock_gating(adev,
++		return gfx_v10_0_update_gfx_clock_gating(adev,
+ 						 state == AMD_CG_STATE_GATE);
+-		break;
+ 	default:
+ 		break;
+ 	}
+@@ -9887,7 +9909,9 @@ static int gfx_v10_0_reset_kcq(struct amdgpu_ring *ring,
+ 		goto err;
+ 
+ 	/* make sure dequeue is complete*/
+-	amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
++	r = amdgpu_gfx_rlc_begin_transaction(adev, 0, false);
++	if (r)
++		goto err;
+ 	mutex_lock(&adev->srbm_mutex);
+ 	nv_grbm_select(adev, ring->me, ring->pipe, ring->queue, 0);
+ 	for (i = 0; i < adev->usec_timeout; i++) {
+@@ -9899,9 +9923,10 @@ static int gfx_v10_0_reset_kcq(struct amdgpu_ring *ring,
+ 		r = -ETIMEDOUT;
+ 	nv_grbm_select(adev, 0, 0, 0, 0);
+ 	mutex_unlock(&adev->srbm_mutex);
+-	amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
++	if (amdgpu_gfx_rlc_end_transaction(adev, 0) && !r)
++		r = -EIO;
+ 	if (r) {
+-		dev_err(adev->dev, "fail to wait on hqd deactivate\n");
++		dev_err(adev->dev, "queue dequeue or RLC safe mode exit failed\n");
+ 		goto err;
+ 	}
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
+index 8bc001d..7a1bf2c 100644
+--- a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
+@@ -20,6 +20,12 @@
+  * OTHER DEALINGS IN THE SOFTWARE.
+  *
+  */
++#include <linux/moduleparam.h>
++#include <linux/pci.h>
++#include <linux/iommu.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5.h>
++#endif
+ #include "amdgpu.h"
+ #include "hdp_v5_0.h"
+ 
+@@ -196,6 +202,60 @@ static void hdp_v5_0_get_clockgating_state(struct amdgpu_device *adev,
+ 		*flags |= AMD_CG_SUPPORT_HDP_SD;
+ }
+ 
++#ifdef CONFIG_X86_PS5
++
++/* Apply this policy only during ordinary HDP initialization.
++ * No live sysfs writes, clock gating, GPUVM or aperture changes.
++ */
++static void hdp_v5_0_ps5_host_cache(struct amdgpu_device *adev)
++{
++	const u32 mask = HDP_HOST_PATH_CNTL__WRITE_THROUGH_CACHE_DIS_MASK |
++			 HDP_HOST_PATH_CNTL__LIN_RD_CACHE_DIS_MASK;
++	struct iommu_domain *domain;
++	u32 before, target, after;
++
++	/* This is the HDP v5.0 backend selected by IP discovery, not a GFX
++	 * or MP1 policy. Viola uses the same Cyan Skillfish HDP backend.
++	 * Keep the PS5 ID and normal hardware-access guards. */
++	if (adev->pdev->vendor != PCI_VENDOR_ID_ATI ||
++	    !ps5_gpu_id(adev->pdev->device) ||
++	    adev->asic_type != CHIP_CYAN_SKILLFISH || adev->no_hw_access ||
++	    amdgpu_sriov_vf(adev) || amdgpu_emu_mode || adev->in_s0ix)
++		return;
++
++	before = RREG32_SOC15(HDP, 0, mmHDP_HOST_PATH_CNTL);
++	if (before == U32_MAX) {
++		dev_warn(adev->dev, "PS5 HDP host cache inaccessible\n");
++		return;
++	}
++	domain = iommu_get_domain_for_dev(adev->dev);
++	if (!domain || domain->type != IOMMU_DOMAIN_IDENTITY ||
++	    !adev->gart.bo || !adev->gart.bo->tbo.resource ||
++	    adev->gart.bo->tbo.resource->mem_type != TTM_PL_VRAM) {
++		dev_warn(adev->dev, "PS5 HDP policy skipped: baseline GART/DMA required\n");
++		return;
++	}
++	target = before | mask;
++	if (target != before) {
++		/* Retain normal flush/invalidate semantics before policy change.
++		 * The GMC caller also performs its existing post-init flush.
++		 */
++		amdgpu_hdp_generic_flush(adev, NULL);
++		hdp_v5_0_invalidate_hdp(adev, NULL);
++		WREG32_SOC15(HDP, 0, mmHDP_HOST_PATH_CNTL, target);
++	}
++	after = RREG32_SOC15(HDP, 0, mmHDP_HOST_PATH_CNTL);
++	if (after != target) {
++		/* Do not claim success or write an inaccessible register again. */
++		dev_warn(adev->dev, "PS5 HDP policy unverified before=%08x target=%08x after=%08x\n",
++			 before, target, after);
++		return;
++	}
++	dev_info(adev->dev, "PS5 HDP policy readback before=%08x target=%08x after=%08x changed=%u\n",
++		 before, target, after, (unsigned int)(before != after));
++}
++#endif
++
+ static void hdp_v5_0_init_registers(struct amdgpu_device *adev)
+ {
+ 	u32 tmp;
+@@ -203,6 +263,9 @@ static void hdp_v5_0_init_registers(struct amdgpu_device *adev)
+ 	tmp = RREG32_SOC15(HDP, 0, mmHDP_MISC_CNTL);
+ 	tmp |= HDP_MISC_CNTL__FLUSH_INVALIDATE_CACHE_MASK;
+ 	WREG32_SOC15(HDP, 0, mmHDP_MISC_CNTL, tmp);
++#ifdef CONFIG_X86_PS5
++	hdp_v5_0_ps5_host_cache(adev);
++#endif
+ }
+ 
+ const struct amdgpu_hdp_funcs hdp_v5_0_funcs = {
+diff --git a/drivers/gpu/drm/amd/amdgpu/nv.c b/drivers/gpu/drm/amd/amdgpu/nv.c
+index 4dd74a3..2e503b5 100644
+--- a/drivers/gpu/drm/amd/amdgpu/nv.c
++++ b/drivers/gpu/drm/amd/amdgpu/nv.c
+@@ -24,6 +24,9 @@
+ #include <linux/slab.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5.h>
++#endif
+ 
+ #include <drm/amdgpu_drm.h>
+ 
+@@ -565,10 +568,11 @@ static void nv_init_doorbell_index(struct amdgpu_device *adev)
+ static int nv_update_umd_stable_pstate(struct amdgpu_device *adev,
+ 				       bool enter)
+ {
+-	if (enter)
+-		amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
+-	else
+-		amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
++	int r;
++
++	r = amdgpu_gfx_rlc_stable_begin(adev, enter);
++	if (r)
++		return r;
+ 
+ 	if (adev->gfx.funcs->update_perfmon_mgcg)
+ 		adev->gfx.funcs->update_perfmon_mgcg(adev, !enter);
+@@ -577,6 +581,7 @@ static int nv_update_umd_stable_pstate(struct amdgpu_device *adev,
+ 	    amdgpu_device_should_use_aspm(adev))
+ 		adev->nbio.funcs->enable_aspm(adev, !enter);
+ 
++	amdgpu_gfx_rlc_stable_end(adev);
+ 	return 0;
+ }
+ 
+@@ -833,6 +838,15 @@ static int nv_common_early_init(struct amdgpu_ip_block *ip_block)
+ #ifdef CONFIG_X86_PS5
+ 		/* Hardcode bc250's id. Remove when mesa's patch is widely available. */
+ 		adev->external_rev_id = 0x84;
++		if (adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
++		    ps5_oberon_gpu_id(adev->pdev->device) &&
++		    !amdgpu_ps5_viola_fw(adev) && !adev->no_hw_access &&
++		    !amdgpu_sriov_vf(adev) &&
++		    amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3) &&
++		    amdgpu_ip_version(adev, SDMA0_HWIP, 0) == IP_VERSION(5, 0, 1)) {
++			adev->cg_flags |= AMD_CG_SUPPORT_SDMA_MGCG;
++			dev_info(adev->dev, "Oberon SDMA MGCG requested (subject to cg_mask)\n");
++		}
+ #endif
+ 		break;
+ 	case IP_VERSION(10, 3, 6):
+diff --git a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
+index f777862..ceabcad 100644
+--- a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
+@@ -25,6 +25,9 @@
+ #include <linux/firmware.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5.h>
++#endif
+ 
+ #include "amdgpu.h"
+ #include "amdgpu_ucode.h"
+@@ -1579,7 +1582,9 @@ static int sdma_v5_0_stop_queue(struct amdgpu_ring *ring)
+ 		return -EINVAL;
+ 
+ 	i = ring->me;
+-	amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
++	r = amdgpu_gfx_rlc_begin_transaction(adev, 0, false);
++	if (r)
++		return r;
+ 
+ 	/* stop queue */
+ 	sdma_v5_0_gfx_stop(adev, 1 << i);
+@@ -1614,7 +1619,8 @@ static int sdma_v5_0_stop_queue(struct amdgpu_ring *ring)
+ 	cntl = REG_SET_FIELD(cntl, SDMA0_CNTL, UTC_L1_ENABLE, 0);
+ 	WREG32(sdma_v5_0_get_reg_offset(adev, i, mmSDMA0_CNTL), cntl);
+ err0:
+-	amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
++	if (amdgpu_gfx_rlc_end_transaction(adev, 0) && !r)
++		r = -EIO;
+ 	return r;
+ }
+ 
+@@ -1625,14 +1631,17 @@ static int sdma_v5_0_restore_queue(struct amdgpu_ring *ring)
+ 	u32 freeze;
+ 	int r;
+ 
+-	amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
++	r = amdgpu_gfx_rlc_begin_transaction(adev, 0, false);
++	if (r)
++		return r;
+ 	/* unfreeze*/
+ 	freeze = RREG32(sdma_v5_0_get_reg_offset(adev, inst_id, mmSDMA0_FREEZE));
+ 	freeze = REG_SET_FIELD(freeze, SDMA0_FREEZE, FREEZE, 0);
+ 	WREG32(sdma_v5_0_get_reg_offset(adev, inst_id, mmSDMA0_FREEZE), freeze);
+ 
+ 	r = sdma_v5_0_gfx_resume_instance(adev, inst_id, true);
+-	amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
++	if (amdgpu_gfx_rlc_end_transaction(adev, 0) && !r)
++		r = -EIO;
+ 
+ 	return r;
+ }
+@@ -1822,6 +1831,91 @@ static void sdma_v5_0_update_medium_grain_light_sleep(struct amdgpu_device *adev
+ 	}
+ }
+ 
++#ifdef CONFIG_X86_PS5
++/* Use the standard SDMA5 clock override mask, never POWER_CNTL. The
++ * existing device gate/ungate lifecycle owns these transitions. Readback
++ * is control configuration, not clock-gate residency or energy savings.
++ */
++static int sdma_v5_0_oberon_mgcg(struct amdgpu_device *adev, bool enable)
++{
++	const u32 mask = SDMA0_CLK_CTRL__SOFT_OVERRIDE7_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE6_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE5_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE4_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE3_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE2_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE1_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE0_MASK;
++	u32 before[2], after, target, reg;
++	unsigned int i;
++	int r = 0;
++
++	if (!(adev->cg_flags & AMD_CG_SUPPORT_SDMA_MGCG) ||
++	    adev->pdev->vendor != PCI_VENDOR_ID_ATI ||
++	    !ps5_oberon_gpu_id(adev->pdev->device) ||
++	    amdgpu_ps5_viola_fw(adev) || adev->no_hw_access ||
++	    amdgpu_sriov_vf(adev) ||
++	    amdgpu_ip_version(adev, GC_HWIP, 0) != IP_VERSION(10, 1, 3) ||
++	    amdgpu_ip_version(adev, SDMA0_HWIP, 0) != IP_VERSION(5, 0, 1))
++		return 0;
++
++	if (adev->sdma.num_instances != ARRAY_SIZE(before)) {
++		dev_warn(adev->dev, "Oberon SDMA MGCG: unexpected instance count\n");
++		return -EINVAL;
++	}
++	/* Validate both engine reads before the first write. */
++	for (i = 0; i < ARRAY_SIZE(before); i++) {
++		reg = sdma_v5_0_get_reg_offset(adev, i, mmSDMA0_CLK_CTRL);
++		before[i] = RREG32(reg);
++		if (before[i] == U32_MAX) {
++			dev_warn(adev->dev, "Oberon SDMA MGCG: engine %u inaccessible\n", i);
++			return -EIO;
++		}
++	}
++	for (i = 0; i < ARRAY_SIZE(before); i++) {
++		reg = sdma_v5_0_get_reg_offset(adev, i, mmSDMA0_CLK_CTRL);
++		target = enable ? before[i] & ~mask : before[i] | mask;
++		if (target != before[i])
++			WREG32(reg, target);
++		after = RREG32(reg);
++		dev_info(adev->dev,
++			 "Oberon SDMA MGCG: engine=%u gate=%u before=%08x target=%08x after=%08x mask=%08x\n",
++			 i, (unsigned int)enable, before[i], target, after, mask);
++		if (after == U32_MAX || (after & mask) != (target & mask)) {
++			dev_warn(adev->dev, "Oberon SDMA MGCG: engine %u readback mismatch\n", i);
++			r = -EIO;
++			/* Do not enable another engine after failed readback. */
++			if (enable)
++				break;
++		}
++	}
++	/* Best-effort restore after a failed enable; do not claim restoration
++	 * when the registers cannot be verified. Preserve unrelated bits.
++	 */
++	if (r && enable) {
++		unsigned int j;
++
++		for (j = 0; j <= i; j++) {
++			reg = sdma_v5_0_get_reg_offset(adev, j, mmSDMA0_CLK_CTRL);
++			after = RREG32(reg);
++			if (after == U32_MAX) {
++				dev_warn(adev->dev, "Oberon SDMA MGCG: engine %u rollback inaccessible\n", j);
++				continue;
++			}
++			target = (after & ~mask) | (before[j] & mask);
++			if (after != target)
++				WREG32(reg, target);
++			after = RREG32(reg);
++			dev_info(adev->dev, "Oberon SDMA MGCG: engine=%u restore=%08x after=%08x\n",
++				 j, target, after);
++			if (after == U32_MAX || (after & mask) != (target & mask))
++				dev_warn(adev->dev, "Oberon SDMA MGCG: engine %u rollback unverified\n", j);
++		}
++	}
++	return r;
++}
++#endif
++
+ static int sdma_v5_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
+ 					   enum amd_clockgating_state state)
+ {
+@@ -1831,6 +1925,10 @@ static int sdma_v5_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
+ 		return 0;
+ 
+ 	switch (amdgpu_ip_version(adev, SDMA0_HWIP, 0)) {
++#ifdef CONFIG_X86_PS5
++	case IP_VERSION(5, 0, 1):
++		return sdma_v5_0_oberon_mgcg(adev, state == AMD_CG_STATE_GATE);
++#endif
+ 	case IP_VERSION(5, 0, 0):
+ 	case IP_VERSION(5, 0, 2):
+ 	case IP_VERSION(5, 0, 5):
