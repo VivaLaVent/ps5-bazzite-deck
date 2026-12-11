@@ -50,8 +50,10 @@ cleanup() { if [ -n "$mounted" ]; then sync 2>/dev/null; umount "$esp" 2>/dev/nu
 trap cleanup EXIT
 
 S="$esp/ps5-auto-rollback.txt"
+# The second argument is for whoever opens the file on a PC. A version older than v3.4.10 has no --confirm-boot: after a
+# rollback to one, path-override.txt stays until its last step is done by hand, and the file has to say so.
 record() {
-    printf '%s\n\n%s\n' "$1" "Written by ps5-rollback after a start that ended in the emergency shell. Cleared by the next start that works. See ROLLBACK.txt." > "$S.new" 2>/dev/null &&
+    printf '%s\n\n%s\n' "$1" "${2:-Written by ps5-rollback after a start that ended in the emergency shell. Cleared by the next start that works. See ROLLBACK.txt.}" > "$S.new" 2>/dev/null &&
         mv "$S.new" "$S" 2>/dev/null
 }
 state=
@@ -63,14 +65,19 @@ case "$state" in
         say "an M.2 that is no longer found: https://github.com/VivaLaVent/ps5-bazzite-deck/blob/main/docs/m2-recovery.md"
         exit 0 ;;
     rolled-back*)
-        # the previous deployment ended here as well: put the default back, so that once the cause is fixed the
-        # console starts the newest version again instead of staying on the old one
-        [ -f "$esp/cmdline.txt.bak" ] && mv "$esp/cmdline.txt.bak" "$esp/cmdline.txt" 2>/dev/null
-        rm -f "$esp/path-override.txt"
-        record gave-up
-        say "the previous version did not start either: the automatic rollback is undone"
-        say "an M.2 that is no longer found: https://github.com/VivaLaVent/ps5-bazzite-deck/blob/main/docs/m2-recovery.md"
-        exit 0 ;;
+        if [ -e "$esp/path-override.txt" ]; then
+            # the previous deployment ended here as well: put the default back, so that once the cause is fixed the
+            # console starts the newest version again instead of staying on the old one
+            [ -f "$esp/cmdline.txt.bak" ] && mv "$esp/cmdline.txt.bak" "$esp/cmdline.txt" 2>/dev/null
+            rm -f "$esp/path-override.txt"
+            record gave-up
+            say "the previous version did not start either: the automatic rollback is undone"
+            say "an M.2 that is no longer found: https://github.com/VivaLaVent/ps5-bazzite-deck/blob/main/docs/m2-recovery.md"
+            exit 0
+        fi
+        # path-override.txt is gone: the rollback was finished by hand on a version that doesn't clear this record,
+        # so it is the default that failed here, for the first time
+        state= ;;
 esac
 
 if [ -e "$esp/path-override.txt" ]; then say "a manual rollback is in place (path-override.txt), leaving it alone"; exit 0; fi
@@ -102,7 +109,10 @@ id=${prev##*/}
 say "$n starts in a row failed: going back to the previous version (ostree/$id)"
 # the order ROLLBACK.txt gives; each step leaves a partition the loader can still start
 if [ -f "$esp/cmdline.txt" ]; then cp "$esp/cmdline.txt" "$esp/cmdline.txt.bak" || exit 0; fi
-record "rolled-back $id" || exit 0
+record "rolled-back $id" "ps5-rollback started the previous version (ostree/$id) after $n starts in a row ended in the emergency shell.
+A version from v3.4.10 on finishes this by itself once it is running. An older one does not, and no update reaches
+the loader until you do: sudo bootc rollback, delete path-override.txt, copy cmdline.txt.bak over cmdline.txt,
+then sudo ps5-bootc-sync (the last step of ROLLBACK.txt)." || exit 0
 printf 'bzImage=ostree/%s/vmlinuz\ninitrd.img=ostree/%s/initramfs.img\n' "$id" "$id" > "$esp/path-override.txt" || exit 0
 cp "$prev/cmdline.txt" "$esp/cmdline.txt" || exit 0
 
