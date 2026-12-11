@@ -21,3 +21,4 @@ ps5-oberon-power-fan-hwmon.patch
 ps5-oberon-gpuvm-fence-memory.patch
 ps5-oberon-gfx-ip-lifecycle.patch
 ps5-oberon-acpi-idle.patch
+ps5-vram-overcommit.patch     # BO eviction priority (AMDGPU_GEM_OP_SET_PRIORITY) so RADV VK_EXT_pageable_device_local_memory works (jzwmvqttmd-svg, #116)

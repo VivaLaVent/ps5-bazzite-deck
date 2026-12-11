@@ -1,0 +1,1142 @@
+PS5: drm/ttm, amdgpu: BO eviction priority (AMDGPU_GEM_OP_SET_PRIORITY) for VK_EXT_pageable_device_local_memory
+
+image/mesa/patches/0003-vram-overcommit.patch advertises VK_EXT_pageable_device_local_memory
+in both system RADV and DirectMesh and issues DRM_AMDGPU_GEM_OP with op =
+AMDGPU_GEM_OP_SET_PRIORITY (3) and a 32-bit scaled priority value (0..U32_MAX-1) on
+VM_ALWAYS_VALID buffers. Without kernel support the ioctl returns -EINVAL and every
+priority/residency hint from vkd3d-proton (D3D12 MakeResident/Evict, high-priority render
+targets) is a silent no-op.
+
+This ports Natalie Vock's TTM ordered bulk move and amdgpu BO priority support
+(gitlab.freedesktop.org/pixelcluster/kernel vramstuff-rebase: eb1170e9, 93ad67d0,
+cb6666b8, a93955a7, dbe5053c) to Linux 7.3.7 on top of ps5-scanout-segment.patch:
+
+ - TTM ordered bulk moves (ttm_lru_bulk_move_init_ordered, ttm_bo_set_bulk_move_ordered,
+   ttm_lru_walk_ordered_bulk_for_evict): keeps each VM's BOs sorted in ascending priority
+   order on the LRU so VRAM and GTT evictions drop low-priority / Evict()-ed allocations
+   first, and adds a fast-path to evict strictly lower-priority BOs from the same VM.
+   Existing ttm_lru_bulk_move_init() and ttm_bo_lru_cursor_init() signatures stay intact
+   so no other DRM drivers are affected.
+ - amdgpu VM soft_evicted state and AMDGPU_GEM_OP_SET_PRIORITY (op 3): tracks suboptimal
+   VM_ALWAYS_VALID BOs in descending priority order, skips re-validating priority-0
+   (evicted) BOs that are already in an allowed domain, keeps AMD_IS_APU VRAM|GTT BOs from
+   wasting SDMA bandwidth migrating back into the VRAM carveout on every submit, and
+   handles soft_evicted on VM state-machine reset, userq fence waits, and debugfs vm_info.
+ - Hardens edge cases over the RFC: guards soft_evicted against kernel page-table BOs,
+   initializes bo_va->priority = U32_MAX before amdgpu_vm_bo_base_init(), uses
+   allowed_domains (not preferred_domains) so spilled VRAM BOs actually enter soft_evicted
+   with moved = false (avoiding unmapped-VA hazards and per-frame PTE rewrites), runs
+   soft_evicted validation when ticket == NULL (graphics CS), avoids cursor attachment to
+   unrelated VMs in ttm_resource_manager_next_on_bulk(), skips priority-0 DISCARDABLE BOs
+   with unset order during ordered-bulk eviction so lower-priority user BOs remain
+   reachable, and reshuffles soft_evicted in-place on SET_PRIORITY.
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c
+index a03a15cfc..2cf6ee510 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c
+@@ -829,17 +829,34 @@ static int amdgpu_cs_bo_validate(void *param, struct amdgpu_bo *bo)
+ {
+ 	struct amdgpu_device *adev = amdgpu_ttm_adev(bo->tbo.bdev);
+ 	struct amdgpu_cs_parser *p = param;
++	struct amdgpu_fpriv *fpriv = p->filp->driver_priv;
+ 	struct ttm_operation_ctx ctx = {
+ 		.interruptible = true,
+ 		.no_wait_gpu = false,
+ 		.resv = bo->tbo.base.resv
+ 	};
++	bool in_allowed_domains;
+ 	uint32_t domain;
+ 	int r;
+ 
+ 	if (bo->tbo.pin_count)
+ 		return 0;
+ 
++	in_allowed_domains =
++		bo->tbo.resource &&
++		(amdgpu_mem_type_to_domain(bo->tbo.resource->mem_type) &
++		 bo->allowed_domains);
++
++	if (amdgpu_vm_is_bo_always_valid(&fpriv->vm, bo) &&
++	    bo->tbo.type != ttm_bo_type_kernel) {
++		struct amdgpu_bo_va *bo_va =
++			amdgpu_vm_bo_find(&fpriv->vm, bo);
++
++		ctx.allow_bulk_evict = true;
++		if (bo_va && bo_va->priority == 0 && in_allowed_domains)
++			return 0;
++	}
++
+ 	/* Don't move this buffer if we have depleted our allowance
+ 	 * to move it. Don't move anything if the threshold is zero.
+ 	 */
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+index cd05921ae..c71c8f5d0 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+@@ -1171,6 +1171,25 @@ int amdgpu_gem_op_ioctl(struct drm_device *dev, void *data,
+ 		kvfree(vm_entries);
+ 		break;
+ 	}
++	case AMDGPU_GEM_OP_SET_PRIORITY: {
++		struct amdgpu_bo_va *bo_va;
++
++		if (!amdgpu_vm_is_bo_always_valid(&fpriv->vm, robj) ||
++		    args->value > U32_MAX) {
++			r = -EINVAL;
++			goto out_exec;
++		}
++
++		bo_va = amdgpu_vm_bo_find(&fpriv->vm, robj);
++		if (!bo_va) {
++			r = -EINVAL;
++			goto out_exec;
++		}
++
++		amdgpu_vm_bo_set_priority(bo_va, args->value);
++		drm_exec_fini(&exec);
++		break;
++	}
+ 	default:
+ 		drm_exec_fini(&exec);
+ 		r = -EINVAL;
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
+index 2514071e0..0dd190fcf 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
+@@ -1490,7 +1490,10 @@ void amdgpu_bo_move_notify(struct ttm_buffer_object *bo,
+ 		return;
+ 
+ 	abo = ttm_to_amdgpu_bo(bo);
+-	amdgpu_vm_bo_move(abo, new_mem, evict);
++	amdgpu_vm_bo_move(abo, new_mem, evict,
++			  new_mem &&
++			  (amdgpu_mem_type_to_domain(new_mem->mem_type) &
++			   abo->allowed_domains));
+ 
+ 	amdgpu_bo_kunmap(abo);
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
+index 20a8c166f..98ea56ed2 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
+@@ -79,6 +79,13 @@ struct amdgpu_bo_va {
+ 	/* protected by bo being reserved */
+ 	unsigned			ref_count;
+ 
++	/* For VM_ALWAYS_VALID buffers - eviction priority.
++	 * Opaque value passed by userspace. May only be compared to
++	 * other priority values from VM_ALWAYS_VALID buffers of the
++	 * same VM. U32_MAX means unset.
++	 */
++	uint32_t			priority;
++
+ 	/* all other members protected by the VM PD being reserved */
+ 	struct dma_fence	        *last_pt_update;
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_userq.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_userq.c
+index 053ead0d6..a0e374e90 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_userq.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_userq.c
+@@ -1178,6 +1178,8 @@ amdgpu_userq_vm_validate_and_restore_queue(struct amdgpu_userq_mgr *uq_mgr)
+ 	 */
+ 	list_for_each_entry(bo_va, &vm->always_valid.idle, base.vm_status)
+ 		dma_fence_wait(bo_va->last_pt_update, false);
++	list_for_each_entry(bo_va, &vm->always_valid.soft_evicted, base.vm_status)
++		dma_fence_wait(bo_va->last_pt_update, false);
+ 	/*
+ 	 * The PRT bo_va is kept off the state lists, so its PTE update fence
+ 	 * lands in prt_va->last_pt_update rather than vm->last_update; wait on
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index e9170cd47..1129f79b3 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -142,6 +142,7 @@ static void amdgpu_vm_assert_locked(struct amdgpu_vm *vm)
+ static void amdgpu_vm_bo_status_init(struct amdgpu_vm_bo_status *lists)
+ {
+ 	INIT_LIST_HEAD(&lists->evicted);
++	INIT_LIST_HEAD(&lists->soft_evicted);
+ 	INIT_LIST_HEAD(&lists->needs_update);
+ 	INIT_LIST_HEAD(&lists->idle);
+ }
+@@ -193,23 +194,80 @@ bool amdgpu_vm_is_bo_always_valid(struct amdgpu_vm *vm, struct amdgpu_bo *bo)
+ 	return bo && bo->tbo.base.resv == vm->root.bo->tbo.base.resv;
+ }
+ 
++static void amdgpu_vm_bo_insert_soft_evicted(struct amdgpu_vm_bo_status *lists,
++					     struct amdgpu_vm_bo_base *vm_bo)
++{
++	struct amdgpu_vm_bo_base *insert_point;
++	struct amdgpu_bo_va *bo_va =
++		container_of(vm_bo, struct amdgpu_bo_va, base);
++
++	list_for_each_entry(insert_point, &lists->soft_evicted, vm_status) {
++		struct amdgpu_bo_va *insert_va =
++			container_of(insert_point, struct amdgpu_bo_va, base);
++		if (insert_va->priority < bo_va->priority) {
++			list_move_tail(&vm_bo->vm_status,
++				       &insert_point->vm_status);
++			return;
++		}
++	}
++
++	list_move_tail(&vm_bo->vm_status, &lists->soft_evicted);
++}
++
+ /**
+  * amdgpu_vm_bo_evicted - vm_bo is evicted
+  *
+  * @vm_bo: vm_bo which is evicted
++ * @soft: whether the BO is only soft-evicted (still in an allowed domain)
+  *
+- * State for vm_bo objects meaning the underlying BO was evicted and need to
++ * State for vm_bo objects meaning the underlying BO was evicted and needs to
+  * move in place again.
+  */
+-static void amdgpu_vm_bo_evicted(struct amdgpu_vm_bo_base *vm_bo)
++static void amdgpu_vm_bo_evicted(struct amdgpu_vm_bo_base *vm_bo, bool soft)
+ {
+ 	struct amdgpu_vm_bo_status *lists;
+ 
+ 	lists = amdgpu_vm_bo_lock_lists(vm_bo);
+-	vm_bo->moved = true;
+-	list_move(&vm_bo->vm_status, &lists->evicted);
++	if (soft && vm_bo->bo->tbo.type != ttm_bo_type_kernel) {
++		vm_bo->moved = false;
++		amdgpu_vm_bo_insert_soft_evicted(lists, vm_bo);
++	} else {
++		vm_bo->moved = true;
++		list_move_tail(&vm_bo->vm_status, &lists->evicted);
++	}
+ 	amdgpu_vm_bo_unlock_lists(vm_bo);
+ }
++
++/**
++ * amdgpu_vm_bo_needs_eviction - check if a vm_bo is in a suboptimal domain
++ *
++ * @adev: device the vm_bo belongs to
++ * @vm_bo: vm_bo to check
++ *
++ * Returns whether the BO should be moved back to its preferred placement.
++ */
++static bool amdgpu_vm_bo_needs_eviction(struct amdgpu_device *adev,
++					struct amdgpu_vm_bo_base *vm_bo)
++{
++	struct amdgpu_bo *bo = vm_bo->bo;
++	uint32_t preferred_domains;
++	uint32_t current_domain;
++
++	if (!bo || !bo->tbo.resource)
++		return false;
++
++	/* For VRAM|GTT BOs on dGPUs, VRAM is preferred and we should try
++	 * moving them back into VRAM if they spill to GTT.
++	 */
++	preferred_domains = bo->preferred_domains;
++	if (preferred_domains == (AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT) &&
++	    !(adev->flags & AMD_IS_APU))
++		preferred_domains = AMDGPU_GEM_DOMAIN_VRAM;
++
++	current_domain = amdgpu_mem_type_to_domain(bo->tbo.resource->mem_type);
++
++	return !(preferred_domains & current_domain);
++}
+ /**
+  * amdgpu_vm_bo_needs_update - vm_bo needs pagetable update
+  *
+@@ -282,6 +340,9 @@ static void amdgpu_vm_bo_reset_state_machine(struct amdgpu_vm *vm)
+ 
+ 	list_for_each_entry_safe(vm_bo, tmp, &vm->always_valid.idle, vm_status)
+ 		amdgpu_vm_bo_needs_update(vm_bo);
++	list_for_each_entry_safe(vm_bo, tmp, &vm->always_valid.soft_evicted,
++				 vm_status)
++		amdgpu_vm_bo_needs_update(vm_bo);
+ 	list_for_each_entry(vm_bo, &vm->always_valid.needs_update, vm_status)
+ 		vm_bo->moved = true;
+ 
+@@ -435,17 +496,20 @@ void amdgpu_vm_bo_base_init(struct amdgpu_vm_bo_base *base,
+ 		return;
+ 	}
+ 
+-	ttm_bo_set_bulk_move(&bo->tbo, &vm->lru_bulk_move);
++	ttm_bo_set_bulk_move_ordered(&bo->tbo, &vm->lru_bulk_move, U32_MAX);
+ 
+ 	/*
+-	 * When a per VM isn't in the desired domain put it into the evicted
++	 * When a per VM BO isn't in the desired domain put it into the evicted
+ 	 * state to make sure that it gets validated on the next best occasion.
+ 	 */
+-	if (bo->preferred_domains &
+-	    amdgpu_mem_type_to_domain(bo->tbo.resource->mem_type))
++	if (bo->tbo.resource &&
++	    !amdgpu_vm_bo_needs_eviction(amdgpu_ttm_adev(bo->tbo.bdev), base))
+ 		amdgpu_vm_bo_needs_update(base);
+ 	else
+-		amdgpu_vm_bo_evicted(base);
++		amdgpu_vm_bo_evicted(base,
++				     bo->tbo.resource &&
++				     (bo->allowed_domains &
++				      amdgpu_mem_type_to_domain(bo->tbo.resource->mem_type)));
+ }
+ 
+ /**
+@@ -641,34 +705,67 @@ int amdgpu_vm_validate(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 		amdgpu_vm_bo_needs_update(bo_base);
+ 	}
+ 
+-	if (!ticket)
+-		return 0;
+-
+-	spin_lock(&vm->individual_lock);
++	if (ticket) {
++		spin_lock(&vm->individual_lock);
+ restart:
+-	list_for_each_entry(bo_base, &vm->individual.evicted, vm_status) {
+-		struct amdgpu_bo *bo = bo_base->bo;
++		list_for_each_entry(bo_base, &vm->individual.evicted,
++				    vm_status) {
++			struct amdgpu_bo *bo = bo_base->bo;
+ 
+-		if (dma_resv_locking_ctx(bo->tbo.base.resv) != ticket)
+-			continue;
++			if (dma_resv_locking_ctx(bo->tbo.base.resv) != ticket)
++				continue;
+ 
++			spin_unlock(&vm->individual_lock);
++
++			r = validate(param, bo);
++			if (r)
++				return r;
++
++			bo_base->moved = true;
++			amdgpu_vm_bo_needs_update(bo_base);
++
++			/* It's a bit inefficient to always jump back to the
++			 * start, but we would need to re-structure the KFD for
++			 * properly fixing that.
++			 */
++			spin_lock(&vm->individual_lock);
++			goto restart;
++		}
+ 		spin_unlock(&vm->individual_lock);
++	}
+ 
+-		r = validate(param, bo);
++	while (!list_empty(&vm->always_valid.soft_evicted)) {
++		struct amdgpu_bo_va *bo_va;
++
++		bo_base = list_first_entry(&vm->always_valid.soft_evicted,
++					   struct amdgpu_vm_bo_base, vm_status);
++		bo_va = container_of(bo_base, struct amdgpu_bo_va, base);
++		if (bo_va->priority == 0)
++			break;
++
++		r = validate(param, bo_base->bo);
+ 		if (r)
+ 			return r;
+ 
+-		bo_base->moved = true;
+-		amdgpu_vm_bo_needs_update(bo_base);
+-
+-		/* It's a bit inefficient to always jump back to the start, but
+-		 * we would need to re-structure the KFD for properly fixing
+-		 * that.
++		/*
++		 * If the vm_bo is still in a suboptimal place after
++		 * validate(), we failed to find enough space in the
++		 * optimal place (or hit the move threshold), so leave it on
++		 * soft_evicted without rewriting unchanged PTEs and back off
++		 * until the next submission.
+ 		 */
+-		spin_lock(&vm->individual_lock);
+-		goto restart;
++		if (amdgpu_vm_bo_needs_eviction(adev, bo_base))
++			break;
++
++		/*
++		 * If validate() moved the BO, amdgpu_bo_move_notify() already
++		 * moved bo_base to needs_update (since moved was false on
++		 * soft_evicted). If it was already optimal, move to idle so
++		 * the loop always terminates.
++		 */
++		if (!bo_base->moved)
++			amdgpu_vm_bo_idle(bo_base);
+ 	}
+-	spin_unlock(&vm->individual_lock);
+ 
+ 	return 0;
+ }
+@@ -1416,9 +1513,10 @@ int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
+ 	 */
+ 	if (amdgpu_vm_is_bo_always_valid(vm, bo)) {
+ 		if (bo->tbo.resource &&
+-		    !(bo->preferred_domains &
+-		      amdgpu_mem_type_to_domain(bo->tbo.resource->mem_type)))
+-			amdgpu_vm_bo_evicted(&bo_va->base);
++		    amdgpu_vm_bo_needs_eviction(adev, &bo_va->base))
++			amdgpu_vm_bo_evicted(&bo_va->base,
++					     bo->allowed_domains &
++					     amdgpu_mem_type_to_domain(bo->tbo.resource->mem_type));
+ 		else
+ 			amdgpu_vm_bo_idle(&bo_va->base);
+ 	} else if (bo) {
+@@ -1704,7 +1802,7 @@ int amdgpu_vm_handle_moved(struct amdgpu_device *adev,
+ 		    drm_gem_is_imported(&bo_va->base.bo->tbo.base) &&
+ 		    (!bo_va->base.bo->tbo.resource ||
+ 		     bo_va->base.bo->tbo.resource->mem_type == TTM_PL_SYSTEM))
+-			amdgpu_vm_bo_evicted(&bo_va->base);
++			amdgpu_vm_bo_evicted(&bo_va->base, false);
+ 
+ 		spin_lock(&vm->individual_lock);
+ 	}
+@@ -1785,6 +1883,7 @@ struct amdgpu_bo_va *amdgpu_vm_bo_add(struct amdgpu_device *adev,
+ 	if (bo_va == NULL) {
+ 		return NULL;
+ 	}
++	bo_va->priority = U32_MAX;
+ 	amdgpu_vm_bo_base_init(&bo_va->base, vm, bo);
+ 
+ 	bo_va->ref_count = 1;
+@@ -2322,7 +2421,7 @@ void amdgpu_vm_bo_invalidate(struct amdgpu_bo *bo, bool evicted)
+ 		struct amdgpu_vm *vm = bo_base->vm;
+ 
+ 		if (evicted && amdgpu_vm_is_bo_always_valid(vm, bo)) {
+-			amdgpu_vm_bo_evicted(bo_base);
++			amdgpu_vm_bo_evicted(bo_base, false);
+ 			continue;
+ 		}
+ 
+@@ -2339,11 +2438,12 @@ void amdgpu_vm_bo_invalidate(struct amdgpu_bo *bo, bool evicted)
+  * @bo: amdgpu buffer object
+  * @new_mem: the new placement of the BO move
+  * @evicted: is the BO evicted
++ * @soft_evicted: whether @new_mem is still in @bo->allowed_domains
+  *
+  * Update the memory stats for the new placement and mark @bo as invalid.
+  */
+ void amdgpu_vm_bo_move(struct amdgpu_bo *bo, struct ttm_resource *new_mem,
+-		       bool evicted)
++		       bool evicted, bool soft_evicted)
+ {
+ 	struct amdgpu_vm_bo_base *bo_base;
+ 
+@@ -2356,7 +2456,45 @@ void amdgpu_vm_bo_move(struct amdgpu_bo *bo, struct ttm_resource *new_mem,
+ 		spin_unlock(&vm->stats_lock);
+ 	}
+ 
+-	amdgpu_vm_bo_invalidate(bo, evicted);
++	amdgpu_vm_bo_invalidate(bo, evicted && !soft_evicted);
++}
++
++/**
++ * amdgpu_vm_bo_set_priority - update eviction priority for a VM-always-valid BO
++ *
++ * @bo_va: user BO VA belonging to a VM-always-valid buffer
++ * @priority: userspace priority key (0 = lowest/evict first, U32_MAX = unset)
++ *
++ * Caller must hold the VM root PD reservation lock (same resv as @bo_va->base.bo).
++ */
++void amdgpu_vm_bo_set_priority(struct amdgpu_bo_va *bo_va, uint32_t priority)
++{
++	struct amdgpu_vm_bo_base *bo_base = &bo_va->base;
++	struct amdgpu_vm_bo_base *entry;
++	struct amdgpu_vm_bo_status *lists;
++	struct amdgpu_bo *bo = bo_base->bo;
++
++	amdgpu_vm_assert_locked(bo_base->vm);
++
++	bo_va->priority = priority;
++	if (bo->tbo.bulk_move)
++		ttm_bo_set_bulk_move_ordered(&bo->tbo, bo->tbo.bulk_move,
++					     priority);
++
++	/*
++	 * If the BO is already on soft_evicted, reshuffle it in place so the
++	 * new priority takes effect on the next submission. Leave BOs on
++	 * evicted, needs_update, or idle in their current VM state so pending
++	 * PTE updates are never skipped and resident BOs incur no extra work.
++	 */
++	lists = amdgpu_vm_bo_lock_lists(bo_base);
++	list_for_each_entry(entry, &lists->soft_evicted, vm_status) {
++		if (entry == bo_base) {
++			amdgpu_vm_bo_insert_soft_evicted(lists, bo_base);
++			break;
++		}
++	}
++	amdgpu_vm_bo_unlock_lists(bo_base);
+ }
+ 
+ /**
+@@ -2626,7 +2764,7 @@ int amdgpu_vm_init(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 	if (r)
+ 		return r;
+ 
+-	ttm_lru_bulk_move_init(&vm->lru_bulk_move);
++	ttm_lru_bulk_move_init_ordered(&vm->lru_bulk_move);
+ 
+ 	vm->is_compute_context = false;
+ 	vm->need_tlb_fence = amdgpu_userq_enabled(&adev->ddev);
+@@ -3121,6 +3259,15 @@ static void amdgpu_debugfs_vm_bo_status_info(struct seq_file *m,
+ 		amdgpu_bo_print_info(id++, base->bo, m);
+ 	}
+ 
++	id = 0;
++	seq_puts(m, "\tSoft-evicted BOs:\n");
++	list_for_each_entry(base, &lists->soft_evicted, vm_status) {
++		if (!base->bo)
++			continue;
++
++		amdgpu_bo_print_info(id++, base->bo, m);
++	}
++
+ 	id = 0;
+ 	seq_puts(m, "\tMoved BOs:\n");
+ 	list_for_each_entry(base, &lists->needs_update, vm_status) {
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+index d32183cd9..655212239 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+@@ -227,6 +227,12 @@ struct amdgpu_vm_bo_status {
+ 	/* BOs evicted which need to move into place again */
+ 	struct list_head		evicted;
+ 
++	/*
++	 * BOs that are not in the optimal place but don't strictly
++	 * require being moved.
++	 */
++	struct list_head		soft_evicted;
++
+ 	/* BOs whose mappings changed but PDs/PTs haven't been updated */
+ 	struct list_head		needs_update;
+ 
+@@ -544,7 +550,8 @@ void amdgpu_vm_update_stats(struct amdgpu_vm_bo_base *base,
+ 			    struct ttm_resource *new_res, int sign);
+ void amdgpu_vm_bo_update_shared(struct amdgpu_bo *bo);
+ void amdgpu_vm_bo_move(struct amdgpu_bo *bo, struct ttm_resource *new_mem,
+-		       bool evicted);
++		       bool evicted, bool soft_evicted);
++void amdgpu_vm_bo_set_priority(struct amdgpu_bo_va *bo_va, uint32_t priority);
+ uint64_t amdgpu_vm_map_gart(const dma_addr_t *pages_addr, uint64_t addr);
+ struct amdgpu_bo_va *amdgpu_vm_bo_find(struct amdgpu_vm *vm,
+ 				       struct amdgpu_bo *bo);
+diff --git a/drivers/gpu/drm/ttm/ttm_bo.c b/drivers/gpu/drm/ttm/ttm_bo.c
+index 072c49347..c946a798a 100644
+--- a/drivers/gpu/drm/ttm/ttm_bo.c
++++ b/drivers/gpu/drm/ttm/ttm_bo.c
+@@ -86,6 +86,16 @@ void ttm_bo_move_to_lru_tail(struct ttm_buffer_object *bo)
+ }
+ EXPORT_SYMBOL(ttm_bo_move_to_lru_tail);
+ 
++static void ttm_bo_set_bulk_move_locked(struct ttm_buffer_object *bo,
++					struct ttm_lru_bulk_move *bulk)
++{
++	if (bo->resource)
++		ttm_resource_del_bulk_move(bo->resource, bo);
++	bo->bulk_move = bulk;
++	if (bo->resource)
++		ttm_resource_add_bulk_move(bo->resource, bo);
++}
++
+ /**
+  * ttm_bo_set_bulk_move - update BOs bulk move object
+  *
+@@ -105,19 +115,49 @@ void ttm_bo_set_bulk_move(struct ttm_buffer_object *bo,
+ {
+ 	dma_resv_assert_held(bo->base.resv);
+ 
++	/* Unordered insertions into ordered bulk moves are forbidden. */
++	WARN_ON_ONCE(bulk && bulk->ordered);
++
+ 	if (bo->bulk_move == bulk)
+ 		return;
+ 
+ 	spin_lock(&bo->bdev->lru_lock);
+-	if (bo->resource)
+-		ttm_resource_del_bulk_move(bo->resource, bo);
+-	bo->bulk_move = bulk;
+-	if (bo->resource)
+-		ttm_resource_add_bulk_move(bo->resource, bo);
++	ttm_bo_set_bulk_move_locked(bo, bulk);
+ 	spin_unlock(&bo->bdev->lru_lock);
+ }
+ EXPORT_SYMBOL(ttm_bo_set_bulk_move);
+ 
++/**
++ * ttm_bo_set_bulk_move_ordered - update BOs ordered bulk move and order key
++ *
++ * @bo: The buffer object.
++ * @bulk: ordered bulk move structure, or NULL to detach
++ * @bulk_order: ascending eviction order key (U32_MAX = unset / tail)
++ */
++void ttm_bo_set_bulk_move_ordered(struct ttm_buffer_object *bo,
++				  struct ttm_lru_bulk_move *bulk,
++				  uint32_t bulk_order)
++{
++	dma_resv_assert_held(bo->base.resv);
++
++	if (!bulk) {
++		ttm_bo_set_bulk_move(bo, NULL);
++		return;
++	}
++
++	/* Ordered insertions into unordered bulk moves are forbidden. */
++	WARN_ON_ONCE(!bulk->ordered);
++
++	if (bo->bulk_move == bulk && bo->bulk_move_order == bulk_order)
++		return;
++
++	spin_lock(&bo->bdev->lru_lock);
++	WRITE_ONCE(bo->bulk_move_order, bulk_order);
++	ttm_bo_set_bulk_move_locked(bo, bulk);
++	spin_unlock(&bo->bdev->lru_lock);
++}
++EXPORT_SYMBOL(ttm_bo_set_bulk_move_ordered);
++
+ static int ttm_bo_handle_move_mem(struct ttm_buffer_object *bo,
+ 				  struct ttm_resource *mem, bool evict,
+ 				  struct ttm_operation_ctx *ctx,
+@@ -620,6 +660,9 @@ struct ttm_bo_evict_walk {
+ 	/** @hit_low: If we cannot evict a bo when @try_low is false (first pass) */
+ 	bool hit_low;
+ 
++	/** @from_bulk: True while evicting lower-priority BOs from the same ordered bulk move */
++	bool from_bulk;
++
+ 	/** @alloc_state: State associated with the allocation attempt. */
+ 	struct ttm_bo_alloc_state *alloc_state;
+ };
+@@ -652,7 +695,8 @@ static s64 ttm_bo_evict_cb(struct ttm_lru_walk *walk, struct ttm_buffer_object *
+ 		goto ps5_skip_dmem;
+ 
+ 	if (!evict_walk->alloc_state->may_try_low &&
+-			bo->resource->css == evict_walk->alloc_state->charge_pool)
++	    bo->resource->css == evict_walk->alloc_state->charge_pool &&
++	    !evict_walk->from_bulk)
+ 		return 0;
+ 
+ 	limit_pool = evict_walk->alloc_state->limit_pool;
+@@ -678,6 +722,7 @@ static s64 ttm_bo_evict_cb(struct ttm_lru_walk *walk, struct ttm_buffer_object *
+ 	evict_valuable = dmem_cgroup_state_evict_valuable(limit_pool, bo->resource->css,
+ 							  evict_walk->try_low,
+ 							  &evict_walk->hit_low);
++	evict_valuable |= evict_walk->from_bulk;
+ 	if (ancestor)
+ 		dmem_cgroup_pool_state_put(ancestor);
+ 
+@@ -756,6 +801,20 @@ static int ttm_bo_evict_alloc(struct ttm_device *bdev,
+ 	state->in_evict = true;
+ 
+ 	evict_walk.walk.arg.trylock_only = true;
++	if (ctx->allow_bulk_evict && evictor->bulk_move &&
++	    evictor->bulk_move->ordered &&
++	    evictor->bulk_move_order > 0 &&
++	    evictor->bulk_move_order != U32_MAX) {
++		evict_walk.from_bulk = true;
++		lret = ttm_lru_walk_ordered_bulk_for_evict(&evict_walk.walk,
++							   bdev, man,
++							   place->mem_type,
++							   evictor, 1);
++		if (lret)
++			goto out;
++		evict_walk.from_bulk = false;
++	}
++
+ 	lret = ttm_lru_walk_for_evict(&evict_walk.walk, bdev, man, 1);
+ 
+ 	/* If we failed to find enough BOs to evict, but we skipped over
+diff --git a/drivers/gpu/drm/ttm/ttm_bo_util.c b/drivers/gpu/drm/ttm/ttm_bo_util.c
+index f9458a4d5..094c15880 100644
+--- a/drivers/gpu/drm/ttm/ttm_bo_util.c
++++ b/drivers/gpu/drm/ttm/ttm_bo_util.c
+@@ -837,7 +837,9 @@ static bool ttm_lru_walk_trylock(struct ttm_bo_lru_cursor *curs,
+ 		return true;
+ 	}
+ 
+-	if (bo->base.resv == ctx->resv && ctx->allow_res_evict) {
++	if (bo->base.resv == ctx->resv &&
++	    (ctx->allow_res_evict ||
++	     (ctx->allow_bulk_evict && curs->bulk_move))) {
+ 		dma_resv_assert_held(bo->base.resv);
+ 		return true;
+ 	}
+@@ -873,6 +875,56 @@ static int ttm_lru_walk_ticketlock(struct ttm_bo_lru_cursor *curs,
+ 	return ret;
+ }
+ 
++/**
++ * ttm_lru_walk_ordered_bulk_for_evict() - Evict lower-priority BOs from an
++ * ordered bulk move.
++ * @walk: Walk parameters and callback.
++ * @bdev: The TTM device.
++ * @man: The resource manager whose LRU lists to walk.
++ * @mem_type: TTM memory type index matching @man.
++ * @evictor: The BO requesting space; only BOs with strictly smaller
++ * @bulk_move_order are considered.
++ * @target: Target progress to stop the walk.
++ *
++ * Return: Progress towards @target, or a negative error code.
++ */
++s64 ttm_lru_walk_ordered_bulk_for_evict(struct ttm_lru_walk *walk,
++					struct ttm_device *bdev,
++					struct ttm_resource_manager *man,
++					u32 mem_type,
++					struct ttm_buffer_object *evictor,
++					s64 target)
++{
++	struct ttm_bo_lru_cursor cursor;
++	struct ttm_buffer_object *bo;
++	s64 progress = 0;
++	s64 lret;
++
++	u32 evictor_order = READ_ONCE(evictor->bulk_move_order);
++
++	if (!evictor->bulk_move || !evictor->bulk_move->ordered)
++		return 0;
++
++	ttm_bo_lru_for_each_on_bulk_reserved_guarded(
++		&cursor, man, &walk->arg, bo, mem_type, evictor->bulk_move,
++		evictor_order, evictor->priority) {
++		if (READ_ONCE(bo->bulk_move_order) >= evictor_order)
++			continue;
++
++		lret = walk->ops->process_bo(walk, bo);
++		if (lret == -EBUSY || lret == -EALREADY)
++			lret = 0;
++		progress = (lret < 0) ? lret : progress + lret;
++		if (progress < 0 || progress >= target)
++			break;
++	}
++	if (IS_ERR(bo))
++		return PTR_ERR(bo);
++
++	return progress;
++}
++EXPORT_SYMBOL(ttm_lru_walk_ordered_bulk_for_evict);
++
+ /**
+  * ttm_lru_walk_for_evict() - Perform a LRU list walk, with actions taken on
+  * valid items.
+@@ -978,6 +1030,36 @@ ttm_bo_lru_cursor_init(struct ttm_bo_lru_cursor *curs,
+ }
+ EXPORT_SYMBOL(ttm_bo_lru_cursor_init);
+ 
++/**
++ * ttm_bo_lru_cursor_init_bulk() - Initialize a struct ttm_bo_lru_cursor
++ * scoped to a single bulk move.
++ * @curs: The ttm_bo_lru_cursor to initialize.
++ * @man: The ttm resource_manager whose LRU lists to iterate over.
++ * @arg: The ttm_lru_walk_arg to govern the walk.
++ * @mem_type: TTM memory type index matching @man.
++ * @bulk: The ttm_lru_bulk_move whose resources to iterate over.
++ * @max_order: For ordered bulk moves, upper exclusive bound on bulk_move_order.
++ * @max_priority: Maximum TTM BO priority level to iterate over.
++ *
++ * Return: Pointer to @curs.
++ */
++struct ttm_bo_lru_cursor *
++ttm_bo_lru_cursor_init_bulk(struct ttm_bo_lru_cursor *curs,
++			    struct ttm_resource_manager *man,
++			    struct ttm_lru_walk_arg *arg, u32 mem_type,
++			    struct ttm_lru_bulk_move *bulk, u32 max_order,
++			    unsigned int max_priority)
++{
++	ttm_bo_lru_cursor_init(curs, man, arg);
++	curs->res_curs.mem_type = mem_type;
++	curs->bulk_move = bulk;
++	curs->max_bulk_order = max_order;
++	curs->max_priority = max_priority;
++
++	return curs;
++}
++EXPORT_SYMBOL(ttm_bo_lru_cursor_init_bulk);
++
+ static struct ttm_buffer_object *
+ __ttm_bo_lru_cursor_next(struct ttm_bo_lru_cursor *curs)
+ {
+@@ -995,10 +1077,22 @@ __ttm_bo_lru_cursor_next(struct ttm_bo_lru_cursor *curs)
+ 		bool bo_locked = false;
+ 
+ 		if (first) {
+-			res = ttm_resource_manager_first(&curs->res_curs);
++			if (curs->bulk_move)
++				res = ttm_resource_manager_first_on_bulk(
++					&curs->res_curs, curs->bulk_move,
++					curs->max_bulk_order,
++					curs->max_priority);
++			else
++				res = ttm_resource_manager_first(&curs->res_curs);
+ 			first = false;
+ 		} else {
+-			res = ttm_resource_manager_next(&curs->res_curs);
++			if (curs->bulk_move)
++				res = ttm_resource_manager_next_on_bulk(
++					&curs->res_curs, curs->bulk_move,
++					curs->max_bulk_order,
++					curs->max_priority);
++			else
++				res = ttm_resource_manager_next(&curs->res_curs);
+ 		}
+ 		if (!res)
+ 			break;
+diff --git a/drivers/gpu/drm/ttm/ttm_resource.c b/drivers/gpu/drm/ttm/ttm_resource.c
+index 4e6d3d658..7bc4ff1c9 100644
+--- a/drivers/gpu/drm/ttm/ttm_resource.c
++++ b/drivers/gpu/drm/ttm/ttm_resource.c
+@@ -129,6 +129,20 @@ void ttm_lru_bulk_move_init(struct ttm_lru_bulk_move *bulk)
+ }
+ EXPORT_SYMBOL(ttm_lru_bulk_move_init);
+ 
++/**
++ * ttm_lru_bulk_move_init_ordered - initialize an ordered bulk move structure
++ * @bulk: the structure to init
++ *
++ * Initialize @bulk so resources in each range are kept sorted in ascending
++ * @bo->bulk_move_order order.
++ */
++void ttm_lru_bulk_move_init_ordered(struct ttm_lru_bulk_move *bulk)
++{
++	ttm_lru_bulk_move_init(bulk);
++	bulk->ordered = true;
++}
++EXPORT_SYMBOL(ttm_lru_bulk_move_init_ordered);
++
+ /**
+  * ttm_lru_bulk_move_fini - finalize a bulk move structure
+  * @bdev: The struct ttm_device
+@@ -222,6 +236,49 @@ static void ttm_lru_bulk_move_pos_tail(struct ttm_lru_bulk_move_pos *pos,
+ 	}
+ }
+ 
++/* Move the resource to its ordered position in the bulk move range */
++static void ttm_lru_bulk_move_pos_ordered(struct ttm_lru_bulk_move_pos *pos,
++					  struct ttm_resource *res)
++{
++	struct ttm_resource *insert_point;
++
++	if (pos->first == res && pos->last == res)
++		return;
++
++	if (pos->last == res)
++		pos->last = ttm_lru_prev_res(res);
++	if (pos->first == res)
++		pos->first = ttm_lru_next_res(res);
++
++	WARN_ON(pos->last->bo->base.resv != res->bo->base.resv);
++	WARN_ON(pos->first->bo->base.resv != res->bo->base.resv);
++
++	insert_point = pos->last;
++	while (insert_point != pos->first) {
++		if (insert_point == res) {
++			insert_point = ttm_lru_prev_res(insert_point);
++			WARN_ON(insert_point->bo->base.resv !=
++				res->bo->base.resv);
++			continue;
++		}
++		if (insert_point->bo->bulk_move_order <=
++		    res->bo->bulk_move_order)
++			break;
++		insert_point = ttm_lru_prev_res(insert_point);
++		WARN_ON(insert_point->bo->base.resv != res->bo->base.resv);
++	}
++
++	if (insert_point->bo->bulk_move_order > res->bo->bulk_move_order) {
++		WARN_ON(insert_point != pos->first);
++		list_move_tail(&res->lru.link, &pos->first->lru.link);
++		pos->first = res;
++	} else {
++		list_move(&res->lru.link, &insert_point->lru.link);
++		if (insert_point == pos->last)
++			pos->last = res;
++	}
++}
++
+ /* Add the resource to a bulk_move cursor */
+ static void ttm_lru_bulk_move_add(struct ttm_lru_bulk_move *bulk,
+ 				  struct ttm_resource *res)
+@@ -233,7 +290,10 @@ static void ttm_lru_bulk_move_add(struct ttm_lru_bulk_move *bulk,
+ 		pos->last = res;
+ 	} else {
+ 		WARN_ON(pos->first->bo->base.resv != res->bo->base.resv);
+-		ttm_lru_bulk_move_pos_tail(pos, res);
++		if (bulk->ordered)
++			ttm_lru_bulk_move_pos_ordered(pos, res);
++		else
++			ttm_lru_bulk_move_pos_tail(pos, res);
+ 	}
+ }
+ 
+@@ -320,7 +380,10 @@ void ttm_resource_move_to_lru_tail(struct ttm_resource *res)
+ 		struct ttm_lru_bulk_move_pos *pos =
+ 			ttm_lru_bulk_move_pos(bo->bulk_move, res);
+ 
+-		ttm_lru_bulk_move_pos_tail(pos, res);
++		if (bo->bulk_move->ordered)
++			ttm_lru_bulk_move_pos_ordered(pos, res);
++		else
++			ttm_lru_bulk_move_pos_tail(pos, res);
+ 	} else {
+ 		struct ttm_resource_manager *man;
+ 
+@@ -698,6 +761,95 @@ ttm_resource_manager_first(struct ttm_resource_cursor *cursor)
+ 	return ttm_resource_manager_next(cursor);
+ }
+ 
++/**
++ * ttm_resource_manager_first_on_bulk() - Start iterating over resources in a bulk move
++ * @cursor: cursor to record the position (with @cursor->mem_type initialized)
++ * @bulk: bulk move structure whose subranges to traverse
++ * @max_order: for ordered bulk moves, only return BOs with bulk_move_order < @max_order
++ * @max_priority: highest TTM BO priority level to traverse
++ *
++ * Return: The first matching resource belonging to @bulk, or NULL if none.
++ */
++struct ttm_resource *
++ttm_resource_manager_first_on_bulk(struct ttm_resource_cursor *cursor,
++				   struct ttm_lru_bulk_move *bulk,
++				   u32 max_order, unsigned int max_priority)
++{
++	unsigned int max_prio = min_t(unsigned int, max_priority,
++				      TTM_MAX_BO_PRIORITY - 1);
++	struct ttm_resource_manager *man = cursor->man;
++	struct ttm_resource *first;
++
++	if (WARN_ON_ONCE(!man || !bulk ||
++			 cursor->mem_type >= TTM_NUM_MEM_TYPES ||
++			 cursor->priority > max_prio))
++		return NULL;
++
++	lockdep_assert_held(&man->bdev->lru_lock);
++
++	for (;;) {
++		first = bulk->pos[cursor->mem_type][cursor->priority].first;
++		if (first && (!bulk->ordered ||
++			      READ_ONCE(first->bo->bulk_move_order) < max_order))
++			break;
++		if (++cursor->priority > max_prio)
++			return NULL;
++	}
++
++	ttm_resource_cursor_check_bulk(cursor, &first->lru);
++	list_move(&cursor->hitch.link, &first->lru.link);
++	return first;
++}
++
++/**
++ * ttm_resource_manager_next_on_bulk() - Continue iterating over resources in a bulk move
++ * @cursor: cursor recording the current position
++ * @bulk: bulk move structure being traversed
++ * @max_order: for ordered bulk moves, stop current priority list at bulk_move_order >= @max_order
++ * @max_priority: highest TTM BO priority level to traverse
++ *
++ * Return: The next matching resource belonging to @bulk, or NULL when finished.
++ */
++struct ttm_resource *
++ttm_resource_manager_next_on_bulk(struct ttm_resource_cursor *cursor,
++				  struct ttm_lru_bulk_move *bulk,
++				  u32 max_order, unsigned int max_priority)
++{
++	unsigned int max_prio = min_t(unsigned int, max_priority,
++				      TTM_MAX_BO_PRIORITY - 1);
++	struct ttm_resource_manager *man = cursor->man;
++	struct ttm_lru_item *lru = &cursor->hitch;
++
++	lockdep_assert_held(&man->bdev->lru_lock);
++
++	if (WARN_ON(!bulk))
++		return NULL;
++
++	list_for_each_entry_continue(lru, &man->lru[cursor->priority], link) {
++		struct ttm_resource *res;
++
++		if (!ttm_lru_item_is_res(lru))
++			continue;
++
++		res = ttm_lru_item_to_res(lru);
++		if (res->bo->bulk_move != bulk)
++			break;
++		if (bulk->ordered &&
++		    READ_ONCE(res->bo->bulk_move_order) >= max_order)
++			break;
++
++		ttm_resource_cursor_check_bulk(cursor, lru);
++		list_move(&cursor->hitch.link, &lru->link);
++		return res;
++	}
++
++	if (++cursor->priority > max_prio)
++		return NULL;
++
++	return ttm_resource_manager_first_on_bulk(cursor, bulk, max_order,
++						  max_priority);
++}
++
+ /**
+  * ttm_resource_manager_next() - Continue iterating over the resource manager
+  * resources
+diff --git a/include/drm/ttm/ttm_bo.h b/include/drm/ttm/ttm_bo.h
+index ba53d521e..89bec6883 100644
+--- a/include/drm/ttm/ttm_bo.h
++++ b/include/drm/ttm/ttm_bo.h
+@@ -121,6 +121,7 @@ struct ttm_buffer_object {
+ 	struct ttm_tt *ttm;
+ 	bool deleted;
+ 	struct ttm_lru_bulk_move *bulk_move;
++	uint32_t bulk_move_order;
+ 	unsigned priority;
+ 	unsigned pin_count;
+ 
+@@ -187,6 +188,11 @@ struct ttm_operation_ctx {
+ 	 * when multiple BOs share the same reservation object @resv.
+ 	 */
+ 	bool allow_res_evict;
++	/**
++	 * @allow_bulk_evict: Allow evicting lower-priority BOs from the same
++	 * ordered bulk move sharing @resv.
++	 */
++	bool allow_bulk_evict;
+ 	/**
+ 	 * @resv: Reservation object to be used together with
+ 	 * @allow_res_evict.
+@@ -252,6 +258,12 @@ struct ttm_lru_walk {
+ 
+ s64 ttm_lru_walk_for_evict(struct ttm_lru_walk *walk, struct ttm_device *bdev,
+ 			   struct ttm_resource_manager *man, s64 target);
++s64 ttm_lru_walk_ordered_bulk_for_evict(struct ttm_lru_walk *walk,
++					struct ttm_device *bdev,
++					struct ttm_resource_manager *man,
++					u32 mem_type,
++					struct ttm_buffer_object *evictor,
++					s64 target);
+ 
+ /**
+  * struct ttm_bo_shrink_flags - flags to govern the bo shrinking behaviour
+@@ -416,6 +428,9 @@ int ttm_bo_validate(struct ttm_buffer_object *bo,
+ void ttm_bo_fini(struct ttm_buffer_object *bo);
+ void ttm_bo_set_bulk_move(struct ttm_buffer_object *bo,
+ 			  struct ttm_lru_bulk_move *bulk);
++void ttm_bo_set_bulk_move_ordered(struct ttm_buffer_object *bo,
++				  struct ttm_lru_bulk_move *bulk,
++				  uint32_t bulk_order);
+ bool ttm_bo_eviction_valuable(struct ttm_buffer_object *bo,
+ 			      const struct ttm_place *place);
+ int ttm_bo_init_reserved(struct ttm_device *bdev, struct ttm_buffer_object *bo,
+@@ -514,6 +529,22 @@ struct ttm_bo_lru_cursor {
+ 	 * unlock before the next iteration or after loop exit.
+ 	 */
+ 	bool needs_unlock;
++	/**
++	 * @bulk_move: Optional pointer to a bulk_move structure to iterate
++	 * over. If non-NULL, only buffers from that bulk move are included
++	 * in the iteration.
++	 */
++	struct ttm_lru_bulk_move *bulk_move;
++	/**
++	 * @max_bulk_order: When @bulk_move is ordered, skip resources with
++	 * @bo->bulk_move_order >= @max_bulk_order within each priority list.
++	 */
++	u32 max_bulk_order;
++	/**
++	 * @max_priority: Maximum TTM BO priority level to iterate over when
++	 * @bulk_move is set.
++	 */
++	unsigned int max_priority;
+ 	/** @arg: Pointer to common BO LRU walk arguments. */
+ 	struct ttm_lru_walk_arg *arg;
+ };
+@@ -525,6 +556,13 @@ ttm_bo_lru_cursor_init(struct ttm_bo_lru_cursor *curs,
+ 		       struct ttm_resource_manager *man,
+ 		       struct ttm_lru_walk_arg *arg);
+ 
++struct ttm_bo_lru_cursor *
++ttm_bo_lru_cursor_init_bulk(struct ttm_bo_lru_cursor *curs,
++			    struct ttm_resource_manager *man,
++			    struct ttm_lru_walk_arg *arg, u32 mem_type,
++			    struct ttm_lru_bulk_move *bulk, u32 max_order,
++			    unsigned int max_priority);
++
+ struct ttm_buffer_object *ttm_bo_lru_cursor_first(struct ttm_bo_lru_cursor *curs);
+ 
+ struct ttm_buffer_object *ttm_bo_lru_cursor_next(struct ttm_bo_lru_cursor *curs);
+@@ -542,6 +580,20 @@ class_ttm_bo_lru_cursor_lock_ptr(class_ttm_bo_lru_cursor_t *_T)
+ { return *_T; }
+ #define class_ttm_bo_lru_cursor_is_conditional false
+ 
++DEFINE_CLASS(ttm_bo_lru_bulk_cursor, struct ttm_bo_lru_cursor *,
++	     if (_T)
++		     ttm_bo_lru_cursor_fini(_T),
++	     ttm_bo_lru_cursor_init_bulk(curs, man, arg, mem_type, bulk,
++					 max_order, max_priority),
++	     struct ttm_bo_lru_cursor *curs, struct ttm_resource_manager *man,
++	     struct ttm_lru_walk_arg *arg, u32 mem_type,
++	     struct ttm_lru_bulk_move *bulk, u32 max_order,
++	     unsigned int max_priority);
++static inline void *
++class_ttm_bo_lru_bulk_cursor_lock_ptr(class_ttm_bo_lru_bulk_cursor_t *_T)
++{ return *_T; }
++#define class_ttm_bo_lru_bulk_cursor_is_conditional false
++
+ /**
+  * ttm_bo_lru_for_each_reserved_guarded() - Iterate over buffer objects owning
+  * resources on LRU lists.
+@@ -570,4 +622,13 @@ class_ttm_bo_lru_cursor_lock_ptr(class_ttm_bo_lru_cursor_t *_T)
+ 		       !IS_ERR_OR_NULL(_bo);				\
+ 		       (_bo) = ttm_bo_lru_cursor_next(_cursor))
+ 
++#define ttm_bo_lru_for_each_on_bulk_reserved_guarded(_cursor, _man, _arg, _bo,	\
++						     _mem_type, _bulk,		\
++						     _max_order, _max_prio)	\
++	scoped_guard(ttm_bo_lru_bulk_cursor, _cursor, _man, _arg, _mem_type,	\
++		     _bulk, _max_order, _max_prio)				\
++		for ((_bo) = ttm_bo_lru_cursor_first(_cursor);			\
++		     !IS_ERR_OR_NULL(_bo);					\
++		     (_bo) = ttm_bo_lru_cursor_next(_cursor))
++
+ #endif
+diff --git a/include/drm/ttm/ttm_resource.h b/include/drm/ttm/ttm_resource.h
+index 3f2812743..376937986 100644
+--- a/include/drm/ttm/ttm_resource.h
++++ b/include/drm/ttm/ttm_resource.h
+@@ -317,6 +317,7 @@ struct ttm_lru_bulk_move_pos {
+ struct ttm_lru_bulk_move {
+ 	struct ttm_lru_bulk_move_pos pos[TTM_NUM_MEM_TYPES][TTM_MAX_BO_PRIORITY];
+ 	struct list_head cursor_list;
++	bool ordered;
+ };
+ 
+ /**
+@@ -441,6 +442,7 @@ ttm_resource_manager_cleanup(struct ttm_resource_manager *man)
+ }
+ 
+ void ttm_lru_bulk_move_init(struct ttm_lru_bulk_move *bulk);
++void ttm_lru_bulk_move_init_ordered(struct ttm_lru_bulk_move *bulk);
+ void ttm_lru_bulk_move_tail(struct ttm_lru_bulk_move *bulk);
+ void ttm_lru_bulk_move_fini(struct ttm_device *bdev,
+ 			    struct ttm_lru_bulk_move *bulk);
+@@ -498,7 +500,15 @@ void ttm_resource_manager_debug(struct ttm_resource_manager *man,
+ struct ttm_resource *
+ ttm_resource_manager_first(struct ttm_resource_cursor *cursor);
+ struct ttm_resource *
++ttm_resource_manager_first_on_bulk(struct ttm_resource_cursor *cursor,
++				   struct ttm_lru_bulk_move *bulk,
++				   u32 max_order, unsigned int max_priority);
++struct ttm_resource *
+ ttm_resource_manager_next(struct ttm_resource_cursor *cursor);
++struct ttm_resource *
++ttm_resource_manager_next_on_bulk(struct ttm_resource_cursor *cursor,
++				  struct ttm_lru_bulk_move *bulk,
++				  u32 max_order, unsigned int max_priority);
+ 
+ struct ttm_resource *
+ ttm_lru_first_res_or_null(struct list_head *head);
+diff --git a/include/uapi/drm/amdgpu_drm.h b/include/uapi/drm/amdgpu_drm.h
+index 42a5fa8ad..8caa57f1e 100644
+--- a/include/uapi/drm/amdgpu_drm.h
++++ b/include/uapi/drm/amdgpu_drm.h
+@@ -808,6 +808,7 @@ union drm_amdgpu_wait_fences {
+ #define AMDGPU_GEM_OP_GET_GEM_CREATE_INFO	0
+ #define AMDGPU_GEM_OP_SET_PLACEMENT		1
+ #define AMDGPU_GEM_OP_GET_MAPPING_INFO		2
++#define AMDGPU_GEM_OP_SET_PRIORITY		3
+ 
+ struct drm_amdgpu_gem_vm_entry {
+ 	/* Start of mapping (in bytes) */
