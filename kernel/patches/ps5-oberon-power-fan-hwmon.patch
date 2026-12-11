@@ -1,5 +1,5 @@
 diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
-index 5da046a..1ddbabc 100644
+index 5da046a..fc1e73a 100644
 --- a/drivers/cpufreq/ps5-cpufreq.c
 +++ b/drivers/cpufreq/ps5-cpufreq.c
 @@ -6,6 +6,12 @@
@@ -15,7 +15,7 @@ index 5da046a..1ddbabc 100644
  
  #define PS5_SMU_MSG_SET_PSTATE		0x0b
  
-@@ -35,18 +41,347 @@ static struct cpufreq_frequency_table ps5_freq_table[] = {
+@@ -35,18 +41,339 @@ static struct cpufreq_frequency_table ps5_freq_table[] = {
  	{ .frequency = CPUFREQ_TABLE_END },
  };
  
@@ -121,14 +121,6 @@ index 5da046a..1ddbabc 100644
 +		dt = 0;
 +	} else if (!previous_valid) {
 +		dt = 0;
-+	}
-+	/* A hot fallback is deliberately conservative until the GPU driver
-+	 * reports cooling complete. Never fight its temperature cap. */
-+	if (s.thermal_blocked) {
-+		g->high_ms = g->low_ms = g->down_ms = 0;
-+		g->retry_after = now + DEMAND_RETRY_MS;
-+		g->light_khz = 1600000;
-+		return g->light_khz;
 +	}
 +	if (!allow || !s.ready) {
 +		g->high_ms = g->low_ms = 0;
@@ -364,7 +356,7 @@ index 5da046a..1ddbabc 100644
  	if (pstate == 0xff)
  		return mp1_boost_enter(PS5_CPU_MHZ_FLOOR, PS5_CPU_MHZ_CEIL,
  					PS5_GPU_MHZ_FLOOR, PS5_GPU_MHZ_CEIL);
-@@ -56,6 +391,12 @@ static int ps5_cpufreq_target_index(struct cpufreq_policy *policy,
+@@ -56,6 +383,12 @@ static int ps5_cpufreq_target_index(struct cpufreq_policy *policy,
  
  static int ps5_cpufreq_set_boost(struct cpufreq_policy *policy, int state)
  {
@@ -377,7 +369,7 @@ index 5da046a..1ddbabc 100644
  	policy->cpuinfo.max_freq = (state ? PS5_CPU_MHZ_CEIL : PS5_CPU_MHZ_FLOOR) * 1000;
  
  	return 0;
-@@ -76,7 +417,7 @@ static int ps5_cpufreq_cpu_init(struct cpufreq_policy *policy)
+@@ -76,7 +409,7 @@ static int ps5_cpufreq_cpu_init(struct cpufreq_policy *policy)
  	 * Every change is a mailbox request to MP1. From the latency alone schedutil would re-evaluate every
  	 * 75 us: hundreds of requests a second at idle, its kthread the busiest task, the cores never at the floor.
  	 */
@@ -386,7 +378,7 @@ index 5da046a..1ddbabc 100644
  	policy->boost_supported = true;
  	policy->cur = PS5_CPU_MHZ_FLOOR * 1000;
  
-@@ -96,24 +437,52 @@ static struct cpufreq_driver ps5_cpufreq_driver = {
+@@ -96,24 +429,52 @@ static struct cpufreq_driver ps5_cpufreq_driver = {
  static int __init ps5_cpufreq_init(void)
  {
  	struct pci_dev *pdev = NULL;
@@ -865,7 +857,7 @@ index 8b472b0..c4c145c 100644
  	cancel_delayed_work_sync(&data->work);
  	mutex_lock(&data->lock);
 diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
-index 8d4e98f..0887783 100644
+index 8d4e98f..24cfed4 100644
 --- a/drivers/ps5/gpufreq.c
 +++ b/drivers/ps5/gpufreq.c
 @@ -2,11 +2,14 @@
@@ -883,26 +875,21 @@ index 8d4e98f..0887783 100644
  #include <linux/ps5.h>
  #include <linux/ratelimit.h>
  #include <linux/units.h>
-@@ -22,6 +25,12 @@
+@@ -22,6 +25,8 @@
  #define PS5_THERMAL_COOL_MS	1000	/* 20 C or more under the limit */
  #define PS5_THERMAL_GAIN	5	/* MHz per C off target, per poll */
  #define PS5_LIMIT_DEADBAND_MHZ	25
 +#define THERMAL_HOLD_MARGIN_MC	2000
-+#define THERMAL_COOL_MARGIN_MC	5000
-+#define THERMAL_COOL_MS		2000
-+#define THERMAL_COOL_GPU_MHZ	1800
-+#define THERMAL_PROTECT_MAX_MC	90000
-+#define THERMAL_FALLBACK_GPU_MHZ	1000
++#define BOOST_ADMISSION_BOUNDARY_MC	90000
  
  #define PS5_THM_TCON_CUR_TMP	0x00059800
  #define PS5_CUR_TEMP_SHIFT	21
-@@ -42,6 +51,13 @@ struct ps5_gpufreq {
+@@ -42,6 +47,12 @@ struct ps5_gpufreq {
  	int mhz;		/* clock set, 0 if unknown */
  	bool opp_only;		/* SMU rejected a clock between OPPs */
  	bool stopped;
 +	unsigned long clock_ready_until; /* expires without a healthy thermal sample */
-+	unsigned long thermal_hold_until, thermal_cool_since;
-+	bool thermal_cooling;
++	unsigned long boost_hold_until; /* GPU policy lease, independent of temperature */
 +	struct devfreq *demand_df;
 +	const struct devfreq_governor *demand_ondemand;
 +	u64 demand_busy;
@@ -910,7 +897,16 @@ index 8d4e98f..0887783 100644
  };
  
  #undef MODULE_PARAM_PREFIX
-@@ -84,11 +100,39 @@ int ps5_soc_temp(int *millidegrees)
+@@ -59,7 +70,7 @@ static const struct kernel_param_ops temp_limit_ops = {
+ 	.get = param_get_uint,
+ };
+ module_param_cb(temp_limit, &temp_limit_ops, &temp_limit, 0644);
+-MODULE_PARM_DESC(temp_limit, "Hottest SoC temperature allowed, in C (50-95, default 85)");
++MODULE_PARM_DESC(temp_limit, "HOST thermal regulation target in C (50-95, default 85)");
+ 
+ static struct devfreq_simple_ondemand_data ps5_gpufreq_ondemand = {
+ 	.upthreshold = 70,
+@@ -84,11 +95,38 @@ int ps5_soc_temp(int *millidegrees)
  }
  EXPORT_SYMBOL(ps5_soc_temp);
  
@@ -943,15 +939,14 @@ index 8d4e98f..0887783 100644
  {
  	int want = gf->want / HZ_PER_MHZ;
 -	int mhz = min(want, gf->limit);
-+	int cool_cap = ps5_mp1_power_active() ? THERMAL_FALLBACK_GPU_MHZ : THERMAL_COOL_GPU_MHZ;
-+	int cap = gf->thermal_cooling ? min(gf->limit, cool_cap) : gf->limit;
++	int cap = gf->limit;
 +	int mhz = min(want, cap);
  	int ret;
 +	bool issue = true, autonomous = false;
  
  	lockdep_assert_held(&gf->lock);
  	if (gf->opp_only && mhz < want) {
-@@ -100,14 +144,35 @@ static void ps5_gpufreq_apply(struct ps5_gpufreq *gf)
+@@ -100,14 +138,35 @@ static void ps5_gpufreq_apply(struct ps5_gpufreq *gf)
  			mhz = f / HZ_PER_MHZ;
  		}
  	}
@@ -959,7 +954,7 @@ index 8d4e98f..0887783 100644
 -	if (gf->limit < want && gf->mhz && gf->mhz <= want &&
 +	/* Deadband while the limit binds. The clock policy still publishes eligibility on
 +	 * unchanged targets, without sending redundant firmware requests. */
-+	if (cap < want && gf->mhz && gf->mhz <= (gf->thermal_cooling ? cap : want) &&
++	if (cap < want && gf->mhz && gf->mhz <= want &&
  	    abs(mhz - gf->mhz) < PS5_LIMIT_DEADBAND_MHZ)
 +		issue = false;
 +	if (mhz == gf->mhz)
@@ -972,11 +967,11 @@ index 8d4e98f..0887783 100644
 -	ret = ps5_mp1_request_gfxclk(mhz);
 +	if (ps5_mp1_clock_active()) {
 +		unsigned long ready = cap == gf->max_mhz ? gf->clock_ready_until : 0;
-+		unsigned long hold = cap == gf->max_mhz ? gf->thermal_hold_until : 0;
++		unsigned long hold = gf->boost_hold_until;
 +
 +		if (ps5_mp1_demand_active() && !demand_gpu_window_allowed(gf))
 +			ready = hold = 0;
-+		ret = ps5_mp1_clock_gpu_apply(mhz, ready, hold, gf->thermal_cooling,
++		ret = ps5_mp1_clock_gpu_apply(mhz, ready, hold,
 +					  &issue, &autonomous);
 +		if (autonomous) {
 +			/* Firmware owns the clock; this cache is not a measurement. */
@@ -993,7 +988,7 @@ index 8d4e98f..0887783 100644
  	if (!ret) {
  		gf->mhz = mhz;
  	} else if (ret == -EINVAL) {
-@@ -119,6 +184,7 @@ static void ps5_gpufreq_apply(struct ps5_gpufreq *gf)
+@@ -119,6 +178,7 @@ static void ps5_gpufreq_apply(struct ps5_gpufreq *gf)
  		dev_err(gf->dev, "SMU not responding (%d), scaling stopped\n",
  			ret);
  		gf->stopped = true;
@@ -1001,7 +996,7 @@ index 8d4e98f..0887783 100644
  	}
  }
  
-@@ -145,6 +211,22 @@ static int ps5_gpufreq_cur_freq(struct device *dev, unsigned long *freq)
+@@ -145,6 +205,22 @@ static int ps5_gpufreq_cur_freq(struct device *dev, unsigned long *freq)
  	struct ps5_gpufreq *gf = dev_get_drvdata(dev);
  	int mhz = READ_ONCE(gf->mhz);
  
@@ -1024,7 +1019,7 @@ index 8d4e98f..0887783 100644
  	*freq = mhz ? mhz * HZ_PER_MHZ : READ_ONCE(gf->want);
  	return 0;
  }
-@@ -156,7 +238,8 @@ static int ps5_gpufreq_status(struct device *dev,
+@@ -156,7 +232,8 @@ static int ps5_gpufreq_status(struct device *dev,
  	u64 busy = gf->busy_ns(dev->parent);
  	ktime_t now = ktime_get();
  
@@ -1034,10 +1029,11 @@ index 8d4e98f..0887783 100644
  	stat->busy_time = busy - gf->busy;
  	stat->total_time = ktime_to_ns(ktime_sub(now, gf->stamp));
  	gf->busy = busy;
-@@ -164,6 +247,91 @@ static int ps5_gpufreq_status(struct device *dev,
+@@ -164,7 +241,34 @@ static int ps5_gpufreq_status(struct device *dev,
  	return 0;
  }
  
+-/* Integral control: settles at the clock that holds temp_limit. */
 +/* Independent utilization sample: not a clock request, and still works
 + * when devfreq's ordinary target is ignored under firmware ownership. */
 +static void demand_gpu_sample(struct ps5_gpufreq *gf)
@@ -1054,125 +1050,32 @@ index 8d4e98f..0887783 100644
 +	ps5_mp1_demand_gpu_sample(pct, valid);
 +}
 +
-+/* Separate experimental BOOST protective boundary from the legacy HOST
-+ * regulator. Explicitly lower legacy targets remain conservative overrides.
-+ * 90C is a software experiment, not a verified hardware safety limit. */
-+static int thermal_retention_temp(int target, bool power_policy)
++/* Preserve existing HOST admission and adaptive-target margins. These
++ * temperatures do not revoke an acknowledged BOOST session. */
++static int boost_admission_boundary(int target, bool power_policy)
 +{
-+	/* Fixed-allowance mode retains the legacy 85C protective boundary,
-+	 * or an explicitly lower legacy target. No protection override. */
 +	if (power_policy && (!ps5_mp1_thermal_adaptive_enabled() ||
 +			     !ps5_mp1_extended_thermal_limits()))
 +		return min(target, 85000);
-+	return power_policy ? (target < 85000 ? target : THERMAL_PROTECT_MAX_MC) :
++	return power_policy ? (target < 85000 ? target : BOOST_ADMISSION_BOUNDARY_MC) :
 +		target - THERMAL_HOLD_MARGIN_MC;
 +}
 +
-+/* A protective exit still latches a conservative host cap and recovery
-+ * delay. The firmware/EMC thermal protection is unchanged. */
-+static void thermal_update(struct ps5_gpufreq *gf, int temp, int target,
-+			       int retention_temp)
-+{
-+	struct ps5_demand_snapshot s;
-+	int protect_temp;
-+	unsigned int mask = 0, elapsed = 0;
-+
-+	ps5_mp1_demand_snapshot(&s);
-+	protect_temp = s.boost ? retention_temp : min(retention_temp,
-+		min((int)READ_ONCE(temp_limit) * 1000, 85000));
-+	if (s.governor && ((s.boost &&
-+	    (temp >= retention_temp || gf->limit < gf->max_mhz)) ||
-+	    (ps5_mp1_power_active() && temp >= protect_temp))) {
-+		if (!gf->thermal_cooling)
-+			dev_info(gf->dev, "Oberon: thermal cooldown at %d mC\n", temp);
-+		gf->thermal_cooling = true;
-+		gf->thermal_cool_since = 0;
-+	}
-+	if (gf->thermal_cooling) {
-+		/* Recovery remains an idle-only transition, not a timer that
-+		 * restores unrestricted HOST while a game is still demanding power. */
-+		if (temp < target - THERMAL_COOL_MARGIN_MC && gf->limit == gf->max_mhz &&
-+		    (!ps5_mp1_power_active() || s.low_demand)) {
-+			if (!gf->thermal_cool_since)
-+				gf->thermal_cool_since = jiffies;
-+			if (time_after_eq(jiffies, gf->thermal_cool_since + msecs_to_jiffies(ps5_mp1_power_active() ? 10000 : THERMAL_COOL_MS))) {
-+				gf->thermal_cooling = false;
-+				gf->thermal_cool_since = 0;
-+				dev_info(gf->dev, "Oberon: thermal cooldown complete\n");
-+			}
-+		} else {
-+			gf->thermal_cool_since = 0;
-+		}
-+	}
-+	gf->thermal_hold_until = !gf->thermal_cooling && temp < retention_temp &&
-+		gf->limit == gf->max_mhz ? jiffies + msecs_to_jiffies(2000) : 0;
-+	if (ps5_mp1_power_active()) {
-+		if (gf->thermal_cooling) {
-+			if (temp >= target - THERMAL_COOL_MARGIN_MC)
-+				mask |= BIT(0);
-+			if (gf->limit != gf->max_mhz)
-+				mask |= BIT(1);
-+			if (!s.low_demand)
-+				mask |= BIT(2);
-+			if (gf->thermal_cool_since)
-+				elapsed = jiffies_to_msecs(jiffies - gf->thermal_cool_since);
-+			if (!mask && elapsed < 10000)
-+				mask |= BIT(3);
-+		}
-+		ps5_mp1_thermal_cooldown_report(mask, elapsed, temp, gf->limit);
-+	}
-+}
-+
- /* Integral control: settles at the clock that holds temp_limit. */
++/* HOST integral control and BOOST allowance regulation are distinct. */
  static void ps5_gpufreq_thermal(struct work_struct *work)
  {
-@@ -173,24 +341,73 @@ static void ps5_gpufreq_thermal(struct work_struct *work)
+ 	static DEFINE_RATELIMIT_STATE(rs, 60 * HZ, 1);
+@@ -172,26 +276,51 @@ static void ps5_gpufreq_thermal(struct work_struct *work)
+ 					      struct ps5_gpufreq, thermal);
  	int target = READ_ONCE(temp_limit) * 1000;
  	unsigned int delay = PS5_THERMAL_MS;
- 	int temp, limit;
-+	struct ps5_demand_snapshot s = {};
-+	bool power_policy = ps5_mp1_power_active();
-+	int retention_temp = thermal_retention_temp(target, power_policy);
-+	int admission_target = power_policy ? retention_temp : target;
-+	bool power_owner;
- 
- 	if (!ps5_soc_temp(&temp)) {
+-	int temp, limit;
+-
+-	if (!ps5_soc_temp(&temp)) {
 -		if (temp < target - 20000)
-+		if (temp < target - 20000 && !ps5_mp1_demand_active())
- 			delay = PS5_THERMAL_COOL_MS;
- 		mutex_lock(&gf->lock);
-+		if (ps5_mp1_demand_active())
-+			demand_gpu_sample(gf);
-+		if (power_policy)
-+			ps5_mp1_demand_snapshot(&s);
-+		power_owner = power_policy && s.boost && s.governor && s.ready &&
-+			!gf->thermal_cooling && !gf->stopped &&
-+			gf->limit == gf->max_mhz && demand_gpu_window_allowed(gf) &&
-+			temp < retention_temp;
-+		/* Routine integral clock regulation is host-only. The power
-+		 * controller remains active up to the independent protective
-+		 * boundary; explicit caps and stale-temperature handling remain. */
-+		if (power_owner) {
-+			int ret = ps5_mp1_power_tick(temp, admission_target);
-+
-+			if (ret) {
-+				gf->thermal_cooling = true;
-+				gf->thermal_cool_since = 0;
-+			}
-+		} else {
-+			limit = gf->limit;
-+			/* Start from the running clock. */
-+			if (temp > target && gf->mhz && limit > gf->mhz)
-+				limit = gf->mhz;
-+			limit += (target - temp) * PS5_THERMAL_GAIN / 1000;
-+			limit = clamp(limit, PS5_GPU_MIN_MHZ, gf->max_mhz);
-+			if (limit < gf->limit && gf->limit == gf->max_mhz &&
-+			    __ratelimit(&rs))
-+				dev_info(gf->dev, "SoC at %d C, limiting the clock\n",
-+					 temp / 1000);
-+			gf->limit = limit;
-+		}
- 		limit = gf->limit;
+-			delay = PS5_THERMAL_COOL_MS;
+-		mutex_lock(&gf->lock);
+-		limit = gf->limit;
 -		/* Start from the running clock. */
 -		if (temp > target && gf->mhz && limit > gf->mhz)
 -			limit = gf->mhz;
@@ -1183,35 +1086,57 @@ index 8d4e98f..0887783 100644
 -			dev_info(gf->dev, "SoC at %d C, limiting the clock\n",
 -				 temp / 1000);
 -		gf->limit = limit;
-+		if (ps5_mp1_demand_active())
-+			thermal_update(gf, temp, admission_target, retention_temp);
-+		if (ps5_mp1_clock_active())
-+			gf->clock_ready_until = temp < admission_target - 5000 && limit == gf->max_mhz ?
-+				jiffies + msecs_to_jiffies(2000) : 0;
- 		ps5_gpufreq_apply(gf);
- 		mutex_unlock(&gf->lock);
-+	} else if (ps5_mp1_clock_active()) {
-+		/* No new admission while temperature is unavailable. Revoke any
-+		 * active boost, preserving the original thermal control limits. */
-+		mutex_lock(&gf->lock);
-+		gf->clock_ready_until = 0;
-+		gf->thermal_hold_until = gf->thermal_cool_since = 0;
-+		/* Keep a conservative cap on loss of temperature as well.
-+		 * Do not allow the next devfreq target to undo the fallback. */
-+		if (!power_policy || !gf->thermal_cooling) {
-+			ps5_mp1_clock_gpu_invalidate();
-+			gf->mhz = 0;
-+		}
-+		if (power_policy) {
-+			gf->thermal_cooling = true;
-+			ps5_mp1_thermal_cooldown_report(BIT(4), 0, 0, gf->limit);
-+			ps5_gpufreq_apply(gf);
-+		}
-+		mutex_unlock(&gf->lock);
+-		ps5_gpufreq_apply(gf);
+-		mutex_unlock(&gf->lock);
++	int temp, limit, ret;
++	struct ps5_demand_snapshot s = {};
++	bool power_policy = ps5_mp1_power_active();
++	int admission_target = power_policy ? boost_admission_boundary(target, true) : target;
++
++	ret = ps5_soc_temp(&temp);
++	if (!ret && temp < target - 20000 && !ps5_mp1_demand_active())
++		delay = PS5_THERMAL_COOL_MS;
++	mutex_lock(&gf->lock);
++	if (ps5_mp1_demand_active()) {
++		demand_gpu_sample(gf);
++		ps5_mp1_demand_snapshot(&s);
++		/* Retention represents a live GPU worker, not thermal admission.
++		 * Explicit GPU constraints are still checked in gpufreq_apply. */
++		gf->boost_hold_until = !gf->stopped ?
++			jiffies + msecs_to_jiffies(2000) : 0;
  	}
++	if (!ret) {
++		if (s.boost) {
++			if (power_policy && s.governor && s.ready && !gf->stopped &&
++			    demand_gpu_window_allowed(gf))
++				ps5_mp1_power_tick(temp, admission_target);
++		} else {
++			limit = gf->limit;
++			if (temp > target && gf->mhz && limit > gf->mhz)
++				limit = gf->mhz;
++			limit += (target - temp) * PS5_THERMAL_GAIN / 1000;
++			limit = clamp(limit, PS5_GPU_MIN_MHZ, gf->max_mhz);
++			if (limit < gf->limit && gf->limit == gf->max_mhz &&
++			    __ratelimit(&rs))
++				dev_info(gf->dev, "SoC at %d C, limiting the clock\n",
++					 temp / 1000);
++			gf->limit = limit;
++		}
++	}
++	if (ps5_mp1_clock_active()) {
++		/* No fresh HOST admission on a failed temperature read. Already
++		 * acknowledged BOOST retains its GPU lease; no power update uses
++		 * an invalid temperature. Firmware faults remain checked. */
++		gf->clock_ready_until = !ret && temp < admission_target - 5000 &&
++			gf->limit == gf->max_mhz ? jiffies + msecs_to_jiffies(2000) : 0;
++	}
++	if (!ret || ps5_mp1_clock_active())
++		ps5_gpufreq_apply(gf);
++	mutex_unlock(&gf->lock);
  	queue_delayed_work(system_freezable_power_efficient_wq, &gf->thermal,
  			   msecs_to_jiffies(delay));
-@@ -228,6 +445,17 @@ void ps5_gpufreq_resync(void)
+ }
+@@ -228,6 +357,17 @@ void ps5_gpufreq_resync(void)
  
  static void ps5_gpufreq_forget(void *data)
  {
@@ -1221,7 +1146,7 @@ index 8d4e98f..0887783 100644
 +		mutex_lock(&gf->lock);
 +		gf->stopped = true;
 +		gf->clock_ready_until = 0;
-+		gf->thermal_hold_until = gf->thermal_cool_since = 0;
++		gf->boost_hold_until = 0;
 +		WRITE_ONCE(gf->demand_df, NULL);
 +		ps5_mp1_clock_gpu_invalidate();
 +		mutex_unlock(&gf->lock);
@@ -1229,7 +1154,7 @@ index 8d4e98f..0887783 100644
  	WRITE_ONCE(ps5_gpufreq_one, NULL);
  }
  
-@@ -282,6 +510,14 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
+@@ -282,6 +422,14 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
  				     &ps5_gpufreq_ondemand);
  	if (IS_ERR(df))
  		return dev_err_probe(dev, PTR_ERR(df), "devfreq failed\n");
@@ -1244,7 +1169,7 @@ index 8d4e98f..0887783 100644
  
  	INIT_DELAYED_WORK(&gf->thermal, ps5_gpufreq_thermal);
  	ret = devm_add_action_or_reset(dev, ps5_gpufreq_stop_thermal, gf);
-@@ -289,7 +525,7 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
+@@ -289,7 +437,7 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
  		return ret;
  	queue_delayed_work(system_freezable_power_efficient_wq, &gf->thermal, 0);
  
@@ -1253,20 +1178,20 @@ index 8d4e98f..0887783 100644
  	if (ret)
  		return ret;
  	WRITE_ONCE(ps5_gpufreq_one, gf);
-@@ -305,6 +541,11 @@ static int ps5_gpufreq_resume(struct device *dev)
+@@ -305,6 +453,11 @@ static int ps5_gpufreq_resume(struct device *dev)
  	struct ps5_gpufreq *gf = dev_get_drvdata(dev);
  
  	mutex_lock(&gf->lock);
 +	ps5_mp1_clock_gpu_invalidate();
 +	gf->clock_ready_until = 0;
-+	gf->thermal_hold_until = gf->thermal_cool_since = 0;
++	gf->boost_hold_until = 0;
 +	gf->demand_stamp = ktime_get();
 +	gf->demand_busy = gf->busy_ns(dev->parent);
  	gf->mhz = 0;
  	mutex_unlock(&gf->lock);
  	return 0;
 diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
-index e225c65..3b97014 100644
+index e225c65..621e2a2 100644
 --- a/drivers/ps5/mp1.c
 +++ b/drivers/ps5/mp1.c
 @@ -3,6 +3,16 @@
@@ -1328,7 +1253,7 @@ index e225c65..3b97014 100644
   */
  static struct mutex *mp1_mbox_lock(void)
  {
-@@ -482,45 +494,284 @@ DEFINE_FREE(mp1_mbox_unlock, struct mutex *, if (_T) mutex_unlock(_T))
+@@ -482,45 +494,262 @@ DEFINE_FREE(mp1_mbox_unlock, struct mutex *, if (_T) mutex_unlock(_T))
  
  static int mp1fw_waitmsg(u32 reg, u8 msgid)
  {
@@ -1430,7 +1355,7 @@ index e225c65..3b97014 100644
 +	.set = thermal_adaptive_set, .get = param_get_bool,
 +};
 +module_param_cb(oberon_adaptive_power, &thermal_adaptive_ops, &oberon_adaptive_power, 0644);
-+MODULE_PARM_DESC(oberon_adaptive_power, "Routine adaptive graphics allowance regulation (default Y); protective fallback always active");
++MODULE_PARM_DESC(oberon_adaptive_power, "Routine adaptive graphics allowance regulation (default Y)");
 +
 +bool ps5_mp1_thermal_adaptive_enabled(void)
 +{
@@ -1493,29 +1418,7 @@ index e225c65..3b97014 100644
 +	memset(&budget_ctl, 0, sizeof(budget_ctl));
 +	budget_ctl.budget_mw = GFX_ALLOWANCE_STOCK_MW;
 +}
-+static bool thermal_recovery_active;
-+/* Last observed cooldown prerequisites, diagnostic only. */
-+static unsigned int thermal_recovery_blockers, thermal_recovery_qualifying_ms;
-+static int thermal_recovery_temperature_mc, thermal_recovery_gpu_ceiling_mhz;
-+static unsigned long thermal_recovery_sample_stamp, thermal_recovery_started;
-+
-+void ps5_mp1_thermal_cooldown_report(unsigned int mask, unsigned int elapsed_ms,
-+				int temp_mc, int limit_mhz)
-+{
-+	guard(mutex)(&mp1_mbox_mutex);
-+	if (mask && !thermal_recovery_started)
-+		thermal_recovery_started = jiffies ?: 1;
-+	else if (!mask)
-+		thermal_recovery_started = 0;
-+	thermal_recovery_blockers = mask;
-+	thermal_recovery_qualifying_ms = elapsed_ms;
-+	thermal_recovery_temperature_mc = temp_mc;
-+	thermal_recovery_gpu_ceiling_mhz = limit_mhz;
-+	thermal_recovery_sample_stamp = jiffies;
-+}
-+EXPORT_SYMBOL_GPL(ps5_mp1_thermal_cooldown_report);
 +static struct ps5_cpu_demand cpu_demand;
-+static unsigned long cpu_demand_until;
 +static unsigned int demand_gpu_busy;
 +static unsigned long demand_gpu_sample_until;
 +static bool clock_pm_registered;
@@ -1640,7 +1543,7 @@ index e225c65..3b97014 100644
  	if (resp != 1) {
  		pr_err("[MP1ERROR] : %s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
  		return -EINVAL;
-@@ -532,23 +783,66 @@ static int mp1fw_sendmsg(struct mp1_msg *msg, u8 msgid)
+@@ -532,23 +761,66 @@ static int mp1fw_sendmsg(struct mp1_msg *msg, u8 msgid)
  	return 0;
  }
  
@@ -1719,7 +1622,7 @@ index e225c65..3b97014 100644
  	if ((msgid != 0x75 && resp != 1) || (msgid == 0x75 && resp != 1 && resp != 0xf8)) {
  		printk("[MP1ERROR] : %s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
  		return -EINVAL;
-@@ -560,6 +854,27 @@ static int mp1fw_test_sendmsg(struct mp1_msg *msg, uint8_t msgid)
+@@ -560,6 +832,27 @@ static int mp1fw_test_sendmsg(struct mp1_msg *msg, uint8_t msgid)
  	return 0;
  }
  
@@ -1747,7 +1650,7 @@ index e225c65..3b97014 100644
  static int mp1_set_wc_cpu(int mode)
  {
  	struct mp1_msg msg = {};
-@@ -572,7 +887,8 @@ static int mp1_get_wc_cpu(int *mode)
+@@ -572,7 +865,8 @@ static int mp1_get_wc_cpu(int *mode)
  	struct mp1_msg msg = {};
  	int ret;
  	ret = mp1fw_test_sendmsg(&msg, 0x9c);
@@ -1757,7 +1660,7 @@ index e225c65..3b97014 100644
  	return ret;
  }
  
-@@ -605,18 +921,46 @@ int mp1_set_sleep_entry(void)
+@@ -605,18 +899,46 @@ int mp1_set_sleep_entry(void)
  }
  EXPORT_SYMBOL(mp1_set_sleep_entry);
  
@@ -1810,7 +1713,7 @@ index e225c65..3b97014 100644
  	ps5_gpufreq_resync();
  	return ret;
  }
-@@ -644,6 +988,432 @@ int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_m
+@@ -644,6 +966,401 @@ int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_m
  }
  EXPORT_SYMBOL_GPL(mp1_boost_enter);
  
@@ -1881,6 +1784,7 @@ index e225c65..3b97014 100644
 +{
 +	u32 params[] = { 0, 0x449cd, (GPU_MHZ_MIN << 16) | CPU_MHZ_MIN,
 +		(GPU_MHZ_MAX << 16) | CPU_MHZ_MAX, 0x25c6a3c8 };
++	u32 entry_budget = GFX_ALLOWANCE_STOCK_MW;
 +	int ret;
 +
 +	if (!ps5_mp1_clock_active() || (pstate > 7 && pstate != PS5_PSTATE_BOOST))
@@ -1888,11 +1792,6 @@ index e225c65..3b97014 100644
 +	guard(mutex)(&mp1_mbox_mutex);
 +	if (clock_suspended)
 +		return -EBUSY;
-+	/* Reject, rather than falsely ACK, a request above the protective
-+	 * host ceiling. This also covers policy-min clamping by cpufreq. */
-+	if (ps5_mp1_power_active() && thermal_recovery_active &&
-+	    (pstate == PS5_PSTATE_BOOST || pstate < 5))
-+		return -EAGAIN;
 +	if (pstate != PS5_PSTATE_BOOST)
 +		return clock_host_locked(pstate);
 +	if (clock_faulted || !clock_gpu_admissible_locked())
@@ -1903,8 +1802,12 @@ index e225c65..3b97014 100644
 +	ret = clock_exit_locked();
 +	if (ret)
 +		return ret;
-+	if (ps5_mp1_power_active())
-+		params[4] = (params[4] & ~GENMASK(17, 0)) | oberon_graphics_max_mw;
++	if (ps5_mp1_power_active()) {
++		/* Every entry is bounded by stock; higher allowances use
++		 * the checked, staged feedback controller after admission. */
++		entry_budget = min(oberon_graphics_max_mw, GFX_ALLOWANCE_STOCK_MW);
++		params[4] = (params[4] & ~GENMASK(17, 0)) | entry_budget;
++	}
 +	ret = mp1_universal_mode_request_locked(params);
 +	clock_pstate = -1;
 +	clock_gpu_needs_set = true;
@@ -1923,7 +1826,7 @@ index e225c65..3b97014 100644
 +		return ret;
 +	}
 +	if (ps5_mp1_power_active()) {
-+		budget_ctl.budget_mw = oberon_graphics_max_mw;
++		budget_ctl.budget_mw = entry_budget;
 +		budget_ctl.observed_ceiling_mw = oberon_graphics_max_mw;
 +		pr_info("Oberon: entry allowance %u mW acknowledged\n", budget_ctl.budget_mw);
 +	}
@@ -1943,10 +1846,10 @@ index e225c65..3b97014 100644
 +
 +/* Called under the GPU driver's lock, then the mailbox lock (one-way order).
 + * Stand down only while its actual target is the admitted Default ceiling.
-+ * Thermal/user cap reductions require an acknowledged HOST transition before
++ * Explicit GPU constraints require an acknowledged HOST transition before
 + * a GPU clock request. A deferred request is not an acknowledgement. */
 +int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
-+			 unsigned long hold_until, bool thermal_blocked,
++			 unsigned long hold_until,
 +			 bool *issue, bool *autonomous)
 +{
 +	struct mp1_msg msg = { .arg = mhz };
@@ -1959,7 +1862,6 @@ index e225c65..3b97014 100644
 +	guard(mutex)(&mp1_mbox_mutex);
 +	/* Choose the retention lease under the ownership lock, never from
 +	 * a stale caller-side snapshot. Host admission keeps the 5C margin. */
-+	thermal_recovery_active = thermal_blocked;
 +	/* Resume invalidates ownership until the CPU path confirms HOST.
 +	 * Do not send clock requests, or publish readiness, in that interval. */
 +	if (clock_suspended || clock_owner == CLOCK_OWNER_UNKNOWN) {
@@ -1969,18 +1871,9 @@ index e225c65..3b97014 100644
 +		*issue = false;
 +		return clock_faulted ? -EIO : 0;
 +	}
-+	/* A protective cap can also be asserted while already in HOST.
-+	 * Do not leave an acknowledged high P-state running in that case. */
-+	if (ps5_mp1_power_active() && thermal_blocked && !clock_suspended &&
-+	    !clock_faulted && clock_owner == CLOCK_OWNER_HOST &&
-+	    clock_pstate >= 0 && clock_pstate < 5) {
-+		fallback = clock_host_locked(5);
-+		if (fallback)
-+			pr_warn("Oberon: protective CPU cap failed: %d\n", fallback);
-+	}
 +	if (ps5_mp1_demand_active() && demand_governor_running && clock_owner == CLOCK_OWNER_BOOST)
 +		ready_until = hold_until;
-+	/* Readiness reflects thermal health and the allowed GPU range, not demand. */
++	/* Retention follows the GPU policy lease; HOST admission also uses temperature. */
 +	eligible = !clock_faulted && ((ps5_mp1_demand_active() && demand_governor_running) ||
 +		    mhz == GPU_MHZ_MAX) && ready_until &&
 +		time_before(jiffies, ready_until) && !clock_suspended;
@@ -2001,7 +1894,7 @@ index e225c65..3b97014 100644
 +			*issue = false;
 +			return -EIO;
 +		}
-+		pr_info("Oberon: BOOST released for GPU/thermal policy\n");
++		pr_info("Oberon: BOOST released for GPU policy\n");
 +		*issue = true;
 +	}
 +	/* Final invariant, under the same mutex as the checked exit. */
@@ -2040,7 +1933,7 @@ index e225c65..3b97014 100644
 +	guard(mutex)(&mp1_mbox_mutex);
 +	demand_governor_running = running;
 +	memset(&cpu_demand, 0, sizeof(cpu_demand));
-+	cpu_demand_until = 0;
++
 +	/* Readiness must be re-established under the new ownership policy. */
 +	clock_gpu_ready = false;
 +	clock_gpu_needs_set = true;
@@ -2057,14 +1950,6 @@ index e225c65..3b97014 100644
 +	s->pstate = clock_owner == CLOCK_OWNER_HOST ? clock_pstate : -1;
 +	s->suspended = clock_suspended;
 +	s->governor = demand_governor_running;
-+	s->thermal_blocked = thermal_recovery_active;
-+	/* Require fresh, valid accounting from both producers. A missing
-+	 * sample is not evidence of idle. The GPU driver times the hold. */
-+	s->low_demand = s->governor && !s->suspended && !clock_faulted &&
-+		s->valid && cpu_demand_until &&
-+		time_before(jiffies, cpu_demand_until) &&
-+		cpu_demand.valid && cpu_demand.peak < 35 &&
-+		cpu_demand.mean < 15 && s->gpu_busy < 15;
 +}
 +EXPORT_SYMBOL_GPL(ps5_mp1_demand_snapshot);
 +
@@ -2072,8 +1957,6 @@ index e225c65..3b97014 100644
 +{
 +	guard(mutex)(&mp1_mbox_mutex);
 +	cpu_demand = *d;
-+	cpu_demand_until = d->valid && !clock_suspended ?
-+		jiffies + msecs_to_jiffies(750) : 0;
 +}
 +EXPORT_SYMBOL_GPL(ps5_mp1_cpu_demand);
 +
@@ -2085,7 +1968,6 @@ index e225c65..3b97014 100644
 +	guard(mutex)(&mp1_mbox_mutex);
 +	clock_gpu_ready = false;
 +	demand_gpu_sample_until = 0;
-+	cpu_demand_until = 0;
 +	clock_gpu_needs_set = true;
 +	if (clock_owner == CLOCK_OWNER_BOOST && clock_host_locked(5))
 +		pr_warn("Oberon: GPU invalidation fallback failed\n");
@@ -2104,7 +1986,6 @@ index e225c65..3b97014 100644
 +	case PM_RESTORE_PREPARE:
 +		clock_gpu_ready = false;
 +		demand_gpu_sample_until = 0;
-+		cpu_demand_until = 0;
 +		ret = clock_host_locked(5);
 +		if (ret)
 +			return notifier_from_errno(ret);
@@ -2117,7 +1998,6 @@ index e225c65..3b97014 100644
 +		clock_pstate = -1;
 +		clock_gpu_ready = false;
 +		demand_gpu_sample_until = 0;
-+		cpu_demand_until = 0;
 +		clock_gpu_needs_set = true;
 +		clock_suspended = false;
 +		break;
@@ -2136,11 +2016,11 @@ index e225c65..3b97014 100644
 +	seq_printf(m, "demand_policy_active %d\noberon_governor %d\ngpu_demand_valid %d\ngpu_busy_pct %u\n",
 +		ps5_mp1_demand_active(), demand_governor_running, !!demand_gpu_sample_until &&
 +		time_before(jiffies, demand_gpu_sample_until), demand_gpu_busy);
-+	seq_printf(m, "thermal_recovery_active %d\ncpu_peak_pct %u\ncpu_mean_pct %u\n"
++	seq_printf(m, "cpu_peak_pct %u\ncpu_mean_pct %u\n"
 +		   "cpu_valid_count %u\ncpu_online_count %u\ndemand_valid %d\n"
 +		   "high_demand_ms %llu\nlow_demand_ms %llu\ninvalid_demand_ms %llu\n"
 +		   "demand_target_khz %u\nboost_allowed %d\n",
-+		   thermal_recovery_active, cpu_demand.peak, cpu_demand.mean,
++		   cpu_demand.peak, cpu_demand.mean,
 +		   cpu_demand.valid_cpus, cpu_demand.online_cpus, cpu_demand.valid,
 +		   cpu_demand.high_ms, cpu_demand.low_ms, cpu_demand.invalid_ms,
 +		   cpu_demand.target_khz, cpu_demand.allow);
@@ -2154,21 +2034,13 @@ index e225c65..3b97014 100644
 +		   "last_power_decision_temperature_mc %d\nlast_power_decision_reason %u\n",
 +		   oberon_graphics_max_mw, oberon_boost_target_c * 1000,
 +		   budget_ctl.last_decision_mc, budget_ctl.last_reason);
-+	seq_printf(m, "adaptive_power_enabled %d\nthermal_recovery_blockers %u\nthermal_recovery_qualifying_ms %u\n"
-+		   "thermal_recovery_temperature_mc %d\nthermal_recovery_gpu_ceiling_mhz %d\nthermal_recovery_sample_fresh %d\n",
-+		   oberon_adaptive_power, thermal_recovery_blockers, thermal_recovery_qualifying_ms,
-+		   thermal_recovery_temperature_mc, thermal_recovery_gpu_ceiling_mhz,
-+		   !!thermal_recovery_sample_stamp && time_before(jiffies, thermal_recovery_sample_stamp + msecs_to_jiffies(750)));
++	seq_printf(m, "adaptive_power_enabled %d\n", oberon_adaptive_power);
 +	seq_printf(m, "graphics_allowance_raise_pending %d\n", budget_ctl.manual_raise_pending);
-+	seq_printf(m, "thermal_recovery_total_ms %u\n",
-+		   thermal_recovery_started && time_after_eq(jiffies, thermal_recovery_started) ?
-+		   jiffies_to_msecs(jiffies - thermal_recovery_started) : 0);
 +	return 0;
 +}
 +DEFINE_SHOW_ATTRIBUTE(clock_policy);
 +
-+/* The higher software thermal retention boundary is independently qualified.
-+ * Do not couple it to the operator-selectable graphics allowance. */
++/* The temperature margin for new BOOST admission is independently qualified. */
 +static bool mp1_extended_thermal_board(void)
 +{
 +	struct pci_dev *gpu;
@@ -2243,7 +2115,7 @@ index e225c65..3b97014 100644
  static int mp1_bapm_set_gfx_cacw(int index, int weight)
  {
  	struct mp1_msg msg = {};
-@@ -775,6 +1545,9 @@ int ps5_mp1_request_gfxclk(u32 mhz)
+@@ -775,6 +1492,9 @@ int ps5_mp1_request_gfxclk(u32 mhz)
  {
  	struct mp1_msg msg = { .arg = mhz };
  
@@ -2253,7 +2125,7 @@ index e225c65..3b97014 100644
  	return mp1fw_sendmsg(&msg, PPSMC_MSG_RequestGfxclk);
  }
  EXPORT_SYMBOL(ps5_mp1_request_gfxclk);
-@@ -784,6 +1557,10 @@ int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp)
+@@ -784,6 +1504,10 @@ int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp)
  	struct mp1_msg msg = { .arg = arg };
  	int ret;
  
@@ -2264,7 +2136,7 @@ index e225c65..3b97014 100644
  	ret = mp1fw_sendmsg(&msg, msgid);
  	if (!ret && resp)
  		*resp = msg.resp_val;
-@@ -837,6 +1614,9 @@ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -837,6 +1561,9 @@ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	case MP1_BOOST_ENTER:
  	{
  		u32 params[5];
@@ -2274,7 +2146,7 @@ index e225c65..3b97014 100644
  		params[0] = 0x0;
  		params[1] = 0x449cd;
  		params[2] = (GPU_MHZ_MIN << 16) | CPU_MHZ_MIN;
-@@ -846,6 +1626,8 @@ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -846,6 +1573,8 @@ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	}
  
  	case MP1_BOOST_EXIT:
@@ -2283,7 +2155,7 @@ index e225c65..3b97014 100644
  		return mp1_universal_mode_exit();
  
  	case MP1_GET_SMU_VERSION:
-@@ -879,12 +1661,872 @@ static struct miscdevice mp1_misc_device = {
+@@ -879,12 +1608,866 @@ static struct miscdevice mp1_misc_device = {
  	.fops = &mp1_fops,
  };
  
@@ -2542,7 +2414,6 @@ index e225c65..3b97014 100644
 +	clock_pstate = -1;
 +	budget_ctl.budget_mw = budget;
 +	power_updates++;
-+	pr_info("Oberon: graphics budget %u mW acknowledged\n", budget);
 +	return 0;
 +}
 +
@@ -2558,7 +2429,7 @@ index e225c65..3b97014 100644
 +	}
 +	/* Fixed allowance suppresses routine heat-driven decrements only.
 +	 * An upward change is still staged and requires cool, valid samples.
-+	 * Independent thermal protection remains in the GPU driver. */
++	 * Native firmware protection is unchanged. */
 +	if (adaptive && temp >= target && sustained_hot && current_mw > GFX_ALLOWANCE_MIN_MW) {
 +		*reason = 2;
 +		return max(GFX_ALLOWANCE_MIN_MW, current_mw - 5000);
@@ -2570,7 +2441,7 @@ index e225c65..3b97014 100644
 +	return current_mw;
 +}
 +
-+/* A new user request is not itself thermal recovery. Only expedite an
++/* Only expedite an
 + * increase to the stock allowance, when already at the old ceiling and
 + * otherwise qualified by the existing cool/valid-feedback gates. */
 +static u32 operator_budget(u32 current_mw, u32 ceiling, int temp, int target,
@@ -2611,11 +2482,6 @@ index e225c65..3b97014 100644
 +		budget_ctl.hot_since = 0;
 +	budget_ctl.target_mc = target;
 +	budget_ctl.temp_mc = temp;
-+	if (temp >= safety_target) {
-+		budget_ctl.hot_since = 0;
-+		return 0;
-+	}
-+
 +	if (budget_ctl.next_sample && time_before(jiffies, budget_ctl.next_sample))
 +		return 0;
 +	if (budget_ctl.last_sample && time_after(jiffies, budget_ctl.last_sample + msecs_to_jiffies(1000))) {
@@ -3157,7 +3023,7 @@ index e225c65..3b97014 100644
  
  	pr_info("Set BAPM params\n");
  	mp1_get_wc_cpu(&mode);
-@@ -894,14 +2536,27 @@ static int __init mp1_init(void)
+@@ -894,14 +2477,27 @@ static int __init mp1_init(void)
  	mp1_set_bapm_param_set_all(&bapm_param_set_2);
  
  	ret = misc_register(&mp1_misc_device);
@@ -3187,7 +3053,7 @@ index e225c65..3b97014 100644
  	mp1_universal_mode_exit();
  }
 diff --git a/include/linux/ps5.h b/include/linux/ps5.h
-index 313fd00..a9fe40a 100644
+index 313fd00..54fd22b 100644
 --- a/include/linux/ps5.h
 +++ b/include/linux/ps5.h
 @@ -19,6 +19,17 @@ static inline bool ps5_is_viola(u16 device)
@@ -3208,7 +3074,7 @@ index 313fd00..a9fe40a 100644
  struct pci_dev;
  
  struct hdmi_drm_infoframe;
-@@ -184,6 +195,39 @@ int mp1_set_sleep_entry(void);
+@@ -184,6 +195,36 @@ int mp1_set_sleep_entry(void);
  int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_mhz_max);
  int mp1_boost_exit(void);
  
@@ -3218,13 +3084,12 @@ index 313fd00..a9fe40a 100644
 +int ps5_mp1_clock_set_cpu(unsigned int pstate);
 +int ps5_mp1_clock_disable_boost(void);
 +int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
-+			 unsigned long hold_until, bool thermal_blocked,
++			 unsigned long hold_until,
 +			 bool *issue, bool *autonomous);
 +void ps5_mp1_clock_gpu_invalidate(void);
 +
 +struct ps5_demand_snapshot {
-+	bool boost, ready, valid, suspended, governor, thermal_blocked;
-+	bool low_demand;
++	bool boost, ready, valid, suspended, governor;
 +	unsigned int gpu_busy;
 +	int pstate;
 +};
@@ -3242,13 +3107,11 @@ index 313fd00..a9fe40a 100644
 +int ps5_mp1_power_tick(int temp, int safety_target);
 +bool ps5_mp1_thermal_adaptive_enabled(void);
 +bool ps5_mp1_extended_thermal_limits(void);
-+void ps5_mp1_thermal_cooldown_report(unsigned int mask, unsigned int elapsed_ms,
-+				int temp_mc, int limit_mhz);
 +
  extern struct mutex ps5_mp1_q0_lock;
  
  ktime_t amdgpu_ps5_get_gfx_busy_ns(struct pci_dev *pdev);
-@@ -196,6 +240,10 @@ void ps5_mp1_viola_init(void);
+@@ -196,6 +237,10 @@ void ps5_mp1_viola_init(void);
  void mp1_viola_enable_wgps(void);
  int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp);
  int ps5_mp1_query_gfxclk(u32 *mhz);

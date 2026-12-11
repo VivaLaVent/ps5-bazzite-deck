@@ -149,12 +149,13 @@ class Governor(unittest.TestCase):
         with self.fake(saved=True) as (ready,mode,saved):
             settings.boot_default(); saved.assert_called_once(); ready.assert_not_called(); mode.assert_not_called()
 
-    def test_failed_readiness_not_reapplied(self):
+    def test_failed_readiness_can_retry(self):
         with self.fake() as (ready,mode,saved):
-            ready.side_effect=RuntimeError('not ready')
+            ready.side_effect=[RuntimeError('not ready'),None]
             with self.assertRaises(RuntimeError): settings.boot_default()
-            settings.boot_default()
-            ready.assert_called_once(); mode.assert_not_called()
+            self.assertFalse(settings.BOOT_DONE.exists())
+            settings.boot_default(); settings.boot_default()
+            self.assertEqual(ready.call_count,2); mode.assert_called_once_with('universal')
 
     def test_unsupported_backend_does_not_write(self):
         with patch.object(settings,'supported',return_value=False),patch.object(settings,'write') as write,contextlib.redirect_stderr(io.StringIO()):
@@ -171,18 +172,18 @@ class Governor(unittest.TestCase):
 
     def test_explicit_on_preserves_governor(self):
         for governor in ('oberon','performance','schedutil'):
-            with self.subTest(governor=governor),patch.object(settings,'state',return_value={'owner':'host','faulted':'0','suspended':'0','thermal_recovery_active':'0'}),patch.object(settings,'read',side_effect=lambda path: governor if path == settings.POL/'scaling_governor' else '1'),patch.object(settings,'write') as write,contextlib.redirect_stdout(io.StringIO()):
+            with self.subTest(governor=governor),patch.object(settings,'state',return_value={'owner':'host','faulted':'0','suspended':'0'}),patch.object(settings,'read',side_effect=lambda path: governor if path == settings.POL/'scaling_governor' else '1'),patch.object(settings,'write') as write,patch.object(settings,'tuned_isolate') as isolate,contextlib.redirect_stdout(io.StringIO()):
                 settings.enable_boost()
                 if governor == 'oberon':
-                    write.assert_called_once_with(settings.CPU/'boost','1')
+                    write.assert_called_once_with(settings.CPU/'boost','1'); isolate.assert_called_once()
                 else:
-                    write.assert_not_called()
+                    write.assert_not_called(); isolate.assert_not_called()
         with patch.object(settings,'state',return_value={'owner':'unknown','faulted':'1'}),patch.object(settings,'write') as write:
             with self.assertRaises(RuntimeError): settings.enable_boost()
             write.assert_not_called()
 
     def test_readiness_requires_capability(self):
-        with patch.object(settings,'supported',return_value=False),patch.object(settings,'state',return_value={'owner':'host','faulted':'0','suspended':'0','thermal_recovery_active':'0'}),patch.object(settings.time,'sleep') as sleep:
+        with patch.object(settings,'supported',return_value=False),patch.object(settings,'state',return_value={'owner':'host','faulted':'0','suspended':'0'}),patch.object(settings.time,'sleep') as sleep:
             with self.assertRaisesRegex(RuntimeError,'not ready'):
                 settings.wait_ready()
             self.assertEqual(sleep.call_count,30)
@@ -254,6 +255,221 @@ class Governor(unittest.TestCase):
                     self.assertIn('backend: status',run('status'))
             cap.write_text('Y\n'); pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:13da"\n'); self.assertNotIn('backend:',run('boot'))
             pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:13dc"\n'); self.assertNotIn('backend:',run('boot'))
+
+
+class PowerPersistence(unittest.TestCase):
+    @contextlib.contextmanager
+    def fake(self, watts=200000, ceiling=225000, qualified=True, adaptive='Y'):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            param, cpu, gpu = (root / name for name in ('param', 'cpu', 'gpu'))
+            pol = cpu / 'policy0'
+            for path in (param, pol, gpu):
+                path.mkdir(parents=True)
+            for path, value in (
+                (param / 'oberon_power_tuning_supported', 'Y' if qualified else 'N'),
+                (param / 'oberon_graphics_limit_mw', str(ceiling)),
+                (param / 'oberon_graphics_max_mw', str(watts)),
+                (param / 'oberon_adaptive_power', adaptive),
+                (param / 'oberon_boost_target_c', '80'),
+                (pol / 'scaling_governor', 'oberon'),
+                (gpu / 'governor', 'simple_ondemand'),
+                (cpu / 'boost', '1'),
+            ):
+                path.write_text(value + '\n')
+            with patch.multiple(settings, PARAM=param, CPU=cpu, POL=pol, GPU=gpu,
+                                SAVED=root/'config'/'power.json', BOOT_DONE=root/'done'), \
+                 patch.object(settings, 'state', return_value={'owner':'host','faulted':'0','suspended':'0'}), \
+                 patch.object(settings, 'wait_ready'), patch.object(settings, 'set_mode') as mode, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                yield param, mode
+
+    def test_save_and_boot_restore_full_range(self):
+        for watts in (60000, 173000, 200000, 200001, 225000):
+            for adaptive in ('Y', 'N'):
+                with self.subTest(watts=watts, adaptive=adaptive), self.fake(watts=watts, adaptive=adaptive) as (param, mode):
+                    settings.save()
+                    expected = {'mode':'universal','watts_mw':watts,'adaptive':adaptive,'target':80}
+                    self.assertEqual(json.loads(settings.SAVED.read_text()), expected)
+                    # Simulate the next boot's kernel defaults using the real file interface.
+                    for name, value in (('oberon_graphics_max_mw','173000'),
+                                        ('oberon_adaptive_power','Y'), ('oberon_boost_target_c','85')):
+                        (param/name).write_text(value)
+                    settings.boot_default()
+                    settings.boot_default()
+                    self.assertEqual((param/'oberon_graphics_max_mw').read_text().strip(), str(watts))
+                    self.assertEqual((param/'oberon_adaptive_power').read_text().strip(), adaptive)
+                    self.assertEqual((param/'oberon_boost_target_c').read_text().strip(), '80')
+                    mode.assert_called_once_with('universal')
+                    self.assertEqual(json.loads(settings.SAVED.read_text()), expected)
+
+    def test_save_above_current_ceiling_keeps_old_file(self):
+        with self.fake(ceiling=173000) as (_, mode):
+            settings.SAVED.parent.mkdir()
+            settings.SAVED.write_text('previous settings')
+            with self.assertRaisesRegex(RuntimeError, '173 W'):
+                settings.save()
+            self.assertEqual(settings.SAVED.read_text(), 'previous settings')
+            mode.assert_not_called()
+
+    def test_restore_revalidates_capabilities_without_writes(self):
+        for qualified, ceiling, message in ((True,173000,'173 W'), (False,225000,'not qualified')):
+            with self.subTest(qualified=qualified, ceiling=ceiling), self.fake(qualified=qualified, ceiling=ceiling) as (_, mode):
+                settings.SAVED.parent.mkdir()
+                data = {'mode':'universal','watts_mw':200000,'adaptive':'Y','target':80}
+                settings.SAVED.write_text(json.dumps(data))
+                with patch.object(settings,'write') as write:
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        settings.boot_default()
+                    write.assert_not_called()
+                mode.assert_not_called()
+                self.assertFalse(settings.BOOT_DONE.exists())
+                self.assertEqual(json.loads(settings.SAVED.read_text()), data)
+
+    def test_unqualified_stock_mode_still_persists(self):
+        with self.fake(qualified=False) as (_, mode):
+            settings.save()
+            self.assertEqual(json.loads(settings.SAVED.read_text()),
+                             {'mode':'universal','watts_mw':173000,'adaptive':'Y','target':85})
+            with patch.object(settings,'write') as write:
+                settings.restore()
+                write.assert_not_called()
+            mode.assert_called_once_with('universal')
+
+    def test_invalid_saved_values_rejected(self):
+        valid = {'mode':'universal','watts_mw':200000,'adaptive':'Y','target':80}
+        for key, value in (('watts_mw',59999), ('watts_mw',225001), ('watts_mw',200000.0),
+                           ('watts_mw',True), ('mode',[]), ('mode','unknown'),
+                           ('adaptive','yes'), ('target',86), ('target',69)):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(RuntimeError):
+                    settings.saved_settings(dict(valid, **{key:value}))
+
+
+class TuneDIsolation(unittest.TestCase):
+    @contextlib.contextmanager
+    def services(self, pre_masked=(), inactive=()):
+        # Model systemd's state transitions; the production helper is exercised.
+        states = {unit: {'LoadState':'loaded','UnitFileState':'enabled',
+                         'ActiveState':'inactive' if unit in inactive else 'active'}
+                  for unit in settings.TUNED_UNITS}
+        for unit in pre_masked:
+            states[unit].update(LoadState='masked', UnitFileState='masked-runtime', ActiveState='inactive')
+        calls = []
+        def ctl(*args):
+            calls.append(args)
+            st = states[args[-1]]
+            if args[0] == 'mask':
+                st.update(LoadState='masked', UnitFileState='masked-runtime')
+            elif args[0] == 'unmask':
+                if st['UnitFileState'] == 'masked-runtime':
+                    st.update(LoadState='loaded', UnitFileState='enabled')
+            elif args[0] == 'stop':
+                st['ActiveState'] = 'inactive'
+            elif args[0] == 'start':
+                if st['LoadState'] == 'masked':
+                    raise RuntimeError('masked')
+                st['ActiveState'] = 'active'
+            else:
+                raise AssertionError(args)
+        with tempfile.TemporaryDirectory() as d,patch.object(settings,'TUNED_STATE',Path(d)/'state.json'),patch.object(settings,'tuned_state',side_effect=lambda u: dict(states[u])),patch.object(settings,'systemctl',side_effect=ctl) as command:
+            yield states,calls,command,ctl
+
+    def test_mask_and_restore_only_owned_units(self):
+        with self.services(pre_masked=('tuned-ppd.service',)) as (states,calls,_,ctl):
+            settings.tuned_isolate(); settings.tuned_isolate()
+            self.assertEqual(calls,[('mask','--runtime','tuned.service'),('stop','tuned.service')])
+            self.assertEqual(settings.tuned_isolation_status(),'isolated')
+            settings.tuned_restore()
+            self.assertEqual(calls[-2:],[('unmask','--runtime','tuned.service'),('start','tuned.service')])
+            self.assertFalse(settings.TUNED_STATE.exists())
+            self.assertEqual(states['tuned-ppd.service']['UnitFileState'],'masked-runtime')
+
+    def test_revalidate_stale_journal(self):
+        with self.services() as (states,calls,_,ctl):
+            settings.tuned_isolate()
+            ctl('unmask','--runtime','tuned.service'); ctl('start','tuned.service')
+            self.assertEqual(settings.tuned_isolation_status(),'not isolated')
+            settings.tuned_isolate()
+            self.assertEqual(calls[-2:],[('mask','--runtime','tuned.service'),('stop','tuned.service')])
+            self.assertEqual(settings.tuned_isolation_status(),'isolated')
+            settings.tuned_restore()
+            self.assertTrue(all(st['ActiveState']=='active' for st in states.values()))
+
+    def test_inactive_services_are_not_started(self):
+        with self.services(inactive=settings.TUNED_UNITS) as (states,calls,_,ctl):
+            settings.tuned_isolate(); settings.tuned_restore()
+            self.assertFalse(any(c[0]=='start' for c in calls))
+            self.assertTrue(all(st['ActiveState']=='inactive' for st in states.values()))
+
+    def test_interrupted_stop_can_retry(self):
+        with self.services() as (states,calls,command,ctl):
+            def fail(*args):
+                if args[0]=='stop': raise RuntimeError('interrupted')
+                ctl(*args)
+            command.side_effect=fail
+            with self.assertRaisesRegex(RuntimeError,'interrupted'): settings.tuned_isolate()
+            self.assertTrue(settings.tuned_records()['tuned-ppd.service']['owned'])
+            command.side_effect=ctl
+            settings.tuned_isolate(); settings.tuned_restore()
+            self.assertFalse(settings.TUNED_STATE.exists())
+            self.assertTrue(all(st['ActiveState']=='active' for st in states.values()))
+
+    def test_failed_restore_keeps_restart_pending(self):
+        with self.services() as (states,calls,command,ctl):
+            settings.tuned_isolate()
+            def fail(*args):
+                if args[0]=='start': raise RuntimeError('start failed')
+                ctl(*args)
+            command.side_effect=fail
+            with self.assertRaisesRegex(RuntimeError,'start failed'): settings.tuned_restore()
+            self.assertEqual(settings.tuned_records()['tuned.service'],{'owned':False,'running':True})
+            command.side_effect=ctl
+            settings.tuned_restore()
+            self.assertFalse(settings.TUNED_STATE.exists())
+            self.assertTrue(all(st['ActiveState']=='active' for st in states.values()))
+
+    def test_mask_not_confirmed_blocks_isolation(self):
+        with self.services() as (states,calls,command,ctl):
+            command.side_effect=lambda *args: None
+            with self.assertRaisesRegex(RuntimeError,'isolation not confirmed'): settings.tuned_isolate()
+            self.assertTrue(settings.TUNED_STATE.exists())
+
+    def test_invalid_state_not_used(self):
+        with self.services() as (states,calls,command,ctl):
+            settings.TUNED_STATE.write_text('{"unrelated.service":{"owned":true,"running":true}}')
+            with self.assertRaisesRegex(RuntimeError,'Invalid TuneD state'): settings.tuned_restore()
+            command.assert_not_called()
+
+    def test_persistent_admin_mask_survives_restore(self):
+        with self.services() as (states,calls,command,ctl):
+            settings.tuned_isolate()
+            states['tuned.service']['UnitFileState']='masked'
+            settings.tuned_restore()
+            self.assertEqual(states['tuned.service']['UnitFileState'],'masked')
+            self.assertNotIn(('start','tuned.service'),calls)
+
+    def test_old_kernel_protection_still_respected(self):
+        base={'owner':'host','faulted':'0','suspended':'0'}
+        self.assertTrue(settings.healthy(base))
+        for field in ('thermal_recovery_active','thermal_guard_active'):
+            self.assertFalse(settings.healthy(dict(base, **{field:'1'})))
+
+    def test_mode_transitions(self):
+        with patch.object(settings,'tuned_isolate') as isolate,patch.object(settings,'tuned_restore') as restore,patch.object(settings,'set_mode_checked') as mode:
+            settings.set_mode('universal'); settings.set_mode('host-balanced')
+            isolate.assert_called_once(); restore.assert_called_once()
+            self.assertEqual([c.args for c in mode.call_args_list],[('universal',),('host-balanced',)])
+
+    def test_missing_services(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(settings,'TUNED_STATE',Path(d)/'state.json'),patch.object(settings,'tuned_state',return_value={'LoadState':'not-found'}),patch.object(settings,'systemctl') as ctl:
+            settings.tuned_isolate(); settings.tuned_restore(); ctl.assert_not_called()
+
+    def test_failed_mode_restores_services(self):
+        with patch.object(settings,'tuned_isolate'),patch.object(settings,'tuned_restore') as restore,patch.object(settings,'read',return_value='schedutil'),patch.object(settings,'set_mode_checked',side_effect=RuntimeError('not ready')):
+            with self.assertRaisesRegex(RuntimeError,'not ready'):
+                settings.set_mode('universal')
+            restore.assert_called_once()
 
 
 if __name__ == '__main__':
