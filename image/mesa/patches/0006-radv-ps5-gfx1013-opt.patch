@@ -2,7 +2,7 @@ radv,ac: GFX1013 (PS5/BC-250) 32B GDDR6 DCC, 12-param NGG culling, and local-BO 
 
 GFX1013 (PS5 / PS5 Slim / PS5 Pro / BC-250) reports as an APU (!has_dedicated_vram) even though
 it runs on 256-bit GDDR6 with 36-60 CUs and 16 RBs. Three small upstreamable RADV/ac fixes bring
-system RADV (Mesa 26.3.1, both 64- and 32-bit) up to full GFX1013 capability:
+system RADV (Mesa 26.3.2, both 64- and 32-bit) up to full GFX1013 capability:
 
 - ac/descriptors: use 32B minimum DCC compressed block size on CHIP_GFX1013 (GDDR6 has 32B
   minimum request size, matching CHIP_STRIX_HALO instead of DDR4/DDR5 DIMMs' 64B).

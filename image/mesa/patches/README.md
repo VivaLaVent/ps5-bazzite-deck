@@ -1,6 +1,6 @@
 # RADV patches
 
-Applied in order on Mesa 26.3.1 (`pins.env`, the `mesa-26.3.1` tag of a GitHub mirror of gitlab.freedesktop.org/mesa/mesa):
+Applied in order on Mesa 26.3.2 (`pins.env`, the `mesa-26.3.2` tag of a GitHub mirror of gitlab.freedesktop.org/mesa/mesa). One patch (0004) was rebased for 26.3.2's new `msrtss` bitfield:
 
 - `0001` to `0003`: Terra's Mesa patches, as in Bazzite's `mesa-vulkan-drivers` (OpenGamingCollective/mesa)
 - `0004`: RADV support for the PS5 Pro's int8 matrix instructions and its compute queue, Borchev/mesa_viola_support @ 7da6e50 (MIT)

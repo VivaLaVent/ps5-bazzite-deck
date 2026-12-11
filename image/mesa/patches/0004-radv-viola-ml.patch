@@ -1949,13 +1949,13 @@ index b4e89f9..fbc0f14 100644
 --- a/src/amd/vulkan/radv_shader.h
 +++ b/src/amd/vulkan/radv_shader.h
 @@ -583,7 +583,9 @@ struct radv_compiler_info {
-       uint32_t gfx10_descriptor_alias_robust : 1;
        uint32_t nir_debug_info : 1;
        uint32_t use_elf : 1;
--      uint32_t padding : 25;
+       uint32_t msrtss : 1;
+-      uint32_t padding : 24;
 +      uint32_t viola_ml : 1;
 +      uint32_t viola_ml_max_waves : 5;
-+      uint32_t padding : 19;
++      uint32_t padding : 18;
  
        int32_t force_aniso;
  
