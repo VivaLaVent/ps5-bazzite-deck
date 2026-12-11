@@ -1,0 +1,293 @@
+diff --git a/arch/x86/kernel/acpi/boot.c b/arch/x86/kernel/acpi/boot.c
+index ceba24f..0b42d8b 100644
+--- a/arch/x86/kernel/acpi/boot.c
++++ b/arch/x86/kernel/acpi/boot.c
+@@ -9,6 +9,8 @@
+ 
+ #include <linux/init.h>
+ #include <linux/acpi.h>
++#include <linux/oberon-acpi.h>
++#include <linux/string.h>
+ #include <linux/acpi_pmtmr.h>
+ #include <linux/efi.h>
+ #include <linux/cpumask.h>
+@@ -28,6 +30,9 @@
+ #include <asm/e820/api.h>
+ #include <asm/irqdomain.h>
+ #include <asm/pci_x86.h>
++#ifdef CONFIG_PCI_DIRECT
++#include <asm/pci-direct.h>
++#endif
+ #include <asm/io_apic.h>
+ #include <asm/apic.h>
+ #include <asm/io.h>
+@@ -1640,6 +1645,145 @@ int __init early_acpi_boot_init(void)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_X86_PS5
++/* Compatibility for the captured original Oberon SIE/PPR legacy-register stub.
++ * This is not a claim that the firmware implements reduced ACPI sleep.
++ * Never synthesize an SCI, change raw tables or ignore a failed IRQ request.
++ */
++bool oberon_acpi_active __ro_after_init;
++EXPORT_SYMBOL_GPL(oberon_acpi_active);
++
++static bool __init oberon_table_match(const struct acpi_table_header *t,
++					  u32 length, u8 revision)
++{
++	const u8 *bytes = (const u8 *)t;
++	u8 sum = 0;
++	u32 i;
++
++	if (t->length != length || t->revision != revision ||
++	    memcmp(t->oem_id, "SIE   ", 6) ||
++	    memcmp(t->oem_table_id, "PPR     ", 8) || t->oem_revision != 1)
++		return false;
++	for (i = 0; i < length; i++)
++		sum += bytes[i];
++	return !sum;
++}
++
++static bool __init oberon_stub_gas(const struct acpi_generic_address *gas)
++{
++	return gas->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY &&
++	       gas->address == 0x9bf60;
++}
++
++static bool oberon_fadt_ok __initdata;
++static bool oberon_madt_ok __initdata;
++
++static int __init oberon_match_fadt(struct acpi_table_header *table)
++{
++	const struct acpi_table_fadt *f = (const void *)table;
++
++	if (!oberon_table_match(table, 268, 5))
++		return -EINVAL;
++	if (f->flags != 0x13d || f->sci_interrupt != 9 || f->smi_command ||
++	    f->pm1a_event_block != 0x9bf60 ||
++	    f->pm1a_control_block != 0x9bf60 || f->pm_timer_block != 0x9bf60 ||
++	    !oberon_stub_gas(&f->xpm1a_event_block) ||
++	    !oberon_stub_gas(&f->xpm1a_control_block) ||
++	    !oberon_stub_gas(&f->xpm_timer_block) ||
++	    f->pm1b_event_block || f->pm1b_control_block || f->pm2_control_block ||
++	    f->gpe0_block || f->gpe1_block || f->gpe0_block_length ||
++	    f->gpe1_block_length || f->xgpe0_block.address || f->xgpe1_block.address ||
++	    f->xpm1b_event_block.address || f->xpm1b_control_block.address ||
++	    f->xpm2_control_block.address || f->reset_register.address ||
++	    f->sleep_control.address || f->sleep_status.address)
++		return -EINVAL;
++	oberon_fadt_ok = true;
++	return 0;
++}
++
++static int __init oberon_match_madt(struct acpi_table_header *table)
++{
++	const struct acpi_table_madt *m = (const void *)table;
++	const u8 *p = (const u8 *)m + sizeof(*m);
++	const u8 *end = (const u8 *)m + 268;
++	unsigned int lapic = 0, nmi = 0;
++
++	if (!oberon_table_match(table, 268, 3) ||
++	    m->address != 0xfee00000 || m->flags)
++		return -EINVAL;
++	while (p < end) {
++		if (end - p < 2 || p[1] < 2 || p[1] > end - p)
++			return -EINVAL;
++		if (p[0] == ACPI_MADT_TYPE_LOCAL_APIC &&
++		    p[1] == sizeof(struct acpi_madt_local_apic))
++			lapic++;
++		else if (p[0] == ACPI_MADT_TYPE_LOCAL_APIC_NMI &&
++			 p[1] == sizeof(struct acpi_madt_local_apic_nmi))
++			nmi++;
++		else
++			return -EINVAL;
++		p += p[1];
++	}
++	oberon_madt_ok = lapic == 16 && nmi == 16;
++	return oberon_madt_ok ? 0 : -EINVAL;
++}
++
++void __init oberon_acpi_apply(void)
++{
++	struct acpi_table_fadt *f = &acpi_gbl_FADT;
++
++	if (!oberon_acpi_active)
++		return;
++	/* ACPICA's existing reduced path avoids legacy fixed events and SCI.
++	 * Local normalized FADT only; raw firmware tables remain unchanged.
++	 */
++	acpi_gbl_reduced_hardware = TRUE;
++	f->flags |= ACPI_FADT_HW_REDUCED;
++	f->pm1a_event_block = 0;
++	f->pm1a_control_block = 0;
++	f->pm_timer_block = 0;
++	f->pm1_event_length = 0;
++	f->pm1_control_length = 0;
++	f->pm_timer_length = 0;
++	memset(&f->xpm1a_event_block, 0, sizeof(f->xpm1a_event_block));
++	memset(&f->xpm1a_control_block, 0, sizeof(f->xpm1a_control_block));
++	memset(&f->xpm_timer_block, 0, sizeof(f->xpm_timer_block));
++}
++
++static bool __init oberon_acpi_hardware(void)
++{
++#ifdef CONFIG_PCI_DIRECT
++	/* The captured original GPU is at 0000:20:00.0. Fail closed if
++	 * early PCI access is unavailable or this identity differs.
++	 */
++	return early_pci_allowed() &&
++	       read_pci_config_16(0x20, 0, 0, PCI_VENDOR_ID) == PCI_VENDOR_ID_ATI &&
++	       read_pci_config_16(0x20, 0, 0, PCI_DEVICE_ID) == 0x13fb &&
++	       read_pci_config_byte(0x20, 0, 0, PCI_REVISION_ID) == 0;
++#else
++	return false;
++#endif
++}
++
++static void __init oberon_acpi_init(void)
++{
++	if (!oberon_acpi_hardware() || acpi_disabled || acpi_strict || acpi_ioapic || !acpi_lapic ||
++	    acpi_gbl_reduced_hardware ||
++	    acpi_table_parse(ACPI_SIG_FADT, oberon_match_fadt) ||
++	    acpi_table_parse(ACPI_SIG_MADT, oberon_match_madt) ||
++	    !oberon_fadt_ok || !oberon_madt_ok) {
++		return;
++	}
++	oberon_acpi_active = true;
++	/* Leave the existing non-ACPI PCI resource/IRQ path in charge. */
++	acpi_disable_pci();
++	oberon_acpi_apply();
++	pr_info("Oberon ACPI compatibility active: namespace/C1 only; no legacy SCI or ACPI sleep setup\n");
++}
++#else
++static inline void oberon_acpi_init(void) { }
++#endif
++
+ int __init acpi_boot_init(void)
+ {
+ 	/* those are executed after early-quirks are executed */
+@@ -1662,6 +1806,7 @@ int __init acpi_boot_init(void)
+ 	 * Process the Multiple APIC Description Table (MADT), if present
+ 	 */
+ 	acpi_process_madt();
++	oberon_acpi_init();
+ 
+ 	acpi_table_parse(ACPI_SIG_HPET, acpi_parse_hpet);
+ 	if (IS_ENABLED(CONFIG_ACPI_BGRT) && !acpi_nobgrt)
+diff --git a/drivers/acpi/bus.c b/drivers/acpi/bus.c
+index 808c674..7fc9e9a 100644
+--- a/drivers/acpi/bus.c
++++ b/drivers/acpi/bus.c
+@@ -17,6 +17,7 @@
+ #include <linux/device.h>
+ #include <linux/proc_fs.h>
+ #include <linux/acpi.h>
++#include <linux/oberon-acpi.h>
+ #include <linux/slab.h>
+ #include <linux/regulator/machine.h>
+ #include <linux/workqueue.h>
+@@ -1300,7 +1301,10 @@ void __init acpi_early_init(void)
+ 		goto error0;
+ 	}
+ 
++	oberon_acpi_apply();
+ #ifdef CONFIG_X86
++	if (oberon_acpi_active)
++		return;
+ 	if (!acpi_ioapic) {
+ 		/* compatible (0) means level (3) */
+ 		if (!(acpi_sci_flags & ACPI_MADT_TRIGGER_MASK)) {
+@@ -1340,6 +1344,7 @@ void __init acpi_subsystem_init(void)
+ 	if (acpi_disabled)
+ 		return;
+ 
++	oberon_acpi_apply();
+ 	status = acpi_enable_subsystem(~ACPI_NO_ACPI_ENABLE);
+ 	if (ACPI_FAILURE(status)) {
+ 		pr_err("Unable to enable ACPI\n");
+@@ -1386,6 +1391,7 @@ static int __init acpi_bus_init(void)
+ 	 * Do that before calling acpi_initialize_objects() which may trigger EC
+ 	 * address space accesses.
+ 	 */
++	oberon_acpi_apply();
+ 	acpi_ec_ecdt_probe();
+ 
+ 	status = acpi_enable_subsystem(ACPI_NO_ACPI_ENABLE);
+@@ -1426,14 +1432,17 @@ static int __init acpi_bus_init(void)
+ 	pr_info("Interpreter enabled\n");
+ 
+ 	/* Initialize sleep structures */
+-	acpi_sleep_init();
++	if (!oberon_acpi_active)
++		acpi_sleep_init();
+ 
+ 	/*
+ 	 * Get the system interrupt model and evaluate \_PIC.
+ 	 */
+-	result = acpi_bus_init_irq();
+-	if (result)
+-		goto error1;
++	if (!oberon_acpi_active) {
++		result = acpi_bus_init_irq();
++		if (result)
++			goto error1;
++	}
+ 
+ 	/*
+ 	 * Register for all standard device notifications.
+@@ -1499,8 +1508,10 @@ static int __init acpi_init(void)
+ 	acpi_scan_init();
+ 	acpi_ec_init();
+ 	acpi_debugfs_init();
+-	acpi_sleep_proc_init();
+-	acpi_wakeup_device_init();
++	if (!oberon_acpi_active) {
++		acpi_sleep_proc_init();
++		acpi_wakeup_device_init();
++	}
+ 	acpi_debugger_init();
+ 	acpi_setup_sb_notify_handler();
+ 	acpi_viot_init();
+diff --git a/drivers/acpi/processor_idle.c b/drivers/acpi/processor_idle.c
+index e113bcb..b591f3a 100644
+--- a/drivers/acpi/processor_idle.c
++++ b/drivers/acpi/processor_idle.c
+@@ -14,6 +14,7 @@
+ 
+ #include <linux/module.h>
+ #include <linux/acpi.h>
++#include <linux/oberon-acpi.h>
+ #include <linux/dmi.h>
+ #include <linux/sched.h>       /* need_resched() */
+ #include <linux/tick.h>
+@@ -823,6 +824,8 @@ static inline void acpi_processor_update_max_cstate(void)
+ {
+ 	dmi_check_system(processor_power_dmi_table);
+ 	max_cstate = acpi_processor_cstate_check(max_cstate);
++	if (oberon_acpi_active)
++		max_cstate = 1;
+ 	if (max_cstate < ACPI_C_STATES_MAX)
+ 		pr_notice("processor limited to max C-state %d\n", max_cstate);
+ 
+diff --git a/include/linux/oberon-acpi.h b/include/linux/oberon-acpi.h
+new file mode 100644
+index 0000000..b098bb3
+--- /dev/null
++++ b/include/linux/oberon-acpi.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_OBERON_ACPI_H
++#define _LINUX_OBERON_ACPI_H
++
++#include <linux/init.h>
++#include <linux/types.h>
++
++#ifdef CONFIG_X86_PS5
++extern bool oberon_acpi_active;
++void __init oberon_acpi_apply(void);
++#else
++#define oberon_acpi_active false
++static inline void oberon_acpi_apply(void) { }
++#endif
++#endif

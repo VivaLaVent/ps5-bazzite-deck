@@ -132,11 +132,34 @@ def deployment_root(sysroot, entry):
     return p if p and os.path.isdir(p) else "/"
 
 
-def merge_cmdline(current, old_bls, new_bls):
+def retired_args(tokens, policy):
+    return [t for t in tokens if t in policy.get("tokens", ()) or
+            t.partition("=")[0] in policy.get("keys", ())]
+
+
+def load_retired_policy(root):
+    try:
+        with open(os.path.join(root, "usr/share/ps5-bazzite-deck/retired-kargs.json")) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def target_policy(sysroot, entry):
+    arg = ostree_arg(entry.get("options", ""))
+    if not arg:
+        return {}
+    root = os.path.join(sysroot, arg.split("=", 1)[1].lstrip("/"))
+    return load_retired_policy(root)
+
+
+def merge_cmdline(current, old_bls, new_bls, policy=None):
     old = set(old_bls.split())
     user = [t for t in current.split() if t not in old and t not in new_bls.split()]
     user = [t for t in user if not t.startswith(("root=", "ostree="))]
-    return " ".join(new_bls.split() + user)
+    merged = new_bls.split() + user
+    retired = set(retired_args(merged, policy or {}))
+    return " ".join(t for t in merged if t not in retired)
 
 
 def ostree_arg(cmdline):
@@ -153,16 +176,19 @@ def root_holds(esp, e):
     return bool(m) and m.group(1)[:12] == entry_id(e)
 
 
-def is_current(boot, esp):
+def is_current(boot, esp, sysroot="/sysroot"):
     """Whether the root files on the boot partition are the default deployment's, options included."""
     entries = read_entries(boot)
     try:
         state = json.load(open(os.path.join(esp, STATE)))
     except (OSError, ValueError):
         return False
-    return (bool(entries) and state.get("default") == entry_id(entries[0]) and root_holds(esp, entries[0])
+    if not (entries and state.get("default") == entry_id(entries[0]) and root_holds(esp, entries[0])
             and state.get("options") == entries[0].get("options", "")
-            and not os.path.exists(os.path.join(esp, "path-override.txt")))
+            and not os.path.exists(os.path.join(esp, "path-override.txt"))):
+        return False
+    with open(os.path.join(esp, "cmdline.txt"), encoding="utf-8") as f:
+        return not retired_args(f.read().split(), target_policy(sysroot, entries[0]))
 
 
 def warn_older(entries, booted, synced=True):
@@ -248,7 +274,7 @@ def sync(boot, esp, dry, booted=None, sysroot="/sysroot"):
 
         cmd_file = os.path.join(esp, "cmdline.txt")
         current = open(cmd_file, encoding="utf-8").read().strip() if os.path.exists(cmd_file) else ""
-        cmdline = merge_cmdline(current, state.get("options", ""), default.get("options", "")) + "\n"
+        cmdline = merge_cmdline(current, state.get("options", ""), default.get("options", ""), target_policy(sysroot, default)) + "\n"
         new_state = json.dumps({"default": entry_id(default), "options": default.get("options", "")}, indent=1) + "\n"
         # only when the default changes; initrd.img.noviola is left from ps5-stage-viola-fw (v2.12.1 and older)
         if state.get("default") != entry_id(default) or not root_holds(esp, default):
@@ -429,7 +455,7 @@ def main():
         return 1
     try:
         if a.is_current:
-            return 0 if is_current(a.boot, esp) else 1
+            return 0 if is_current(a.boot, esp, a.sysroot) else 1
         if os.path.exists(os.path.join(esp, "path-override.txt")):
             log("path-override.txt is present: a manual rollback is in progress, leaving the partition alone")
             return 0

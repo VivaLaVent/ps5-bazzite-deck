@@ -48,6 +48,7 @@ done
 grep -q -- '-v "$PATCHES_DIR":/ps5-linux-patches' build_image.sh || { echo "builder no longer mounts work/ps5-linux-patches"; exit 1; }
 # 2c. video=DP-1:1920x1080@60 is rejected by the kernel on every connector probe ("User-defined mode not supported"); drop it
 sed -i 's/ video=DP-1:1920x1080@60//' boot/cmdline.txt
+sed -i ':again; s/\(^\|[[:space:]]\)idle=halt\([[:space:]]\|$\)/\1\2/; t again' boot/cmdline.txt
 grep -q 'video=' boot/cmdline.txt && { echo 'cmdline edit failed'; exit 1; }
 
 echo "==> 3. kernel source: $KERNEL_TAG + $PATCHES_BRANCH patches"

@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Oberon user-facing runtime settings. No raw firmware access."""
+import argparse
+import fcntl
+import json
+import tempfile
+import time
+import os
+import sys
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+PARAM = Path('/sys/module/mp1/parameters')
+CPU = Path('/sys/devices/system/cpu/cpufreq')
+POL = CPU / 'policy0'
+GPU = Path('/sys/class/devfreq/ps5-gpufreq')
+STATE = Path('/sys/kernel/debug/ps5_mp1/clock_policy')
+HWMON = Path('/sys/class/hwmon')
+LOCK = Path('/run/ps5-perf.lock')
+SAVED = Path('/etc/ps5-bazzite-deck/oberon-power.json')
+BOOT_DONE = Path('/run/ps5-perf-boot-default')
+CMDLINE = Path('/proc/cmdline')
+MODES = {'universal': ('oberon', 'simple_ondemand', '1'),
+         'host-performance': ('performance', 'performance', '0'),
+         'host-balanced': ('schedutil', 'simple_ondemand', '0')}
+
+
+def read(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def write(path, value):
+    with path.open('w') as f:
+        f.write(str(value) + '\n')
+
+
+def state():
+    return dict(line.split(None, 1) for line in (read(STATE) or '').splitlines()
+                if len(line.split(None, 1)) == 2)
+
+
+def supported():
+    return read(PARAM / "oberon_supported") == "Y"
+
+
+def power_tuning_supported():
+    return read(PARAM / "oberon_power_tuning_supported") == "Y"
+
+
+def flag(value):
+    return {'1': 'yes', '0': 'no', 'Y': 'yes', 'N': 'no'}.get(value, 'unavailable')
+
+
+def units(value, factor, suffix):
+    try:
+        return f'{Decimal(value) / factor:g} {suffix}'
+    except (InvalidOperation, TypeError, ValueError):
+        return 'unavailable'
+
+
+def fan():
+    for path in sorted(HWMON.glob('hwmon*')):
+        if read(path / 'name') != 'ps5_fan':
+            continue
+        try:
+            pwm = int(read(path / 'pwm1'))
+            if 0 <= pwm <= 255:
+                return f'{pwm * 100 / 255:.1f}% PWM duty (not RPM)'
+        except (ValueError, TypeError):
+            pass
+    return 'unavailable'
+
+
+def status():
+    s = state()
+    cg, gg = read(POL / 'scaling_governor'), read(GPU / 'governor')
+    boost = read(CPU / 'boost')
+    if (cg, gg, boost) == ('oberon', 'simple_ondemand', '1'):
+        mode = 'Universal Mode automatic'
+    elif (cg, gg, boost) == ('performance', 'performance', '0'):
+        mode = 'Conventional HOST performance'
+    elif (cg, gg, boost) == ('schedutil', 'simple_ondemand', '0'):
+        mode = 'Conventional HOST balanced'
+    else:
+        mode = 'Custom / externally managed'
+    print(f'Selected clock policy:          {mode}')
+    print(f'Actual clock owner:             {s.get("owner", "unavailable").upper()}')
+    print(f'CPU / GPU governors:            {cg or "unavailable"} / {gg or "unavailable"}')
+    print(f'CPU boost enabled:              {flag(boost)}')
+    print("Adjustable graphics allowance:  " + ("available" if power_tuning_supported() else "unqualified on this revision; stock policy"))
+    print(f'Requested graphics allowance:   {units(read(PARAM / "oberon_graphics_max_mw"), 1000, "W") if power_tuning_supported() else "stock (173 W)"}')
+    effective = units(s.get('active_graphics_allowance_mw'), 1000, 'W') if s.get('owner') == 'boost' else 'not active (requires BOOST ownership)'
+    print(f'Active graphics allowance:      {effective}')
+    if s.get('owner') == 'boost' and power_tuning_supported():
+        try:
+            requested = int(s['requested_graphics_allowance_mw'])
+            active = int(s['active_graphics_allowance_mw'])
+            if active < requested:
+                print('Allowance status:               below configured ceiling (thermal policy / staged recovery)')
+                print('Stock-range operator update:    ' + flag(s.get('graphics_allowance_raise_pending')))
+            elif active > requested:
+                print('Allowance status:               reduction awaiting checked policy update')
+            else:
+                print('Allowance status:               matches configured ceiling')
+        except (KeyError, ValueError):
+            print('Allowance status:               unavailable')
+    print(f'Adaptive power regulation:      {flag(read(PARAM / "oberon_adaptive_power")) if power_tuning_supported() else "unavailable; legacy thermal limiter retained"}')
+    print(f'Adaptive temperature target:    {units(read(PARAM / "oberon_boost_target_c"), 1, "°C") if power_tuning_supported() else "not applicable"}')
+    print('Independent thermal protection: unchanged by this utility')
+    print(f'Console fan:                    {fan()}')
+    print(f'Firmware fault:                 {flag(s.get("faulted"))}')
+    print(f'Thermal recovery active:        {flag(s.get("thermal_recovery_active"))}')
+    if s.get('thermal_recovery_active') == '1':
+        if s.get('thermal_recovery_sample_fresh') != '1':
+            print('  Recovery details: unavailable or stale')
+        else:
+            try:
+                mask = int(s['thermal_recovery_blockers'])
+                blockers = [name for bit, name in ((1, 'temperature above recovery threshold'), (2, 'legacy GPU clock ceiling not restored'), (4, 'low-demand requirement not met'), (8, 'continuous cooldown timer incomplete'), (16, 'temperature unavailable')) if mask & bit]
+                if mask & ~31:
+                    blockers.append(f'unknown bits {mask & ~31:#x}')
+                print('  Recovery blockers: ' + ('; '.join(blockers) or 'none in last sample'))
+                print('  Total recovery duration: ' + units(s.get('thermal_recovery_total_ms'), 1000, 's'))
+                print('  Continuous qualifying time: ' + units(s.get('thermal_recovery_qualifying_ms'), 1000, 's'))
+                print('  Recovery temperature: ' + ('unavailable' if mask & 16 else units(s.get('thermal_recovery_temperature_mc'), 1000, '°C')))
+                print('  Legacy GPU ceiling: ' + units(s.get('thermal_recovery_gpu_ceiling_mhz'), 1, 'MHz'))
+            except (ValueError, KeyError):
+                print('  Recovery details: invalid diagnostic sample')
+    if not s:
+        print('Run with sudo for clock-owner and cooldown diagnostics.')
+
+
+def healthy(s, owner=None):
+    return (s.get('owner') in ('host', 'boost') and
+            (owner is None or s.get('owner') == owner) and
+            all(s.get(k) == '0' for k in ('faulted', 'suspended', 'thermal_recovery_active')))
+
+
+def set_mode(mode):
+    cg, gg, boost = MODES[mode]
+    if not healthy(state()):
+        raise RuntimeError('Clock ownership is unknown, suspended, faulted or in thermal recovery; no mode change made.')
+    if cg not in (read(POL / 'scaling_available_governors') or '').split() or gg not in (read(GPU / 'available_governors') or '').split():
+        raise RuntimeError('Requested governors are not available.')
+    paths = (CPU / 'boost', POL / 'scaling_governor', GPU / 'governor')
+    if not all(os.access(p, os.W_OK) for p in paths):
+        raise RuntimeError('Required governor controls are not writable.')
+    if tuple(read(p) for p in paths) == (boost, cg, gg):
+        print('Requested mode already selected.')
+        return
+    write(paths[0], '0')
+    if not healthy(state(), 'host') or read(paths[0]) != '0':
+        raise RuntimeError('Healthy HOST exit not confirmed; stopped before governor changes. Inspect status.')
+    write(paths[2], gg)
+    write(paths[1], cg)
+    if boost == '1':
+        if not healthy(state(), 'host'):
+            raise RuntimeError('HOST readiness changed; boost remains disabled. Inspect status.')
+        write(paths[0], '1')
+    if tuple(read(p) for p in paths) != (boost, cg, gg):
+        raise RuntimeError('Governor readback differs; check power-profile services. Inspect status.')
+    print('Mode selected; actual BOOST admission remains subject to the kernel policy.')
+
+
+def set_param(action, value):
+    if not power_tuning_supported():
+        raise RuntimeError("Adjustable graphics allowances require qualified rail feedback on this hardware.")
+    if not (PARAM / 'oberon_adaptive_power').exists():
+        raise RuntimeError('Oberon runtime power interface not present.')
+    if action == 'gpu-watts':
+        try:
+            w = Decimal(value)
+            if not w.is_finite() or not 60 <= w <= 225 or w * 1000 != (w * 1000).to_integral_value():
+                raise ValueError()
+        except (InvalidOperation, ValueError):
+            raise RuntimeError('The experimental kernel accepts 60–225 W, in whole milliwatt increments.')
+        path, requested = PARAM / 'oberon_graphics_max_mw', str(int(w * 1000))
+    elif action == 'adaptive':
+        path, requested = PARAM / 'oberon_adaptive_power', {'on': 'Y', 'off': 'N'}[value]
+    else:
+        path, requested = PARAM / 'oberon_boost_target_c', str(value)
+    write(path, requested)
+    if read(path) != requested:
+        raise RuntimeError('Parameter readback differs from request.')
+    print('Setting accepted by kernel; active graphics allowance changes only through the checked policy.')
+
+
+def saved_settings(data):
+    if not isinstance(data, dict) or set(data) != {'mode', 'watts_mw', 'adaptive', 'target'}:
+        raise RuntimeError('Invalid saved power settings.')
+    if (data['mode'] not in MODES or type(data['watts_mw']) is not int or
+        not 60000 <= data['watts_mw'] <= 173000 or data['adaptive'] not in ('Y', 'N') or
+        type(data['target']) is not int or not 70 <= data['target'] <= 85):
+        raise RuntimeError('Saved settings outside stock-range persistence policy.')
+    return data
+
+
+def save():
+    current = tuple(read(p) for p in (POL / 'scaling_governor', GPU / 'governor', CPU / 'boost'))
+    mode = next((name for name, values in MODES.items() if values == current), None)
+    try:
+        if power_tuning_supported():
+            data = saved_settings(dict(mode=mode, watts_mw=int(read(PARAM / 'oberon_graphics_max_mw')),
+                                       adaptive=read(PARAM / 'oberon_adaptive_power'),
+                                       target=int(read(PARAM / 'oberon_boost_target_c'))))
+        else:
+            data = saved_settings(dict(mode=mode, watts_mw=173000, adaptive='Y', target=85))
+    except (TypeError, ValueError) as e:
+        raise RuntimeError('Current settings cannot be saved.') from e
+    if not healthy(state()):
+        raise RuntimeError('Save requires healthy clock ownership.')
+    SAVED.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', dir=SAVED.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(data, f); f.write('\n'); f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, SAVED)
+        finally:
+            tmp.unlink(missing_ok=True)
+    print('Saved settings for the next boot. Above-stock allowances remain runtime-only.')
+
+
+def wait_ready():
+    for _ in range(30):
+        if healthy(state()) and read(GPU / 'available_governors') and read(POL / 'scaling_available_governors'):
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError('Power interface not ready; no policy change made.')
+
+
+def restore():
+    if not SAVED.exists():
+        return
+    try:
+        data = saved_settings(json.loads(SAVED.read_text()))
+    except (ValueError, TypeError) as e:
+        raise RuntimeError('Saved power settings are invalid.') from e
+    wait_ready()
+    if power_tuning_supported():
+        set_param('gpu-watts', str(Decimal(data['watts_mw']) / 1000))
+        set_param('target', data['target'])
+        set_param('adaptive', 'on' if data['adaptive'] == 'Y' else 'off')
+    elif (data['watts_mw'], data['target'], data['adaptive']) != (173000, 85, 'Y'):
+        raise RuntimeError('Saved power tuning is not qualified on this hardware.')
+    set_mode(data['mode'])
+
+
+def boot_default():
+    # Called under the same settings lock as manual mode changes. Do not enforce
+    # a governor after the initial boot selection, including service restarts.
+    if BOOT_DONE.exists():
+        return
+    BOOT_DONE.touch()
+    if SAVED.exists():
+        restore()
+        return
+    explicit = any(t.startswith('cpufreq.default_governor=') and
+                   t != 'cpufreq.default_governor=oberon'
+                   for t in (read(CMDLINE) or '').split())
+    if explicit:
+        print('Explicitly requested governor retained.')
+        return
+    wait_ready()
+    if read(POL / 'scaling_governor') == 'schedutil':
+        set_mode('universal')
+    else:
+        print('Existing governor retained.')
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='ps5-perf', description='PS5 Oberon power settings (runtime settings and explicit persistence; thermal protections retained).')
+    sub = p.add_subparsers(dest='action')
+    sub.add_parser('status', help='Readable requested and active settings (default)')
+    sub.add_parser('raw', help='Original kernel clock-policy diagnostics')
+    sub.add_parser('fan', help='Console fan PWM duty percentage')
+    sub.add_parser('save', help='Save current stock-range settings for boot')
+    sub.add_parser('restore', help='Restore explicitly saved settings')
+    sub.add_parser('boot-default', help=argparse.SUPPRESS)
+    sub.add_parser('forget', help='Remove saved settings; leave runtime state unchanged')
+    sub.add_parser('mode', help='Select clock policy').add_argument('value', choices=['universal', 'host-performance', 'host-balanced'])
+    sub.add_parser('gpu-watts', help='Requested graphics allowance (60–225 W on the experimental kernel)').add_argument('value')
+    sub.add_parser('adaptive', help='Routine BOOST thermal power regulation').add_argument('value', choices=['on', 'off'])
+    sub.add_parser('target', help='Adaptive temperature target in °C').add_argument('value', type=int, choices=range(70, 86), metavar='70-85')
+    a = p.parse_args(argv)
+    if not supported():
+        print("Oberon power controls unavailable on this hardware or kernel.", file=sys.stderr)
+        return 1
+    if a.action in (None, 'status'):
+        status(); return 0
+    if a.action == 'fan':
+        print(fan()); return 0
+    if a.action == 'raw':
+        raw = read(STATE)
+        if raw is None:
+            print('Clock policy unavailable; run with sudo.', file=sys.stderr); return 1
+        print(raw); return 0
+    if os.geteuid() != 0:
+        print('Run this setting change with sudo.', file=sys.stderr); return 1
+    try:
+        with LOCK.open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if a.action == 'mode':
+                set_mode(a.value)
+            elif a.action == 'save':
+                save()
+            elif a.action == 'restore':
+                restore()
+            elif a.action == 'boot-default':
+                boot_default()
+            elif a.action == 'forget':
+                SAVED.unlink(missing_ok=True)
+            else:
+                set_param(a.action, a.value)
+        status()
+    except (OSError, RuntimeError) as e:
+        print(f'ERROR: {e}', file=sys.stderr); return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

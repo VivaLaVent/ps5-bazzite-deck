@@ -1,4 +1,21 @@
 #!/bin/sh
+# Oberon-specific runtime policy; keep existing image/Pro actions intact.
+is_pro() { lspci -n 2>/dev/null | grep -qiE '1002:13d[ac]'; }
+oberon_supported() {
+    ! is_pro && [ "$(cat /sys/module/mp1/parameters/oberon_supported 2>/dev/null)" = Y ]
+}
+case "${1:-}" in
+    ""|status|mode|gpu-watts|adaptive|target|fan|raw|save|restore|forget)
+        if oberon_supported; then
+            exec /usr/libexec/ps5/oberon-power-settings "$@"
+        fi
+        if [ -n "${1:-}" ] && [ "$1" != status ]; then
+            echo 'Oberon runtime power interface unavailable on this kernel.' >&2
+            exit 1
+        fi ;;
+esac
+
+# Existing ps5-perf configuration and boot behaviour follow unchanged.
 CONF=/etc/ps5-bazzite-deck/perf.conf
 [ -f "$CONF" ] && . "$CONF"
 CPU_BOOST=${CPU_BOOST:-1}; ENABLED=${ENABLED:-1}; PRO_BOOST=${PRO_BOOST:-1}
@@ -7,15 +24,21 @@ boost_set() {   # global knob (acpi-cpufreq) and per-policy knobs (amd_pstate)
         [ -w "$f" ] && echo "$1" > "$f" 2>/dev/null
     done
 }
-is_pro() { lspci -n 2>/dev/null | grep -qiE '1002:13d[ac]'; }
 # PS5 Pro: the cpufreq driver stays off there, but the console's own boost (3.5 GHz) answers on /dev/mp1:
 # MP1_BOOST_ENTER/EXIT, what ps5_control --boost does. On by default from v3.0; it adds heat (ps5-perf pro-boost off).
 pro_boost() {
     python3 -c 'import fcntl, os, sys; fcntl.ioctl(os.open("/dev/mp1", os.O_RDWR), 0x4d01 if sys.argv[1] == "1" else 0x4d02)' "$1" 2>/dev/null
 }
 case "$1" in
-    apply)
+    boot|apply)
         [ "$ENABLED" = 1 ] || exit 0
+        if oberon_supported; then
+            # Only the boot service selects a default; legacy apply callers must not
+            # change an externally selected governor or re-enable autonomous boost.
+            [ "$1" = boot ] && [ "$CPU_BOOST" = 1 ] || exit 0
+            exec /usr/libexec/ps5/oberon-power-settings boot-default
+        fi
+
         [ "$CPU_BOOST" = 1 ] && boost_set 1
         if [ "$PRO_BOOST" = 1 ] && is_pro; then
             # only once the GPU driver is up: the Pro's power controller is not ready for requests before
