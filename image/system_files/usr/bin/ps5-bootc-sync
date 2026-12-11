@@ -314,12 +314,59 @@ def sync(boot, esp, dry, booted=None, sysroot="/sysroot"):
     return 0
 
 
+AUTO = "ps5-auto-rollback.txt"
+
+
+def deployment(cmdline):
+    """The ostree= argument without its boot.N: bootc rollback swaps boot.0 and boot.1 under a running system."""
+    return re.sub(r"/ostree/boot\.\d+/", "/ostree/boot/", ostree_arg(cmdline or "") or "")
+
+
+def confirm_boot(boot, esp, booted, sysroot, dry):
+    """This start reached the system (ps5-boot-success.service): close what ps5-rollback recorded in the initramfs.
+    Nothing recorded is the normal case and writes nothing. After an automatic rollback the running deployment
+    becomes the default and the partition goes back to normal, which is step 4 of ROLLBACK.txt: left undone,
+    path-override.txt would keep the console on this deployment through every later update."""
+    record = os.path.join(esp, AUTO)
+    try:
+        with open(record, encoding="utf-8") as f:
+            state = f.readline().strip()
+    except OSError:
+        return 0
+    override = os.path.join(esp, "path-override.txt")
+    if not state.startswith("rolled-back") or not os.path.exists(override):
+        log(f"this start works: cleared the record of failed starts ({state})")
+        remove(record, dry)
+        return 0
+    entries = read_entries(boot)
+    if not booted or not entries:
+        return 0
+    if deployment(booted) != deployment(entries[0].get("options", "")):
+        log(f"automatic rollback: the newest deployment ({entries[0].get('title', '')}) didn't start and this one "
+            "does. Making this one the default (bootc rollback)")
+        if not dry and subprocess.run([os.environ.get("PS5_BOOTC", "bootc"), "rollback"]).returncode != 0:
+            log("bootc rollback failed: path-override.txt stays, the console keeps starting this deployment")
+            return 1
+    else:
+        log("automatic rollback: the default deployment is running, putting the boot partition back to normal")
+    if not dry:
+        bak = os.path.join(esp, "cmdline.txt.bak")
+        if os.path.exists(bak):
+            os.replace(bak, os.path.join(esp, "cmdline.txt"))   # the user's options are in it; sync keeps them
+        os.remove(override)
+        os.remove(record)
+    return sync(boot, esp, dry, booted, sysroot)
+
+
 def rollback_notes(esp, default, kept, dry):
     lines = [
         "This partition is kept up to date by ps5-bootc-sync. Normally you never touch it,",
         "except to add kernel options to cmdline.txt: those are kept across updates.",
         "",
         f"Boots now: {default.get('title', default['file'])}",
+        "",
+        "After two starts in a row that end in the emergency shell, the steps below are done for you",
+        f"(with one previous deployment here; {AUTO} records it). They are for every other case.",
         "",
     ]
     for e in kept:
@@ -439,6 +486,8 @@ def main():
     ap.add_argument("--cmdline", help="check the running deployment against this kernel command line")
     ap.add_argument("--is-current", action="store_true",
                     help="exit 0 when the boot partition already holds the default deployment; changes nothing")
+    ap.add_argument("--confirm-boot", action="store_true",
+                    help="this start reached the system: clear the record of failed starts, finish an automatic rollback")
     a = ap.parse_args()
 
     booted = open(a.cmdline).read() if a.cmdline and os.path.exists(a.cmdline) else None
@@ -449,6 +498,8 @@ def main():
     if not esp:
         if a.is_current:
             return 1
+        if a.confirm_boot:
+            return 0
         warn_older(read_entries(a.boot), booted, synced=False)
         log(f"boot partition ({a.esp or '/dev/ps5-boot'}) not found: bzImage/initrd.img were not updated; "
             "plug in the boot USB drive and run 'sudo ps5-bootc-sync'")
@@ -456,8 +507,10 @@ def main():
     try:
         if a.is_current:
             return 0 if is_current(a.boot, esp, a.sysroot) else 1
+        if a.confirm_boot:
+            return confirm_boot(a.boot, esp, booted, a.sysroot, a.dry_run)
         if os.path.exists(os.path.join(esp, "path-override.txt")):
-            log("path-override.txt is present: a manual rollback is in progress, leaving the partition alone")
+            log("path-override.txt is present: a rollback is in progress, leaving the partition alone")
             return 0
         return sync(a.boot, esp, a.dry_run, booted, a.sysroot)
     finally:

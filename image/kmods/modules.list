@@ -3,17 +3,17 @@
 # PS5; they are here so nothing Bazzite has is missing. Bazzite builds xpadneo too but doesn't install it.
 # name          repo                                    tag                   commit                                    dir          modules installed (others it builds stay out)
 xone            dlundqvist/xone                         v0.5.8                f2aa9fe01103d7600553b505b298ff0bd47ff280  .            xone_dongle xone_gip xone_gip_chatpad xone_gip_gamepad xone_gip_headset xone_gip_madcatz_glam xone_gip_madcatz_strat xone_gip_pdp_jaguar
-openrazer       openrazer/openrazer                     v3.12.4               1ef8a91712906a89fd332a2ed62bbd105315d6d1  driver       razerkbd razermouse razerkraken razeraccessory
+openrazer       openrazer/openrazer                     v3.12.5               f7626d0003e03a43f7ea8b449140c81426dc3eb2  driver       razerkbd razermouse razerkraken razeraccessory
 v4l2loopback    v4l2loopback/v4l2loopback               v0.15.4               0f9ee86760b7f2bea174b7e3e7a1d38845da0ab4  .            v4l2loopback
 zenergy         BoukeHaarsma23/zenergy                  master                2a40d24d9253298b3b7a7098e07895e72fef291c  .            zenergy
-nct6687d        Fred78290/nct6687d                      main                  3e4861052c5d7931e66b6cb6a6484e733ff8a419  .            nct6687
+nct6687d        Fred78290/nct6687d                      main                  834ff3a184ee29c505976fd783ce4cd01ec85a51  .            nct6687
 wl              rpmfusion/wl-kmod                       6.30.223.271-64       9cbf5bf8d48fcdd05b46e777a0f66e54500ea2be  .            wl
 gcadapter-oc    hannesmann/gcadapter-oc-kmod            v1.4                  b15caee7b39d31402fb768de448e42848c4cd220  .            gcadapter_oc
 new-lg4ff       berarma/new-lg4ff                       v0.5.0                2092db19f7b40854e0427a1b2e39eda9f8d0c3cd  .            hid-logitech-new
 logitech-trueforce mescon/logitech-trueforce-linux-driver v0.43.6             537098b66437afedaf33d15ca1e3e676c0ac7f3d  mainline     hid-logitech-dd
 hid-tmff2       Kimplul/hid-tmff2                       0.83                  f004195a73be722f6384ecae7d98161481151dff  .            hid-tmff-new
 t150            scarburato/t150_driver                  1.0                   f7ecb30c65ee5f7870e921bc0a2354df8e1e8100  hid-t150     hid-t150
-hid-fanatecff   gotzl/hid-fanatecff                     0.2.3                 dd78ef477c0dc90d59291a0197afcea26911fca8  .            hid-fanatec
+hid-fanatecff   gotzl/hid-fanatecff                     0.3.0                 60e2053feb7c529e5774176beae0fd4daa400828  .            hid-fanatec
 hid-hori        LinuxGamesTV/hori_control_systems       1.1.0                 b14c383f28b8589538235221732e4d1f856ef8f8  .            hid-hori
 evdi            DisplayLink/evdi                        v1.15.1               33b7b3c9f7c77157c2b1b0c5a40cebe19b8ba110  module       evdi
 vhba            cdemu/cdemu                             vhba-module-20260313  2b6370745217f1b7ce7b6288303c3e4531add8d0  vhba-module  vhba

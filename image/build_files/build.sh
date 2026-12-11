@@ -44,6 +44,12 @@ for d in "$CTX"/kmods/*/; do
     [ -d "$d" ] || continue
     install -Dm644 -t "/usr/lib/modules/$KVER/extra/$(basename "$d")" "$d"*.ko
 done
+# for the initramfs (90ps5-rollback), built with the modules because this stage has no compiler
+if [ -f "$CTX/kmods/ps5-kexec-load" ]; then
+    install -Dm755 "$CTX/kmods/ps5-kexec-load" /usr/bin/ps5-kexec-load
+else
+    echo "::warning::no ps5-kexec-load: an automatic rollback needs the loader run again"
+fi
 # Bazzite blacklists the kernel's hid_logitech for new-lg4ff: keep the two together, or Logitech wheels have no driver
 if [ -d "$CTX/kmods/new-lg4ff" ]; then
     grep -qsx 'blacklist hid_logitech' /usr/lib/modprobe.d/new-lg4ff.conf || echo 'blacklist hid_logitech' > /usr/lib/modprobe.d/new-lg4ff.conf
@@ -103,6 +109,7 @@ systemctl enable \
     ps5-bt-connectable.service ps5-bt-pro-addr.service \
     ps5-bt-revive.service ps5-bt-import.service ps5-perf.service ps5-first-boot.service \
     ps5-wifi-repair.service ps5-bootc-channel.service ps5-swapfile.service ps5-selinux-relabel.service \
+    ps5-boot-success.service \
     sshd.service
 # The Game Mode hook (/etc/gamescope-session-plus/sessions.d/steam) relies on these in Bazzite's session script
 for k in CLIENT_CONFIG_DIR_ETC post_gamescope_start gamescope_pid; do
@@ -188,10 +195,12 @@ mkdir -p /var/roothome   # /root links here; dracut fails without it
 cp /usr/lib/os-release /tmp/os-release
 sed -Ei '/^((OSTREE_)?(IMAGE_)?VERSION|PRETTY_NAME|BUILD_ID|BOOTLOADER_NAME|IMAGE_ID)=/d' /usr/lib/os-release
 DRACUT_NO_XATTR=1 dracut --no-hostonly --reproducible --zstd --add ostree --add fido2 --add ps5-ostree-path --add ps5-dumps \
+    --add ps5-rollback \
     --kver "$KVER" --force "/usr/lib/modules/$KVER/initramfs.img"
 # the listing goes to a file: piped, grep -q closes the pipe at its match and pipefail turns that into a failure
 lsinitrd "/usr/lib/modules/$KVER/initramfs.img" > /tmp/initramfs.list
-for w in ostree-prepare-root.service.wants/ps5-ostree-path.service initrd.target.wants/ps5-dumps.service; do
+for w in ostree-prepare-root.service.wants/ps5-ostree-path.service initrd.target.wants/ps5-dumps.service \
+    hooks/emergency/20-ps5-rollback-hook.sh usr/bin/ps5-rollback; do
     grep -q "$w" /tmp/initramfs.list || { echo "initramfs without $w"; exit 1; }
 done
 cp /tmp/os-release /usr/lib/os-release

@@ -34,7 +34,10 @@ kernel RPM and the `:vX.Y.Z` image and redoes the disk image and loader.
   reused (`linux-ps5-kernel.inputs`), which saves its 13 minutes. It's named `<version>-viva` (`7.3.8-viva`).
 - The loader only when a file in `loader/` changes (`*.elf.inputs`). A rebuild needs the pinned commit from
   `LOADER_REPO`: if that repository rewrites its history, leave `loader/` byte-identical, comments included, until the
-  pin names a commit it has.
+  pin names a commit it has. That is the case now: soniciso1's repository no longer has `18e3757`, and the ELF built
+  from it for v3.3.1 (sha256 `77f7a6c2...`) is the one every release up to v3.4.6 and from v3.4.10 reuses. Moving the
+  pin means checking that the new base still has everything the image relies on, first of all the dumped files in
+  the initrd (`0005`): the image no longer stages the PS5 Pro GPU firmware from the boot partition.
 
 ## X.Y releases rebase
 

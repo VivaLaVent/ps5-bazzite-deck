@@ -2,6 +2,10 @@
 
 Use this when the console no longer starts from the M.2 and the drive's partition has disappeared, while its files may still be there. Nothing here writes to the drive until the last command, which asks you to type `yes`.
 
+## First: what the console tries by itself
+
+From v3.4.10, with the boot USB drive plugged in: the second start in a row that ends in the emergency shell goes back to the previous version (a `ps5-rollback:` line says so). If that version ends in the emergency shell as well, the update is not the cause, the rollback is undone, and the lines point here: the partition table is the likely reason.
+
 ## Why a normal tool shows nothing
 
 The PS5 uses the first 65536 sectors of the M.2 for its own data. The Linux kernel for the PS5 reads the partition table from sector 65536 and the filesystem starts at sector 67584. `sfdisk`, `fdisk` and `gparted` look at sector 0, so on a working M.2 they report no table.
