@@ -50,6 +50,17 @@ def power_tuning_supported():
     return read(PARAM / "oberon_power_tuning_supported") == "Y"
 
 
+def power_limit_mw():
+    value = read(PARAM / 'oberon_graphics_limit_mw')
+    if value is None:
+        # Earlier qualified kernels supported the original experimental ceiling.
+        return 225000 if power_tuning_supported() else 173000
+    try:
+        return min(225000, max(60000, int(value)))
+    except ValueError:
+        return 173000
+
+
 def flag(value):
     return {'1': 'yes', '0': 'no', 'Y': 'yes', 'N': 'no'}.get(value, 'unavailable')
 
@@ -91,8 +102,10 @@ def status():
     print(f'Actual clock owner:             {s.get("owner", "unavailable").upper()}')
     print(f'CPU / GPU governors:            {cg or "unavailable"} / {gg or "unavailable"}')
     print(f'CPU boost enabled:              {flag(boost)}')
-    print("Adjustable graphics allowance:  " + ("available" if power_tuning_supported() else "unqualified on this revision; stock policy"))
+    print("Adjustable graphics allowance:  " + ("available" if power_tuning_supported() else "unqualified firmware/rail profile; stock policy"))
     print(f'Requested graphics allowance:   {units(read(PARAM / "oberon_graphics_max_mw"), 1000, "W") if power_tuning_supported() else "stock (173 W)"}')
+    if power_tuning_supported():
+        print(f'Hardware-qualified allowance ceiling: {units(str(power_limit_mw()), 1000, "W")}')
     effective = units(s.get('active_graphics_allowance_mw'), 1000, 'W') if s.get('owner') == 'boost' else 'not active (requires BOOST ownership)'
     print(f'Active graphics allowance:      {effective}')
     if s.get('owner') == 'boost' and power_tuning_supported():
@@ -189,10 +202,10 @@ def set_param(action, value):
     if action == 'gpu-watts':
         try:
             w = Decimal(value)
-            if not w.is_finite() or not 60 <= w <= 225 or w * 1000 != (w * 1000).to_integral_value():
+            if not w.is_finite() or not 60 <= w <= Decimal(power_limit_mw()) / 1000 or w * 1000 != (w * 1000).to_integral_value():
                 raise ValueError()
         except (InvalidOperation, ValueError):
-            raise RuntimeError('The experimental kernel accepts 60–225 W, in whole milliwatt increments.')
+            raise RuntimeError(f'Accepted allowance is 60 to {Decimal(power_limit_mw()) / 1000:g} W, in whole milliwatt increments.')
         path, requested = PARAM / 'oberon_graphics_max_mw', str(int(w * 1000))
     elif action == 'adaptive':
         path, requested = PARAM / 'oberon_adaptive_power', {'on': 'Y', 'off': 'N'}[value]
@@ -302,7 +315,7 @@ def main(argv=None):
     sub.add_parser('enable-boost', help=argparse.SUPPRESS)
     sub.add_parser('forget', help='Remove saved settings; leave runtime state unchanged')
     sub.add_parser('mode', help='Select clock policy').add_argument('value', choices=['universal', 'host-performance', 'host-balanced'])
-    sub.add_parser('gpu-watts', help='Requested graphics allowance (60–225 W on the experimental kernel)').add_argument('value')
+    sub.add_parser('gpu-watts', help='Requested graphics allowance (60 W to the hardware-qualified ceiling)').add_argument('value')
     sub.add_parser('adaptive', help='Routine BOOST thermal power regulation').add_argument('value', choices=['on', 'off'])
     sub.add_parser('target', help='Adaptive temperature target in °C').add_argument('value', type=int, choices=range(70, 86), metavar='70-85')
     a = p.parse_args(argv)

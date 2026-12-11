@@ -1,26 +1,37 @@
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
-index 002fae3..c368cb2 100644
+index 002fae3..5680d83 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
-@@ -27,6 +27,17 @@
+@@ -23,10 +23,28 @@
+  *
+  */
+ #include <linux/firmware.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5.h>
++#endif
+ #include "amdgpu.h"
  #include "amdgpu_gfx.h"
  #include "amdgpu_rlc.h"
  
-+/* Only original Oberon uses the new transaction contract. Other IPs retain
-+ * their existing entry/exit semantics. All transaction callers may sleep.
++/* Use checked transactions on compatible non-Pro PS5 GFX IP.
++ * Other IPs retain their entry/exit semantics. Callers may sleep.
 + */
 +static bool oberon_rlc_transactions(struct amdgpu_device *adev)
 +{
++#ifdef CONFIG_X86_PS5
 +	return adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
-+	       adev->pdev->device == 0x13fb && !adev->pdev->revision &&
++	       ps5_oberon_gpu_id(adev->pdev->device) &&
 +	       !amdgpu_ps5_viola_fw(adev) &&
 +	       amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3);
++#else
++	return false;
++#endif
 +}
 +
  /**
   * amdgpu_gfx_rlc_enter_safe_mode - Set RLC into safe mode
   *
-@@ -35,21 +46,35 @@
+@@ -35,21 +53,35 @@
   *
   * Set RLC enter into safe mode if RLC is enabled and haven't in safe mode.
   */
@@ -61,7 +72,7 @@ index 002fae3..c368cb2 100644
  }
  
  /**
-@@ -60,21 +85,154 @@ void amdgpu_gfx_rlc_enter_safe_mode(struct amdgpu_device *adev, int xcc_id)
+@@ -60,21 +92,154 @@ void amdgpu_gfx_rlc_enter_safe_mode(struct amdgpu_device *adev, int xcc_id)
   *
   * Set RLC exit safe mode if RLC is enabled and have entered into safe mode.
   */
@@ -510,20 +521,23 @@ index 31112a0..0c74884 100644
  	}
  
 diff --git a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
-index 8bc001d..21e8093 100644
+index 8bc001d..7a1bf2c 100644
 --- a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
 +++ b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
-@@ -20,6 +20,9 @@
+@@ -20,6 +20,12 @@
   * OTHER DEALINGS IN THE SOFTWARE.
   *
   */
 +#include <linux/moduleparam.h>
 +#include <linux/pci.h>
 +#include <linux/iommu.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5.h>
++#endif
  #include "amdgpu.h"
  #include "hdp_v5_0.h"
  
-@@ -196,6 +199,58 @@ static void hdp_v5_0_get_clockgating_state(struct amdgpu_device *adev,
+@@ -196,6 +202,60 @@ static void hdp_v5_0_get_clockgating_state(struct amdgpu_device *adev,
  		*flags |= AMD_CG_SUPPORT_HDP_SD;
  }
  
@@ -532,30 +546,32 @@ index 8bc001d..21e8093 100644
 +/* Apply this policy only during ordinary HDP initialization.
 + * No live sysfs writes, clock gating, GPUVM or aperture changes.
 + */
-+static void hdp_v5_0_oberon_host_cache(struct amdgpu_device *adev)
++static void hdp_v5_0_ps5_host_cache(struct amdgpu_device *adev)
 +{
 +	const u32 mask = HDP_HOST_PATH_CNTL__WRITE_THROUGH_CACHE_DIS_MASK |
 +			 HDP_HOST_PATH_CNTL__LIN_RD_CACHE_DIS_MASK;
 +	struct iommu_domain *domain;
 +	u32 before, target, after;
 +
++	/* This is the HDP v5.0 backend selected by IP discovery, not a GFX
++	 * or MP1 policy. Viola uses the same Cyan Skillfish HDP backend.
++	 * Keep the PS5 ID and normal hardware-access guards. */
 +	if (adev->pdev->vendor != PCI_VENDOR_ID_ATI ||
-+	    adev->pdev->device != 0x13fb || adev->pdev->revision ||
-+	    amdgpu_ps5_viola_fw(adev) || adev->no_hw_access ||
-+	    amdgpu_sriov_vf(adev) || amdgpu_emu_mode || adev->in_s0ix ||
-+	    amdgpu_ip_version(adev, GC_HWIP, 0) != IP_VERSION(10, 1, 3))
++	    !ps5_gpu_id(adev->pdev->device) ||
++	    adev->asic_type != CHIP_CYAN_SKILLFISH || adev->no_hw_access ||
++	    amdgpu_sriov_vf(adev) || amdgpu_emu_mode || adev->in_s0ix)
 +		return;
 +
 +	before = RREG32_SOC15(HDP, 0, mmHDP_HOST_PATH_CNTL);
 +	if (before == U32_MAX) {
-+		dev_warn(adev->dev, "Oberon HDP host cache inaccessible\n");
++		dev_warn(adev->dev, "PS5 HDP host cache inaccessible\n");
 +		return;
 +	}
 +	domain = iommu_get_domain_for_dev(adev->dev);
 +	if (!domain || domain->type != IOMMU_DOMAIN_IDENTITY ||
 +	    !adev->gart.bo || !adev->gart.bo->tbo.resource ||
 +	    adev->gart.bo->tbo.resource->mem_type != TTM_PL_VRAM) {
-+		dev_warn(adev->dev, "Oberon HDP policy skipped: baseline GART/DMA required\n");
++		dev_warn(adev->dev, "PS5 HDP policy skipped: baseline GART/DMA required\n");
 +		return;
 +	}
 +	target = before | mask;
@@ -570,11 +586,11 @@ index 8bc001d..21e8093 100644
 +	after = RREG32_SOC15(HDP, 0, mmHDP_HOST_PATH_CNTL);
 +	if (after != target) {
 +		/* Do not claim success or write an inaccessible register again. */
-+		dev_warn(adev->dev, "Oberon HDP policy unverified before=%08x target=%08x after=%08x\n",
++		dev_warn(adev->dev, "PS5 HDP policy unverified before=%08x target=%08x after=%08x\n",
 +			 before, target, after);
 +		return;
 +	}
-+	dev_info(adev->dev, "Oberon HDP policy readback before=%08x target=%08x after=%08x changed=%u\n",
++	dev_info(adev->dev, "PS5 HDP policy readback before=%08x target=%08x after=%08x changed=%u\n",
 +		 before, target, after, (unsigned int)(before != after));
 +}
 +#endif
@@ -582,21 +598,31 @@ index 8bc001d..21e8093 100644
  static void hdp_v5_0_init_registers(struct amdgpu_device *adev)
  {
  	u32 tmp;
-@@ -203,6 +258,9 @@ static void hdp_v5_0_init_registers(struct amdgpu_device *adev)
+@@ -203,6 +263,9 @@ static void hdp_v5_0_init_registers(struct amdgpu_device *adev)
  	tmp = RREG32_SOC15(HDP, 0, mmHDP_MISC_CNTL);
  	tmp |= HDP_MISC_CNTL__FLUSH_INVALIDATE_CACHE_MASK;
  	WREG32_SOC15(HDP, 0, mmHDP_MISC_CNTL, tmp);
 +#ifdef CONFIG_X86_PS5
-+	hdp_v5_0_oberon_host_cache(adev);
++	hdp_v5_0_ps5_host_cache(adev);
 +#endif
  }
  
  const struct amdgpu_hdp_funcs hdp_v5_0_funcs = {
 diff --git a/drivers/gpu/drm/amd/amdgpu/nv.c b/drivers/gpu/drm/amd/amdgpu/nv.c
-index 4dd74a3..170b60f 100644
+index 4dd74a3..2e503b5 100644
 --- a/drivers/gpu/drm/amd/amdgpu/nv.c
 +++ b/drivers/gpu/drm/amd/amdgpu/nv.c
-@@ -565,10 +565,11 @@ static void nv_init_doorbell_index(struct amdgpu_device *adev)
+@@ -24,6 +24,9 @@
+ #include <linux/slab.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5.h>
++#endif
+ 
+ #include <drm/amdgpu_drm.h>
+ 
+@@ -565,10 +568,11 @@ static void nv_init_doorbell_index(struct amdgpu_device *adev)
  static int nv_update_umd_stable_pstate(struct amdgpu_device *adev,
  				       bool enter)
  {
@@ -612,7 +638,7 @@ index 4dd74a3..170b60f 100644
  
  	if (adev->gfx.funcs->update_perfmon_mgcg)
  		adev->gfx.funcs->update_perfmon_mgcg(adev, !enter);
-@@ -577,6 +578,7 @@ static int nv_update_umd_stable_pstate(struct amdgpu_device *adev,
+@@ -577,6 +581,7 @@ static int nv_update_umd_stable_pstate(struct amdgpu_device *adev,
  	    amdgpu_device_should_use_aspm(adev))
  		adev->nbio.funcs->enable_aspm(adev, !enter);
  
@@ -620,12 +646,12 @@ index 4dd74a3..170b60f 100644
  	return 0;
  }
  
-@@ -833,6 +835,15 @@ static int nv_common_early_init(struct amdgpu_ip_block *ip_block)
+@@ -833,6 +838,15 @@ static int nv_common_early_init(struct amdgpu_ip_block *ip_block)
  #ifdef CONFIG_X86_PS5
  		/* Hardcode bc250's id. Remove when mesa's patch is widely available. */
  		adev->external_rev_id = 0x84;
 +		if (adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
-+		    adev->pdev->device == 0x13fb && !adev->pdev->revision &&
++		    ps5_oberon_gpu_id(adev->pdev->device) &&
 +		    !amdgpu_ps5_viola_fw(adev) && !adev->no_hw_access &&
 +		    !amdgpu_sriov_vf(adev) &&
 +		    amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3) &&
@@ -637,10 +663,20 @@ index 4dd74a3..170b60f 100644
  		break;
  	case IP_VERSION(10, 3, 6):
 diff --git a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
-index f777862..fef0813 100644
+index f777862..ceabcad 100644
 --- a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
 +++ b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
-@@ -1579,7 +1579,9 @@ static int sdma_v5_0_stop_queue(struct amdgpu_ring *ring)
+@@ -25,6 +25,9 @@
+ #include <linux/firmware.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5.h>
++#endif
+ 
+ #include "amdgpu.h"
+ #include "amdgpu_ucode.h"
+@@ -1579,7 +1582,9 @@ static int sdma_v5_0_stop_queue(struct amdgpu_ring *ring)
  		return -EINVAL;
  
  	i = ring->me;
@@ -651,7 +687,7 @@ index f777862..fef0813 100644
  
  	/* stop queue */
  	sdma_v5_0_gfx_stop(adev, 1 << i);
-@@ -1614,7 +1616,8 @@ static int sdma_v5_0_stop_queue(struct amdgpu_ring *ring)
+@@ -1614,7 +1619,8 @@ static int sdma_v5_0_stop_queue(struct amdgpu_ring *ring)
  	cntl = REG_SET_FIELD(cntl, SDMA0_CNTL, UTC_L1_ENABLE, 0);
  	WREG32(sdma_v5_0_get_reg_offset(adev, i, mmSDMA0_CNTL), cntl);
  err0:
@@ -661,7 +697,7 @@ index f777862..fef0813 100644
  	return r;
  }
  
-@@ -1625,14 +1628,17 @@ static int sdma_v5_0_restore_queue(struct amdgpu_ring *ring)
+@@ -1625,14 +1631,17 @@ static int sdma_v5_0_restore_queue(struct amdgpu_ring *ring)
  	u32 freeze;
  	int r;
  
@@ -681,7 +717,7 @@ index f777862..fef0813 100644
  
  	return r;
  }
-@@ -1822,6 +1828,91 @@ static void sdma_v5_0_update_medium_grain_light_sleep(struct amdgpu_device *adev
+@@ -1822,6 +1831,91 @@ static void sdma_v5_0_update_medium_grain_light_sleep(struct amdgpu_device *adev
  	}
  }
  
@@ -706,7 +742,7 @@ index f777862..fef0813 100644
 +
 +	if (!(adev->cg_flags & AMD_CG_SUPPORT_SDMA_MGCG) ||
 +	    adev->pdev->vendor != PCI_VENDOR_ID_ATI ||
-+	    adev->pdev->device != 0x13fb || adev->pdev->revision ||
++	    !ps5_oberon_gpu_id(adev->pdev->device) ||
 +	    amdgpu_ps5_viola_fw(adev) || adev->no_hw_access ||
 +	    amdgpu_sriov_vf(adev) ||
 +	    amdgpu_ip_version(adev, GC_HWIP, 0) != IP_VERSION(10, 1, 3) ||
@@ -773,7 +809,7 @@ index f777862..fef0813 100644
  static int sdma_v5_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
  					   enum amd_clockgating_state state)
  {
-@@ -1831,6 +1922,10 @@ static int sdma_v5_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
+@@ -1831,6 +1925,10 @@ static int sdma_v5_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
  		return 0;
  
  	switch (amdgpu_ip_version(adev, SDMA0_HWIP, 0)) {

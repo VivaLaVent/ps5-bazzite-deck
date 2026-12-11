@@ -1,5 +1,5 @@
 diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
-index 5da046a..cf67947 100644
+index 5da046a..1ddbabc 100644
 --- a/drivers/cpufreq/ps5-cpufreq.c
 +++ b/drivers/cpufreq/ps5-cpufreq.c
 @@ -6,6 +6,12 @@
@@ -402,7 +402,7 @@ index 5da046a..cf67947 100644
  			pr_info("PS5 Pro: CPU clock control left to the firmware\n");
  			return -ENODEV;
  		}
-+		if (ps5_oberon_governor_id(pdev->device))
++		if (ps5_oberon_gpu_id(pdev->device))
 +			candidate = true;
 +	}
 +	if (candidate) {
@@ -444,7 +444,7 @@ index 5da046a..cf67947 100644
  module_exit(ps5_cpufreq_exit);
  
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
-index 0f85d6a..65c28e6 100644
+index 0f85d6a..cec7619 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 @@ -697,37 +697,110 @@ static ssize_t ps5_gpu_busy_percent_show(struct device *d, struct device_attribu
@@ -576,7 +576,7 @@ index 0f85d6a..65c28e6 100644
 +static bool ps5_gfx_clock_supported(struct amdgpu_device *adev)
 +{
 +	return adev && adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
-+	       adev->pdev->device == 0x13fb && !adev->pdev->revision &&
++	       ps5_oberon_gpu_id(adev->pdev->device) &&
 +	       !amdgpu_ps5_viola_fw(adev) &&
 +	       amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3);
 +}
@@ -865,7 +865,7 @@ index 8b472b0..c4c145c 100644
  	cancel_delayed_work_sync(&data->work);
  	mutex_lock(&data->lock);
 diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
-index 8d4e98f..f3965b0 100644
+index 8d4e98f..0887783 100644
 --- a/drivers/ps5/gpufreq.c
 +++ b/drivers/ps5/gpufreq.c
 @@ -2,11 +2,14 @@
@@ -1034,7 +1034,7 @@ index 8d4e98f..f3965b0 100644
  	stat->busy_time = busy - gf->busy;
  	stat->total_time = ktime_to_ns(ktime_sub(now, gf->stamp));
  	gf->busy = busy;
-@@ -164,6 +247,90 @@ static int ps5_gpufreq_status(struct device *dev,
+@@ -164,6 +247,91 @@ static int ps5_gpufreq_status(struct device *dev,
  	return 0;
  }
  
@@ -1061,7 +1061,8 @@ index 8d4e98f..f3965b0 100644
 +{
 +	/* Fixed-allowance mode retains the legacy 85C protective boundary,
 +	 * or an explicitly lower legacy target. No protection override. */
-+	if (power_policy && !ps5_mp1_thermal_adaptive_enabled())
++	if (power_policy && (!ps5_mp1_thermal_adaptive_enabled() ||
++			     !ps5_mp1_extended_thermal_limits()))
 +		return min(target, 85000);
 +	return power_policy ? (target < 85000 ? target : THERMAL_PROTECT_MAX_MC) :
 +		target - THERMAL_HOLD_MARGIN_MC;
@@ -1125,7 +1126,7 @@ index 8d4e98f..f3965b0 100644
  /* Integral control: settles at the clock that holds temp_limit. */
  static void ps5_gpufreq_thermal(struct work_struct *work)
  {
-@@ -173,24 +340,73 @@ static void ps5_gpufreq_thermal(struct work_struct *work)
+@@ -173,24 +341,73 @@ static void ps5_gpufreq_thermal(struct work_struct *work)
  	int target = READ_ONCE(temp_limit) * 1000;
  	unsigned int delay = PS5_THERMAL_MS;
  	int temp, limit;
@@ -1210,7 +1211,7 @@ index 8d4e98f..f3965b0 100644
  	}
  	queue_delayed_work(system_freezable_power_efficient_wq, &gf->thermal,
  			   msecs_to_jiffies(delay));
-@@ -228,6 +444,17 @@ void ps5_gpufreq_resync(void)
+@@ -228,6 +445,17 @@ void ps5_gpufreq_resync(void)
  
  static void ps5_gpufreq_forget(void *data)
  {
@@ -1228,7 +1229,7 @@ index 8d4e98f..f3965b0 100644
  	WRITE_ONCE(ps5_gpufreq_one, NULL);
  }
  
-@@ -282,6 +509,14 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
+@@ -282,6 +510,14 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
  				     &ps5_gpufreq_ondemand);
  	if (IS_ERR(df))
  		return dev_err_probe(dev, PTR_ERR(df), "devfreq failed\n");
@@ -1243,7 +1244,7 @@ index 8d4e98f..f3965b0 100644
  
  	INIT_DELAYED_WORK(&gf->thermal, ps5_gpufreq_thermal);
  	ret = devm_add_action_or_reset(dev, ps5_gpufreq_stop_thermal, gf);
-@@ -289,7 +524,7 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
+@@ -289,7 +525,7 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
  		return ret;
  	queue_delayed_work(system_freezable_power_efficient_wq, &gf->thermal, 0);
  
@@ -1252,7 +1253,7 @@ index 8d4e98f..f3965b0 100644
  	if (ret)
  		return ret;
  	WRITE_ONCE(ps5_gpufreq_one, gf);
-@@ -305,6 +540,11 @@ static int ps5_gpufreq_resume(struct device *dev)
+@@ -305,6 +541,11 @@ static int ps5_gpufreq_resume(struct device *dev)
  	struct ps5_gpufreq *gf = dev_get_drvdata(dev);
  
  	mutex_lock(&gf->lock);
@@ -1265,7 +1266,7 @@ index 8d4e98f..f3965b0 100644
  	mutex_unlock(&gf->lock);
  	return 0;
 diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
-index e225c65..a54df2a 100644
+index e225c65..3b97014 100644
 --- a/drivers/ps5/mp1.c
 +++ b/drivers/ps5/mp1.c
 @@ -3,6 +3,16 @@
@@ -1327,7 +1328,7 @@ index e225c65..a54df2a 100644
   */
  static struct mutex *mp1_mbox_lock(void)
  {
-@@ -482,45 +494,273 @@ DEFINE_FREE(mp1_mbox_unlock, struct mutex *, if (_T) mutex_unlock(_T))
+@@ -482,45 +494,284 @@ DEFINE_FREE(mp1_mbox_unlock, struct mutex *, if (_T) mutex_unlock(_T))
  
  static int mp1fw_waitmsg(u32 reg, u8 msgid)
  {
@@ -1391,8 +1392,8 @@ index e225c65..a54df2a 100644
 +module_param_cb(oberon_power_tuning_supported, &clock_power_tuning_ops, &clock_power_tuning, 0444);
 +MODULE_PARM_DESC(oberon_power_tuning_supported, "Rail-qualified adjustable graphics allowance available");
 +static bool demand_governor_running;
-+/* Bounded budget controller, only on the original checked
-+ * demand governor. No new public raw firmware interface. */
++/* Bounded budget controller for the checked, rail-qualified demand governor.
++ * All qualified non-Pro boards expose the same experimental operator ceiling. */
 +#define GFX_ALLOWANCE_STOCK_MW 173000U
 +#define GFX_ALLOWANCE_EXPERIMENTAL_MAX_MW 225000U /* Experimental operator ceiling; stock default unchanged. */
 +#define GFX_ALLOWANCE_MIN_MW 60000U
@@ -1400,8 +1401,22 @@ index e225c65..a54df2a 100644
 +#define POWER_HOT_MS 3000
 +static unsigned int oberon_boost_target_c = 85;
 +static unsigned int oberon_graphics_max_mw = GFX_ALLOWANCE_STOCK_MW;
-+static bool oberon_adaptive_power = true;
++static unsigned int clock_power_limit_mw = GFX_ALLOWANCE_STOCK_MW;
++static bool clock_extended_thermal;
++static const struct kernel_param_ops clock_power_limit_ops = { .get = param_get_uint };
++module_param_cb(oberon_graphics_limit_mw, &clock_power_limit_ops, &clock_power_limit_mw, 0444);
++MODULE_PARM_DESC(oberon_graphics_limit_mw, "Read-only hardware-qualified graphics allowance ceiling in mW");
 +
++bool ps5_mp1_extended_thermal_limits(void)
++{
++	return READ_ONCE(clock_extended_thermal);
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_extended_thermal_limits);
++static bool oberon_adaptive_power = true;
+ 
+-	if (mp1fw_waitmsg(MP1_C2PMSG_90, msgid)) {
+-		pr_err("[MP1ERROR] : %s: Error : busy msgid=0x%X, arg=0x%08X\n", __func__, msgid, msg->arg);
+-		return -EBUSY;
 +static int thermal_adaptive_set(const char *val, const struct kernel_param *kp)
 +{
 +	if (system_state < SYSTEM_RUNNING)
@@ -1416,10 +1431,7 @@ index e225c65..a54df2a 100644
 +};
 +module_param_cb(oberon_adaptive_power, &thermal_adaptive_ops, &oberon_adaptive_power, 0644);
 +MODULE_PARM_DESC(oberon_adaptive_power, "Routine adaptive graphics allowance regulation (default Y); protective fallback always active");
- 
--	if (mp1fw_waitmsg(MP1_C2PMSG_90, msgid)) {
--		pr_err("[MP1ERROR] : %s: Error : busy msgid=0x%X, arg=0x%08X\n", __func__, msgid, msg->arg);
--		return -EBUSY;
++
 +bool ps5_mp1_thermal_adaptive_enabled(void)
 +{
 +	return READ_ONCE(oberon_adaptive_power);
@@ -1444,7 +1456,7 @@ index e225c65..a54df2a 100644
 +	guard(mutex)(&mp1_mbox_mutex);
 +	if (!clock_power_tuning || !ps5_mp1_autonomous_available())
 +		return -ENODEV;
-+	return param_set_uint_minmax(val, kp, GFX_ALLOWANCE_MIN_MW, GFX_ALLOWANCE_EXPERIMENTAL_MAX_MW);
++	return param_set_uint_minmax(val, kp, GFX_ALLOWANCE_MIN_MW, clock_power_limit_mw);
 +}
 +static const struct kernel_param_ops power_target_ops = {
 +	.set = power_target_set, .get = param_get_uint,
@@ -1455,7 +1467,7 @@ index e225c65..a54df2a 100644
 +module_param_cb(oberon_boost_target_c, &power_target_ops, &oberon_boost_target_c, 0644);
 +MODULE_PARM_DESC(oberon_boost_target_c, "BOOST thermal regulation target in C (70-85, default 85)");
 +module_param_cb(oberon_graphics_max_mw, &power_max_ops, &oberon_graphics_max_mw, 0644);
-+MODULE_PARM_DESC(oberon_graphics_max_mw, "Requested graphics allowance ceiling in mW (60000-225000, stock default 173000; above-stock experimental)");
++MODULE_PARM_DESC(oberon_graphics_max_mw, "Requested graphics allowance in mW (60000 to hardware-qualified limit, stock default 173000)");
 +static struct power_control {
 +	u32 budget_mw, average_mw, samples[POWER_SAMPLE_COUNT];
 +	u32 observed_ceiling_mw;
@@ -1527,7 +1539,7 @@ index e225c65..a54df2a 100644
 +
 +static bool oberon_mbox_stats;
 +module_param_named(oberon_mbox_stats, oberon_mbox_stats, bool, 0444);
-+MODULE_PARM_DESC(oberon_mbox_stats, "Observe original Oberon MP1 transaction counts and durations");
++MODULE_PARM_DESC(oberon_mbox_stats, "Observe Oberon MP1 transaction counts and durations");
 +
 +struct mp1_stats_stat {
 +	u64 attempts, issued, ok, errors;
@@ -1628,7 +1640,7 @@ index e225c65..a54df2a 100644
  	if (resp != 1) {
  		pr_err("[MP1ERROR] : %s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
  		return -EINVAL;
-@@ -532,23 +772,66 @@ static int mp1fw_sendmsg(struct mp1_msg *msg, u8 msgid)
+@@ -532,23 +783,66 @@ static int mp1fw_sendmsg(struct mp1_msg *msg, u8 msgid)
  	return 0;
  }
  
@@ -1707,7 +1719,7 @@ index e225c65..a54df2a 100644
  	if ((msgid != 0x75 && resp != 1) || (msgid == 0x75 && resp != 1 && resp != 0xf8)) {
  		printk("[MP1ERROR] : %s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
  		return -EINVAL;
-@@ -560,6 +843,27 @@ static int mp1fw_test_sendmsg(struct mp1_msg *msg, uint8_t msgid)
+@@ -560,6 +854,27 @@ static int mp1fw_test_sendmsg(struct mp1_msg *msg, uint8_t msgid)
  	return 0;
  }
  
@@ -1735,7 +1747,7 @@ index e225c65..a54df2a 100644
  static int mp1_set_wc_cpu(int mode)
  {
  	struct mp1_msg msg = {};
-@@ -572,7 +876,8 @@ static int mp1_get_wc_cpu(int *mode)
+@@ -572,7 +887,8 @@ static int mp1_get_wc_cpu(int *mode)
  	struct mp1_msg msg = {};
  	int ret;
  	ret = mp1fw_test_sendmsg(&msg, 0x9c);
@@ -1745,7 +1757,7 @@ index e225c65..a54df2a 100644
  	return ret;
  }
  
-@@ -605,18 +910,46 @@ int mp1_set_sleep_entry(void)
+@@ -605,18 +921,46 @@ int mp1_set_sleep_entry(void)
  }
  EXPORT_SYMBOL(mp1_set_sleep_entry);
  
@@ -1798,7 +1810,7 @@ index e225c65..a54df2a 100644
  	ps5_gpufreq_resync();
  	return ret;
  }
-@@ -644,6 +977,432 @@ int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_m
+@@ -644,6 +988,432 @@ int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_m
  }
  EXPORT_SYMBOL_GPL(mp1_boost_enter);
  
@@ -2155,7 +2167,9 @@ index e225c65..a54df2a 100644
 +}
 +DEFINE_SHOW_ATTRIBUTE(clock_policy);
 +
-+static bool mp1_original_oberon(void)
++/* The higher software thermal retention boundary is independently qualified.
++ * Do not couple it to the operator-selectable graphics allowance. */
++static bool mp1_extended_thermal_board(void)
 +{
 +	struct pci_dev *gpu;
 +	bool supported;
@@ -2183,7 +2197,7 @@ index e225c65..a54df2a 100644
 +			pci_dev_put(gpu);
 +			return false;
 +		}
-+		candidate |= ps5_oberon_governor_id(gpu->device);
++		candidate |= ps5_oberon_gpu_id(gpu->device);
 +	}
 +	if (!candidate)
 +		return false;
@@ -2217,21 +2231,19 @@ index e225c65..a54df2a 100644
 +	clock_owner = exit_ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_HOST;
 +	ret = exit_ret ?: clock_query_checked_locked(&mhz);
 +	clock_faulted = !!ret;
-+	/* Additional IDs use stock settings and the existing thermal limiter.
-+	 * Rail monitoring and adjustable budgets remain original-revision only. */
-+	clock_power_tuning = !ret && mp1_original_oberon();
++	/* The separate rail monitor must complete its firmware and ownership
++	 * checks before adjustable allowance support is published. */
 +	WRITE_ONCE(clock_policy_active, true);
 +	if (ret)
 +		pr_warn("Oberon: initial clock qualification failed (%d); autonomous mode blocked\n", ret);
 +	else
-+		pr_info("Oberon: checked clock policy available, power tuning %s\n",
-+			clock_power_tuning ? "available" : "unqualified (stock only)");
++		pr_info("Oberon: checked clock policy available\n");
 +}
 +
  static int mp1_bapm_set_gfx_cacw(int index, int weight)
  {
  	struct mp1_msg msg = {};
-@@ -775,6 +1534,9 @@ int ps5_mp1_request_gfxclk(u32 mhz)
+@@ -775,6 +1545,9 @@ int ps5_mp1_request_gfxclk(u32 mhz)
  {
  	struct mp1_msg msg = { .arg = mhz };
  
@@ -2241,7 +2253,7 @@ index e225c65..a54df2a 100644
  	return mp1fw_sendmsg(&msg, PPSMC_MSG_RequestGfxclk);
  }
  EXPORT_SYMBOL(ps5_mp1_request_gfxclk);
-@@ -784,6 +1546,10 @@ int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp)
+@@ -784,6 +1557,10 @@ int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp)
  	struct mp1_msg msg = { .arg = arg };
  	int ret;
  
@@ -2252,7 +2264,7 @@ index e225c65..a54df2a 100644
  	ret = mp1fw_sendmsg(&msg, msgid);
  	if (!ret && resp)
  		*resp = msg.resp_val;
-@@ -837,6 +1603,9 @@ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -837,6 +1614,9 @@ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	case MP1_BOOST_ENTER:
  	{
  		u32 params[5];
@@ -2262,7 +2274,7 @@ index e225c65..a54df2a 100644
  		params[0] = 0x0;
  		params[1] = 0x449cd;
  		params[2] = (GPU_MHZ_MIN << 16) | CPU_MHZ_MIN;
-@@ -846,6 +1615,8 @@ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -846,6 +1626,8 @@ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	}
  
  	case MP1_BOOST_EXIT:
@@ -2271,7 +2283,7 @@ index e225c65..a54df2a 100644
  		return mp1_universal_mode_exit();
  
  	case MP1_GET_SMU_VERSION:
-@@ -879,12 +1650,855 @@ static struct miscdevice mp1_misc_device = {
+@@ -879,12 +1661,872 @@ static struct miscdevice mp1_misc_device = {
  	.fops = &mp1_fops,
  };
  
@@ -2974,11 +2986,11 @@ index e225c65..a54df2a 100644
 +{
 +	int ret;
 +
-+	if (!mp1_original_oberon() || mp1_viola) {
-+		pr_warn("Oberon telemetry: unsupported GPU revision\n");
++	/* IDs alone cannot qualify the telemetry protocol. telemetry_start()
++	 * still requires the exact known SMU/interface profile, idle report
++	 * buffer and acknowledged ownership before publishing any sensors. */
++	if (!clock_candidate() || mp1_viola)
 +		return;
-+	}
-+	WRITE_ONCE(telemetry_supported, true);
 +	ret = register_pm_notifier(&telemetry_pm_nb);
 +	if (ret)
 +		goto fail;
@@ -2999,6 +3011,23 @@ index e225c65..a54df2a 100644
 +		mp1_hwmon = NULL;
 +		telemetry_stop();
 +		goto fail;
++	}
++	WRITE_ONCE(telemetry_supported, true);
++	/* Every matching non-Pro board with the known rail protocol may use
++	 * the experimental allowance range. Stock remains the default.
++	 * Thermal retention qualification is independent of that range. */
++	if (ps5_mp1_autonomous_available()) {
++		guard(mutex)(&mp1_mbox_mutex);
++		clock_power_limit_mw = GFX_ALLOWANCE_EXPERIMENTAL_MAX_MW;
++		WRITE_ONCE(clock_extended_thermal, mp1_extended_thermal_board());
++		if (oberon_graphics_max_mw > clock_power_limit_mw) {
++			pr_warn("Oberon: requested allowance clamped to %u mW on this board\n",
++				clock_power_limit_mw);
++			oberon_graphics_max_mw = clock_power_limit_mw;
++		}
++		WRITE_ONCE(clock_power_tuning, true);
++		pr_info("Oberon: checked power policy available, ceiling %u mW\n",
++			clock_power_limit_mw);
 +	}
 +	return;
 +fail:
@@ -3089,7 +3118,7 @@ index e225c65..a54df2a 100644
 +
 +static void mp1_stats_enable(void)
 +{
-+	if (oberon_mbox_stats && IS_ENABLED(CONFIG_DEBUG_FS) && mp1_original_oberon())
++	if (oberon_mbox_stats && IS_ENABLED(CONFIG_DEBUG_FS) && clock_candidate())
 +		WRITE_ONCE(mp1_stats_active, true);
 +}
 +
@@ -3128,7 +3157,7 @@ index e225c65..a54df2a 100644
  
  	pr_info("Set BAPM params\n");
  	mp1_get_wc_cpu(&mode);
-@@ -894,14 +2508,27 @@ static int __init mp1_init(void)
+@@ -894,14 +2536,27 @@ static int __init mp1_init(void)
  	mp1_set_bapm_param_set_all(&bapm_param_set_2);
  
  	ret = misc_register(&mp1_misc_device);
@@ -3158,23 +3187,28 @@ index e225c65..a54df2a 100644
  	mp1_universal_mode_exit();
  }
 diff --git a/include/linux/ps5.h b/include/linux/ps5.h
-index 313fd00..95d87a7 100644
+index 313fd00..a9fe40a 100644
 --- a/include/linux/ps5.h
 +++ b/include/linux/ps5.h
-@@ -19,6 +19,12 @@ static inline bool ps5_is_viola(u16 device)
+@@ -19,6 +19,17 @@ static inline bool ps5_is_viola(u16 device)
  	return device == 0x13da || device == 0x13dc;
  }
  
-+/* Autonomous governor candidates; other hardware features have separate gates. */
-+static inline bool ps5_oberon_governor_id(u16 device)
++/* Non-Pro PS5 GPU IDs; individual features still check their own IP/firmware. */
++static inline bool ps5_oberon_gpu_id(u16 device)
 +{
 +	return device == 0x13fb || device == 0x13fc || device == 0x13db;
++}
++
++static inline bool ps5_gpu_id(u16 device)
++{
++	return ps5_oberon_gpu_id(device) || ps5_is_viola(device);
 +}
 +
  struct pci_dev;
  
  struct hdmi_drm_infoframe;
-@@ -184,6 +190,38 @@ int mp1_set_sleep_entry(void);
+@@ -184,6 +195,39 @@ int mp1_set_sleep_entry(void);
  int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_mhz_max);
  int mp1_boost_exit(void);
  
@@ -3207,13 +3241,14 @@ index 313fd00..95d87a7 100644
 +bool ps5_mp1_power_active(void);
 +int ps5_mp1_power_tick(int temp, int safety_target);
 +bool ps5_mp1_thermal_adaptive_enabled(void);
++bool ps5_mp1_extended_thermal_limits(void);
 +void ps5_mp1_thermal_cooldown_report(unsigned int mask, unsigned int elapsed_ms,
 +				int temp_mc, int limit_mhz);
 +
  extern struct mutex ps5_mp1_q0_lock;
  
  ktime_t amdgpu_ps5_get_gfx_busy_ns(struct pci_dev *pdev);
-@@ -196,6 +234,10 @@ void ps5_mp1_viola_init(void);
+@@ -196,6 +240,10 @@ void ps5_mp1_viola_init(void);
  void mp1_viola_enable_wgps(void);
  int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp);
  int ps5_mp1_query_gfxclk(u32 *mhz);

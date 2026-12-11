@@ -187,6 +187,39 @@ class Governor(unittest.TestCase):
                 settings.wait_ready()
             self.assertEqual(sleep.call_count,30)
 
+    def test_power_limit_from_kernel(self):
+        with patch.object(settings,'read',return_value='173000'):
+            self.assertEqual(settings.power_limit_mw(),173000)
+        with patch.object(settings,'read',return_value='225000'):
+            self.assertEqual(settings.power_limit_mw(),225000)
+        with patch.object(settings,'read',return_value=None),patch.object(settings,'power_tuning_supported',return_value=True):
+            self.assertEqual(settings.power_limit_mw(),225000)
+        with patch.object(settings,'read',return_value='invalid'):
+            self.assertEqual(settings.power_limit_mw(),173000)
+
+    def test_reported_stock_ceiling_blocks_above_stock(self):
+        with patch.object(settings,'power_tuning_supported',return_value=True),patch.object(settings,'power_limit_mw',return_value=173000),patch.object(settings.Path,'exists',return_value=True),patch.object(settings,'write') as write:
+            with self.assertRaisesRegex(RuntimeError,'173 W'):
+                settings.set_param('gpu-watts','200')
+            write.assert_not_called()
+        with patch.object(settings,'power_tuning_supported',return_value=True),patch.object(settings,'power_limit_mw',return_value=173000),patch.object(settings.Path,'exists',return_value=True),patch.object(settings,'read',return_value='173000'),patch.object(settings,'write') as write,contextlib.redirect_stdout(io.StringIO()):
+            settings.set_param('gpu-watts','173')
+            write.assert_called_once_with(settings.PARAM/'oberon_graphics_max_mw','173000')
+
+    def test_qualified_ceiling_accepts_explicit_extended_requests(self):
+        for watts in ('173', '200', '225'):
+            with self.subTest(watts=watts),patch.object(settings,'power_tuning_supported',return_value=True),patch.object(settings,'power_limit_mw',return_value=225000),patch.object(settings.Path,'exists',return_value=True),patch.object(settings,'read',return_value=str(int(watts)*1000)),patch.object(settings,'write') as write,contextlib.redirect_stdout(io.StringIO()):
+                settings.set_param('gpu-watts',watts)
+                write.assert_called_once_with(settings.PARAM/'oberon_graphics_max_mw',str(int(watts)*1000))
+        with patch.object(settings,'power_tuning_supported',return_value=True),patch.object(settings,'power_limit_mw',return_value=225000),patch.object(settings.Path,'exists',return_value=True),patch.object(settings,'write') as write:
+            with self.assertRaisesRegex(RuntimeError,'225 W'):
+                settings.set_param('gpu-watts','226')
+            write.assert_not_called()
+        with patch.object(settings,'power_tuning_supported',return_value=False),patch.object(settings.Path,'exists',return_value=True),patch.object(settings,'write') as write:
+            with self.assertRaises(RuntimeError):
+                settings.set_param('gpu-watts','225')
+            write.assert_not_called()
+
     def test_boot_unit_and_doc_conventions(self):
         unit=(IMAGE/'etc/systemd/system/ps5-perf.service').read_text()
         self.assertIn('After=systemd-modules-load.service sys-kernel-debug.mount',unit)
@@ -213,6 +246,12 @@ class Governor(unittest.TestCase):
             conf.write_text('ENABLED=1\nCPU_BOOST=1\nPRO_BOOST=0\n'); cap.write_text('N\n'); self.assertIn('backend: boot-default',run('boot')); self.assertIn('backend: status',run('status')); self.assertNotIn('backend:',run('apply'))
             cap.unlink(); self.assertNotIn('backend:',run('boot')); self.assertNotIn('backend:',run('status'))
             cap.write_text('N\n'); pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:9999"\n'); self.assertNotIn('backend:',run('boot'))
+            for device in ('13fb','13fc','13db'):
+                pci.write_text(f'#!/bin/sh\necho "20:00.0 0300: 1002:{device}"\n')
+                for capability in ('Y','N'):
+                    cap.write_text(capability+'\n')
+                    self.assertIn('backend: boot-default',run('boot'))
+                    self.assertIn('backend: status',run('status'))
             cap.write_text('Y\n'); pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:13da"\n'); self.assertNotIn('backend:',run('boot'))
             pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:13dc"\n'); self.assertNotIn('backend:',run('boot'))
 

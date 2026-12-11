@@ -1,17 +1,20 @@
 diff --git a/arch/x86/kernel/acpi/boot.c b/arch/x86/kernel/acpi/boot.c
-index ceba24f..0b42d8b 100644
+index ceba24f..22f31c4 100644
 --- a/arch/x86/kernel/acpi/boot.c
 +++ b/arch/x86/kernel/acpi/boot.c
-@@ -9,6 +9,8 @@
+@@ -9,6 +9,11 @@
  
  #include <linux/init.h>
  #include <linux/acpi.h>
 +#include <linux/oberon-acpi.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5.h>
++#endif
 +#include <linux/string.h>
  #include <linux/acpi_pmtmr.h>
  #include <linux/efi.h>
  #include <linux/cpumask.h>
-@@ -28,6 +30,9 @@
+@@ -28,6 +33,9 @@
  #include <asm/e820/api.h>
  #include <asm/irqdomain.h>
  #include <asm/pci_x86.h>
@@ -21,12 +24,12 @@ index ceba24f..0b42d8b 100644
  #include <asm/io_apic.h>
  #include <asm/apic.h>
  #include <asm/io.h>
-@@ -1640,6 +1645,145 @@ int __init early_acpi_boot_init(void)
+@@ -1640,6 +1648,144 @@ int __init early_acpi_boot_init(void)
  	return 0;
  }
  
 +#ifdef CONFIG_X86_PS5
-+/* Compatibility for the captured original Oberon SIE/PPR legacy-register stub.
++/* Compatibility for the matched Oberon SIE/PPR legacy-register stub.
 + * This is not a claim that the firmware implements reduced ACPI sleep.
 + * Never synthesize an SCI, change raw tables or ignore a failed IRQ request.
 + */
@@ -133,13 +136,12 @@ index ceba24f..0b42d8b 100644
 +static bool __init oberon_acpi_hardware(void)
 +{
 +#ifdef CONFIG_PCI_DIRECT
-+	/* The captured original GPU is at 0000:20:00.0. Fail closed if
-+	 * early PCI access is unavailable or this identity differs.
-+	 */
++	/* The PS5 GPU is at 0000:20:00.0 on the captured platform. Require
++	 * a known non-Pro ID here, then the complete FADT/MADT match below.
++	 * Do not reject a board only because its PCI revision differs. */
 +	return early_pci_allowed() &&
 +	       read_pci_config_16(0x20, 0, 0, PCI_VENDOR_ID) == PCI_VENDOR_ID_ATI &&
-+	       read_pci_config_16(0x20, 0, 0, PCI_DEVICE_ID) == 0x13fb &&
-+	       read_pci_config_byte(0x20, 0, 0, PCI_REVISION_ID) == 0;
++	       ps5_oberon_gpu_id(read_pci_config_16(0x20, 0, 0, PCI_DEVICE_ID));
 +#else
 +	return false;
 +#endif
@@ -167,7 +169,7 @@ index ceba24f..0b42d8b 100644
  int __init acpi_boot_init(void)
  {
  	/* those are executed after early-quirks are executed */
-@@ -1662,6 +1806,7 @@ int __init acpi_boot_init(void)
+@@ -1662,6 +1808,7 @@ int __init acpi_boot_init(void)
  	 * Process the Multiple APIC Description Table (MADT), if present
  	 */
  	acpi_process_madt();
