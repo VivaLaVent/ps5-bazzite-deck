@@ -1,6 +1,6 @@
 # What the loader reads from the USB drive
 
-bazzite-bootc-loader ([soniciso1's ps5-linux-loader](https://github.com/soniciso1/ps5-linux-loader) + `loader/patches`) doesn't know about bootc. It looks for
+bazzite-bootc-loader ([the official ps5-linux-loader](https://github.com/ps5-linux/ps5-linux-loader) + `loader/patches`) doesn't know about bootc. It looks for
 fixed file names on the USB drive's FAT partition (the EFI partition of this image, labelled `boot`), in
 `/mnt/usb0/` to `/mnt/usb3/` and their `PS5/Linux/` subfolders, then in `/data/PS5/Linux/` on the console's
 own storage. Everything below is written by
@@ -17,6 +17,7 @@ and in the release notes.
 | `ostree/<id>/vmlinuz`, `initramfs.img`, `cmdline.txt` | you, for a manual rollback | the other deployments bootc keeps (normally the previous one); `<id>` is 12 hex characters |
 | `path-override.txt` | loader | absent normally. Its presence means a rollback, by hand or automatic: `bzImage=ostree/<id>/vmlinuz` and `initrd.img=ostree/<id>/initramfs.img`, and `ps5-bootc-sync` leaves the partition alone |
 | `ROLLBACK.txt` | you | how to start the previous deployment from a PC |
+| `lowmem_reclaim.txt` | loader | absent normally. Containing `tmr` on a 13.60 base or Slim retail console: the 1008 MiB at `0x01000000` the loader keeps reserved becomes RAM, except the trusted memory regions (TMRs) inside it, which the loader reads at wake on every boot. If it can't read them, the range stays reserved. Not written by `ps5-bootc-sync`; delete it to go back |
 | `ps5-auto-rollback.txt` | `ps5-rollback` (initramfs), `ps5-bootc-sync --confirm-boot` | absent normally. First line: `failed N` (N starts in a row ended in the emergency shell), `rolled-back <id>` (the second one wrote `path-override.txt` and `cmdline.txt.bak` as `ROLLBACK.txt` describes) or `gave-up` (the previous deployment failed too and the rollback was undone). Removed by the next start that reaches the system, which after a rollback also runs `bootc rollback` and removes `path-override.txt`. A `path-override.txt` without this file is yours and is never touched |
 | `lib/` | Linux, after `/run/ps5` | Wi-Fi and PS5 Pro GPU firmware the loader dumps next to the `initrd.img` it loaded |
 | `ps5-bt-sync.json` | `ps5-bt-import`, after `/run/ps5` | written by the loader at every start next to the `initrd.img` it loaded: the PS5 system's active Bluetooth pairings, with their keys. Imported into BlueZ and deleted before Bluetooth starts; deleted without import while the Linux-only Bluetooth address is on |

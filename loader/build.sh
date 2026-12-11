@@ -1,5 +1,5 @@
 #!/bin/bash
-# bazzite-bootc-loader: soniciso1's ps5-linux-loader (PS5 Pro GPU firmware offsets) + loader/patches.
+# bazzite-bootc-loader: the official ps5-linux-loader (with soniciso1's PS5 Pro GPU firmware offsets, #107) + loader/patches.
 #   bash loader/build.sh [TAG]
 set -euo pipefail
 
