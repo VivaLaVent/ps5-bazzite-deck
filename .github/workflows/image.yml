@@ -149,23 +149,3 @@ jobs:
             sleep $((i * 30))
           done
           exit 1
-
-      - name: Post to Discord
-        if: github.event_name != 'pull_request' && matrix.channel != 'release'
-        env:
-          HOOK: ${{ secrets.DISCORD_BOOTC_WEBHOOK }}
-          DIGEST: ${{ steps.push.outputs.digest }}
-          VERSION: ${{ steps.build.outputs.version }}
-          CHANNEL: ${{ matrix.channel }}
-          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          [ -n "$HOOK" ] || exit 0
-          DECK=$(git describe --tags --always)
-          [ "$GITHUB_EVENT_NAME" = schedule ] && KIND="Weekly update" || KIND="Update"
-          [ "$CHANNEL" = beta ] && LABEL=Beta || LABEL=Stable
-          jq -n --arg v "$VERSION" --arg u "$URL" --arg deck "$DECK" --arg digest "$DIGEST" --arg repo "$GITHUB_REPOSITORY" \
-                --arg kind "$KIND" --arg kernel "$KERNEL_FROM" --arg label "$LABEL" --arg ch "$CHANNEL" '
-            {embeds: [{title: "\($kind) for \($label): \($v)", url: $u, color: 3447003,
-              description: "Bazzite\u0027s latest base updates, the kernel of \($kernel), and the PS5 files as of \($deck).\n\nOn the console: `sudo bootc upgrade`, then restart and start with bazzite-bootc-loader.\nBack to the previous image: `sudo bootc rollback`, then power off and start with the loader.\n\nDigest `\($digest)`",
-              footer: {text: "\($repo) • :\($ch)"}}]}' |
-            curl -sSf -H 'Content-Type: application/json' -d @- "$HOOK"

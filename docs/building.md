@@ -130,8 +130,7 @@ signed.
 ## GitHub setup
 
 - Settings → Actions → General → Workflow permissions: *Read and write*.
-- Secrets: `SIGNING_SECRET` (cosign key) and three Discord webhooks: `DISCORD_RELEASES_WEBHOOK` (stable releases),
-  `DISCORD_PRERELEASE_WEBHOOK` (pre-releases) and `DISCORD_BOOTC_WEBHOOK` (releases and image builds, in
-  `#bazzite-bootc-testing`).
+- Secrets: `SIGNING_SECRET` (cosign key) and two Discord webhooks: `DISCORD_RELEASES_WEBHOOK` (stable releases) and
+  `DISCORD_PRERELEASE_WEBHOOK` (pre-releases).
 - The image keeps its name, `ghcr.io/vivalavent/ps5-bazzite-bootc`, so consoles keep updating. Its package
   settings → *Manage Actions access* → add ps5-bazzite-deck with the *Write* role.

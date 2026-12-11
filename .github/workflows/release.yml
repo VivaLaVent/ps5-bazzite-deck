@@ -194,20 +194,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}
         run: gh workflow run discord-release.yml --repo "$GITHUB_REPOSITORY" -f tag="$TAG"
-      - name: Post to the bootc testing channel
-        if: needs.disk.result == 'success' && needs.loader.result == 'success'
-        env:
-          HOOK: ${{ secrets.DISCORD_BOOTC_WEBHOOK }}
-          TAG: ${{ needs.meta.outputs.tag }}
-          URL: https://github.com/${{ github.repository }}/releases/tag/${{ needs.meta.outputs.tag }}
-        run: |
-          [ -n "$HOOK" ] || exit 0
-          post() { curl -sSf -H 'Content-Type: application/json' -d @- "$HOOK"; }
-          jq -n --arg tag "$TAG" --arg u "$URL" --arg repo "$GITHUB_REPOSITORY" '
-            {embeds: [{title: "New release: \($tag)", url: $u, color: 3447003,
-              description: "The disk image and `bazzite-bootc-loader-\($tag).elf` are attached to the release.\n\nNew install: extract the `.7z.001` with 7-Zip, flash the `.img` with balenaEtcher or `dd`, start it with the loader.\nAlready installed: switch to the Beta channel (Settings → System → OS Update Channel) or run `sudo bootc switch ghcr.io/vivalavent/ps5-bazzite-bootc:beta`, then restart and start with this release\u0027s loader (`sudo bootc rollback` goes back).\n\nReport results here with `sudo bootc status` and `ps5-report`.",
-              footer: {text: "\($repo) • \($tag)"}}]}' |
-            post || echo "::warning::bootc webhook post failed; the release is fine, check the DISCORD_BOOTC_WEBHOOK secret"
       - name: Report missing parts
         if: needs.kernel.result != 'success' || needs.loader.result != 'success' || needs.disk.result != 'success'
         run: |
