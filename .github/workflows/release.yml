@@ -188,8 +188,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/release_notes.py
       # a release created with GITHUB_TOKEN starts no release-event workflows
+      # not for a release with a part missing: v3.5.1 was announced while its image had failed to push
       - name: Post to the pre-release channel
-        if: ${{ !inputs.resume }}
+        if: ${{ !inputs.resume && needs.kernel.result == 'success' && needs.loader.result == 'success' && needs.disk.result == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}

@@ -118,12 +118,14 @@ jobs:
           CHANNEL: ${{ matrix.channel }}
         run: |
           echo "${{ github.token }}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
-          if [ "$CHANNEL" = release ]; then
-            podman push --digestfile digest "$REF:build" "$REF:$TAG"
-          else
-            podman push --digestfile digest "$REF:build" "$REF:$CHANNEL"
-            podman push "$REF:build" "$REF:$CHANNEL-${VERSION%%.*}"
-          fi
+          # a channel pushes its dated tag here; its own tag moves after Sign, so it never names an image consoles refuse
+          if [ "$CHANNEL" = release ]; then T=$TAG; else T=$CHANNEL-${VERSION%%.*}; fi
+          # ghcr.io answers 503 at times (v3.5.1's first build): try again before failing
+          for i in 1 2 3 4; do
+            podman push --digestfile digest "$REF:build" "$REF:$T" && break
+            [ "$i" != 4 ] || exit 1
+            sleep $((i * 30))
+          done
           echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
 
       - uses: sigstore/cosign-installer@v3
@@ -149,3 +151,18 @@ jobs:
             sleep $((i * 30))
           done
           exit 1
+
+      # v3.5.1's build pushed :beta, then failed on the dated tag before Sign: :beta named an unsigned image (#121)
+      - name: Channel tag
+        if: github.event_name != 'pull_request' && matrix.channel != 'release'
+        env:
+          REF: ${{ steps.build.outputs.ref }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          CHANNEL: ${{ matrix.channel }}
+        run: |
+          for i in 1 2 3 4; do
+            podman push --digestfile channel-digest "$REF:build" "$REF:$CHANNEL" && break
+            [ "$i" != 4 ] || exit 1
+            sleep $((i * 30))
+          done
+          [ "$(cat channel-digest)" = "$DIGEST" ] || { echo "::error::$REF:$CHANNEL is $(cat channel-digest), signed was $DIGEST"; exit 1; }
