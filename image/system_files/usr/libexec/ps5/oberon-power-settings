@@ -86,6 +86,7 @@ def status():
         mode = 'Conventional HOST balanced'
     else:
         mode = 'Custom / externally managed'
+    print(f'Oberon available:               {flag(read(PARAM / "oberon_supported"))}')
     print(f'Selected clock policy:          {mode}')
     print(f'Actual clock owner:             {s.get("owner", "unavailable").upper()}')
     print(f'CPU / GPU governors:            {cg or "unavailable"} / {gg or "unavailable"}')
@@ -165,6 +166,21 @@ def set_mode(mode):
     print('Mode selected; actual BOOST admission remains subject to the kernel policy.')
 
 
+def enable_boost():
+    # Explicit legacy `on` restores boost permission if Oberon is selected.
+    # In conventional modes, enabling the boost OPP could enter Universal
+    # Mode despite the user's governor choice. Leave those modes alone.
+    if not healthy(state()):
+        raise RuntimeError('Clock policy not healthy; boost unchanged. Inspect status.')
+    if read(POL / 'scaling_governor') != 'oberon':
+        print('Boot opt-in enabled; conventional governor retained. Use ps5-perf mode universal to switch.')
+        return
+    write(CPU / 'boost', '1')
+    if read(CPU / 'boost') != '1':
+        raise RuntimeError('Boost readback differs; inspect status.')
+    print('CPU boost enabled for the selected Oberon governor.')
+
+
 def set_param(action, value):
     if not power_tuning_supported():
         raise RuntimeError("Adjustable graphics allowances require qualified rail feedback on this hardware.")
@@ -225,11 +241,14 @@ def save():
 
 def wait_ready():
     for _ in range(30):
-        if healthy(state()) and read(GPU / 'available_governors') and read(POL / 'scaling_available_governors'):
+        s = state()
+        if s.get('faulted') == '1':
+            raise RuntimeError('Oberon policy faulted; boot selection withheld. Inspect status.')
+        if supported() and healthy(s) and read(GPU / 'available_governors') and read(POL / 'scaling_available_governors'):
             break
         time.sleep(1)
     else:
-        raise RuntimeError('Power interface not ready; no policy change made.')
+        raise RuntimeError('Power interface not ready or clock_policy inaccessible; no policy change made. Check the ps5-perf service journal and debugfs access.')
 
 
 def restore():
@@ -280,15 +299,13 @@ def main(argv=None):
     sub.add_parser('save', help='Save current stock-range settings for boot')
     sub.add_parser('restore', help='Restore explicitly saved settings')
     sub.add_parser('boot-default', help=argparse.SUPPRESS)
+    sub.add_parser('enable-boost', help=argparse.SUPPRESS)
     sub.add_parser('forget', help='Remove saved settings; leave runtime state unchanged')
     sub.add_parser('mode', help='Select clock policy').add_argument('value', choices=['universal', 'host-performance', 'host-balanced'])
     sub.add_parser('gpu-watts', help='Requested graphics allowance (60–225 W on the experimental kernel)').add_argument('value')
     sub.add_parser('adaptive', help='Routine BOOST thermal power regulation').add_argument('value', choices=['on', 'off'])
     sub.add_parser('target', help='Adaptive temperature target in °C').add_argument('value', type=int, choices=range(70, 86), metavar='70-85')
     a = p.parse_args(argv)
-    if not supported():
-        print("Oberon power controls unavailable on this hardware or kernel.", file=sys.stderr)
-        return 1
     if a.action in (None, 'status'):
         status(); return 0
     if a.action == 'fan':
@@ -298,6 +315,9 @@ def main(argv=None):
         if raw is None:
             print('Clock policy unavailable; run with sudo.', file=sys.stderr); return 1
         print(raw); return 0
+    if a.action != 'boot-default' and not supported():
+        print('Oberon unavailable or faulted; no settings changed. Inspect status.', file=sys.stderr)
+        return 1
     if os.geteuid() != 0:
         print('Run this setting change with sudo.', file=sys.stderr); return 1
     try:
@@ -311,6 +331,8 @@ def main(argv=None):
                 restore()
             elif a.action == 'boot-default':
                 boot_default()
+            elif a.action == 'enable-boost':
+                enable_boost()
             elif a.action == 'forget':
                 SAVED.unlink(missing_ok=True)
             else:

@@ -158,7 +158,40 @@ class Governor(unittest.TestCase):
 
     def test_unsupported_backend_does_not_write(self):
         with patch.object(settings,'supported',return_value=False),patch.object(settings,'write') as write,contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(settings.main(['boot-default']),1); write.assert_not_called()
+            self.assertEqual(settings.main(['mode','universal']),1); write.assert_not_called()
+
+    def test_faulted_read_only_diagnostics(self):
+        with patch.object(settings,'supported',return_value=False),patch.object(settings,'status') as status,patch.object(settings,'write') as write:
+            self.assertEqual(settings.main(['status']),0)
+            status.assert_called_once(); write.assert_not_called()
+        with patch.object(settings,'state',return_value={'faulted':'1'}),patch.object(settings,'supported',return_value=False),patch.object(settings.time,'sleep') as sleep:
+            with self.assertRaisesRegex(RuntimeError,'faulted'):
+                settings.wait_ready()
+            sleep.assert_not_called()
+
+    def test_explicit_on_preserves_governor(self):
+        for governor in ('oberon','performance','schedutil'):
+            with self.subTest(governor=governor),patch.object(settings,'state',return_value={'owner':'host','faulted':'0','suspended':'0','thermal_recovery_active':'0'}),patch.object(settings,'read',side_effect=lambda path: governor if path == settings.POL/'scaling_governor' else '1'),patch.object(settings,'write') as write,contextlib.redirect_stdout(io.StringIO()):
+                settings.enable_boost()
+                if governor == 'oberon':
+                    write.assert_called_once_with(settings.CPU/'boost','1')
+                else:
+                    write.assert_not_called()
+        with patch.object(settings,'state',return_value={'owner':'unknown','faulted':'1'}),patch.object(settings,'write') as write:
+            with self.assertRaises(RuntimeError): settings.enable_boost()
+            write.assert_not_called()
+
+    def test_readiness_requires_capability(self):
+        with patch.object(settings,'supported',return_value=False),patch.object(settings,'state',return_value={'owner':'host','faulted':'0','suspended':'0','thermal_recovery_active':'0'}),patch.object(settings.time,'sleep') as sleep:
+            with self.assertRaisesRegex(RuntimeError,'not ready'):
+                settings.wait_ready()
+            self.assertEqual(sleep.call_count,30)
+
+    def test_boot_unit_and_doc_conventions(self):
+        unit=(IMAGE/'etc/systemd/system/ps5-perf.service').read_text()
+        self.assertIn('After=systemd-modules-load.service sys-kernel-debug.mount',unit)
+        self.assertIn('ExecStart=/usr/bin/ps5-perf boot',unit)
+        self.assertNotIn(chr(0x2014),(ROOT/'docs/oberon-experimental.md').read_text())
 
     def test_shell_boot_dispatch(self):
         with tempfile.TemporaryDirectory() as d:
@@ -166,15 +199,20 @@ class Governor(unittest.TestCase):
             exe.write_text('#!/bin/sh\nprintf "backend: %s\\n" "$*"\n'); exe.chmod(0o755)
             pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:13fb"\n'); pci.chmod(0o755)
             src=(BIN/'ps5-perf').read_text().replace('/sys/module/mp1/parameters/oberon_supported',str(cap)).replace('/usr/libexec/ps5/oberon-power-settings',str(exe)).replace('/etc/ps5-bazzite-deck/perf.conf',str(conf)).replace('/sys/',str(p)+'/fake-sys/')
-            script.write_text(src); env=dict(os.environ,PATH=str(p)+':'+os.environ['PATH'])
+            script.write_text(src); script.chmod(0o755); env=dict(os.environ,PATH=str(p)+':'+os.environ['PATH'])
+            (p/'sudo').write_text('#!/bin/sh\nexec "$@"\n'); (p/'sudo').chmod(0o755)
             def run(arg):return subprocess.run(['sh',str(script),arg],capture_output=True,text=True,env=env,check=True).stdout
             cap.write_text('Y\n'); conf.write_text('ENABLED=1\nCPU_BOOST=1\nPRO_BOOST=0\n')
             self.assertIn('backend: boot-default',run('boot'))
             self.assertNotIn('backend:',run('apply'))
             self.assertIn('backend: status',run('status'))
+            self.assertIn('backend: enable-boost',run('on'))
+            self.assertIn('ENABLED=1',conf.read_text())
             conf.write_text('ENABLED=0\nCPU_BOOST=1\nPRO_BOOST=0\n'); self.assertNotIn('backend:',run('boot'))
             conf.write_text('ENABLED=1\nCPU_BOOST=0\nPRO_BOOST=0\n'); self.assertNotIn('backend:',run('boot'))
-            conf.write_text('ENABLED=1\nCPU_BOOST=1\nPRO_BOOST=0\n'); cap.write_text('N\n'); self.assertNotIn('backend:',run('boot'))
+            conf.write_text('ENABLED=1\nCPU_BOOST=1\nPRO_BOOST=0\n'); cap.write_text('N\n'); self.assertIn('backend: boot-default',run('boot')); self.assertIn('backend: status',run('status')); self.assertNotIn('backend:',run('apply'))
+            cap.unlink(); self.assertNotIn('backend:',run('boot')); self.assertNotIn('backend:',run('status'))
+            cap.write_text('N\n'); pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:9999"\n'); self.assertNotIn('backend:',run('boot'))
             cap.write_text('Y\n'); pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:13da"\n'); self.assertNotIn('backend:',run('boot'))
             pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:13dc"\n'); self.assertNotIn('backend:',run('boot'))
 

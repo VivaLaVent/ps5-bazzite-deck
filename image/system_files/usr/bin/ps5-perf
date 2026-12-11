@@ -1,12 +1,20 @@
 #!/bin/sh
 # Oberon-specific runtime policy; keep existing image/Pro actions intact.
 is_pro() { lspci -n 2>/dev/null | grep -qiE '1002:13d[ac]'; }
-oberon_supported() {
-    ! is_pro && [ "$(cat /sys/module/mp1/parameters/oberon_supported 2>/dev/null)" = Y ]
+oberon_interface() {
+    # N can mean a latched failure, not just absent hardware. Never fall
+    # through to legacy boost writes on an Oberon candidate in that state.
+    ! is_pro || return 1
+    case "$(cat /sys/module/mp1/parameters/oberon_supported 2>/dev/null)" in
+        Y) return 0 ;;
+        N) grep -qw oberon /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors 2>/dev/null ||
+           lspci -n 2>/dev/null | grep -qiE '1002:13(f[bc]|db)([[:space:]]|$)' ;;
+        *) return 1 ;;
+    esac
 }
 case "${1:-}" in
     ""|status|mode|gpu-watts|adaptive|target|fan|raw|save|restore|forget)
-        if oberon_supported; then
+        if oberon_interface; then
             exec /usr/libexec/ps5/oberon-power-settings "$@"
         fi
         if [ -n "${1:-}" ] && [ "$1" != status ]; then
@@ -32,7 +40,7 @@ pro_boost() {
 case "$1" in
     boot|apply)
         [ "$ENABLED" = 1 ] || exit 0
-        if oberon_supported; then
+        if oberon_interface; then
             # Only the boot service selects a default; legacy apply callers must not
             # change an externally selected governor or re-enable autonomous boost.
             [ "$1" = boot ] && [ "$CPU_BOOST" = 1 ] || exit 0
@@ -58,7 +66,11 @@ case "$1" in
         else
             echo "PS5 Pro CPU boost: /dev/mp1 didn't take it"; exit 1
         fi ;;
-    on)  sudo mkdir -p "$(dirname "$CONF")"; sudo sed -i '/^ENABLED=/d' "$CONF" 2>/dev/null; echo "ENABLED=1" | sudo tee -a "$CONF" >/dev/null; sudo "$0" apply ;;
+    on)  sudo mkdir -p "$(dirname "$CONF")"; sudo sed -i '/^ENABLED=/d' "$CONF" 2>/dev/null; echo "ENABLED=1" | sudo tee -a "$CONF" >/dev/null
+         if oberon_interface; then
+             [ "$CPU_BOOST" = 1 ] || exit 0
+             sudo /usr/libexec/ps5/oberon-power-settings enable-boost
+         else sudo "$0" apply; fi ;;
     off) sudo mkdir -p "$(dirname "$CONF")"; sudo sed -i '/^ENABLED=/d' "$CONF" 2>/dev/null; echo "ENABLED=0" | sudo tee -a "$CONF" >/dev/null
          echo "ps5-perf off (CPU boost stays as the kernel set it until the next boot)" ;;
     *)   echo "ps5-perf: $([ "$ENABLED" = 1 ] && echo on || echo off) (set in $CONF)"
