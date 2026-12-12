@@ -6,6 +6,7 @@ Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/
 Candidate for Stable in place of v3.5. The loader and the kernel are v3.4.11's, reused.
 - `ps5-m2-install`: with SELinux on (v3.4.7 and newer) the copy to the M.2 ended in rsync's exit code 23 and the install stopped before the boot files were updated (srandmaude). SELinux never lets a label be taken off a file, and `rsync -X` tries that on the copy of every file that has none on the source: what was written before v3.4.7 outside `/etc`, `/var` and `/boot`. Those messages, and the exit code they alone end in, are accepted; any other rsync error still stops
 - `ps5-report`: after a warm reboot the Wi-Fi section said `loader older than v2.13` for the files the loader hands over. A warm reboot does not go through the loader, and the line says so
+- Open: the loader of v3.4.11 to v3.5.1 doesn't start Linux on an original PS5 on 10.01, the v3.4.5 loader does (suyashh_, #151). New installs and `ps5_autoloader` folders get it; consoles updating from v3.4.5 keep theirs
 - Open: VRR in Game Mode with Oberon (wixxzblu, #147). On an original PS5 at 4K120, a VRR change while the firmware owns the clocks (CPU boost) does nothing and leaves a black or blinking picture; with boost off, and on Linux's governors, it works. Switching the mode only helps until the next start or VRR change. Delta is working on a kernel fix; the notes give `ps5-perf mode host-balanced` as the workaround
 
 ## [v3.5] – 2026-12-11
