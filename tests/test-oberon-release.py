@@ -43,6 +43,15 @@ class Migration(unittest.TestCase):
         self.assertEqual(restore['migration_flags'](args.split(),policy).count('--delete-if-present=idle=halt'),2)
         self.assertEqual(sync.merge_cmdline(' '.join(actual),' '.join(actual),' '.join(actual),policy),' '.join(actual))
 
+    def test_retired_power_arguments(self):
+        args = ('quiet mp1.oberon_adaptive_power=1 mp1.oberon_boost_target_c=80 '
+                'amdgpu.ps5_gfx_coarse_trial=10 mp1.oberon_graphics_max_mw=173000')
+        self.assertEqual(sync.merge_cmdline(args, '', args, policy),
+                         'quiet mp1.oberon_graphics_max_mw=173000')
+        self.assertEqual(sync.merge_cmdline('quiet amdgpu.ps5_gfx_coarse_trial=0', '',
+                                          'quiet', policy),
+                         'quiet amdgpu.ps5_gfx_coarse_trial=0')
+
     def test_usb_only_retired(self):
         self.assertEqual(sync.merge_cmdline('quiet idle=halt custom=1 idle=halt','quiet','quiet',policy),'quiet custom=1')
 
@@ -125,25 +134,25 @@ class Governor(unittest.TestCase):
             cl.write_text(cmdline)
             def read(path):
                 return governor if path == settings.POL/'scaling_governor' else path.read_text().strip()
-            with patch.object(settings,'BOOT_DONE',done),patch.object(settings,'SAVED',conf),patch.object(settings,'CMDLINE',cl),patch.object(settings,'read',side_effect=read),patch.object(settings,'wait_ready') as ready,patch.object(settings,'set_mode') as mode,patch.object(settings,'restore') as saved_restore,contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(settings,'BOOT_DONE',done),patch.object(settings,'SAVED',conf),patch.object(settings,'CMDLINE',cl),patch.object(settings,'read',side_effect=read),patch.object(settings,'wait_ready') as ready,patch.object(settings,'set_mode') as mode,patch.object(settings,'restore',return_value=saved) as saved_restore,contextlib.redirect_stdout(io.StringIO()):
                 yield ready,mode,saved_restore
 
     def test_automatic_only_once(self):
         with self.fake() as (ready,mode,saved):
             settings.boot_default(); settings.boot_default()
-            mode.assert_called_once_with('universal'); ready.assert_called_once(); saved.assert_not_called()
+            mode.assert_called_once_with('universal'); ready.assert_called_once(); saved.assert_called_once()
 
     def test_existing_conventional_governor(self):
         with self.fake(governor='performance') as (_,mode,saved):
-            settings.boot_default(); mode.assert_not_called(); saved.assert_not_called()
+            settings.boot_default(); mode.assert_not_called(); saved.assert_called_once()
 
     def test_explicit_boot_governor(self):
         with self.fake(cmdline='cpufreq.default_governor=schedutil') as (ready,mode,saved):
-            settings.boot_default(); ready.assert_not_called(); mode.assert_not_called(); saved.assert_not_called()
+            settings.boot_default(); ready.assert_not_called(); mode.assert_not_called(); saved.assert_called_once()
 
     def test_retired_oberon_boot_argument(self):
         with self.fake(cmdline='cpufreq.default_governor=oberon') as (_,mode,saved):
-            settings.boot_default(); mode.assert_called_once_with('universal'); saved.assert_not_called()
+            settings.boot_default(); mode.assert_called_once_with('universal'); saved.assert_called_once()
 
     def test_saved_precedence(self):
         with self.fake(saved=True) as (ready,mode,saved):
@@ -201,31 +210,31 @@ class Governor(unittest.TestCase):
     def test_reported_stock_ceiling_blocks_above_stock(self):
         with patch.object(settings,'power_tuning_supported',return_value=True),patch.object(settings,'power_limit_mw',return_value=173000),patch.object(settings.Path,'exists',return_value=True),patch.object(settings,'write') as write:
             with self.assertRaisesRegex(RuntimeError,'173 W'):
-                settings.set_param('gpu-watts','200')
+                settings.set_graphics_allowance('200')
             write.assert_not_called()
         with patch.object(settings,'power_tuning_supported',return_value=True),patch.object(settings,'power_limit_mw',return_value=173000),patch.object(settings.Path,'exists',return_value=True),patch.object(settings,'read',return_value='173000'),patch.object(settings,'write') as write,contextlib.redirect_stdout(io.StringIO()):
-            settings.set_param('gpu-watts','173')
+            settings.set_graphics_allowance('173')
             write.assert_called_once_with(settings.PARAM/'oberon_graphics_max_mw','173000')
 
     def test_qualified_ceiling_accepts_explicit_extended_requests(self):
         for watts in ('173', '200', '225'):
             with self.subTest(watts=watts),patch.object(settings,'power_tuning_supported',return_value=True),patch.object(settings,'power_limit_mw',return_value=225000),patch.object(settings.Path,'exists',return_value=True),patch.object(settings,'read',return_value=str(int(watts)*1000)),patch.object(settings,'write') as write,contextlib.redirect_stdout(io.StringIO()):
-                settings.set_param('gpu-watts',watts)
+                settings.set_graphics_allowance(watts)
                 write.assert_called_once_with(settings.PARAM/'oberon_graphics_max_mw',str(int(watts)*1000))
         with patch.object(settings,'power_tuning_supported',return_value=True),patch.object(settings,'power_limit_mw',return_value=225000),patch.object(settings.Path,'exists',return_value=True),patch.object(settings,'write') as write:
             with self.assertRaisesRegex(RuntimeError,'225 W'):
-                settings.set_param('gpu-watts','226')
+                settings.set_graphics_allowance('226')
             write.assert_not_called()
         with patch.object(settings,'power_tuning_supported',return_value=False),patch.object(settings.Path,'exists',return_value=True),patch.object(settings,'write') as write:
             with self.assertRaises(RuntimeError):
-                settings.set_param('gpu-watts','225')
+                settings.set_graphics_allowance('225')
             write.assert_not_called()
 
     def test_boot_unit_and_doc_conventions(self):
         unit=(IMAGE/'etc/systemd/system/ps5-perf.service').read_text()
         self.assertIn('After=systemd-modules-load.service sys-kernel-debug.mount',unit)
         self.assertIn('ExecStart=/usr/bin/ps5-perf boot',unit)
-        self.assertNotIn(chr(0x2014),(ROOT/'docs/oberon-experimental.md').read_text())
+        self.assertNotIn(chr(0x2014),(ROOT/'docs/oberon-power-management.md').read_text())
 
     def test_shell_boot_dispatch(self):
         with tempfile.TemporaryDirectory() as d:
@@ -259,7 +268,7 @@ class Governor(unittest.TestCase):
 
 class PowerPersistence(unittest.TestCase):
     @contextlib.contextmanager
-    def fake(self, watts=200000, ceiling=225000, qualified=True, adaptive='Y'):
+    def fake(self, watts=200000, ceiling=225000, qualified=True):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             param, cpu, gpu = (root / name for name in ('param', 'cpu', 'gpu'))
@@ -267,83 +276,79 @@ class PowerPersistence(unittest.TestCase):
             for path in (param, pol, gpu):
                 path.mkdir(parents=True)
             for path, value in (
+                (param / 'oberon_supported', 'Y'),
                 (param / 'oberon_power_tuning_supported', 'Y' if qualified else 'N'),
                 (param / 'oberon_graphics_limit_mw', str(ceiling)),
                 (param / 'oberon_graphics_max_mw', str(watts)),
-                (param / 'oberon_adaptive_power', adaptive),
-                (param / 'oberon_boost_target_c', '80'),
                 (pol / 'scaling_governor', 'oberon'),
+                (pol / 'scaling_available_governors', 'oberon schedutil performance'),
                 (gpu / 'governor', 'simple_ondemand'),
+                (gpu / 'available_governors', 'simple_ondemand performance'),
                 (cpu / 'boost', '1'),
+                (root / 'cmdline', ''),
             ):
                 path.write_text(value + '\n')
             with patch.multiple(settings, PARAM=param, CPU=cpu, POL=pol, GPU=gpu,
-                                SAVED=root/'config'/'power.json', BOOT_DONE=root/'done'), \
+                                SAVED=root/'config'/'power.json', BOOT_DONE=root/'done',
+                                CMDLINE=root/'cmdline'), \
                  patch.object(settings, 'state', return_value={'owner':'host','faulted':'0','suspended':'0'}), \
                  patch.object(settings, 'wait_ready'), patch.object(settings, 'set_mode') as mode, \
-                 contextlib.redirect_stdout(io.StringIO()):
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 yield param, mode
 
-    def test_save_and_boot_restore_full_range(self):
-        for watts in (60000, 173000, 200000, 200001, 225000):
-            for adaptive in ('Y', 'N'):
-                with self.subTest(watts=watts, adaptive=adaptive), self.fake(watts=watts, adaptive=adaptive) as (param, mode):
-                    settings.save()
-                    expected = {'mode':'universal','watts_mw':watts,'adaptive':adaptive,'target':80}
-                    self.assertEqual(json.loads(settings.SAVED.read_text()), expected)
-                    # Simulate the next boot's kernel defaults using the real file interface.
-                    for name, value in (('oberon_graphics_max_mw','173000'),
-                                        ('oberon_adaptive_power','Y'), ('oberon_boost_target_c','85')):
-                        (param/name).write_text(value)
-                    settings.boot_default()
-                    settings.boot_default()
-                    self.assertEqual((param/'oberon_graphics_max_mw').read_text().strip(), str(watts))
-                    self.assertEqual((param/'oberon_adaptive_power').read_text().strip(), adaptive)
-                    self.assertEqual((param/'oberon_boost_target_c').read_text().strip(), '80')
-                    mode.assert_called_once_with('universal')
-                    self.assertEqual(json.loads(settings.SAVED.read_text()), expected)
-
-    def test_save_above_current_ceiling_keeps_old_file(self):
-        with self.fake(ceiling=173000) as (_, mode):
-            settings.SAVED.parent.mkdir()
-            settings.SAVED.write_text('previous settings')
-            with self.assertRaisesRegex(RuntimeError, '173 W'):
+    def test_save_restore(self):
+        for watts in (60000, 173000, 200001, 225000):
+            with self.subTest(watts=watts), self.fake(watts=watts) as (param, mode):
                 settings.save()
-            self.assertEqual(settings.SAVED.read_text(), 'previous settings')
+                expected = {'mode':'universal','watts_mw':watts,'adaptive':'N','target':85}
+                self.assertEqual(json.loads(settings.SAVED.read_text()), expected)
+                (param/'oberon_graphics_max_mw').write_text('173000')
+                settings.boot_default()
+                settings.boot_default()
+                self.assertEqual((param/'oberon_graphics_max_mw').read_text().strip(), str(watts))
+                mode.assert_called_once_with('universal')
+
+    def test_invalid_profile_resets_defaults(self):
+        for value in ('{', json.dumps({'mode':'universal','watts_mw':200000,'adaptive':'Y'}),
+                      json.dumps({'mode':'universal','watts_mw':200000,'target':80}),
+                      json.dumps({'mode':'universal','watts_mw':225001})):
+            with self.subTest(value=value), self.fake() as (param, mode):
+                settings.SAVED.parent.mkdir()
+                settings.SAVED.write_text(value)
+                settings.boot_default()
+                self.assertFalse(settings.SAVED.exists())
+                self.assertEqual((param/'oberon_graphics_max_mw').read_text().strip(), '173000')
+                mode.assert_called_once_with('universal')
+
+    def test_unavailable_capability_preserves_profile(self):
+        with self.fake() as (param, mode):
+            settings.SAVED.parent.mkdir()
+            data = json.dumps({'mode':'universal','watts_mw':173000})
+            settings.SAVED.write_text(data)
+            (param/'oberon_supported').write_text('N')
+            with self.assertRaises(RuntimeError):
+                settings.boot_default()
+            self.assertEqual(settings.SAVED.read_text(), data)
+            self.assertFalse(settings.BOOT_DONE.exists())
             mode.assert_not_called()
 
-    def test_restore_revalidates_capabilities_without_writes(self):
-        for qualified, ceiling, message in ((True,173000,'173 W'), (False,225000,'not qualified')):
-            with self.subTest(qualified=qualified, ceiling=ceiling), self.fake(qualified=qualified, ceiling=ceiling) as (_, mode):
-                settings.SAVED.parent.mkdir()
-                data = {'mode':'universal','watts_mw':200000,'adaptive':'Y','target':80}
-                settings.SAVED.write_text(json.dumps(data))
-                with patch.object(settings,'write') as write:
-                    with self.assertRaisesRegex(RuntimeError, message):
-                        settings.boot_default()
-                    write.assert_not_called()
-                mode.assert_not_called()
-                self.assertFalse(settings.BOOT_DONE.exists())
-                self.assertEqual(json.loads(settings.SAVED.read_text()), data)
-
-    def test_unqualified_stock_mode_still_persists(self):
+    def test_unqualified_stock_profile(self):
         with self.fake(qualified=False) as (_, mode):
             settings.save()
-            self.assertEqual(json.loads(settings.SAVED.read_text()),
-                             {'mode':'universal','watts_mw':173000,'adaptive':'Y','target':85})
-            with patch.object(settings,'write') as write:
+            self.assertEqual(json.loads(settings.SAVED.read_text())['watts_mw'], 173000)
+            with patch.object(settings, 'write') as write:
                 settings.restore()
                 write.assert_not_called()
             mode.assert_called_once_with('universal')
 
-    def test_invalid_saved_values_rejected(self):
-        valid = {'mode':'universal','watts_mw':200000,'adaptive':'Y','target':80}
-        for key, value in (('watts_mw',59999), ('watts_mw',225001), ('watts_mw',200000.0),
-                           ('watts_mw',True), ('mode',[]), ('mode','unknown'),
-                           ('adaptive','yes'), ('target',86), ('target',69)):
-            with self.subTest(key=key, value=value):
-                with self.assertRaises(RuntimeError):
-                    settings.saved_settings(dict(valid, **{key:value}))
+    def test_status_omits_retired_controls(self):
+        with self.fake(), patch.object(settings, 'fan', return_value='10% PWM duty'), \
+                patch.object(settings, 'tuned_isolation_status', return_value='isolated'), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            settings.status()
+            self.assertIn('Requested graphics allowance:', out.getvalue())
+            for label in ('Active graphics allowance:', 'Adaptive power', 'BOOST temperature target', 'Allowance status:'):
+                self.assertNotIn(label, out.getvalue())
 
 
 class TuneDIsolation(unittest.TestCase):

@@ -1,0 +1,180 @@
+#!/usr/bin/python3
+"""Read-only PS5 clock-gating status and optional local evidence archive."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tempfile
+import time
+
+FAMILY = {'0x13fb':'Oberon','0x13fc':'Oberon','0x13db':'Oberon','0x13da':'Viola','0x13dc':'Viola'}
+PARAMS = ('ps5_gfx_coarse_trial','ps5_gfx_family_trial')
+ERRORS = re.compile(r'preharvest blocked|admission failed|harvest admission blocked|pre-write state invalid|ownership invalidated|RLC release failed|configuration failed|readback failed|verification failed|topology invalid|native offsets invalid|registration blocked|WGP verification failed|rollback unverified|ring .*timeout|GPU reset|SMU rejected|retry budget exhausted',re.I)
+EVENT = re.compile(r'Oberon GFX CG trial: (enable|disable) configuration verified; mode=(\d+)\b')
+
+
+def read(p):
+    try: return Path(p).read_text(errors='replace').strip()
+    except OSError: return None
+
+
+def command(*args):
+    try:
+        r = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        return {'returncode':r.returncode,'stdout':r.stdout,'stderr':r.stderr}
+    except (OSError,subprocess.TimeoutExpired) as e:
+        return {'returncode':None,'stdout':'','stderr':str(e)}
+
+
+# Verify the recorded register transactions, not live gate residency.
+FIELDS=('safe','override','ctrl','ctrl3d','poll','irq','rlc_clk','cp_mem','rlc_mem')
+TARGETS={10:0xfffefe01}
+
+def enabled_snapshot(mode, before, viola=False):
+    if mode!=10: return None
+    if viola:
+        if before['override']|0x40!=0xffffffff: return None
+    elif before['override']!=0xffffffff or before['cp_mem']&1 or before['rlc_mem']&1: return None
+    if before['safe']&3!=2 or any(before[f]==0xffffffff for f in FIELDS if f!='override'): return None
+    expected=before.copy()
+    expected['override']=TARGETS[10] if not viola else (TARGETS[10] | (before['override'] & 0x40))
+    if not viola:
+        expected['cp_mem']|=1; expected['rlc_mem']|=1
+    if before['ctrl']!=0 or before['poll']!=0x00400000 or before['ctrl3d']!=0x0001003c: return None
+    expected['ctrl']=0x363f
+    expected['poll']=0x00900100
+    expected['ctrl3d']=0x0000363f
+    return expected
+
+def lifecycle(mode, journal, viola=False):
+    if mode not in TARGETS: return None
+    found=[]; active=False; enables=disables=0
+    for line in journal.splitlines():
+        m=re.search(r'Oberon GFX CG trial: (before|after) (.*)$',line)
+        if m:
+            if len(found)>=2 or m[1]!=('before','after')[len(found)]: return None
+            words=m[2].split()
+            if len(words)!=len(FIELDS): return None
+            vals={}
+            for field,word in zip(FIELDS,words):
+                match=re.fullmatch(field+r'=([0-9a-fA-F]{8})',word)
+                if not match: return None
+                vals[field]=int(match[1],16)
+            found.append(vals)
+        m=re.search(r'Oberon GFX CG trial: (enable|disable) configuration verified; mode=(\d+)$',line)
+        if not m: continue
+        enable=m[1]=='enable'
+        if int(m[2])!=mode or enable==active or len(found)!=2: return None
+        before,after=found
+        if enable:
+            if enabled_snapshot(mode,before,viola)!=after: return None
+            enables+=1
+        else:
+            if enabled_snapshot(mode,after,viola)!=before: return None
+            disables+=1
+        active=enable; found=[]
+    if found or not enables: return None
+    return enables,disables,active
+
+def viola_harvest_verified(journal):
+    # Validate all four readback rows for the most recent completed harvest.
+    rows={}; complete=False
+    for line in journal.splitlines():
+        m=re.search(r'Viola CG harvest: se=(\d) sh=(\d) cc=([0-9a-f]{8}) user=([0-9a-f]{8}) gcr=([0-9a-f]{8}) utcl=([0-9a-f]{8}) verified$',line)
+        if m:
+            if complete: rows={}; complete=False
+            key=(int(m[1]),int(m[2])); cc,user,gcr,utcl=(int(m[i],16) for i in range(3,7))
+            inactive=(cc>>16)&255; u=(user>>16)&255
+            if key in rows or inactive.bit_count()>1 or u & ~inactive: return False
+            mask=sum(3<<(2*k) for k in range(8) if inactive&(1<<k))
+            if (gcr&0x0fffffff)!=(inactive<<16)|mask or utcl!=(mask<<16)|mask: return False
+            rows[key]=8-inactive.bit_count()
+        if 'Viola CG harvest verified; active_wgp=30' in line:
+            if set(rows)!={(0,0),(0,1),(1,0),(1,1)} or sum(rows.values())!=30: return False
+            complete=True
+    return complete
+
+
+def status(device, params, journal, journal_ok):
+    family=FAMILY.get(device)
+    if family is None: return 'unsupported GPU ID'
+    viola=family=='Viola'
+    mode=params.get('ps5_gfx_coarse_trial')
+    if mode=='0': return 'disabled (legacy GFX selector)'
+    if not journal_ok: return 'unknown: current-boot journal unavailable'
+    if mode is None: return 'unknown: missing selector'
+    if mode!='10': return 'disabled: retired or invalid GFX selector'
+    if ERRORS.search(journal): return 'review required: recorded fault or rejection'
+    if viola and 'Viola CG profile requested; native firmware' not in journal: return 'not admitted: native Viola profile not recorded'
+    events=list(EVENT.finditer(journal))
+    if not events: return 'unverified: no completed transaction marker'
+    last=events[-1]
+    if last[2]!=mode: return 'unverified: selector/event mismatch'
+    if viola and not viola_harvest_verified(journal): return 'unverified: no complete Viola cache readback'
+    if not viola and 'harvest verified; active_wgp=' not in journal:
+        return 'unverified: no harvest proof in available journal'
+    if lifecycle(int(mode),journal,viola) is None: return 'unverified: missing or inconsistent transaction readbacks'
+    if last[1]=='disable': return 'last recorded transaction: ungated; live state unknown'
+    return 'last recorded gate configuration verified; live residency/workload untested'
+
+
+def snapshot():
+    j=command('journalctl','-k','-b','--no-pager','-o','short-monotonic','-q')
+    text=j['stdout']; ok=j['returncode']==0 and bool(text.strip())
+    params={n:read('/sys/module/amdgpu/parameters/'+n) for n in PARAMS}
+    gpus=[]
+    for dev in sorted(Path('/sys/bus/pci/devices').glob('*')):
+        device=read(dev/'device')
+        if read(dev/'vendor')!='0x1002' or device not in FAMILY: continue
+        relevant='\n'.join(l for l in text.splitlines() if dev.name in l)
+        row={'pci':dev.name,'device':device,'revision':read(dev/'revision'),'profile':FAMILY[device],
+             'driver':os.path.basename(os.path.realpath(dev/'driver')) if (dev/'driver').exists() else None,
+             'status':status(device,params,relevant,ok), 'gpu_busy_percent':read(dev/'gpu_busy_percent'),
+             'firmware_sysfs':{str(p.relative_to(dev)):read(p) for p in (dev/'fw_version').glob('*') if p.is_file()},
+             'hwmon':{str(p.relative_to(dev)):read(p) for p in (dev/'hwmon').glob('hwmon*/*') if p.is_file() and re.fullmatch(r'(name|temp\d+_(input|label)|power\d+_(input|average|label)|freq\d+_(input|label)|pwm\d+|fan\d+_input)',p.name)}}
+        gpus.append(row)
+    opps={str(p):read(p) for p in Path('/sys/kernel/debug/opp').glob('*ps5-gpufreq*/opp:*/available')}
+    policy=read('/sys/kernel/debug/ps5_mp1/clock_policy')
+    lines=[l for l in text.splitlines() if re.search(r'Oberon|Viola CG |Viola: verified|SMU rejected|Machine Check|Hardware Error|ring .*timeout|GPU reset|active_cu_number|ib ring test',l,re.I)]
+    info={'schema':2,'kernel':os.uname().release,'boot_id':read('/proc/sys/kernel/random/boot_id'),
+          'parameters':params,'gpus':gpus,'opp_available':opps,'mp1_policy':policy,
+          'journal_available':ok,'journal_error':j['stderr'],'sample_time_utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),
+          'limitations':'Sequential passive reads; journal evidence is historical, not live MMIO, residency or workload validation. Missing values mean unknown.'}
+    return info,'\n'.join(lines)+'\n',text
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--collect',action='store_true',help='save local archive with status and full kernel journal; review before sharing')
+    p.add_argument('--json',action='store_true',help='print machine-readable status')
+    a=p.parse_args(); info,events,journal=snapshot()
+    if a.json: print(json.dumps(info,indent=2))
+    else:
+        print('PS5 clock-gating check (schema 2) —',info['kernel'])
+        for g in info['gpus']: print(f"{g['pci']} {g['device']} rev={g['revision']} {g['profile']}: {g['status']}")
+        if not info['gpus']: print('No supported PS5 PCI ID detected.')
+        mode = info['parameters'].get('ps5_gfx_coarse_trial')
+        print('GFX clock gating:', {'0': 'disabled', '10': 'full profile'}.get(mode, 'unknown or disabled'))
+        opps = info['opp_available']
+        if opps:
+            known = sum(v in ('Y', 'N') for v in opps.values())
+            available = sum(v == 'Y' for v in opps.values())
+            print('GPU OPPs available:', f'{available}/{known}' if known else 'unknown',
+                  f'({len(opps) - known} unreadable)' if known != len(opps) else '')
+        print('Use --json or --collect for detailed kernel policy and register evidence.')
+        print(info['limitations'])
+    if a.collect:
+        with tempfile.TemporaryDirectory(prefix='ps5-clockgate-') as tmp:
+            root=Path(tmp)
+            (root/'status.json').write_text(json.dumps(info,indent=2)+'\n')
+            (root/'events.txt').write_text(events); (root/'kernel-journal.txt').write_text(journal)
+            fd,name=tempfile.mkstemp(prefix='ps5-clockgate-',suffix='.tar.gz',dir='/var/tmp')
+            with os.fdopen(fd,'wb') as f, tarfile.open(fileobj=f,mode='w:gz') as t:
+                for member in sorted(root.iterdir()): t.add(member,arcname=member.name)
+        import sys
+        print('Local archive (review kernel journal for private information before sharing):',name,file=sys.stderr if a.json else sys.stdout)
+
+if __name__=='__main__': main()
