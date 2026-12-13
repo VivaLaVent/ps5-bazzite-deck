@@ -2,8 +2,7 @@
 # Oberon-specific runtime policy; keep existing image/Pro actions intact.
 is_pro() { lspci -n 2>/dev/null | grep -qiE '1002:13d[ac]'; }
 oberon_interface() {
-    # N can mean a latched failure, not just absent hardware. Never fall
-    # through to legacy boost writes on an Oberon candidate in that state.
+    # Preserve checked dispatch when Oberon support is faulted.
     ! is_pro || return 1
     case "$(cat /sys/module/mp1/parameters/oberon_supported 2>/dev/null)" in
         Y) return 0 ;;
@@ -13,7 +12,10 @@ oberon_interface() {
     esac
 }
 case "${1:-}" in
-    ""|status|mode|gpu-watts|adaptive|target|fan|raw|save|restore|forget)
+    adaptive|target)
+        echo 'This command has been retired. Use ps5-perf gpu-watts.' >&2
+        exit 1 ;;
+    ""|status|mode|gpu-watts|fan|raw|save|restore|forget)
         if oberon_interface; then
             exec /usr/libexec/ps5/oberon-power-settings "$@"
         fi
@@ -41,8 +43,7 @@ case "$1" in
     boot|apply)
         [ "$ENABLED" = 1 ] || exit 0
         if oberon_interface; then
-            # Only the boot service selects a default; legacy apply callers must not
-            # change an externally selected governor or re-enable autonomous boost.
+            # Only the boot service may select the default governor.
             [ "$1" = boot ] && [ "$CPU_BOOST" = 1 ] || exit 0
             exec /usr/libexec/ps5/oberon-power-settings boot-default
         fi
