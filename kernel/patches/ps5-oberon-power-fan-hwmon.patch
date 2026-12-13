@@ -136,7 +136,7 @@ index 5da046af7223848062cce7489cf6599f06477177..a7bc58be100c6d3d32cf32052f40235d
 +		return 3500000; /* tolerate a short missing sample */
 +	if (d.valid) {
 +		high = d.peak >= 75 || d.mean >= 35 || d.gpu >= 50;
-+		low = d.peak < 35 && d.mean < 15 && d.gpu < 15;
++		low = d.peak < 35 && d.mean < 15 && d.gpu < 20;
 +		g->high_ms = valid && high && allow && s.ready ? g->high_ms + dt : 0;
 +		g->low_ms = valid && low ? g->low_ms + dt : 0;
 +		if (s.boost && allow && s.ready) {
