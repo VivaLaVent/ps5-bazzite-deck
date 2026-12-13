@@ -1134,7 +1134,7 @@ diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu
 +	    adev->gfx.config.max_shader_engines != 2 ||
 +	    adev->gfx.config.max_sh_per_se != 2 ||
 +	    adev->gfx.config.max_cu_per_sh != 10 ||
-+	    (adev->gfx.cu_info.number != 36 &&
++	    (adev->gfx.cu_info.number != 36 && adev->gfx.cu_info.number != 38 &&
 +	     adev->gfx.cu_info.number != 40)) {
 +		dev_err(adev->dev, "Oberon GFX CG trial: harvest topology invalid; blocked\n");
 +		return -EINVAL;
