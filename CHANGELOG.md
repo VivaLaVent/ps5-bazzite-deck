@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.2] – unreleased
+## [v3.5.2] – 2026-12-13
 Pre-release. Reuses v3.4.11's loader; the kernel is rebuilt for #156.
 - Oberon rework (Delta, #156): GFX and SDMA clock gating, on by default on the original PS5, Slim and Pro (`amdgpu.ps5_gfx_clock_gating=0` switches GFX gating off, `amdgpu.ps5_gfx_clock_gating_extra_revisions=0` keeps it only on 13fb revision 0 and the Pro; the earlier `ps5_gfx_coarse_trial=0` and `ps5_gfx_family_trial=0` still work). A failed clock-gating check at start leaves GFX gating off for that start and the GPU starts as before, unless the GPU's state is uncertain. Oberon hands the clocks back to Linux when the CPU is light and the GPU is below 20 % busy (was 15 %); the Game Mode home page at 4K measured 12 to 19 % on wixxzblu's console (#153). The graphics allowance is applied as set: adaptive regulation and the BOOST temperature target are retired with `ps5-perf adaptive` and `target`; a saved profile keeps its mode and allowance and its retired fields are ignored. `ps5-report` shows the clock-gating result under GPU (`ps5-clockgate-check`). Tested by its author on one original PS5 (36 and 40 CU)
 - `docs/oberon-experimental.md` is now `docs/oberon-power-management.md`; the v3.4.10 to v3.5.1 notes link the new name
