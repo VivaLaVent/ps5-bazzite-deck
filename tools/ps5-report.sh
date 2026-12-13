@@ -200,6 +200,13 @@ echo "  counts: EDID announcements $(k | grep -ciE 'got real (hdmi )?edid'), re-
 [ -n "$CON" ] && echo "  EDID: $(sudo cat "/sys/class/drm/$CON/edid" 2>/dev/null | edid 2>/dev/null)"
 
 echo; echo "=== GPU"
+if [ -x /usr/bin/ps5-clockgate-check ]; then
+  echo "  GFX clock-gating diagnostics (recorded boot evidence):"
+  sudo timeout 30 /usr/bin/ps5-clockgate-check --report | sed 's/^/    /'
+  [ "${PIPESTATUS[0]}" = 0 ] || echo "    clock-gating diagnostics unavailable"
+else
+  echo "  GFX clock-gating diagnostics: not installed"
+fi
 k | grep -i -e 'ring .* timeout' -e 'page fault' -e 'gpu reset' -e 'wedged' -e 'amdgpu.*error' | last 8
 if [ "$MODEL" = "PS5 Pro" ]; then
   echo "  compute units: $(k | grep -o -m1 'active_cu_number [0-9]*' | awk '{print $2}')"

@@ -453,7 +453,6 @@ index 002fae3c380e1d7fac3b58b4f19d017fb0392689..e8a5e5551aa733cbcc298b2be762ea88
  
  /**
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h
-index 959d60c90dcd201486d1fa4cd5fb40d71519980b..4a46a91af58c1a0177f3701d82085a630781474b 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h
 @@ -24,6 +24,7 @@
@@ -473,7 +472,7 @@ index 959d60c90dcd201486d1fa4cd5fb40d71519980b..4a46a91af58c1a0177f3701d82085a63
  	int  (*init)(struct amdgpu_device *adev);
  	u32  (*get_csb_size)(struct amdgpu_device *adev);
  
-@@ -307,6 +310,15 @@ struct amdgpu_rlc {
+@@ -307,6 +310,16 @@ struct amdgpu_rlc {
  
  	/* safe mode for updating CG/PG state */
  	bool in_safe_mode[AMDGPU_MAX_RLC_INSTANCES];
@@ -485,11 +484,12 @@ index 959d60c90dcd201486d1fa4cd5fb40d71519980b..4a46a91af58c1a0177f3701d82085a63
 +	bool oberon_cg_enabled;
 +	bool oberon_cg_active;
 +	bool oberon_cg_blocked;
++	bool oberon_cg_fallback;
 +	bool oberon_harvest_verified;
  	const struct amdgpu_rlc_funcs *funcs;
  	const struct amdgpu_rlc_reg_funcs *reg_funcs;
  
-@@ -370,8 +382,18 @@ struct amdgpu_rlc {
+@@ -370,8 +383,18 @@ struct amdgpu_rlc {
  	struct amdgpu_rlcg_reg_access_ctrl reg_access_ctrl[AMDGPU_MAX_RLC_INSTANCES];
  };
  
@@ -511,10 +511,9 @@ index 959d60c90dcd201486d1fa4cd5fb40d71519980b..4a46a91af58c1a0177f3701d82085a63
  int amdgpu_gfx_rlc_init_csb(struct amdgpu_device *adev);
  int amdgpu_gfx_rlc_init_cpt(struct amdgpu_device *adev);
 diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
-index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c387eb3c906 100644
 --- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
 +++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
-@@ -3740,6 +3740,270 @@ static void gfx_v10_3_set_power_brake_sequence(struct amdgpu_device *adev);
+@@ -3740,6 +3740,349 @@ static void gfx_v10_3_set_power_brake_sequence(struct amdgpu_device *adev);
  static void gfx_v10_0_ring_invalidate_tlbs(struct amdgpu_ring *ring,
  					   uint16_t pasid, uint32_t flush_type,
  					   bool all_hub, uint8_t dst_sel);
@@ -616,6 +615,37 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +	return oberon_cg_baseline(&check, mask, enable, false);
 +}
 +
++/* Only call after releasing any RLC transaction. Keep the request flag
++ * intact: Viola's checked RLC transaction dispatch depends on it.
++ */
++static int gfx_v10_0_ps5_cg_fallback(struct amdgpu_device *adev, int error)
++{
++	struct amdgpu_rlc *rlc = &adev->gfx.rlc;
++	int r = error;
++
++	mutex_lock(&rlc->oberon_safe_mode_lock);
++	if (error == -EBUSY && rlc->oberon_stable_owner)
++		goto unlock;
++	if ((rlc->oberon_cg_blocked && !rlc->oberon_cg_fallback) ||
++	    error == -EUCLEAN || rlc->oberon_cg_active ||
++	    rlc->safe_mode_uncertain[0] || rlc->in_safe_mode[0] ||
++	    rlc->oberon_stable_owner) {
++		rlc->oberon_cg_blocked = true;
++		dev_err(adev->dev, "PS5 GFX CG: unsafe state; fallback refused (%d)\n", error);
++		goto unlock;
++	}
++	rlc->oberon_cg_blocked = true;
++	rlc->oberon_cg_fallback = true;
++	rlc->oberon_harvest_verified = false;
++	adev->cg_flags &= ~(amdgpu_ps5_viola_cg_compatible(adev) ?
++			    AMDGPU_VIOLA_CG : AMDGPU_OBERON_CG_3D);
++	dev_warn(adev->dev, "PS5 GFX CG: disabled for this boot; continuing without GFX gating (%d)\n", error);
++	r = 0;
++unlock:
++	mutex_unlock(&rlc->oberon_safe_mode_lock);
++	return r;
++}
++
 +/* Verify the disabled gating baseline before harvesting additional revisions. */
 +static int gfx_v10_0_oberon_family_preflight(struct amdgpu_device *adev)
 +{
@@ -631,10 +661,10 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +	oberon_cg_log(adev, "family-preharvest", &s);
 +	r = oberon_cg_baseline(&s, oberon_cg_override_mask(), true, true) ? 0 : -EIO;
 +	release = amdgpu_gfx_rlc_end_gating(adev, true, false);
-+	if (r || release) {
-+		adev->gfx.rlc.oberon_cg_blocked = true;
-+		return r ? r : release;
-+	}
++	if (release)
++		return -EUCLEAN;
++	if (r)
++		return r;
 +	dev_info(adev->dev, "Oberon GFX CG family: disabled baseline verified before harvest\n");
 +	return 0;
 +}
@@ -650,6 +680,35 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +	       cp_mem == b->cp_mem && rlc_mem == b->rlc_mem;
 +}
 +
++/* Restore the pre-enable snapshot under the same checked RLC hold.
++ * Do not touch memory light sleep on Viola.
++ */
++static bool gfx_v10_0_ps5_cg_rollback(struct amdgpu_device *adev,
++				     const struct oberon_cg_snapshot *before,
++				     bool mem_ls)
++{
++	struct oberon_cg_snapshot after;
++
++	WREG32_SOC15(GC, 0, mmRLC_CGCG_CGLS_CTRL, before->ctrl);
++	WREG32_SOC15(GC, 0, mmRLC_CGCG_CGLS_CTRL_3D, before->ctrl_3d);
++	WREG32_SOC15(GC, 0, mmCP_RB_WPTR_POLL_CNTL, before->poll);
++	if (RREG32_SOC15(GC, 0, mmRLC_CGCG_CGLS_CTRL) != before->ctrl ||
++	    RREG32_SOC15(GC, 0, mmRLC_CGCG_CGLS_CTRL_3D) != before->ctrl_3d ||
++	    RREG32_SOC15(GC, 0, mmCP_RB_WPTR_POLL_CNTL) != before->poll)
++		return false;
++	WREG32_SOC15(GC, 0, mmRLC_CGTT_MGCG_OVERRIDE, before->override);
++	if (RREG32_SOC15(GC, 0, mmRLC_CGTT_MGCG_OVERRIDE) != before->override)
++		return false;
++	if (mem_ls) {
++		WREG32_SOC15(GC, 0, mmCP_MEM_SLP_CNTL, before->cp_mem);
++		WREG32_SOC15(GC, 0, mmRLC_MEM_SLP_CNTL, before->rlc_mem);
++	}
++	gfx_v10_0_oberon_cg_snapshot(adev, &after);
++	return oberon_cg_matches(before, &after, before->override,
++				 before->cp_mem, before->rlc_mem, before->ctrl,
++				 before->ctrl_3d, before->poll);
++}
++
 +static int gfx_v10_0_ps5_clockgating(struct amdgpu_device *adev, bool enable)
 +{
 +	struct amdgpu_rlc *rlc = &adev->gfx.rlc;
@@ -659,22 +718,27 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +	bool mem_ls = !viola;
 +	u64 required = viola ? AMDGPU_VIOLA_CG : AMDGPU_OBERON_CG_3D;
 +	int r, release;
-+	bool completed = false;
++	bool completed = false, writes = false;
 +
-+	if (!rlc->oberon_cg_enabled)
++	if (!rlc->oberon_cg_enabled || rlc->oberon_cg_fallback)
 +		return 0;
++	if (rlc->oberon_cg_blocked)
++		return -EIO;
 +	if ((adev->cg_flags & required) != required)
-+		return -EINVAL;
++		return enable ? gfx_v10_0_ps5_cg_fallback(adev, -EINVAL) : -EINVAL;
 +	mask = oberon_cg_override_mask();
 +	if (viola)
 +		mask &= ~RLC_CGTT_MGCG_OVERRIDE__GFXIP_MGLS_OVERRIDE_MASK;
 +	r = amdgpu_gfx_rlc_begin_gating(adev, enable);
 +	if (r) {
 +		dev_err(adev->dev, "Oberon GFX CG trial: admission failed %d\n", r);
-+		return r;
++		return enable ? gfx_v10_0_ps5_cg_fallback(adev, r) : r;
 +	}
-+	if (rlc->oberon_cg_blocked ||
-+	    (enable && !rlc->oberon_harvest_verified)) {
++	if (rlc->oberon_cg_blocked) {
++		r = -EUCLEAN;
++		goto out;
++	}
++	if (enable && !rlc->oberon_harvest_verified) {
 +		dev_err(adev->dev, "Oberon GFX CG trial: harvest admission blocked\n");
 +		r = -EIO;
 +		goto out;
@@ -696,6 +760,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +	ctrl_3d = enable ? OBERON_CG_3D_ACTIVE : OBERON_CG_3D_BASELINE;
 +	ctrl = enable ? oberon_cg_coarse_ctrl() : 0;
 +	poll = enable ? OBERON_CG_POLL_COARSE : OBERON_CG_POLL_BASELINE;
++	writes = true;
 +	/* Disable coarse FSM before restoring medium/fine controls, as in
 +	 * the generic helper. Check both owned registers before proceeding.
 +	 */
@@ -775,17 +840,30 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +	dev_err(adev->dev, "Oberon GFX CG trial: memory light sleep readback failed\n");
 +	r = -EIO;
 +fail:
-+	rlc->oberon_cg_blocked = true;
++	if (enable && writes) {
++		if (!gfx_v10_0_ps5_cg_rollback(adev, &before, mem_ls)) {
++			dev_err(adev->dev, "PS5 GFX CG: enable rollback unverified\n");
++			r = -EUCLEAN;
++		} else {
++			dev_info(adev->dev, "PS5 GFX CG: enable rollback verified\n");
++		}
++	}
 +out:
 +	release = amdgpu_gfx_rlc_end_gating(adev, enable, completed);
-+	return r ? r : release;
++	if (release)
++		return release;
++	if (r && enable)
++		return gfx_v10_0_ps5_cg_fallback(adev, r);
++	if (r)
++		rlc->oberon_cg_blocked = true;
++	return r;
 +}
 +#endif
 +
  static void gfx_v10_0_update_spm_vmid_internal(struct amdgpu_device *adev,
  					       unsigned int vmid);
  
-@@ -3867,8 +4131,11 @@ static void gfx_v10_0_kiq_reset_hw_queue(struct amdgpu_ring *kiq_ring, uint32_t
+@@ -3867,8 +4210,11 @@ static void gfx_v10_0_kiq_reset_hw_queue(struct amdgpu_ring *kiq_ring, uint32_t
  	unsigned i;
  	uint32_t tmp;
  
@@ -799,7 +877,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  	mutex_lock(&adev->srbm_mutex);
  	nv_grbm_select(adev, me_id, pipe_id, queue_id, 0);
  
-@@ -3908,7 +4175,8 @@ static void gfx_v10_0_kiq_reset_hw_queue(struct amdgpu_ring *kiq_ring, uint32_t
+@@ -3908,7 +4254,8 @@ static void gfx_v10_0_kiq_reset_hw_queue(struct amdgpu_ring *kiq_ring, uint32_t
  	nv_grbm_select(adev, 0, 0, 0, 0);
  	mutex_unlock(&adev->srbm_mutex);
  	/* exit safe mode */
@@ -809,7 +887,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  }
  
  static const struct kiq_pm4_funcs gfx_v10_0_kiq_pm4_funcs = {
-@@ -5336,9 +5604,26 @@ static void gfx_v10_0_init_gds_vmid(struct amdgpu_device *adev)
+@@ -5336,9 +5683,26 @@ static void gfx_v10_0_init_gds_vmid(struct amdgpu_device *adev)
  }
  
  
@@ -837,7 +915,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  	int max_wgp_per_sh = adev->gfx.config.max_cu_per_sh >> 1;
  	u32 tmp, wgp_active_bitmap = 0;
  	u32 gcrd_targets_disable_tcp = 0;
-@@ -5368,22 +5653,9 @@ static void gfx_v10_0_tcp_harvest(struct amdgpu_device *adev)
+@@ -5368,22 +5732,9 @@ static void gfx_v10_0_tcp_harvest(struct amdgpu_device *adev)
  		for (j = 0; j < adev->gfx.config.max_sh_per_se; j++) {
  			gfx_v10_0_select_se_sh(adev, i, j, 0xffffffff, 0);
  			wgp_active_bitmap = gfx_v10_0_get_wgp_active_bitmap_per_sh(adev);
@@ -863,7 +941,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  
  			tmp = RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE);
  			/* only override TCP & SQC bits */
-@@ -5403,6 +5675,266 @@ static void gfx_v10_0_tcp_harvest(struct amdgpu_device *adev)
+@@ -5403,6 +5754,338 @@ static void gfx_v10_0_tcp_harvest(struct amdgpu_device *adev)
  	mutex_unlock(&adev->grbm_idx_mutex);
  }
  
@@ -901,7 +979,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +	struct oberon_cg_snapshot snapshot;
 +	u32 expected, busy, mask = oberon_cg_override_mask() &
 +		~RLC_CGTT_MGCG_OVERRIDE__GFXIP_MGLS_OVERRIDE_MASK;
-+	unsigned int i, j, pass, total = 0;
++	unsigned int i, j, pass, total = 0, touched = 0;
 +	int r, release;
 +	const u32 broadcast = 0xe0000000U;
 +
@@ -928,8 +1006,10 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +		return r;
 +	r = -EIO;
 +	mutex_lock(&adev->grbm_idx_mutex);
-+	if (RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX) != broadcast)
++	if (RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX) != broadcast) {
++		r = -EIO;
 +		goto unlock;
++	}
 +	gfx_v10_0_oberon_cg_snapshot(adev, &snapshot);
 +	busy = RREG32_SOC15(GC, 0, mmGRBM_STATUS);
 +	if (!viola_cg_baseline(&snapshot, mask, true) || busy == U32_MAX ||
@@ -960,6 +1040,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +					    RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA) != a->old_gcr ||
 +					    RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE) != a->old_utcl)
 +						goto restore;
++					touched++;
 +					if (a->gcr != a->old_gcr)
 +						WREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA, a->gcr);
 +					if (RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA) != a->gcr)
@@ -978,17 +1059,38 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +	}
 +	r = 0;
 +restore:
++	if (r && touched) {
++		while (touched) {
++			struct viola_sa *a;
++
++			touched--;
++			i = touched / 2;
++			j = touched % 2;
++			a = &sa[i][j];
++			gfx_v10_0_select_se_sh(adev, i, j, 0, 0);
++			expected = (i << 16) | (j << 8);
++			if (RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX) != expected) {
++				r = -EUCLEAN;
++				continue;
++			}
++			WREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA, a->old_gcr);
++			WREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE, a->old_utcl);
++			if (RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA) != a->old_gcr ||
++			    RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE) != a->old_utcl)
++				r = -EUCLEAN;
++		}
++		dev_info(adev->dev, "Viola CG harvest: rollback %s\n",
++			 r == -EUCLEAN ? "unverified" : "verified");
++	}
 +	gfx_v10_0_select_se_sh(adev, U32_MAX, U32_MAX, U32_MAX, 0);
 +	if (RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX) != broadcast)
-+		r = -EIO;
++		r = -EUCLEAN;
 +unlock:
 +	mutex_unlock(&adev->grbm_idx_mutex);
-+	if (r)
-+		adev->gfx.rlc.oberon_cg_blocked = true;
 +	release = amdgpu_gfx_rlc_end_gating(adev, true, false);
 +	if (r || release) {
 +		dev_err(adev->dev, "Viola CG harvest: verification failed r=%d release=%d; blocked\n", r, release);
-+		return r ? r : release;
++		return release ? -EUCLEAN : r;
 +	}
 +	adev->gfx.rlc.oberon_harvest_verified = true;
 +	dev_info(adev->dev, "Viola CG harvest verified; active_wgp=30\n");
@@ -1001,11 +1103,18 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +
 +	if (r) {
 +		dev_err(adev->dev, "Viola WGP verification failed %d\n", r);
-+		return adev->gfx.rlc.oberon_cg_enabled ? r : 0;
-+	}
-+	if (!adev->gfx.rlc.oberon_cg_enabled)
++		/* WGP setup was best-effort before GFX gating was introduced. */
++		if (adev->gfx.rlc.oberon_cg_enabled &&
++		    !adev->gfx.rlc.oberon_cg_fallback)
++			return gfx_v10_0_ps5_cg_fallback(adev, -EIO);
 +		return 0;
-+	return gfx_v10_0_viola_harvest(adev);
++	}
++	if (!adev->gfx.rlc.oberon_cg_enabled || adev->gfx.rlc.oberon_cg_fallback)
++		return 0;
++	if (adev->gfx.rlc.oberon_cg_blocked)
++		return -EIO;
++	r = gfx_v10_0_viola_harvest(adev);
++	return r ? gfx_v10_0_ps5_cg_fallback(adev, r) : 0;
 +}
 +
 +/* Apply five-WGP harvest masks without changing unrelated cache targets. */
@@ -1031,6 +1140,10 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +		return -EINVAL;
 +	}
 +	mutex_lock(&adev->grbm_idx_mutex);
++	/* Use the ordinary GFX10 indexed-access protocol. On Oberon the
++	 * selector readback can be zero even after a nonzero selection.
++	 * Check indexed topology and payload registers, not selector echo.
++	 */
 +	for (i = 0; i < 2; i++) {
 +		for (j = 0; j < 2; j++) {
 +			struct oberon_harvest_sa *a = &sa[i][j];
@@ -1041,8 +1154,11 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +			a->gcr_before = RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE);
 +			a->utcl_before = RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE);
 +			if (cc == U32_MAX || user == U32_MAX ||
-+			    a->gcr_before == U32_MAX || a->utcl_before == U32_MAX)
++			    a->gcr_before == U32_MAX || a->utcl_before == U32_MAX) {
++				dev_err(adev->dev, "Oberon GFX CG harvest: inaccessible se=%u sh=%u cc=%08x user=%08x gcr=%08x utcl=%08x\n",
++					i, j, cc, user, a->gcr_before, a->utcl_before);
 +				goto out;
++			}
 +			a->active = GENMASK(4, 0) &
 +				~(REG_GET_FIELD(cc, CC_GC_SHADER_ARRAY_CONFIG, INACTIVE_WGPS) |
 +				  REG_GET_FIELD(user, GC_USER_SHADER_ARRAY_CONFIG, INACTIVE_WGPS));
@@ -1050,8 +1166,11 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +			for (k = 0; k < 5; k++)
 +				if (a->active & BIT(k))
 +					cu |= 3U << (2 * k);
-+			if (!a->active || cu != adev->gfx.cu_info.bitmap[0][i][j])
++			if (!a->active || cu != adev->gfx.cu_info.bitmap[0][i][j]) {
++				dev_err(adev->dev, "Oberon GFX CG harvest: CU mismatch se=%u sh=%u active=%02x calculated=%08x enumerated=%08x cc=%08x user=%08x\n",
++					i, j, a->active, cu, adev->gfx.cu_info.bitmap[0][i][j], cc, user);
 +				goto out;
++			}
 +			count += hweight32(a->active);
 +			gfx_v10_0_tcp_harvest_masks(5, a->active, &gcr, &utcl);
 +			a->gcr_target = (a->gcr_before & ~gcr_mask) | gcr;
@@ -1059,8 +1178,11 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +		}
 +	}
 +	/* Require effective topology to match the enumerated CU mask. */
-+	if (count * 2 != adev->gfx.cu_info.number)
++	if (count * 2 != adev->gfx.cu_info.number) {
++		dev_err(adev->dev, "Oberon GFX CG harvest: CU count mismatch calculated=%u enumerated=%u\n",
++			count * 2, adev->gfx.cu_info.number);
 +		goto out;
++	}
 +
 +	for (i = 0; i < 2; i++) {
 +		for (j = 0; j < 2; j++) {
@@ -1091,8 +1213,11 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +			gfx_v10_0_select_se_sh(adev, i, j, U32_MAX, 0);
 +			rb_gcr = RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE);
 +			rb_utcl = RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE);
-+			if (rb_gcr != a->gcr_target || rb_utcl != a->utcl_target)
++			if (rb_gcr != a->gcr_target || rb_utcl != a->utcl_target) {
++				dev_err(adev->dev, "Oberon GFX CG harvest: revisit verification failed se=%u sh=%u gcr=%08x/%08x utcl=%08x/%08x\n",
++					i, j, a->gcr_target, rb_gcr, a->utcl_target, rb_utcl);
 +				goto rollback;
++			}
 +		}
 +	}
 +	r = 0;
@@ -1113,9 +1238,13 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +		WREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE, a->utcl_before);
 +		rb_gcr = RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE);
 +		rb_utcl = RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE);
-+		if (rb_gcr != a->gcr_before || rb_utcl != a->utcl_before)
++		if (rb_gcr != a->gcr_before || rb_utcl != a->utcl_before) {
++			r = -EUCLEAN;
 +			dev_err(adev->dev, "Oberon GFX CG trial: harvest rollback unverified se=%u sh=%u\n", i, j);
++		}
 +	}
++	dev_info(adev->dev, "Oberon GFX CG: harvest rollback %s\n",
++		 r == -EUCLEAN ? "unverified" : "verified");
 +out:
 +	gfx_v10_0_select_se_sh(adev, U32_MAX, U32_MAX, U32_MAX, 0);
 +	mutex_unlock(&adev->grbm_idx_mutex);
@@ -1125,12 +1254,33 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +		dev_info(adev->dev, "Oberon GFX CG trial: harvest verified; active_wgp=%u\n", count);
 +	return r;
 +}
++
++static int gfx_v10_0_oberon_prepare(struct amdgpu_device *adev)
++{
++	struct amdgpu_rlc *rlc = &adev->gfx.rlc;
++	int r;
++
++	if (!rlc->oberon_cg_enabled || rlc->oberon_cg_fallback)
++		return 0;
++	if (rlc->oberon_cg_blocked)
++		return -EIO;
++	if (adev->pdev->device != 0x13fb || adev->pdev->revision != 0) {
++		r = gfx_v10_0_oberon_family_preflight(adev);
++		if (r)
++			return gfx_v10_0_ps5_cg_fallback(adev, r);
++	}
++	r = gfx_v10_0_oberon_harvest(adev);
++	if (r)
++		return gfx_v10_0_ps5_cg_fallback(adev, r);
++	rlc->oberon_harvest_verified = true;
++	return 0;
++}
 +#endif
 +
  static void gfx_v10_0_get_tcc_info(struct amdgpu_device *adev)
  {
  	/* TCCs are global (not instanced). */
-@@ -5649,7 +6181,7 @@ static int gfx_v10_0_rlc_load_microcode(struct amdgpu_device *adev)
+@@ -5649,7 +6332,7 @@ static int gfx_v10_0_rlc_load_microcode(struct amdgpu_device *adev)
  	return 0;
  }
  
@@ -1139,7 +1289,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  {
  	int r;
  
-@@ -5708,6 +6240,20 @@ static int gfx_v10_0_rlc_resume(struct amdgpu_device *adev)
+@@ -5708,6 +6391,20 @@ static int gfx_v10_0_rlc_resume(struct amdgpu_device *adev)
  	return 0;
  }
  
@@ -1160,7 +1310,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  static struct {
  	FIRMWARE_ID	id;
  	unsigned int	offset;
-@@ -7593,6 +8139,10 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
+@@ -7593,6 +8290,10 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
  	int r;
  	struct amdgpu_device *adev = ip_block->adev;
  
@@ -1171,7 +1321,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  	if (!amdgpu_emu_mode)
  		gfx_v10_0_init_golden_registers(adev);
  
-@@ -7629,6 +8179,27 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
+@@ -7629,6 +8330,17 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
  	    amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 1) ||
  	    amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 2))
  		gfx_v10_0_tcp_harvest(adev);
@@ -1181,25 +1331,15 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
 +		 ps5_oberon_gpu_id(adev->pdev->device) &&
 +		 !amdgpu_ps5_viola_fw(adev) &&
 +		 adev->gfx.rlc.oberon_cg_enabled) {
-+		if (adev->pdev->device != 0x13fb || adev->pdev->revision != 0) {
-+			r = gfx_v10_0_oberon_family_preflight(adev);
-+			if (r) {
-+				dev_err(adev->dev, "Oberon GFX CG family: preharvest blocked %d\n", r);
-+				return r;
-+			}
-+		}
-+		r = gfx_v10_0_oberon_harvest(adev);
-+		if (r) {
-+			adev->gfx.rlc.oberon_cg_blocked = true;
++		r = gfx_v10_0_oberon_prepare(adev);
++		if (r)
 +			return r;
-+		}
-+		adev->gfx.rlc.oberon_harvest_verified = true;
 +	}
 +#endif
  
  	r = gfx_v10_0_cp_resume(adev, false);
  	if (r)
-@@ -7636,8 +8207,11 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
+@@ -7636,8 +8348,11 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
  
  #ifdef CONFIG_X86_PS5
  	/* PS5 Pro: WGPs can only be enabled once the RLC runs. */
@@ -1213,16 +1353,18 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  #endif
  
  	if (amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 3, 0))
-@@ -7785,7 +8359,25 @@ static int gfx_v10_0_soft_reset(struct amdgpu_ip_block *ip_block)
+@@ -7785,7 +8500,27 @@ static int gfx_v10_0_soft_reset(struct amdgpu_ip_block *ip_block)
  
  	if (adev->asic_type == CHIP_CYAN_SKILLFISH &&
  	    adev->firmware.load_type == AMDGPU_FW_LOAD_DIRECT) {
 +		bool viola_gate = amdgpu_ps5_viola_cg_compatible(adev) &&
-+			adev->gfx.rlc.oberon_cg_enabled;
++			adev->gfx.rlc.oberon_cg_enabled &&
++			!adev->gfx.rlc.oberon_cg_fallback;
 +		bool oberon_gate = adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
 +			ps5_oberon_gpu_id(adev->pdev->device) && !amdgpu_ps5_viola_fw(adev) &&
 +			amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3) &&
-+			adev->gfx.rlc.oberon_cg_enabled;
++			adev->gfx.rlc.oberon_cg_enabled &&
++			!adev->gfx.rlc.oberon_cg_fallback;
 +		bool regate = (viola_gate || oberon_gate) && adev->gfx.rlc.oberon_cg_active;
 +
  		cancel_delayed_work_sync(&adev->gfx.idle_work);
@@ -1239,24 +1381,14 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  
  		/*
  		 * Halt CP directly without waiting on a wedged CP_STAT or
-@@ -7857,10 +8449,31 @@ static int gfx_v10_0_soft_reset(struct amdgpu_ip_block *ip_block)
+@@ -7857,10 +8592,21 @@ static int gfx_v10_0_soft_reset(struct amdgpu_ip_block *ip_block)
  
  		gfx_v10_0_constants_init(adev);
  
 +		if (oberon_gate) {
-+			if (adev->gfx.rlc.oberon_cg_blocked)
-+				return -EIO;
-+			if (adev->pdev->device != 0x13fb || adev->pdev->revision != 0) {
-+				r = gfx_v10_0_oberon_family_preflight(adev);
-+				if (r)
-+					return r;
-+			}
-+			r = gfx_v10_0_oberon_harvest(adev);
-+			if (r) {
-+				adev->gfx.rlc.oberon_cg_blocked = true;
++			r = gfx_v10_0_oberon_prepare(adev);
++			if (r)
 +				return r;
-+			}
-+			adev->gfx.rlc.oberon_harvest_verified = true;
 +		}
  		r = gfx_v10_0_cp_resume(adev, true);
  		if (r)
@@ -1271,7 +1403,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  		/* Force GFXHUB VM flush for all user VMIDs */
  		for (i = 1; i < adev->vm_manager.id_mgr[AMDGPU_GFXHUB(0)].num_ids; i++)
  			amdgpu_vmid_reset(adev, AMDGPU_GFXHUB(0), i);
-@@ -7872,6 +8485,8 @@ static int gfx_v10_0_soft_reset(struct amdgpu_ip_block *ip_block)
+@@ -7872,6 +8618,8 @@ static int gfx_v10_0_soft_reset(struct amdgpu_ip_block *ip_block)
  		for (i = 0; i < adev->gfx.eop_irq.num_types; i++)
  			amdgpu_irq_update(adev, &adev->gfx.eop_irq, i);
  
@@ -1280,7 +1412,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  		return 0;
  	}
  #endif
-@@ -8055,6 +8670,7 @@ static int gfx_v10_0_early_init(struct amdgpu_ip_block *ip_block)
+@@ -8055,6 +8803,7 @@ static int gfx_v10_0_early_init(struct amdgpu_ip_block *ip_block)
  {
  	struct amdgpu_device *adev = ip_block->adev;
  
@@ -1288,7 +1420,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  	adev->gfx.funcs = &gfx_v10_0_gfx_funcs;
  
  	/* PS5 Pro with Viola firmware: 2 SE x 2 SH x 8 WGPs = 64 CUs.
-@@ -8112,13 +8728,14 @@ static bool gfx_v10_0_is_rlc_enabled(struct amdgpu_device *adev)
+@@ -8112,13 +8861,14 @@ static bool gfx_v10_0_is_rlc_enabled(struct amdgpu_device *adev)
  	return (REG_GET_FIELD(rlc_cntl, RLC_CNTL, RLC_ENABLE_F32)) ? true : false;
  }
  
@@ -1305,7 +1437,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  
  	switch (amdgpu_ip_version(adev, GC_HWIP, 0)) {
  	case IP_VERSION(10, 3, 0):
-@@ -8131,7 +8748,9 @@ static void gfx_v10_0_set_safe_mode(struct amdgpu_device *adev, int xcc_id)
+@@ -8131,7 +8881,9 @@ static void gfx_v10_0_set_safe_mode(struct amdgpu_device *adev, int xcc_id)
  	case IP_VERSION(10, 3, 7):
  		WREG32_SOC15(GC, 0, mmRLC_SAFE_MODE_Sienna_Cichlid, data);
  
@@ -1316,7 +1448,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  		for (i = 0; i < adev->usec_timeout; i++) {
  			if (!REG_GET_FIELD(RREG32_SOC15(GC, 0, mmRLC_SAFE_MODE_Sienna_Cichlid),
  					   RLC_SAFE_MODE, CMD))
-@@ -8142,7 +8761,9 @@ static void gfx_v10_0_set_safe_mode(struct amdgpu_device *adev, int xcc_id)
+@@ -8142,7 +8894,9 @@ static void gfx_v10_0_set_safe_mode(struct amdgpu_device *adev, int xcc_id)
  	default:
  		WREG32_SOC15(GC, 0, mmRLC_SAFE_MODE, data);
  
@@ -1327,7 +1459,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  		for (i = 0; i < adev->usec_timeout; i++) {
  			if (!REG_GET_FIELD(RREG32_SOC15(GC, 0, mmRLC_SAFE_MODE),
  					   RLC_SAFE_MODE, CMD))
-@@ -8151,28 +8772,31 @@ static void gfx_v10_0_set_safe_mode(struct amdgpu_device *adev, int xcc_id)
+@@ -8151,28 +8905,31 @@ static void gfx_v10_0_set_safe_mode(struct amdgpu_device *adev, int xcc_id)
  		}
  		break;
  	}
@@ -1377,7 +1509,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  }
  
  static void gfx_v10_0_update_medium_grain_clock_gating(struct amdgpu_device *adev,
-@@ -8500,7 +9124,11 @@ static void gfx_v10_0_apply_medium_grain_clock_gating_workaround(struct amdgpu_d
+@@ -8500,7 +9257,11 @@ static void gfx_v10_0_apply_medium_grain_clock_gating_workaround(struct amdgpu_d
  static int gfx_v10_0_update_gfx_clock_gating(struct amdgpu_device *adev,
  					    bool enable)
  {
@@ -1390,7 +1522,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  
  	if (enable) {
  		/* enable FGCG firstly*/
-@@ -8542,9 +9170,7 @@ static int gfx_v10_0_update_gfx_clock_gating(struct amdgpu_device *adev,
+@@ -8542,9 +9303,7 @@ static int gfx_v10_0_update_gfx_clock_gating(struct amdgpu_device *adev,
  	     AMD_CG_SUPPORT_GFX_3D_CGLS))
  		gfx_v10_0_enable_gui_idle_interrupt(adev, enable);
  
@@ -1401,7 +1533,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  }
  
  static void gfx_v10_0_update_spm_vmid_internal(struct amdgpu_device *adev,
-@@ -8643,19 +9269,22 @@ static void gfx_v10_cntl_power_gating(struct amdgpu_device *adev, bool enable)
+@@ -8643,19 +9402,22 @@ static void gfx_v10_cntl_power_gating(struct amdgpu_device *adev, bool enable)
  	}
  }
  
@@ -1428,7 +1560,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  	.init = gfx_v10_0_rlc_init,
  	.get_csb_size = gfx_v10_0_get_csb_size,
  	.get_csb_buffer = gfx_v10_0_get_csb_buffer,
-@@ -8670,6 +9299,8 @@ static const struct amdgpu_rlc_funcs gfx_v10_0_rlc_funcs_sriov = {
+@@ -8670,6 +9432,8 @@ static const struct amdgpu_rlc_funcs gfx_v10_0_rlc_funcs_sriov = {
  	.is_rlc_enabled = gfx_v10_0_is_rlc_enabled,
  	.set_safe_mode = gfx_v10_0_set_safe_mode,
  	.unset_safe_mode = gfx_v10_0_unset_safe_mode,
@@ -1437,7 +1569,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  	.init = gfx_v10_0_rlc_init,
  	.get_csb_size = gfx_v10_0_get_csb_size,
  	.get_csb_buffer = gfx_v10_0_get_csb_buffer,
-@@ -8686,6 +9317,7 @@ static int gfx_v10_0_set_powergating_state(struct amdgpu_ip_block *ip_block,
+@@ -8686,6 +9450,7 @@ static int gfx_v10_0_set_powergating_state(struct amdgpu_ip_block *ip_block,
  {
  	struct amdgpu_device *adev = ip_block->adev;
  	bool enable = (state == AMD_PG_STATE_GATE);
@@ -1445,7 +1577,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  
  	if (amdgpu_sriov_vf(adev))
  		return 0;
-@@ -8707,7 +9339,9 @@ static int gfx_v10_0_set_powergating_state(struct amdgpu_ip_block *ip_block,
+@@ -8707,7 +9472,9 @@ static int gfx_v10_0_set_powergating_state(struct amdgpu_ip_block *ip_block,
  		if (!enable)
  			amdgpu_gfx_off_ctrl(adev, false);
  
@@ -1456,7 +1588,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  
  		if (enable)
  			amdgpu_gfx_off_ctrl(adev, true);
-@@ -8727,7 +9361,20 @@ static int gfx_v10_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
+@@ -8727,7 +9494,20 @@ static int gfx_v10_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
  	if (amdgpu_sriov_vf(adev))
  		return 0;
  
@@ -1477,7 +1609,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  	case IP_VERSION(10, 1, 10):
  	case IP_VERSION(10, 1, 1):
  	case IP_VERSION(10, 1, 2):
-@@ -8739,9 +9386,8 @@ static int gfx_v10_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
+@@ -8739,9 +9519,8 @@ static int gfx_v10_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
  	case IP_VERSION(10, 3, 6):
  	case IP_VERSION(10, 3, 3):
  	case IP_VERSION(10, 3, 7):
@@ -1488,7 +1620,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  	default:
  		break;
  	}
-@@ -9755,16 +10401,23 @@ static void gfx_v10_0_ring_soft_recovery(struct amdgpu_ring *ring,
+@@ -9755,16 +10534,23 @@ static void gfx_v10_0_ring_soft_recovery(struct amdgpu_ring *ring,
  {
  	struct amdgpu_device *adev = ring->adev;
  	uint32_t value = 0;
@@ -1514,7 +1646,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  }
  
  static int gfx_v10_0_reset_kgq(struct amdgpu_ring *ring,
-@@ -9887,7 +10540,9 @@ static int gfx_v10_0_reset_kcq(struct amdgpu_ring *ring,
+@@ -9887,7 +10673,9 @@ static int gfx_v10_0_reset_kcq(struct amdgpu_ring *ring,
  		goto err;
  
  	/* make sure dequeue is complete*/
@@ -1525,7 +1657,7 @@ index 31112a0fa07faabaa2971194635dd6d221fc3c6e..b005bd336b1b7c36424c98b64c778c38
  	mutex_lock(&adev->srbm_mutex);
  	nv_grbm_select(adev, ring->me, ring->pipe, ring->queue, 0);
  	for (i = 0; i < adev->usec_timeout; i++) {
-@@ -9899,9 +10554,10 @@ static int gfx_v10_0_reset_kcq(struct amdgpu_ring *ring,
+@@ -9899,9 +10687,10 @@ static int gfx_v10_0_reset_kcq(struct amdgpu_ring *ring,
  		r = -ETIMEDOUT;
  	nv_grbm_select(adev, 0, 0, 0, 0);
  	mutex_unlock(&adev->srbm_mutex);
@@ -1627,7 +1759,6 @@ index 8bc001d..7a1bf2c 100644
  
  const struct amdgpu_hdp_funcs hdp_v5_0_funcs = {
 diff --git a/drivers/gpu/drm/amd/amdgpu/nv.c b/drivers/gpu/drm/amd/amdgpu/nv.c
-index 4dd74a34cc617672c2cbc9101e181b15fdefc134..afcbd98e88d5185f0c241533fb08488069b94606 100644
 --- a/drivers/gpu/drm/amd/amdgpu/nv.c
 +++ b/drivers/gpu/drm/amd/amdgpu/nv.c
 @@ -24,6 +24,9 @@
@@ -1640,12 +1771,22 @@ index 4dd74a34cc617672c2cbc9101e181b15fdefc134..afcbd98e88d5185f0c241533fb084880
  
  #include <drm/amdgpu_drm.h>
  
-@@ -66,6 +69,22 @@
+@@ -66,6 +69,32 @@
  
  static const struct amd_ip_funcs nv_common_ip_funcs;
  
 +#ifdef CONFIG_X86_PS5
-+/* Compatibility selector: 0 disables, 10 enables; reject other values. */
++static bool ps5_gfx_clock_gating = true;
++module_param(ps5_gfx_clock_gating, bool, 0444);
++MODULE_PARM_DESC(ps5_gfx_clock_gating,
++	"Enable PS5-specific GFX clock gating (default on)");
++
++static bool ps5_gfx_clock_gating_extra_revisions = true;
++module_param(ps5_gfx_clock_gating_extra_revisions, bool, 0444);
++MODULE_PARM_DESC(ps5_gfx_clock_gating_extra_revisions,
++	"Enable GFX clock gating on additional non-Pro PS5 revisions (default on)");
++
++/* Legacy selectors remain opt-outs; either old or new disable wins. */
 +static unsigned int ps5_gfx_coarse_trial = 10;
 +module_param(ps5_gfx_coarse_trial, uint, 0444);
 +MODULE_PARM_DESC(ps5_gfx_coarse_trial,
@@ -1663,7 +1804,7 @@ index 4dd74a34cc617672c2cbc9101e181b15fdefc134..afcbd98e88d5185f0c241533fb084880
  /* Navi */
  static const struct amdgpu_video_codec_info nv_video_codecs_encode_array[] = {
  	{codec_info_build(AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC, 4096, 4096, 0)},
-@@ -565,10 +584,11 @@ static void nv_init_doorbell_index(struct amdgpu_device *adev)
+@@ -565,10 +594,11 @@ static void nv_init_doorbell_index(struct amdgpu_device *adev)
  static int nv_update_umd_stable_pstate(struct amdgpu_device *adev,
  				       bool enter)
  {
@@ -1679,7 +1820,7 @@ index 4dd74a34cc617672c2cbc9101e181b15fdefc134..afcbd98e88d5185f0c241533fb084880
  
  	if (adev->gfx.funcs->update_perfmon_mgcg)
  		adev->gfx.funcs->update_perfmon_mgcg(adev, !enter);
-@@ -577,6 +597,7 @@ static int nv_update_umd_stable_pstate(struct amdgpu_device *adev,
+@@ -577,6 +607,7 @@ static int nv_update_umd_stable_pstate(struct amdgpu_device *adev,
  	    amdgpu_device_should_use_aspm(adev))
  		adev->nbio.funcs->enable_aspm(adev, !enter);
  
@@ -1687,7 +1828,7 @@ index 4dd74a34cc617672c2cbc9101e181b15fdefc134..afcbd98e88d5185f0c241533fb084880
  	return 0;
  }
  
-@@ -833,6 +854,34 @@ static int nv_common_early_init(struct amdgpu_ip_block *ip_block)
+@@ -833,6 +864,35 @@ static int nv_common_early_init(struct amdgpu_ip_block *ip_block)
  #ifdef CONFIG_X86_PS5
  		/* Hardcode bc250's id. Remove when mesa's patch is widely available. */
  		adev->external_rev_id = 0x84;
@@ -1699,9 +1840,10 @@ index 4dd74a34cc617672c2cbc9101e181b15fdefc134..afcbd98e88d5185f0c241533fb084880
 +		    amdgpu_ip_version(adev, SDMA0_HWIP, 0) == IP_VERSION(5, 0, 1)) {
 +			adev->cg_flags |= AMD_CG_SUPPORT_SDMA_MGCG;
 +			dev_info(adev->dev, "Oberon SDMA MGCG requested (subject to cg_mask)\n");
-+			if (ps5_gfx_coarse_trial == 10 &&
++			if (ps5_gfx_clock_gating && ps5_gfx_coarse_trial == 10 &&
 +			    ((adev->pdev->device == 0x13fb && adev->pdev->revision == 0) ||
-+			     ps5_gfx_family_trial)) {
++			     (ps5_gfx_clock_gating_extra_revisions &&
++			      ps5_gfx_family_trial))) {
 +				if ((amdgpu_cg_mask & AMDGPU_OBERON_CG_3D) == AMDGPU_OBERON_CG_3D) {
 +					adev->cg_flags |= AMDGPU_OBERON_CG_3D;
 +					adev->gfx.rlc.oberon_cg_enabled = true;
@@ -1713,7 +1855,7 @@ index 4dd74a34cc617672c2cbc9101e181b15fdefc134..afcbd98e88d5185f0c241533fb084880
 +			}
 +		} else if (amdgpu_ps5_viola_cg_compatible(adev) && !adev->no_hw_access &&
 +			   !amdgpu_sriov_vf(adev) &&
-+			   ps5_gfx_coarse_trial == 10 &&
++			   ps5_gfx_clock_gating && ps5_gfx_coarse_trial == 10 &&
 +			   (amdgpu_cg_mask & AMDGPU_VIOLA_CG) == AMDGPU_VIOLA_CG) {
 +			adev->cg_flags |= AMDGPU_VIOLA_CG;
 +			adev->gfx.rlc.oberon_cg_enabled = true;

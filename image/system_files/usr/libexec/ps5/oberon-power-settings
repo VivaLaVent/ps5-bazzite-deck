@@ -345,22 +345,18 @@ class InvalidProfile(RuntimeError):
     """Definitively invalid persisted data, not a runtime application failure."""
 
 
-PROFILE_FIELDS = {'mode', 'watts_mw'}
-LEGACY_FIELDS = {'target', 'adaptive'}
-
-
 def saved_settings(data):
-    if (not isinstance(data, dict) or not PROFILE_FIELDS <= set(data) or
-            set(data) - (PROFILE_FIELDS | LEGACY_FIELDS)):
-        raise InvalidProfile('invalid saved schema')
-    if 'adaptive' in data and data['adaptive'] != 'N':
-        raise InvalidProfile('obsolete or invalid adaptive power setting')
-    if 'target' in data and (type(data['target']) is not int or data['target'] != 85):
-        raise InvalidProfile('obsolete non-default BOOST temperature target')
-    if (not isinstance(data['mode'], str) or data['mode'] not in MODES or
-            type(data['watts_mw']) is not int or not MIN_ALLOWANCE_MW <= data['watts_mw'] <= MAX_ALLOWANCE_MW):
-        raise InvalidProfile('saved settings outside supported parameter ranges')
-    return {key: data[key] for key in ('mode', 'watts_mw')}
+    """Select independently valid settings; ignore unknown/retired fields."""
+    if not isinstance(data, dict):
+        raise InvalidProfile('saved profile is not an object')
+    result = {}
+    mode = data.get('mode')
+    watts = data.get('watts_mw')
+    if isinstance(mode, str) and mode in MODES:
+        result['mode'] = mode
+    if type(watts) is int and MIN_ALLOWANCE_MW <= watts <= MAX_ALLOWANCE_MW:
+        result['watts_mw'] = watts
+    return result
 
 
 def profile_capabilities():
@@ -384,13 +380,16 @@ def profile_capabilities():
 
 def validate_saved_capabilities(data, caps):
     tuning, ceiling, cpu, gpu = caps
-    if data['watts_mw'] > ceiling:
-        raise InvalidProfile('saved graphics allowance exceeds the current hardware ceiling')
-    if not tuning and data['watts_mw'] != STOCK_ALLOWANCE_MW:
-        raise InvalidProfile('saved power tuning not qualified on this hardware')
-    cg, gg, _ = MODES[data['mode']]
-    if cg not in cpu or gg not in gpu:
-        raise InvalidProfile('saved governor mode not supported')
+    result = {}
+    watts = data.get('watts_mw')
+    if watts is not None and watts <= ceiling and (tuning or watts == STOCK_ALLOWANCE_MW):
+        result['watts_mw'] = watts
+    mode = data.get('mode')
+    if mode is not None:
+        cg, gg, _ = MODES[mode]
+        if cg in cpu and gg in gpu:
+            result['mode'] = mode
+    return result
 
 
 def unique_object(pairs):
@@ -434,15 +433,6 @@ def parse_profile(raw):
         raise InvalidProfile('malformed saved JSON') from e
 
 
-def remove_invalid_profile(st, reason):
-    actual = SAVED.lstat()
-    if not stat.S_ISREG(actual.st_mode) or profile_identity(actual) != profile_identity(st):
-        raise RuntimeError('Saved profile changed before removal; left untouched.')
-    SAVED.unlink()
-    # Report the reason without exposing profile contents.
-    print(f'Removed invalid saved power settings: {reason}. Applying defaults.', file=sys.stderr)
-
-
 def save():
     current = tuple(read(p) for p in (POL / 'scaling_governor', GPU / 'governor', CPU / 'boost'))
     mode = next((name for name, values in MODES.items() if values == current), None)
@@ -455,7 +445,8 @@ def save():
         raise RuntimeError('Current settings cannot be saved.') from e
     if not healthy(state()):
         raise RuntimeError('Save requires healthy clock ownership.')
-    validate_saved_capabilities(data, profile_capabilities())
+    if set(data) != {'mode', 'watts_mw'} or validate_saved_capabilities(data, profile_capabilities()) != data:
+        raise RuntimeError('Current settings cannot be saved within hardware capabilities.')
     # Preserve compatibility with older images on rollback.
     data.update(adaptive='N', target=85)
     SAVED.parent.mkdir(parents=True, exist_ok=True)
@@ -480,22 +471,21 @@ def boot_governor_overridden(args):
                t != 'cpufreq.default_governor=oberon' for t in args)
 
 
-def apply_defaults(reset_power=False, caps=None):
-    # Reset invalid profiles without overriding explicit boot arguments.
+def apply_defaults():
+    # Retain explicit boot arguments and existing valid runtime selections.
     args = (read(CMDLINE) or '').split()
     explicit = boot_governor_overridden(args)
-    if reset_power:
-        tuning, ceiling, _, _ = caps
-        if tuning:
-            if not any(t.startswith('mp1.oberon_graphics_max_mw=') for t in args):
-                set_graphics_allowance(str(Decimal(min(STOCK_ALLOWANCE_MW, ceiling)) / 1000))
     if explicit:
         print('Explicitly requested governor retained.')
         return
     wait_ready()
     governor = read(POL / 'scaling_governor')
-    if governor == 'schedutil' or reset_power:
-        set_mode('universal')
+    if governor == 'schedutil':
+        if ('oberon' in (read(POL / 'scaling_available_governors') or '').split() and
+                'simple_ondemand' in (read(GPU / 'available_governors') or '').split()):
+            set_mode('universal')
+        else:
+            print('Default mode unavailable; existing governor retained.')
     else:
         if governor == 'oberon':
             tuned_isolate()
@@ -506,28 +496,25 @@ def restore():
     saved = read_profile()
     if saved is None:
         return False
-    st, raw = saved
-    # Validate the whole profile against available capabilities before writes.
+    _, raw = saved
     wait_ready()
     caps = profile_capabilities()
     try:
         data = parse_profile(raw)
-        validate_saved_capabilities(data, caps)
     except InvalidProfile as e:
-        # Recheck capabilities before deleting the profile.
-        if profile_capabilities() != caps:
-            raise RuntimeError('Capabilities changed; saved settings retained.') from e
-        # Keep the file if the default mode is unavailable.
-        args = (read(CMDLINE) or '').split()
-        explicit = boot_governor_overridden(args)
-        if not explicit and ('oberon' not in caps[2] or 'simple_ondemand' not in caps[3]):
-            raise RuntimeError('Default mode unavailable; saved settings retained.') from e
-        remove_invalid_profile(st, e)
-        apply_defaults(reset_power=True, caps=caps)
-        return True
-    if caps[0]:
-        set_graphics_allowance(str(Decimal(data['watts_mw']) / 1000))
-    set_mode(data['mode'])
+        print(f'Ignoring unreadable saved power settings: {e}; file retained.', file=sys.stderr)
+        data = {}
+    valid = validate_saved_capabilities(data, caps)
+    if valid != data or set(valid) != {'mode', 'watts_mw'}:
+        print('Ignoring missing, invalid or unsupported saved settings; file retained.', file=sys.stderr)
+    if profile_capabilities() != caps:
+        raise RuntimeError('Capabilities changed; saved settings retained.')
+    if caps[0] and 'watts_mw' in valid:
+        set_graphics_allowance(str(Decimal(valid['watts_mw']) / 1000))
+    if 'mode' in valid:
+        set_mode(valid['mode'])
+    else:
+        apply_defaults()
     return True
 
 

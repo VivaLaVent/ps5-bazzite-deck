@@ -11,7 +11,16 @@ import tempfile
 import time
 
 FAMILY = {'0x13fb':'Oberon','0x13fc':'Oberon','0x13db':'Oberon','0x13da':'Viola','0x13dc':'Viola'}
-PARAMS = ('ps5_gfx_coarse_trial','ps5_gfx_family_trial')
+PARAMS = ('ps5_gfx_clock_gating', 'ps5_gfx_clock_gating_extra_revisions',
+          'ps5_gfx_coarse_trial', 'ps5_gfx_family_trial')
+
+def gating_mode(params):
+    if params.get('ps5_gfx_clock_gating') == 'N':
+        return '0'
+    legacy = params.get('ps5_gfx_coarse_trial')
+    if legacy is not None:
+        return legacy
+    return '10' if params.get('ps5_gfx_clock_gating') == 'Y' else None
 ERRORS = re.compile(r'preharvest blocked|admission failed|harvest admission blocked|pre-write state invalid|ownership invalidated|RLC release failed|configuration failed|readback failed|verification failed|topology invalid|native offsets invalid|registration blocked|WGP verification failed|rollback unverified|ring .*timeout|GPU reset|SMU rejected|retry budget exhausted',re.I)
 EVENT = re.compile(r'Oberon GFX CG trial: (enable|disable) configuration verified; mode=(\d+)\b')
 
@@ -98,15 +107,26 @@ def viola_harvest_verified(journal):
     return complete
 
 
-def status(device, params, journal, journal_ok):
+def status(device, params, journal, journal_ok, revision=None):
     family=FAMILY.get(device)
     if family is None: return 'unsupported GPU ID'
     viola=family=='Viola'
-    mode=params.get('ps5_gfx_coarse_trial')
-    if mode=='0': return 'disabled (legacy GFX selector)'
+    mode=gating_mode(params)
+    if mode=='0': return 'disabled by GFX clock-gating parameter'
+    extra_off = (params.get('ps5_gfx_clock_gating_extra_revisions') == 'N' or
+                 params.get('ps5_gfx_family_trial') == 'N')
+    if extra_off and not viola:
+        if device != '0x13fb' or (revision is not None and revision != '0x00'):
+            return 'disabled on additional non-Pro revisions'
+        if revision is None:
+            return 'unknown: PCI revision unavailable'
     if not journal_ok: return 'unknown: current-boot journal unavailable'
     if mode is None: return 'unknown: missing selector'
     if mode!='10': return 'disabled: retired or invalid GFX selector'
+    if 'PS5 GFX CG: unsafe state; fallback refused' in journal:
+        return 'review required: unsafe state; fallback refused'
+    if 'PS5 GFX CG: disabled for this boot; continuing without GFX gating' in journal:
+        return 'blocked: ordinary initialization fallback recorded'
     if ERRORS.search(journal): return 'review required: recorded fault or rejection'
     if viola and 'Viola CG profile requested; native firmware' not in journal: return 'not admitted: native Viola profile not recorded'
     events=list(EVENT.finditer(journal))
@@ -130,15 +150,16 @@ def snapshot():
         device=read(dev/'device')
         if read(dev/'vendor')!='0x1002' or device not in FAMILY: continue
         relevant='\n'.join(l for l in text.splitlines() if dev.name in l)
-        row={'pci':dev.name,'device':device,'revision':read(dev/'revision'),'profile':FAMILY[device],
+        revision=read(dev/'revision')
+        row={'pci':dev.name,'device':device,'revision':revision,'profile':FAMILY[device],
              'driver':os.path.basename(os.path.realpath(dev/'driver')) if (dev/'driver').exists() else None,
-             'status':status(device,params,relevant,ok), 'gpu_busy_percent':read(dev/'gpu_busy_percent'),
+             'status':status(device,params,relevant,ok,revision), 'gpu_busy_percent':read(dev/'gpu_busy_percent'),
              'firmware_sysfs':{str(p.relative_to(dev)):read(p) for p in (dev/'fw_version').glob('*') if p.is_file()},
              'hwmon':{str(p.relative_to(dev)):read(p) for p in (dev/'hwmon').glob('hwmon*/*') if p.is_file() and re.fullmatch(r'(name|temp\d+_(input|label)|power\d+_(input|average|label)|freq\d+_(input|label)|pwm\d+|fan\d+_input)',p.name)}}
         gpus.append(row)
     opps={str(p):read(p) for p in Path('/sys/kernel/debug/opp').glob('*ps5-gpufreq*/opp:*/available')}
     policy=read('/sys/kernel/debug/ps5_mp1/clock_policy')
-    lines=[l for l in text.splitlines() if re.search(r'Oberon|Viola CG |Viola: verified|SMU rejected|Machine Check|Hardware Error|ring .*timeout|GPU reset|active_cu_number|ib ring test',l,re.I)]
+    lines=[l for l in text.splitlines() if re.search(r'PS5 GFX CG|Oberon|Viola CG |Viola: verified|SMU rejected|Machine Check|Hardware Error|ring .*timeout|GPU reset|active_cu_number|ib ring test',l,re.I)]
     info={'schema':2,'kernel':os.uname().release,'boot_id':read('/proc/sys/kernel/random/boot_id'),
           'parameters':params,'gpus':gpus,'opp_available':opps,'mp1_policy':policy,
           'journal_available':ok,'journal_error':j['stderr'],'sample_time_utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),
@@ -150,13 +171,23 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--collect',action='store_true',help='save local archive with status and full kernel journal; review before sharing')
     p.add_argument('--json',action='store_true',help='print machine-readable status')
+    p.add_argument('--report', action='store_true', help='print detailed passive evidence for ps5-report')
     a=p.parse_args(); info,events,journal=snapshot()
+    if a.report:
+        # Do not include the boot ID or a full unfiltered journal in shared reports.
+        print(json.dumps({k:v for k,v in info.items() if k != 'boot_id'}, indent=2))
+        print('Recent clock-gating and hardware evidence:')
+        # Successful ownership transitions can bury the boot-time GFX result.
+        gating = [l for l in events.splitlines() if not re.search(
+            r'mp1: Oberon: (?:entry allowance .* acknowledged|BOOST acknowledged|HOST acknowledged)', l)]
+        print('\n'.join(gating[-80:]))
+        return
     if a.json: print(json.dumps(info,indent=2))
     else:
         print('PS5 clock-gating check (schema 2) —',info['kernel'])
         for g in info['gpus']: print(f"{g['pci']} {g['device']} rev={g['revision']} {g['profile']}: {g['status']}")
         if not info['gpus']: print('No supported PS5 PCI ID detected.')
-        mode = info['parameters'].get('ps5_gfx_coarse_trial')
+        mode = gating_mode(info['parameters'])
         print('GFX clock gating:', {'0': 'disabled', '10': 'full profile'}.get(mode, 'unknown or disabled'))
         opps = info['opp_available']
         if opps:

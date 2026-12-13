@@ -29,10 +29,10 @@ older-kernel dispatch remain unchanged.
 | `sudo ps5-perf raw` | Detailed kernel policy state |
 | `sudo ps5-perf off` / `sudo ps5-perf on` | Disable or enable automatic boot configuration |
 
-A saved profile is restored after validating all settings. Invalid or obsolete
-profiles are removed and defaults applied. Temporary readiness or firmware
-faults do not invalidate saved settings. An invalid profile removed from
-`/etc` is not restored by rolling back the system deployment.
+Saved power settings are validated independently before restoration. Unknown,
+obsolete or unsupported fields are ignored; valid fields are still applied.
+Malformed profiles and temporary firmware/readiness faults do not delete the
+file. Only an explicit `ps5-perf forget` removes the saved profile.
 
 Universal Mode isolates competing TuneD services while selected. Returning to a
 conventional mode restores services and runtime masks owned by `ps5-perf`.
@@ -64,8 +64,19 @@ has no effect. Electrical telemetry remains available for monitoring.
 GFX and SDMA clock gating are enabled automatically on compatible PS5 hardware,
 subject to the driver capability mask and checked hardware initialization. The
 original/Slim and Pro profiles use distinct cache-target layouts. Existing
-explicit gating opt-outs remain supported. No development enabling arguments
-are required. Pro Universal Mode is not provided by the Oberon governor.
+explicit gating opt-outs remain supported. Qualification failures disable GFX
+gating for the boot and continue ordinary GPU initialization when rollback and
+RLC state are safe; uncertain hardware state remains an error.
+
+- `amdgpu.ps5_gfx_clock_gating=0`: disable PS5-specific GFX clock gating.
+- `amdgpu.ps5_gfx_clock_gating_extra_revisions=0`: disable it on additional
+  non-Pro revisions, retaining 13fb revision 0 and Viola.
+- The previous `ps5_gfx_coarse_trial=0` and `ps5_gfx_family_trial=0` options
+  remain compatible; either old or new opt-out takes precedence.
+- SDMA MGCG is independent of both switches.
+
+No enabling arguments are required. Pro Universal Mode is not provided by the
+Oberon governor.
 
 The existing HDP host-cache bypass remains independently gated by the Cyan
 Skillfish backend, identity IOMMU domain, VRAM-backed GART and normal hardware
@@ -77,7 +88,8 @@ arguments and the redundant full-profile enable argument. Explicit gating
 disable options, CU settings and unrelated loader arguments are preserved.
 Older rollback deployments keep their existing boot options.
 
-Run `ps5-clockgate-check` for the current boot's recorded configuration result.
+Run `ps5-report` for the current boot's clock-gating diagnostics, or
+`ps5-clockgate-check` for a focused configuration result.
 Use `sudo ps5-clockgate-check --collect` to save a local diagnostic archive;
 review it before sharing. The utility verifies recorded register readbacks,
 not live clock residency or gameplay stability.
