@@ -2,6 +2,9 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.4] – unreleased
+- Wi-Fi comes back after sleep on consoles with the IW620 (original PS5): Wi-Fi driver 6e87c85 to 1ce8d66 (Borchev, ps5-linux-mwifiex #14). Sleep (ACPI S3) powers the chip off and the driver hung on wake; it now downloads the firmware again and probes the device anew, about 27 s after the wake on a base PS5 (upstream's test). The pinned builder doesn't apply `ps5-iw620-rest-resume.patch` yet, so `kernel/build.sh` adds it after the builder's patches and ours. Bluetooth on that chip is not covered
+
 ## [v3.5.3] – 2026-12-13
 Pre-release. Reuses v3.4.11's loader and v3.5.2's kernel.
 - Switch to Desktop could reopen Game Mode for the first minutes after a start (niouna, WaldenPond, _suprnova, thelonlybud). The console's clock can start ahead of the real time; `bazzite-autologin` writes SDDM's autologin file at every start, and once chronyd steps the clock back (212 s on one original PS5) that file is dated in the future. SDDM reloads its settings only when a file in `/etc/sddm.conf.d` is newer than the newest one it read at start, so the session Steam asks for is ignored until the real time passes the file's date. A drop-in for `bazzite-autologin.service` dates that file, `zz-holo-autologin.conf` and the folder to 1970 after it writes them, as Bazzite already does for files dated in the future at that point
