@@ -3,6 +3,7 @@
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.5.4] – unreleased
+Pre-release. Reuses v3.4.11's loader; the kernel is rebuilt for the Wi-Fi driver.
 - Wi-Fi comes back after sleep on consoles with the IW620 (original PS5): Wi-Fi driver 6e87c85 to 1ce8d66 (Borchev, ps5-linux-mwifiex #14). Sleep (ACPI S3) powers the chip off and the driver hung on wake; it now downloads the firmware again and probes the device anew, about 27 s after the wake on a base PS5 (upstream's test). The pinned builder doesn't apply `ps5-iw620-rest-resume.patch` yet, so `kernel/build.sh` adds it after the builder's patches and ours. Bluetooth on that chip is not covered
 
 ## [v3.5.3] – 2026-12-13
