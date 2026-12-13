@@ -3,6 +3,7 @@
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.5.3] – unreleased
+Pre-release. Reuses v3.4.11's loader and v3.5.2's kernel.
 - Switch to Desktop could reopen Game Mode for the first minutes after a start (niouna, WaldenPond, _suprnova, thelonlybud). The console's clock can start ahead of the real time; `bazzite-autologin` writes SDDM's autologin file at every start, and once chronyd steps the clock back (212 s on one original PS5) that file is dated in the future. SDDM reloads its settings only when a file in `/etc/sddm.conf.d` is newer than the newest one it read at start, so the session Steam asks for is ignored until the real time passes the file's date. A drop-in for `bazzite-autologin.service` dates that file, `zz-holo-autologin.conf` and the folder to 1970 after it writes them, as Bazzite already does for files dated in the future at that point
 
 ## [v3.5.2] – 2026-12-13
