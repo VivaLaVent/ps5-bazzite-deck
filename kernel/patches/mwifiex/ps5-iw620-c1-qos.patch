@@ -1,0 +1,47 @@
+IW620: opt in to a 1 us CPU latency request on PS5
+
+Keep the existing association/disassociation request lifecycle and all other
+QoS clients. The experimental load-time option defaults off. Only PCIE9097
+(IW620) on a PS5-enabled kernel can select the firmware-described C1 bound.
+No change to deeper idle eligibility or firmware power saving.
+
+---
+diff --git a/mlinux/moal_shim.c b/mlinux/moal_shim.c
+--- a/mlinux/moal_shim.c
++++ b/mlinux/moal_shim.c
+@@ -3156,6 +3156,17 @@
+ 	return status;
+ }
+ 
++#if defined(PCIE) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
++/*
++ * Experimental: retain the IW620 association latency request, but permit
++ * the firmware-described 1 us C1 state on PS5. Default to the NXP policy.
++ */
++static bool iw620_c1_qos;
++module_param(iw620_c1_qos, bool, 0444);
++MODULE_PARM_DESC(iw620_c1_qos,
++                 "PS5 IW620: allow 1 us connected CPU latency (default off)");
++#endif
++
+ #if defined(PCIE) || defined(SDIO)
+ void woal_request_busfreq_pmqos_add(t_void *handle)
+ {
+@@ -3177,9 +3188,16 @@
+ 			PRINTM(MERROR, "PM-QOS request already active\n");
+ #endif
+ #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
++		s32 latency = 0;
++
++#ifdef PCIE
++		if (IS_ENABLED(CONFIG_X86_PS5) && iw620_c1_qos &&
++		    IS_PCIE9097(pmhandle->card_type))
++			latency = 1;
++#endif
+ 		if (!cpu_latency_qos_request_active(&pmhandle->woal_pm_qos_req))
+ 			cpu_latency_qos_add_request(&pmhandle->woal_pm_qos_req,
+-						    0);
++						    latency);
+ 		else
+ 			PRINTM(MERROR, "PM-QOS request already active\n");
+ #endif
