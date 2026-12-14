@@ -44,6 +44,13 @@ jobs:
             echo "full release on 'published': posted on 'released' instead"; exit 0
           fi
           [ -n "$HOOK" ] || { echo "no webhook secret for this kind of release, skipping"; exit 0; }
+          if [ "$ACTION" = released ] && [ -z "$INPUT_TAG" ]; then
+            for _ in $(seq 1 20); do
+              sleep 15
+              NEW=$(gh api "repos/$REPO/releases/tags/$TAG" --jq .body 2>/dev/null || printf '%s' "$BODY")
+              [ "$NEW" = "$BODY" ] || { BODY=$NEW; break; }
+            done
+          fi
 
           # the release starts with a placeholder: wait up to 5 minutes for the notes
           for _ in $(seq 1 20); do
