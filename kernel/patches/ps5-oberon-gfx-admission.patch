@@ -1,0 +1,205 @@
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index 9da8b1a37042e9e8bd77ee4ebb48d0f9a98000eb..8191ec4a26c681e59bab18ae55d40d76af358ea1 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -47,6 +47,7 @@ struct ps5_gpufreq {
+ 	int mhz;		/* clock set, 0 if unknown */
+ 	bool opp_only;		/* SMU rejected a clock between OPPs */
+ 	bool stopped;
++	bool boot_admission_pending;
+ 	unsigned int max_rejects; /* consecutive checked maximum requests rejected */
+ 	bool max_fallback_acked;
+ 	bool max_retry_permit; /* consumed by one request in the normal worker */
+@@ -150,7 +151,7 @@ static bool oberon_max_retry_allowed(unsigned int rejects, bool fallback_acked,
+ 		valid_demand && thermal_ready && window_allowed && wants_max;
+ }
+ 
+-static void ps5_gpufreq_apply(struct ps5_gpufreq *gf)
++static void ps5_gpufreq_apply(struct ps5_gpufreq *gf, bool thermal_sample)
+ {
+ 	int want = gf->want / HZ_PER_MHZ;
+ 	int cap = gf->limit;
+@@ -160,6 +161,11 @@ static void ps5_gpufreq_apply(struct ps5_gpufreq *gf)
+ 	bool retry_policy = oberon_max_retry_policy(gf);
+ 
+ 	lockdep_assert_held(&gf->lock);
++	/* Before the first real ACK, only the normal thermal worker may
++	 * issue a request. A valid sample also establishes probe completion.
++	 * Target callbacks can still update want; no new clock is forced. */
++	if (gf->boot_admission_pending && !thermal_sample)
++		return;
+ 	if (gf->opp_only && mhz < want) {
+ 		unsigned long f = mhz * HZ_PER_MHZ;
+ 		struct dev_pm_opp *opp = dev_pm_opp_find_freq_floor(gf->dev, &f);
+@@ -221,6 +227,8 @@ static void ps5_gpufreq_apply(struct ps5_gpufreq *gf)
+ 	}
+ 	if (!ret) {
+ 		gf->mhz = mhz;
++		if (issue)
++			gf->boot_admission_pending = false;
+ 		if (retry_policy && gf->max_rejects && issue) {
+ 			if (mhz == gf->max_mhz) {
+ 				dev_info(gf->dev, "Oberon max OPP: %d MHz acknowledged after %u rejection(s)\n",
+@@ -233,6 +241,11 @@ static void ps5_gpufreq_apply(struct ps5_gpufreq *gf)
+ 				dev_info(gf->dev, "Oberon max OPP: lower clock %d MHz acknowledged\n", mhz);
+ 			}
+ 		}
++	} else if (retry_policy && ret == -EAGAIN) {
++		/* MP1 only returns this for a completed startup FAILED response.
++		 * It cleared readiness; next valid worker sample may try again. */
++		gf->boot_admission_pending = true;
++		return;
+ 	} else if (ret == -EINVAL) {
+ 		dev_warn(gf->dev, "SMU rejected %d MHz\n", mhz);
+ 		if (retry_policy && gf->max_rejects)
+@@ -271,7 +284,7 @@ static int ps5_gpufreq_target(struct device *dev, unsigned long *freq,
+ 
+ 	mutex_lock(&gf->lock);
+ 	gf->want = *freq;
+-	ps5_gpufreq_apply(gf);
++	ps5_gpufreq_apply(gf, false);
+ 	mutex_unlock(&gf->lock);
+ 	return 0;
+ }
+@@ -393,7 +406,7 @@ static void ps5_gpufreq_thermal(struct work_struct *work)
+ 			gf->clock_ready_until && time_before(jiffies, gf->clock_ready_until),
+ 			demand_gpu_window_allowed(gf), gf->want == (unsigned long)gf->max_mhz * HZ_PER_MHZ);
+ 	if (!ret || ps5_mp1_clock_active())
+-		ps5_gpufreq_apply(gf);
++		ps5_gpufreq_apply(gf, !ret && !s.suspended);
+ 	/* Permits do not escape the worker or carry into later target callbacks. */
+ 	gf->max_retry_permit = false;
+ 	mutex_unlock(&gf->lock);
+@@ -477,6 +490,7 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
+ 	if (oberon_max_retry_policy(gf)) {
+ 		unsigned int initial = oberon_initial_opp(mhz, max_mhz);
+ 
++		gf->boot_admission_pending = true;
+ 		gf->want = (unsigned long)initial * HZ_PER_MHZ;
+ 		dev_info(dev, "Oberon max OPP: measured initial %u MHz, policy seed %u MHz\n", mhz, initial);
+ 	} else {
+@@ -520,12 +534,11 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
+ 	ret = devm_add_action_or_reset(dev, ps5_gpufreq_stop_thermal, gf);
+ 	if (ret)
+ 		return ret;
+-	queue_delayed_work(system_freezable_power_efficient_wq, &gf->thermal, 0);
+-
+ 	ret = devm_add_action_or_reset(dev, ps5_gpufreq_forget, gf);
+ 	if (ret)
+ 		return ret;
+ 	WRITE_ONCE(ps5_gpufreq_one, gf);
++	queue_delayed_work(system_freezable_power_efficient_wq, &gf->thermal, 0);
+ 
+ 	dev_info(dev, "%u-%u MHz, now at %u MHz, limit %u C\n", PS5_GPU_MIN_MHZ,
+ 		 max_mhz, mhz, temp_limit);
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index a72bbb5c00539bacd763d79a51ce5d400cd7f94f..97657401c5900ff0c07e4b3d3285860792c10410 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -623,6 +623,13 @@ static bool clock_pm_registered;
+ static int clock_pstate = -1;
+ static unsigned long clock_gpu_ready_until;
+ static bool clock_gpu_ready, clock_gpu_needs_set;
++/* Boot admission is distinct from acknowledged UniversalModeExit. */
++#define CLOCK_GPU_BOOT_ATTEMPTS 3
++static bool clock_gpu_boot_acked;
++static unsigned int clock_gpu_boot_rejects;
++static u32 clock_gpu_boot_initial_mhz, clock_gpu_boot_first_rejected;
++static u32 clock_gpu_boot_ack_mhz;
++static bool clock_gpu_boot_first_recovered;
+ enum clock_owner { CLOCK_OWNER_UNKNOWN, CLOCK_OWNER_HOST, CLOCK_OWNER_BOOST };
+ static enum clock_owner clock_owner;
+ 
+@@ -764,14 +771,15 @@ static int mp1fw_sendmsg_transport_locked(struct mp1_msg *msg, u8 msgid,
+ 	ret = pcirc_smn_read(MP1_C2PMSG_82, &resp_val);
+ 	if (ret)
+ 		return ret;
++	/* Keep completed response and payload even on firmware rejection.
++	 * A non-success code is not necessarily an invalid argument. */
++	msg->resp = resp;
++	msg->resp_val = resp_val;
+ 	if (resp != 1) {
+ 		pr_err("[MP1ERROR] : %s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
+ 		return -EINVAL;
+ 	}
+ 
+-	msg->resp = resp;
+-	msg->resp_val = resp_val;
+-
+ 	return 0;
+ }
+ 
+@@ -1244,13 +1252,50 @@ int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
+ 		*issue = false;
+ 		return clock_faulted ? -EIO : 0;
+ 	}
+-	if (clock_gpu_needs_set)
++	if (clock_gpu_needs_set || !clock_gpu_boot_acked)
+ 		*issue = true;
+ 	if (*issue) {
+ 		ret = mp1fw_sendmsg_locked(&msg, PPSMC_MSG_RequestGfxclk);
+ 		clock_gpu_needs_set = !!ret;
++		if (!clock_gpu_boot_acked) {
++			pr_info("Oberon GFX admission: initial=%u request=%u pstate=%d governor=%d faulted=%d ret=%d resp=0x%08x payload=0x%08x\n",
++				clock_gpu_boot_initial_mhz, mhz, clock_pstate,
++				demand_governor_running, clock_faulted, ret,
++				msg.resp, msg.resp_val);
++			if (!ret) {
++				clock_gpu_boot_acked = true;
++				clock_gpu_boot_ack_mhz = mhz;
++				pr_info("Oberon GFX admission: first request ACK %u MHz after %u rejection(s)\n",
++					mhz, clock_gpu_boot_rejects);
++			} else if (ret == -EINVAL && msg.resp == 0xff) {
++				/* FAILED is generic; the initial HOST exit/query did not
++				 * prove that GFX clock requests were admitted. Allow only
++				 * bounded ordinary-policy attempts, never disable an OPP
++				 * from this unqualified startup response. */
++				if (!clock_gpu_boot_rejects)
++					clock_gpu_boot_first_rejected = mhz;
++				if (++clock_gpu_boot_rejects < CLOCK_GPU_BOOT_ATTEMPTS)
++					ret = -EAGAIN;
++				else {
++					pr_warn("Oberon GFX admission: startup rejection budget exhausted\n");
++					ret = -EIO;
++				}
++			} else if (ret == -EINVAL || ret == -EAGAIN) {
++				/* No retries for unknown response or transport errors. */
++				ret = -EIO;
++			}
++		} else if (ret == -EAGAIN) {
++			/* Reserve EAGAIN here for a completed boot FAILED response. */
++			ret = -EIO;
++		}
++		if (!ret && clock_gpu_boot_first_rejected == mhz &&
++		    !clock_gpu_boot_first_recovered) {
++			clock_gpu_boot_first_recovered = true;
++			pr_info("Oberon GFX admission: initially rejected %u MHz subsequently ACKed\n", mhz);
++		}
+ 	}
+-	clock_gpu_ready = !ret && eligible && clock_owner == CLOCK_OWNER_HOST;
++	clock_gpu_ready = !ret && eligible && clock_gpu_boot_acked &&
++		clock_owner == CLOCK_OWNER_HOST;
+ 	clock_gpu_ready_until = clock_gpu_ready ? ready_until : 0;
+ 	return ret;
+ }
+@@ -1369,6 +1414,11 @@ static int clock_policy_show(struct seq_file *m, void *unused)
+ 		   "requested_graphics_allowance_mw %u\npower_updates %u\npower_last_error %d\n",
+ 		   ps5_mp1_power_active(), active_graphics_allowance_mw,
+ 		   oberon_graphics_max_mw, power_updates, power_last_error);
++	seq_printf(m, "gpu_boot_initial_mhz %u\ngpu_boot_acked %d\ngpu_boot_rejects %u\n"
++		   "gpu_boot_ack_mhz %u\ngpu_boot_first_rejected_mhz %u\ngpu_boot_first_recovered %d\n",
++		   clock_gpu_boot_initial_mhz, clock_gpu_boot_acked,
++		   clock_gpu_boot_rejects, clock_gpu_boot_ack_mhz,
++		   clock_gpu_boot_first_rejected, clock_gpu_boot_first_recovered);
+ 	seq_printf(m, "adaptive_power_enabled %d\n", oberon_adaptive_power);
+ 	return 0;
+ }
+@@ -1417,6 +1467,8 @@ static void clock_enable(int exit_ret)
+ 	guard(mutex)(&mp1_mbox_mutex);
+ 	clock_owner_set_locked(exit_ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_HOST);
+ 	ret = exit_ret ?: clock_query_checked_locked(&mhz);
++	if (!ret)
++		clock_gpu_boot_initial_mhz = mhz;
+ 	clock_faulted = !!ret;
+ 	/* The separate rail monitor must complete its firmware and ownership
+ 	 * checks before adjustable allowance support is published. */

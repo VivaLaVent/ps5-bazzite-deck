@@ -63,6 +63,7 @@ cfg() { local o=${1%%=*}; o=${o#\# }; o=${o% is not set}; sed -i "/^$o=/d; /^# $
 cfg '# CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT is not set'   # KHO's default scratch (~1.6 GiB of movable-only CMA) is unusable for GPU buffers; ps5-kexec needs no handover
 cfg 'CONFIG_LOCALVERSION="-viva"'
 cfg CONFIG_SUSPEND=y
+cfg CONFIG_PERF_EVENTS_AMD_UNCORE=y    # register AMD DF/L3 performance counters during boot
 cfg 'CONFIG_LSM="landlock,lockdown,yama,integrity,selinux,bpf"'   # SELinux as on Bazzite (rmux's list started AppArmor)
 cfg CONFIG_EROFS_FS=y                   # composefs, as on Bazzite: an EROFS image over overlayfs, mounted from the initrd
 cfg CONFIG_OVERLAY_FS=y
