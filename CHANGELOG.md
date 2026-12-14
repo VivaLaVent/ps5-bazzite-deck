@@ -3,7 +3,7 @@
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.5.5] – 2026-12-14
-Stable. Everything since v3.4.5 is in v3.4.6 to v3.5.5 below. Reuses v3.4.11's loader; the kernel is rebuilt for Linux 7.3.9, #143 and #166.
+Withdrawn the same day: the GPU faulted (SDMA0 page faults, ring reset) as soon as a game started, from #143. Turned back into a pre-release; v3.5.4 promoted to Stable and its kernel pinned for `:stable` and `:beta`. Reuses v3.4.11's loader; the kernel is rebuilt for Linux 7.3.9, #143 and #166.
 - BO eviction priority (jzwmvqttmd-svg, #143, from #116; `ps5-vram-overcommit.patch`, last in the series): TTM ordered bulk moves keep each VM's BOs sorted by priority on the LRU and `AMDGPU_GEM_OP_SET_PRIORITY` (op 3) sets it, so the `VK_EXT_pageable_device_local_memory` hints RADV already sends (`image/mesa/patches/0003-vram-overcommit.patch`) no longer fail with `-EINVAL`. Ported from Natalie Vock's vramstuff-rebase. Compiles on 7.3.9 with the series; not run on a console
 - Linux 7.3.8 to 7.3.9 (#168). rmux's patch and the series apply unchanged; 7.3.9 also changes `amdgpu_vm.c`, `amdgpu_dm_freesync.c`, PCI probing and Bluetooth's `hci_sync.c`, which the PS5 patches touch too
 - IW620 (original PS5): while connected, the Wi-Fi driver asks for a CPU latency of 1 µs instead of 0, so idle cores enter C1 instead of polling (Delta, #166; `mwifiex/ps5-iw620-c1-qos.patch`). Only when the Oberon ACPI path is active and the card is a PCIE9097; `moal.iw620_c1_qos=0` restores 0. About 97 % C1 residency at idle with working Wi-Fi on its author's original PS5
@@ -11,7 +11,7 @@ Stable. Everything since v3.4.5 is in v3.4.6 to v3.5.5 below. Reuses v3.4.11's l
 - Power button and ICC (`ps5-oberon-spcie-icc-lifetime.patch`): a failed initialization and a removal release the input device, the interrupt and the notification work in reverse order. No change when initialization succeeds
 
 ## [v3.5.4] – 2026-12-14
-Pre-release. Reuses v3.4.11's loader; the kernel is rebuilt for the Wi-Fi driver and #164.
+Stable (promoted on 14 Dec, after v3.5.5 was withdrawn). Everything since v3.4.5 is in v3.4.6 to v3.5.4 below. Reuses v3.4.11's loader; the kernel is rebuilt for the Wi-Fi driver and #164.
 - Clock gating also on GPUs with 38 compute units (Delta, #164). Its harvest check accepted only 36 and 40, so with 38 it stayed off for that start and the GPU ran without it
 - Wi-Fi comes back after sleep on consoles with the IW620 (original PS5): Wi-Fi driver 6e87c85 to 1ce8d66 (Borchev, ps5-linux-mwifiex #14). Sleep (ACPI S3) powers the chip off and the driver hung on wake; it now downloads the firmware again and probes the device anew, about 27 s after the wake on a base PS5 (upstream's test). The pinned builder doesn't apply `ps5-iw620-rest-resume.patch` yet, so `kernel/build.sh` adds it after the builder's patches and ours. Bluetooth on that chip is not covered
 
