@@ -21,3 +21,5 @@ ps5-oberon-power-fan-hwmon.patch
 ps5-oberon-gpuvm-fence-memory.patch
 ps5-oberon-gfx-ip-lifecycle.patch
 ps5-oberon-acpi-idle.patch
+ps5-oberon-acpi-match-hardening.patch
+ps5-oberon-spcie-icc-lifetime.patch

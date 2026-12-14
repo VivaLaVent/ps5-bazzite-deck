@@ -1,0 +1,108 @@
+PS5: unwind ICC input and IRQ resources on initialization failure
+
+Free unregistered input devices and unregister registered devices only
+after masking the interrupt, releasing the IRQ and cancelling notification
+work. Reset the stopped notification FIFO and balance wakeup initialization.
+Unwind early and late initialization failures in reverse ownership order.
+Preserve the existing successful initialization and firmware request sequence.
+
+---
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -700,24 +700,42 @@
+ static int spcie_power_button_init(struct spcie_icc_dev *icc_dev)
+ {
++	int ret;
++
+ 	icc_dev->idev = input_allocate_device();
+ 	if (!icc_dev->idev)
+ 		return -ENOMEM;
+ 
+ 	icc_dev->idev->name = "Power Button";
+ 	icc_dev->idev->phys = "pm/button/input0";
+ 	icc_dev->idev->id.bustype = BUS_HOST;
+ 	icc_dev->idev->dev.parent = NULL;
+ 	input_set_capability(icc_dev->idev, EV_KEY, KEY_POWER);
+ 	input_set_capability(icc_dev->idev, EV_KEY, KEY_WAKEUP);
+ 
+-	return input_register_device(icc_dev->idev);
++	ret = input_register_device(icc_dev->idev);
++	if (ret) {
++		input_free_device(icc_dev->idev);
++		icc_dev->idev = NULL;
++	}
++	return ret;
+ }
+ 
+ static void spcie_power_button_remove(struct spcie_icc_dev *icc_dev)
+ {
+-	input_free_device(icc_dev->idev);
++	input_unregister_device(icc_dev->idev);
++	icc_dev->idev = NULL;
++}
++
++/* Stop the producer before draining work and releasing its input device. */
++static void spcie_icc_quiesce(struct spcie_dev *sdev, int vector)
++{
++	writel(0, icc_dev->icc_doorbell_base + ICC_REG_INTR_MASK);
++	devm_free_irq(&sdev->pdev->dev, vector, icc_dev);
++	cancel_work_sync(&icc_notification_work);
++	kfifo_reset(&icc_notification_fifo);
++	device_init_wakeup(&sdev->pdev->dev, false);
+ }
+ 
+ static int spcie_icc_init(struct spcie_dev *sdev)
+ {
+ 	int vector, ret;
+@@ -745,14 +763,18 @@
+ 	ret = spcie_power_button_init(icc_dev);
+ 	if (ret)
+-		return ret;
++		goto err_clear;
+ 
+ 	/* Clear status */
+ 	writel(ICC_SEND | ICC_ACK, icc_dev->icc_doorbell_base + ICC_REG_INTR_STATUS);
+ 
+ 	/* Request IRQ for icc subfunc */
+ 	vector = pci_irq_vector(sdev->pdev, SPCIE_SUBFUNC_ICC);
++	if (vector < 0) {
++		ret = vector;
++		goto err_input;
++	}
+ 	ret = devm_request_irq(&sdev->pdev->dev, vector, icc_interrupt,
+ 			       IRQF_NO_SUSPEND, "icc", icc_dev);
+ 	if (ret)
+-		return ret;
++		goto err_input;
+ 	device_init_wakeup(&sdev->pdev->dev, true);
+@@ -800,17 +822,23 @@
+ 	ret = misc_register(&icc_misc_device);
+ 	if (ret)
+-		return ret;
++		goto err_irq;
+ 
+ 	return 0;
++
++err_irq:
++	spcie_icc_quiesce(sdev, vector);
++err_input:
++	spcie_power_button_remove(icc_dev);
++err_clear:
++	sdev->icc_dev = NULL;
++	icc_dev = NULL;
++	return ret;
+ }
+ 
+ static int spcie_icc_remove(struct spcie_dev *sdev)
+ {
+-	writel(0, icc_dev->icc_doorbell_base + ICC_REG_INTR_MASK);
+-	devm_free_irq(&sdev->pdev->dev,
+-		      pci_irq_vector(sdev->pdev, SPCIE_SUBFUNC_ICC), icc_dev);
+-	cancel_work_sync(&icc_notification_work);
++	misc_deregister(&icc_misc_device);
++	spcie_icc_quiesce(sdev, pci_irq_vector(sdev->pdev, SPCIE_SUBFUNC_ICC));
+ 	spcie_power_button_remove(sdev->icc_dev);
+-	misc_deregister(&icc_misc_device);
+ 	return 0;
+ }
