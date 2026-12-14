@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.6] – unreleased
+## [v3.5.6] – 2026-12-14
 Pre-release on top of v3.5.4. Reuses v3.4.11's loader; the kernel is Linux 7.3.9 with #166 as in v3.5.5, without #143 (#174), with #172.
 - #143 reverted (#174): with it the GPU faulted as soon as a game started (Delta: `[gfxhub] page fault ... SDMA0`, `ring sdma0 timeout`, ring reset); v3.5.5 withdrawn
 - GPUVM/KFD on Oberon's PASID path (Delta, #172; `ps5-oberon-gpuvm-kfd-completion.patch`): TLB invalidation returns semaphore and ACK timeouts and all-ones register reads as errors, a flush skipped during a GPU reset returns `-EAGAIN`, and the TLB fence, KFD map/unmap and SVM pass the error on; the compute TLB sequence is published only after its flushes succeed
