@@ -4,6 +4,7 @@ Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/
 
 ## [v3.5.7] – unreleased
 - `ps5-m2-install --boot` stops before copying `/boot` when an update is staged (it would reach only the USB drive's `/boot` at the next power-off) or when `/boot/loader` names a boot version whose `/ostree/boot.N` on the M.2 isn't ostree's own link to an existing folder (#178). niouna's USB-free install ended with that link dangling and `bootc` failing with `readlinkat: No such file or directory`
+- 4K60 on displays whose EDID lists 3840x2160@60 both as 4:2:0 only and as 4:2:0 also: it is offered as RGB when it fits the display's TMDS clock, instead of dropped (Samokres, Gigabyte M28U, #177)
 
 ## [v3.5.6] – 2026-12-14
 Pre-release on top of v3.5.4. Reuses v3.4.11's loader; the kernel is Linux 7.3.9 with #166 as in v3.5.5, without #143 (#174), with #172.

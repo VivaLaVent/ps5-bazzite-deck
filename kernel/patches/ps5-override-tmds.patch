@@ -13,14 +13,20 @@ Tested by niko86c on a FLAVA3 PS5 (13.20) with a Samsung TV whose EDID reports
 300 MHz and lists 3840x2160@60 as 4:2:0 only: with hdmi.tmds_khz=600000 the
 mode is offered and runs ("TMDS 600 MHz"). Not tested on VERDE.
 
+A mode the EDID lists both as 4:2:0 only (Y420VDB) and as 4:2:0 also
+(Y420CMDB, so in the regular VDB as well) is treated as 4:2:0 also when it fits
+the TMDS clock, without hdmi.tmds_khz: the Gigabyte M28U lists 3840x2160@60
+(VIC 97) both ways with a 600 MHz clock, and the 4:2:0-only check dropped its
+4K60 (#177).
+
 Fitted to the consolidated display patch (v3.4.6): the override sits in
 ps5_hdmi_add_modes after its declarations, with the lower bound added.
 ---
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index f7570b377..356af11f0 100755
+index f7570b377..469c1a854 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
-@@ -2864,10 +2864,19 @@ static int ps5_add_mode(struct drm_connector *connector, struct drm_display_mode
+@@ -2864,20 +2864,46 @@ static int ps5_add_mode(struct drm_connector *connector, struct drm_display_mode
  	return 1;
  }
  
@@ -40,26 +46,29 @@ index f7570b377..356af11f0 100755
  	int tmds = info->max_tmds_clock ? info->max_tmds_clock : 340000;
  	int max_hz = info->monitor_range.max_vfreq;
  	bool has_1440 = false, has_2160 = false;
-@@ -2878,6 +2887,24 @@ int ps5_hdmi_add_modes(struct drm_connector *connector)
+ 	int edid_1440p100 = 0, pref_w = 0, pref_h = 0;
+ 	struct drm_display_mode *m, *pick = NULL;
+-	int added = 0;
++	int added = 0, vic;
+ 
  	if (list_empty(&connector->probed_modes))
  		return 0;	/* no EDID */
  
 +	if (override >= 25000) {
-+		int vic;
-+
 +		tmds = min(override, 600000U);
 +		connector->display_info.max_tmds_clock = tmds;
-+		/* a 4:2:0-only mode within the new clock can go out as RGB */
-+		for (vic = 1; vic < 256; vic++) {
-+			if (!test_bit(vic, connector->display_info.hdmi.y420_vdb_modes))
-+				continue;
-+			m = drm_display_mode_from_cea_vic(dev, vic);
-+			if (!m)
-+				continue;
-+			if (m->clock <= tmds)
-+				clear_bit(vic, connector->display_info.hdmi.y420_vdb_modes);
-+			drm_mode_destroy(dev, m);
-+		}
++	}
++	for (vic = 1; vic < 256; vic++) {
++		if (!test_bit(vic, connector->display_info.hdmi.y420_vdb_modes))
++			continue;
++		if (override < 25000 && !test_bit(vic, connector->display_info.hdmi.y420_cmdb_modes))
++			continue;
++		m = drm_display_mode_from_cea_vic(dev, vic);
++		if (!m)
++			continue;
++		if (m->clock <= tmds)
++			clear_bit(vic, connector->display_info.hdmi.y420_vdb_modes);
++		drm_mode_destroy(dev, m);
 +	}
 +
  	list_for_each_entry(m, &connector->probed_modes, head) {

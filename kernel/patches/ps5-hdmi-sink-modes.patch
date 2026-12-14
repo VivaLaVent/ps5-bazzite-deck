@@ -14,7 +14,7 @@ Ported from abrocoma's PS5-CachyOS patches 0007 and 0008 into our display stack.
 Compiles with W=1 on 7.3.8 with the full series; not run on a console here.
 ---
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 356af11f0..4afed4a6c 100755
+index 469c1a854..8fed91635 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -132,6 +132,8 @@ static u8 dp_polarity;
@@ -98,15 +98,15 @@ index 356af11f0..4afed4a6c 100755
  	/* other 1440p timings only above 340 MHz, as in rmux's tree; below, the bridge's own (2720 total) */
  	if (mode->hdisplay == 2560 && mode->vdisplay == 1440 && !hdmi_mode_is_hi_rate(mode))
  		return false;
-@@ -2905,6 +2958,7 @@ int ps5_hdmi_add_modes(struct drm_connector *connector)
- 		}
+@@ -2904,6 +2957,7 @@ int ps5_hdmi_add_modes(struct drm_connector *connector)
+ 		drm_mode_destroy(dev, m);
  	}
  
 +	WRITE_ONCE(sink_tmds_khz, ps5_sink_tmds_khz(info));
  	list_for_each_entry(m, &connector->probed_modes, head) {
  		max_hz = max(max_hz, drm_mode_vrefresh(m));
  		if (m->vdisplay >= 1440 && m->hdisplay >= 2560)
-@@ -3076,7 +3130,7 @@ EXPORT_SYMBOL(ps5_hdmi_verde_frl_deep);
+@@ -3075,7 +3129,7 @@ EXPORT_SYMBOL(ps5_hdmi_verde_frl_deep);
  /*
   * Highest bpc amdgpu may try for @mode; FLAVA3 keeps the requested value. On VERDE the HDMI side runs at
   * the sink's TMDS clock: 8/10/12 bpc RGB need clock, clock * 1.25 and clock * 1.5, capped at 600 MHz, at
@@ -115,7 +115,7 @@ index 356af11f0..4afed4a6c 100755
   * 8, except 2160p60 over FRL (verde_frl), which keeps the request up to 12.
   */
  unsigned int ps5_hdmi_bpc_limit(const struct drm_display_mode *mode,
-@@ -3095,7 +3149,7 @@ unsigned int ps5_hdmi_bpc_limit(const struct drm_display_mode *mode,
+@@ -3094,7 +3148,7 @@ unsigned int ps5_hdmi_bpc_limit(const struct drm_display_mode *mode,
  		return min(requested, 12U);
  	if (!READ_ONCE(verde_deep_colour))
  		return min(requested, 8U);
@@ -124,7 +124,7 @@ index 356af11f0..4afed4a6c 100755
  	if (!info->hdmi.scdc.supported || !info->hdmi.scdc.scrambling.supported)
  		khz = min(khz, 340000U);
  	for (bpc = 12; bpc > 8; bpc -= 2)
-@@ -3494,6 +3548,7 @@ void hdmi_notification_handler(struct icc_msg *msg)
+@@ -3493,6 +3547,7 @@ void hdmi_notification_handler(struct icc_msg *msg)
  			}
  			drm_edid_free(old);
  			sink_scdc = edid_has_scdc(&msg->data[4], length);
