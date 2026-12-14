@@ -2,6 +2,12 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.5] – unreleased
+Pre-release. Reuses v3.4.11's loader; the kernel is rebuilt for #166.
+- IW620 (original PS5): while connected, the Wi-Fi driver asks for a CPU latency of 1 µs instead of 0, so idle cores enter C1 instead of polling (Delta, #166; `mwifiex/ps5-iw620-c1-qos.patch`). Only when the Oberon ACPI path is active and the card is a PCIE9097; `moal.iw620_c1_qos=0` restores 0. About 97 % C1 residency at idle with working Wi-Fi on its author's original PS5
+- Oberon ACPI path: the FADT register lengths and address descriptors and the MADT (16 enabled local APICs with distinct IDs, one LINT1 NMI each) must match before it turns on (`ps5-oberon-acpi-match-hardening.patch`). A console that doesn't match runs without it
+- Power button and ICC (`ps5-oberon-spcie-icc-lifetime.patch`): a failed initialization and a removal release the input device, the interrupt and the notification work in reverse order. No change when initialization succeeds
+
 ## [v3.5.4] – 2026-12-14
 Pre-release. Reuses v3.4.11's loader; the kernel is rebuilt for the Wi-Fi driver and #164.
 - Clock gating also on GPUs with 38 compute units (Delta, #164). Its harvest check accepted only 36 and 40, so with 38 it stayed off for that start and the GPU ran without it
