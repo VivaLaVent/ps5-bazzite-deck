@@ -3,7 +3,9 @@
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.5.5] – unreleased
-Pre-release. Reuses v3.4.11's loader; the kernel is rebuilt for #166.
+Stable. Everything since v3.4.5 is in v3.4.6 to v3.5.5 below. Reuses v3.4.11's loader; the kernel is rebuilt for Linux 7.3.9, #143 and #166.
+- BO eviction priority (jzwmvqttmd-svg, #143, from #116; `ps5-vram-overcommit.patch`, last in the series): TTM ordered bulk moves keep each VM's BOs sorted by priority on the LRU and `AMDGPU_GEM_OP_SET_PRIORITY` (op 3) sets it, so the `VK_EXT_pageable_device_local_memory` hints RADV already sends (`image/mesa/patches/0003-vram-overcommit.patch`) no longer fail with `-EINVAL`. Ported from Natalie Vock's vramstuff-rebase. Compiles on 7.3.9 with the series; not run on a console
+- Linux 7.3.8 to 7.3.9 (#168). rmux's patch and the series apply unchanged; 7.3.9 also changes `amdgpu_vm.c`, `amdgpu_dm_freesync.c`, PCI probing and Bluetooth's `hci_sync.c`, which the PS5 patches touch too
 - IW620 (original PS5): while connected, the Wi-Fi driver asks for a CPU latency of 1 µs instead of 0, so idle cores enter C1 instead of polling (Delta, #166; `mwifiex/ps5-iw620-c1-qos.patch`). Only when the Oberon ACPI path is active and the card is a PCIE9097; `moal.iw620_c1_qos=0` restores 0. About 97 % C1 residency at idle with working Wi-Fi on its author's original PS5
 - Oberon ACPI path: the FADT register lengths and address descriptors and the MADT (16 enabled local APICs with distinct IDs, one LINT1 NMI each) must match before it turns on (`ps5-oberon-acpi-match-hardening.patch`). A console that doesn't match runs without it
 - Power button and ICC (`ps5-oberon-spcie-icc-lifetime.patch`): a failed initialization and a removal release the input device, the interrupt and the notification work in reverse order. No change when initialization succeeds
