@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.5] – unreleased
+## [v3.5.5] – 2026-12-14
 Stable. Everything since v3.4.5 is in v3.4.6 to v3.5.5 below. Reuses v3.4.11's loader; the kernel is rebuilt for Linux 7.3.9, #143 and #166.
 - BO eviction priority (jzwmvqttmd-svg, #143, from #116; `ps5-vram-overcommit.patch`, last in the series): TTM ordered bulk moves keep each VM's BOs sorted by priority on the LRU and `AMDGPU_GEM_OP_SET_PRIORITY` (op 3) sets it, so the `VK_EXT_pageable_device_local_memory` hints RADV already sends (`image/mesa/patches/0003-vram-overcommit.patch`) no longer fail with `-EINVAL`. Ported from Natalie Vock's vramstuff-rebase. Compiles on 7.3.9 with the series; not run on a console
 - Linux 7.3.8 to 7.3.9 (#168). rmux's patch and the series apply unchanged; 7.3.9 also changes `amdgpu_vm.c`, `amdgpu_dm_freesync.c`, PCI probing and Bluetooth's `hci_sync.c`, which the PS5 patches touch too
