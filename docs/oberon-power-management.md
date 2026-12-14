@@ -59,6 +59,48 @@ fresh BOOST admission. Firmware handles clocks and thermal management while
 in BOOST; fan control is independent. The retired allowance temperature target
 has no effect. Electrical telemetry remains available for monitoring.
 
+## GPU clock admission
+
+On the checked Oberon clock policy, an acknowledged initial HOST clock request
+is required before independent GFX clock control is considered ready. A
+completed generic firmware failure during initial admission is not evidence
+that an individual operating point (OPP) is unsupported. The normal thermal
+worker may make up to three total startup attempts; an exhausted budget or
+other admission failure stops scaling conservatively rather than dropping an
+OPP. Existing thermal and ownership guards remain in place. This protection
+covers initial admission, not every subsequent ownership transition.
+
+The root-only `clock_policy` file under `/sys/kernel/debug/ps5_mp1/` exposes
+`gpu_boot_acked`, `gpu_boot_rejects`, `gpu_boot_ack_mhz` and the initially
+rejected frequency/recovery status. An acknowledged request does not itself
+constitute an independent hardware clock measurement.
+
+## Fabric clock profiles
+
+The `oberon_rails` hwmon device on supported firmware exposes the existing
+root-only `df_clock_profile` query and the following read-only cache views:
+
+| Attribute | Meaning |
+| --- | --- |
+| `df_clock_profile_cached` | Last qualified state, FCLK/UCLK profile and age |
+| `df_fclk_profile_cached_mhz` | Cached FCLK profile in MHz |
+| `df_uclk_profile_cached_mhz` | Cached UCLK profile in MHz |
+| `df_clock_profile_context_cached` | Combined cached profile, age, owner and context epoch |
+
+Locate the device by its `name` attribute under `/sys/class/hwmon/`, rather
+than assuming a fixed hwmon number. Cache views never issue mailbox requests.
+The cache is valid for up to 30 seconds and is invalidated by managed ownership
+and lifecycle transitions. A fresh explicit query is required to repopulate it;
+no periodic sampling is introduced. Unavailable data returns `ENODATA` and
+contention or an explicit query inside the one-second throttle returns `EAGAIN`.
+An unqualified profile is not published as a valid cached frequency. The
+returned values describe firmware DF state profiles, not instantaneous FCLK,
+UCLK, MCLK or GDDR data rate. There is no new fabric frequency control.
+
+AMD DF/L3 uncore performance monitoring is built into the kernel; the available
+PMU events are exposed through the usual Linux perf interfaces. No assumption
+about physical DRAM traffic or clock frequency follows from their raw counts.
+
 ## Clock gating
 
 GFX and SDMA clock gating are enabled automatically on compatible PS5 hardware,
