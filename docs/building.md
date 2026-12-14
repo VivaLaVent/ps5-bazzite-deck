@@ -45,7 +45,9 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
   shell: the second time in a row it points the loader at the previous deployment as `ROLLBACK.txt` describes and
   starts it with kexec (`ps5-kexec-load`, built with the drivers because the image has no compiler).
   `ps5-boot-success` (`ps5-bootc-sync --confirm-boot`) then makes the running deployment the default. If the
-  previous deployment fails as well, the rollback is undone.
+  previous deployment fails as well, the rollback is undone. A previous deployment older than v3.4.10 has no
+  `--confirm-boot`: the console stays on it until the last step of `ROLLBACK.txt` is done by hand, which
+  `ps5-auto-rollback.txt` says.
 - **Boot partition**: `ps5-bootc-sync`, `boot-efi.mount` and the `/dev/ps5-boot` rule; `ps5-kargs-restore` (the
   image's kernel options after `rpm-ostree upgrade`); `ps5-first-boot` (2 GB VRAM); `ps5-grow-root` with
   `cloud-utils-growpart`, the one package added.
@@ -68,8 +70,8 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
 - **DirectMesh**, a second RADV with Mesh shaders, as the session's Vulkan driver on the original PS5 and Slim
   (`ps5-directmesh`, `60-ps5-directmesh`), and the Game Mode hook that keeps it off gamescope and restarts Game Mode
   after a gamescope crash.
-- **Kernel options** (`kargs.d/10-ps5.toml`, each with its reason there) and **`ps5-perf`** (CPU boost, the Pro's
-  boost), **`ps5-swapfile`** below zram, **warm reboot** (`ps5-kexec`, `ps5-warm-reboot`, the reboot units, and a
+- **Kernel options** (`kargs.d/10-ps5.toml`, each with its reason there), [**PS5 power management**](oberon-power-management.md)
+  (`ps5-perf` and `ps5-clockgate-check`), **`ps5-swapfile`** below zram, **warm reboot** (`ps5-kexec`, `ps5-warm-reboot`, the reboot units, and a
   `kexec` stand-in when kexec-tools isn't installed).
 
 ### Bazzite parts that don't fit the PS5

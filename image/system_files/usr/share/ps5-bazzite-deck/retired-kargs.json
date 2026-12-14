@@ -1,5 +1,9 @@
 {
-  "tokens": ["idle=halt", "cpufreq.default_governor=oberon"],
+  "tokens": [
+    "idle=halt",
+    "cpufreq.default_governor=oberon",
+    "amdgpu.ps5_gfx_coarse_trial=10"
+  ],
   "keys": [
     "mp1.oberon_telemetry",
     "amdgpu.ps5_c10_sdma_mgcg",
@@ -10,6 +14,8 @@
     "mp1.oberon_c15_host_clocks",
     "mp1.oberon_c16_clock_policy",
     "mp1.oberon_c17_auto_policy",
-    "mp1.oberon_c19_power_policy"
+    "mp1.oberon_c19_power_policy",
+    "mp1.oberon_adaptive_power",
+    "mp1.oberon_boost_target_c"
   ]
 }

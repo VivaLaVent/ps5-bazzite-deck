@@ -1,5 +1,5 @@
 #!/bin/bash
-# PS5 kernel RPM: Linux 7.3.8 + rmux's shitshow + patches/series, built with ps5-linux-image's builder
+# PS5 kernel RPM: Linux 7.3.9 + rmux's shitshow + patches/series, built with ps5-linux-image's builder
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,8 +9,8 @@ REPO="${REPO:-$HOME/ps5-build-7.3}"
 OLD="${OLD:-$HOME/ps5-linux-image}"
 BUILDER_COMMIT=8a04f65
 PATCHES_BRANCH=shitshow
-KERNEL_TAG=v7.3.8
-MWIFIEX_COMMIT=6e87c85
+KERNEL_TAG=v7.3.9
+MWIFIEX_COMMIT=1ce8d66
 
 [ -d "$REPO" ] && { echo "$REPO already exists. Remove it (rm -rf $REPO) or change REPO at the top of this script."; exit 1; }
 for t in git docker; do command -v $t >/dev/null || { echo "missing tool: $t"; exit 1; }; done
@@ -24,8 +24,8 @@ git checkout -q "$BUILDER_COMMIT"
 echo "==> 2. builder fixes"
 # 2a. Wi-Fi driver: ps5-linux-mwifiex at a fixed commit; the builder applies its patches and sets ext_scan=2
 B=docker/kernel-builder/build.sh
-sed -i 's/MWIFIEX_REF:-main/MWIFIEX_REF:-'"$MWIFIEX_COMMIT"'/; s/^git -C "$PS5_MW" checkout "$MWIFIEX_REF" 2>\/dev\/null || true$/git -C "$PS5_MW" checkout -q "$MWIFIEX_REF"/' "$B"
-grep -q "checkout -q \"\$MWIFIEX_REF\"" "$B" && grep -q "ps5-iw620-no-tdls.patch" "$B" && grep -q " ext_scan=2 " "$B" && ! grep -q "CONFIG_OBJTOOL=" "$B" || { echo "wifi driver edit failed"; exit 1; }
+sed -i 's/MWIFIEX_REF:-main/MWIFIEX_REF:-'"$MWIFIEX_COMMIT"'/; s/^git -C "$PS5_MW" checkout "$MWIFIEX_REF" 2>\/dev\/null || true$/git -C "$PS5_MW" checkout -q "$MWIFIEX_REF"/; s/^git -C "$NXP_MW" apply "$PS5_MW\/ps5-iw620-no-tdls.patch"$/&\ngit -C "$NXP_MW" apply "$PS5_MW\/ps5-iw620-rest-resume.patch"/' "$B"
+grep -q "checkout -q \"\$MWIFIEX_REF\"" "$B" && grep -q "ps5-iw620-no-tdls.patch" "$B" && [ "$(grep -c "ps5-iw620-rest-resume.patch" "$B")" = 1 ] && grep -q " ext_scan=2 " "$B" && ! grep -q "CONFIG_OBJTOOL=" "$B" || { echo "wifi driver edit failed"; exit 1; }
 # 2c. pahole 1.31 instead of Debian trixie's 1.30, whose BTF Bazzite's LAVD scheduler (sched_ext) can't load
 D=docker/kernel-builder/Dockerfile
 sed -i 's/ dwarves / cmake git libdw-dev libelf-dev zlib1g-dev /' "$D"

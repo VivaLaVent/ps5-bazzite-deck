@@ -64,6 +64,12 @@ mk; prev $O; PS5_ROLLBACK_THRESHOLD=1 fail_start
 check "threshold 1: at the first failed start" "$(state)" "rolled-back $O"
 mk; prev $O; echo garbage > "$E/ps5-auto-rollback.txt"; fail_start
 check "an unreadable record counts from one" "$(state)" "failed 1"
+mk; prev $O; fail_start; fail_start
+check "the record says what an older version leaves to do" "$(grep -c 'sudo bootc rollback, delete path-override.txt' "$E/ps5-auto-rollback.txt")" 1
+rm "$E/path-override.txt"; mv "$E/cmdline.txt.bak" "$E/cmdline.txt"; fail_start
+check "a rollback finished by hand, record left behind: counts from one" "$(state) $(override) $(cat "$E/cmdline.txt")" "failed 1 none root=UUID=r rw new mine=1"
+fail_start
+check "and the next failed start rolls back again" "$(state) $(override)" "rolled-back $O $WANT"
 mk; prev $O; chmod a-w "$E"
 if [ "$(id -u)" = 0 ]; then chmod -R a+rX "$D"; chmod a+w "$D/run"; rm -f "$D/run/ps5-rollback.ran"
     PS5_ESP=$E PS5_RUN=$D/run PS5_CMDLINE=$D/cmdline PS5_LOG=/dev/null setpriv --reuid 65534 --regid 65534 --clear-groups sh "$ROLL" >/dev/null 2>&1; rc=$?

@@ -183,7 +183,7 @@ W=; for n in /sys/class/net/wl* /sys/class/net/mlan*; do [ -e "$n" ] && W=${n##*
 # "unavailable" is also what a switched-off Wi-Fi shows
 echo "  radio: $(nmcli radio wifi 2>/dev/null || echo '?'), rfkill: $(rfkill -rn -o TYPE,SOFT,HARD 2>/dev/null | awk '$1 == "wlan" { printf "soft %s, hard %s", $2, $3; f = 1; exit } END { if (!f) printf "no wlan entry" }')"
 echo "  firmware: $(ls /etc/firmware/nxp/ /lib/firmware/nxp/pcieuartiw620_combo_v1.bin 2>/dev/null | tr '\n' ' ')"
-echo "  from the loader via the initrd (/run/ps5): $(if [ -d /run/ps5 ]; then sudo find /run/ps5 -type f 2>/dev/null | sed 's#^/run/ps5/##' | tr '\n' ' '; echo; else echo 'nothing: loader older than v2.13'; fi)"
+echo "  from the loader via the initrd (/run/ps5): $(if [ -d /run/ps5 ]; then sudo find /run/ps5 -type f 2>/dev/null | sed 's#^/run/ps5/##' | tr '\n' ' '; echo; elif [ "$WARM" -gt 0 ]; then echo 'nothing: a warm reboot does not go through the loader'; else echo 'nothing: loader older than v2.13'; fi)"
 journalctl -b -u ps5-stage-firmware -u ps5-wifi-repair --no-pager -o cat 2>/dev/null | tail -4 | sed 's/^/  /'
 k | grep -i -e moal -e mlan -e wlan -e mt79 -e 'firmware' | grep -i -e fail -e error -e timeout -e 'already running' | last 10
 
@@ -200,6 +200,13 @@ echo "  counts: EDID announcements $(k | grep -ciE 'got real (hdmi )?edid'), re-
 [ -n "$CON" ] && echo "  EDID: $(sudo cat "/sys/class/drm/$CON/edid" 2>/dev/null | edid 2>/dev/null)"
 
 echo; echo "=== GPU"
+if [ -x /usr/bin/ps5-clockgate-check ]; then
+  echo "  GFX clock-gating diagnostics (recorded boot evidence):"
+  sudo timeout 30 /usr/bin/ps5-clockgate-check --report | sed 's/^/    /'
+  [ "${PIPESTATUS[0]}" = 0 ] || echo "    clock-gating diagnostics unavailable"
+else
+  echo "  GFX clock-gating diagnostics: not installed"
+fi
 k | grep -i -e 'ring .* timeout' -e 'page fault' -e 'gpu reset' -e 'wedged' -e 'amdgpu.*error' | last 8
 if [ "$MODEL" = "PS5 Pro" ]; then
   echo "  compute units: $(k | grep -o -m1 'active_cu_number [0-9]*' | awk '{print $2}')"
