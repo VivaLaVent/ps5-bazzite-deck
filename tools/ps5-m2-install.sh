@@ -210,6 +210,14 @@ copy_root() {   # <source> <destination>
     return "$rc"
 }
 
+boot_version_linked() {   # <boot> <sysroot>: the sysroot's /ostree/boot.N for the version boot/loader names is ostree's own link to a folder
+    local v l
+    v=$(readlink "$1/loader") || return 1
+    v=${v#loader.}
+    l=$(readlink "$2/ostree/boot.$v") || return 1
+    case $l in "boot.$v".*) [ -d "$2/ostree/$l" ] ;; *) return 1 ;; esac
+}
+
 [ "${1-}" = --functions-only ] && return 0 2>/dev/null
 [ "$EUID" -eq 0 ] || { echo "Run with sudo"; exit 1; }
 E=; for d in /efi /boot/efi; do [ -f "$d/cmdline.txt" ] && { E=$d; break; }; done
@@ -266,6 +274,8 @@ if [ "${1-}" = --boot ]; then
     mount --bind /sysroot "$DST"
     mount -o remount,bind,rw "$DST"
     [ -d "$DST/boot" ] || { echo "STOP: $NVME has no /boot folder"; exit 1; }
+    [ ! -e /run/ostree/staged-deployment ] || { echo "STOP: an update waits for the next start; start once, then run this again"; exit 1; }
+    boot_version_linked /boot "$DST" || { echo "STOP: /boot names boot version $(readlink /boot/loader), but $NVME has no ostree link for it in /ostree; copying /boot now would leave that link dangling. Ask in #support with: ls -l /boot/loader /ostree/"; exit 1; }
     # an earlier run's copy is replaced; anything else stops
     if [ -n "$(ls -A "$DST/boot")" ]; then
         [ -L "$DST/boot/loader" ] || { echo "STOP: /boot on $NVME isn't an empty folder"; exit 1; }
