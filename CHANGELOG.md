@@ -2,6 +2,14 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.6] – unreleased
+Pre-release on top of v3.5.4. Reuses v3.4.11's loader; the kernel is Linux 7.3.9 with #166 as in v3.5.5, without #143 (#174), with #172.
+- #143 reverted (#174): with it the GPU faulted as soon as a game started (Delta: `[gfxhub] page fault ... SDMA0`, `ring sdma0 timeout`, ring reset); v3.5.5 withdrawn
+- GPUVM/KFD on Oberon's PASID path (Delta, #172; `ps5-oberon-gpuvm-kfd-completion.patch`): TLB invalidation returns semaphore and ACK timeouts and all-ones register reads as errors, a flush skipped during a GPU reset returns `-EAGAIN`, and the TLB fence, KFD map/unmap and SVM pass the error on; the compute TLB sequence is published only after its flushes succeed
+- TTM (`ps5-oberon-ttm-dma-lifetime.patch`): an SG-backed or userptr BO's DMA address list must cover exactly the BO's pages (`-EINVAL` otherwise); unbind removes the GART entries before releasing the DMA addresses and releases backing mappings of BOs without a GART address too; a failed bind unwinds only its own mapping
+- gpufreq (`ps5-oberon-gfx-admission.patch`): until the first acknowledged HOST request only the thermal worker issues requests, up to three start attempts; a failed initial admission stops scaling instead of dropping an OPP. State in `/sys/kernel/debug/ps5_mp1/clock_policy` (`gpu_boot_*`)
+- mp1 (`ps5-oberon-df-profile-context.patch`): cached DF FCLK/UCLK profile views in the `oberon_rails` hwmon (valid 30 s, invalidated on ownership and lifecycle changes, no mailbox traffic); `CONFIG_PERF_EVENTS_AMD_UNCORE=y`
+
 ## [v3.5.5] – 2026-12-14
 Withdrawn the same day: the GPU faulted (SDMA0 page faults, ring reset) as soon as a game started, from #143. Turned back into a pre-release; v3.5.4 promoted to Stable and its kernel pinned for `:stable` and `:beta`. Reuses v3.4.11's loader; the kernel is rebuilt for Linux 7.3.9, #143 and #166.
 - BO eviction priority (jzwmvqttmd-svg, #143, from #116; `ps5-vram-overcommit.patch`, last in the series): TTM ordered bulk moves keep each VM's BOs sorted by priority on the LRU and `AMDGPU_GEM_OP_SET_PRIORITY` (op 3) sets it, so the `VK_EXT_pageable_device_local_memory` hints RADV already sends (`image/mesa/patches/0003-vram-overcommit.patch`) no longer fail with `-EINVAL`. Ported from Natalie Vock's vramstuff-rebase. Compiles on 7.3.9 with the series; not run on a console
