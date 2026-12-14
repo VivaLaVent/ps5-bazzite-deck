@@ -161,4 +161,12 @@ if [ "$EUID" -ne 0 ]; then
     out=$(bash "$S" 2>&1); rc=$?
     check "without root: refuses" "$rc:$out" "1:Run with sudo"
 fi
+mkdir -p "$T/lk/b" "$T/lk/s/ostree/boot.1.1" "$T/lk/s/ostree/boot.0.1"; ln -s loader.1 "$T/lk/b/loader"
+ln -s boot.1.1 "$T/lk/s/ostree/boot.1"
+check "--boot: ostree's link for /boot's version" "$(boot_version_linked "$T/lk/b" "$T/lk/s" && echo yes)" "yes"
+ln -sfn boot.0.1 "$T/lk/s/ostree/boot.1"
+check "--boot: a link to the other version's folder stops" "$(boot_version_linked "$T/lk/b" "$T/lk/s" || echo stop)" "stop"
+ln -sfn boot.1.1 "$T/lk/s/ostree/boot.1"; rmdir "$T/lk/s/ostree/boot.1.1"
+check "--boot: a dangling link stops" "$(boot_version_linked "$T/lk/b" "$T/lk/s" || echo stop)" "stop"
+
 exit $fail
