@@ -3,6 +3,7 @@
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.5.7] – unreleased
+Pre-release on top of v3.5.6. Reuses v3.4.11's loader; the kernel is v3.5.6's with #180.
 - `ps5-m2-install --boot` stops before copying `/boot` when an update is staged (it would reach only the USB drive's `/boot` at the next power-off) or when `/boot/loader` names a boot version whose `/ostree/boot.N` on the M.2 isn't ostree's own link to an existing folder (#178). niouna's USB-free install ended with that link dangling and `bootc` failing with `readlinkat: No such file or directory`
 
 ## [v3.5.6] – 2026-12-14
