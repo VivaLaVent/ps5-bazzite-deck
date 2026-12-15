@@ -2,6 +2,9 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.9] – unreleased
+- Rail telemetry on the Slim (Delta, #187, zero_f23): the CPU and GPU power, voltage and current sensors from #137 accepted only the original PS5's SMU firmware 0x00335a00, so on a Slim (0x004a1400) they failed with error 95. Both are accepted now; another version logs `Oberon telemetry: unsupported SMU firmware` and stays off. Checked here: the series applies on 7.3.9 and `mp1.o` builds; not on a Slim
+
 ## [v3.5.8] – 2026-12-15
 Pre-release on top of v3.5.7. Reuses v3.4.11's loader; the kernel is v3.5.7's with #184 and #185.
 - SPCIE and ICC (Delta, #184; `ps5-oberon-spcie-lifecycle.patch`): bounded hardware waits with initialization failures passed on, serialized ICC requests, replies checked for length and checksum and no longer overwritten by duplicates, the supplier published only after initialization, checked BAR access for the RTC and Salina xHCI, paired PM notifications, and a device link from Salina xHCI to SPCIE. Tested by its author on a base PS5 on 7.3.9: boot, enumeration, shutdown, s2idle
