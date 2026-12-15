@@ -2325,7 +2325,7 @@ index e225c6523a99480291641f18eef3402bbf9e3563..bd18cc0658fe34a71c65874513873350
  		return mp1_universal_mode_exit();
  
  	case MP1_GET_SMU_VERSION:
-@@ -879,12 +1634,696 @@ static struct miscdevice mp1_misc_device = {
+@@ -879,12 +1634,705 @@ static struct miscdevice mp1_misc_device = {
  	.fops = &mp1_fops,
  };
  
@@ -2747,10 +2747,19 @@ index e225c6523a99480291641f18eef3402bbf9e3563..bd18cc0658fe34a71c65874513873350
 +	guard(mutex)(&mp1_mbox_mutex);
 +	if (telemetry_uncertain || telemetry_owned)
 +		return -EBUSY;
-+	/* Known firmware profile only. Do not infer support from a nearby SKU. */
++	/* Known firmware candidates; interface and ownership checks still apply. */
 +	ret = mp1fw_sendmsg_locked(&msg, PPSMC_MSG_GetSmuVersion);
-+	if (ret || msg.resp_val != 0x00335a00)
-+		return ret ?: -EOPNOTSUPP;
++	if (ret)
++		return ret;
++	switch (msg.resp_val) {
++	case 0x00335a00: /* Original Oberon */
++	case 0x004a1400: /* Slim candidate */
++		break;
++	default:
++		pr_warn("Oberon telemetry: unsupported SMU firmware 0x%08x\n",
++			msg.resp_val);
++		return -EOPNOTSUPP;
++	}
 +	msg = (struct mp1_msg){};
 +	ret = mp1fw_sendmsg_locked(&msg, 0x03); /* GetDriverIfVersion */
 +	if (ret || msg.resp_val != 8)
@@ -3023,7 +3032,7 @@ index e225c6523a99480291641f18eef3402bbf9e3563..bd18cc0658fe34a71c65874513873350
  
  	pr_info("Set BAPM params\n");
  	mp1_get_wc_cpu(&mode);
-@@ -894,14 +2333,27 @@ static int __init mp1_init(void)
+@@ -894,14 +2342,27 @@ static int __init mp1_init(void)
  	mp1_set_bapm_param_set_all(&bapm_param_set_2);
  
  	ret = misc_register(&mp1_misc_device);
