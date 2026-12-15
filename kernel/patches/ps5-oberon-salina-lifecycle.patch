@@ -1,0 +1,487 @@
+PS5: harden Salina SATA and xHCI lifecycle
+
+Check ICC power requests and manage glue and SPCIE supplier ownership.
+Initialize the PHY once and retain private mappings through HCD teardown.
+Synchronize the poller with suspend, shutdown and controller removal.
+Preserve the existing PHY sequences and retained-D0 policy.
+---
+diff --git a/drivers/ata/ahci_salina.c b/drivers/ata/ahci_salina.c
+index 619fd84445fc38d789139fb77418558ef984aaf0..fee368cf4af84e9c00b50031efcfe365bafbcae9 100644
+--- a/drivers/ata/ahci_salina.c
++++ b/drivers/ata/ahci_salina.c
+@@ -7,6 +7,7 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/module.h>
++#include <linux/device.h>
+ #include <linux/pci.h>
+ #include <linux/io.h>
+ #include <linux/dma-mapping.h>
+@@ -61,8 +62,10 @@ static int salina_glue_map(struct salina_ahci *sa)
+ 	return 0;
+ }
+ 
+-static void salina_glue_unmap(struct salina_ahci *sa)
++static void salina_glue_unmap(void *data)
+ {
++	struct salina_ahci *sa = data;
++
+ 	if (sa->phy.glue_pcs) {
+ 		iounmap(sa->phy.glue_pcs);
+ 		sa->phy.glue_pcs = NULL;
+@@ -117,10 +120,9 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	u8 state;
+ 	int rc;
+ 
+-	if (!spcie_is_initialized()) {
+-		dev_warn(dev, "spcie not initialized yet, deferring\n");
+-		return -EPROBE_DEFER;
+-	}
++	rc = spcie_link_consumer(dev, &chip_id);
++	if (rc)
++		return dev_err_probe(dev, rc, "SPCIE supplier dependency unavailable\n");
+ 
+ 	rc = pcim_enable_device(pdev);
+ 	if (rc)
+@@ -136,30 +138,28 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	if (!sa)
+ 		return -ENOMEM;
+ 
+-	rc = salina_glue_map(sa);
+-	if (rc) {
+-		dev_err(dev, "glue (104d:9107) map failed: %d\n", rc);
+-		return rc;
+-	}
+-
+-	chip_id = spcie_get_chip_id();
+ 	if (chip_id != SALINA_CHIP_SALINA && chip_id != SALINA_CHIP_SALINA2) {
+ 		dev_err(dev, "unknown Salina chip id %#x\n", chip_id);
+-		rc = -ENODEV;
+-		goto err_glue;
++		return -ENODEV;
+ 	}
+ 
+ 	rc = salina_pick_bar(pdev->device, chip_id, &abar, &sa->phy.port_off);
+ 	if (rc) {
+ 		dev_info(dev, "SALINA2 SATA0 dummy device, claiming but not attaching\n");
+ 		pci_set_drvdata(pdev, NULL);
+-		salina_glue_unmap(sa);
+ 		return 0;
+ 	}
+ 
++	rc = salina_glue_map(sa);
++	if (rc)
++		return dev_err_probe(dev, rc, "glue (104d:9107) map failed\n");
++	rc = devm_add_action_or_reset(dev, salina_glue_unmap, sa);
++	if (rc)
++		return rc;
++
+ 	rc = pcim_iomap_regions(pdev, BIT(abar), KBUILD_MODNAME);
+ 	if (rc)
+-		goto err_glue;
++		return rc;
+ 
+ 	sa->phy.ctrl		= pcim_iomap_table(pdev)[abar];
+ 	sa->phy.chip_id		= chip_id;
+@@ -168,21 +168,24 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	sa->phy.rx_tracelen	= 0xff;
+ 	sa->phy.tx_tracelen	= 0xff;
+ 
+-	icc_device_power_get(SALINA_ICC_DEV_BD, &state);
+-	if (state != 1)
+-		icc_device_power_control(SALINA_ICC_DEV_BD, 1);
++	rc = icc_device_power_get(SALINA_ICC_DEV_BD, &state);
++	if (rc)
++		return dev_err_probe(dev, rc, "ICC BD power query failed\n");
++	if (state != 1) {
++		rc = icc_device_power_control(SALINA_ICC_DEV_BD, 1);
++		if (rc)
++			return dev_err_probe(dev, rc, "ICC BD power-on failed\n");
++	}
+ 
+ 	rc = salina_sata_phy_init(&sa->phy);
+ 	if (rc) {
+ 		dev_err(dev, "Salina SATA PHY init failed: %d\n", rc);
+-		goto err_glue;
++		return rc;
+ 	}
+ 
+ 	hpriv = devm_kzalloc(dev, sizeof(*hpriv), GFP_KERNEL);
+-	if (!hpriv) {
+-		rc = -ENOMEM;
+-		goto err_glue;
+-	}
++	if (!hpriv)
++		return -ENOMEM;
+ 
+ 	hpriv->mmio = sa->phy.ctrl + sa->phy.port_off;
+ 	hpriv->plat_data = sa;
+@@ -193,17 +196,15 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	rc = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX);
+ 	if (rc < 0) {
+ 		dev_err(dev, "irq alloc failed: %d\n", rc);
+-		goto err_glue;
++		return rc;
+ 	}
+ 	hpriv->irq = pci_irq_vector(pdev, 0);
+ 
+ 	n_ports = max(ahci_nr_ports(hpriv->cap), fls(hpriv->port_map));
+ 
+ 	host = ata_host_alloc_pinfo(dev, ppi, n_ports);
+-	if (!host) {
+-		rc = -ENOMEM;
+-		goto err_glue;
+-	}
++	if (!host)
++		return -ENOMEM;
+ 	host->private_data = hpriv;
+ 
+ 	if (!(hpriv->cap & HOST_CAP_SSS))
+@@ -211,39 +212,33 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 
+ 	rc = ahci_reset_controller(host);
+ 	if (rc)
+-		goto err_glue;
++		return rc;
+ 
+ 	ahci_init_controller(host);
+ 	ahci_print_info(host, "Salina");
+ 
+ 	pci_set_drvdata(pdev, host);
+ 
++	rc = ahci_host_activate(host, &salina_ahci_sht);
++	if (rc)
++		return rc;
++
+ 	dev_info(dev,
+ 		 "Salina SATA up (chip %#x, devid %#x, BAR%u, port_off %#x, %u ports)\n",
+ 		 sa->phy.chip_id, sa->phy.devid, abar, sa->phy.port_off, n_ports);
+ 
+-	return ahci_host_activate(host, &salina_ahci_sht);
+-
+-err_glue:
+-	salina_glue_unmap(sa);
+-	return rc;
++	return 0;
+ }
+ 
+ static void salina_ahci_remove(struct pci_dev *pdev)
+ {
+ 	struct ata_host *host = pci_get_drvdata(pdev);
+-	struct ahci_host_priv *hpriv;
+-	struct salina_ahci *sa;
+ 
+ 	if (!host)
+ 		return;
+ 
+-	hpriv = host->private_data;
+-	sa = hpriv->plat_data;
+-
++	/* IRQ handlers, vectors and glue mappings are released by devres. */
+ 	ata_host_detach(host);
+-	pci_free_irq_vectors(pdev);
+-	salina_glue_unmap(sa);
+ }
+ 
+ #ifdef CONFIG_PM_SLEEP
+diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
+index 90029ca996571e860258c0010be3904a012abe61..4be6eb7d10a4d89fed394795ab674b1713516742 100644
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -588,8 +588,9 @@ static int xhci_pci_setup(struct usb_hcd *hcd)
+ 	/* imod_interval is the interrupt moderation value in nanoseconds. */
+ 	xhci->imod_interval = 40000;
+ 
+-	if (pdev->vendor == PCI_VENDOR_ID_SONY &&
+-		pdev->device == PCI_DEVICE_ID_PS5_SALINA_XHCI) {
++	if (usb_hcd_is_primary_hcd(hcd) &&
++	    pdev->vendor == PCI_VENDOR_ID_SONY &&
++	    pdev->device == PCI_DEVICE_ID_PS5_SALINA_XHCI) {
+ 		retval = xhci_salina_init(pdev);
+ 		if (retval)
+ 			return retval;
+@@ -750,10 +751,8 @@ void xhci_pci_remove(struct pci_dev *dev)
+ 	xhci = hcd_to_xhci(pci_get_drvdata(dev));
+ 	set_power_d3 = xhci->quirks & XHCI_SPURIOUS_WAKEUP;
+ 
+-	if(xhci->quirks & XHCI_PS5_SALINA_PHY) {
+-		salina_stop_xhci_poller();
+-		xhci_salina_exit();
+-	}
++	if (xhci->quirks & XHCI_PS5_SALINA_PHY)
++		salina_stop_xhci_poller(xhci);
+ 
+ 	xhci->xhc_state |= XHCI_STATE_REMOVING;
+ 
+@@ -846,8 +845,9 @@ static int xhci_pci_suspend(struct usb_hcd *hcd, bool do_wakeup)
+ 	struct pci_dev		*pdev = to_pci_dev(hcd->self.controller);
+ 	int			ret;
+ 
+-	if (xhci_salina_suspend(xhci, do_wakeup))
+-		return 0;
++	ret = xhci_salina_suspend(xhci, do_wakeup);
++	if (ret)
++		return ret < 0 ? ret : 0;
+ 
+ 	/*
+ 	 * Systems with the TI redriver that loses port status change events
+@@ -872,7 +872,13 @@ static int xhci_pci_suspend(struct usb_hcd *hcd, bool do_wakeup)
+ 	if (xhci->quirks & XHCI_DISABLE_SPARSE)
+ 		xhci_sparse_control_quirk(hcd);
+ 
++	if (xhci->quirks & XHCI_PS5_SALINA_PHY)
++		salina_stop_xhci_poller(xhci);
++
+ 	ret = xhci_suspend(xhci, do_wakeup);
++	if (ret && (xhci->quirks & XHCI_PS5_SALINA_PHY) &&
++	    HCD_HW_ACCESSIBLE(hcd))
++		salina_start_xhci_poller(xhci);
+ 
+ 	/* synchronize irq when using MSI-X */
+ 	xhci_msix_sync_irqs(xhci);
+@@ -889,6 +895,7 @@ static int xhci_pci_resume(struct usb_hcd *hcd, pm_message_t msg)
+ 	struct pci_dev *pdev = to_pci_dev(hcd->self.controller);
+ 	bool power_lost = msg.event == PM_EVENT_RESTORE;
+ 	bool is_auto_resume = msg.event == PM_EVENT_AUTO_RESUME;
++	int ret;
+ 
+ 	if (xhci_salina_resume(xhci))
+ 		return 0;
+@@ -922,7 +929,14 @@ static int xhci_pci_resume(struct usb_hcd *hcd, pm_message_t msg)
+ 	if (xhci->quirks & XHCI_PME_STUCK_QUIRK)
+ 		xhci_pme_quirk(hcd);
+ 
+-	return xhci_resume(xhci, power_lost, is_auto_resume);
++	ret = xhci_resume(xhci, power_lost, is_auto_resume);
++	if (xhci->quirks & XHCI_PS5_SALINA_PHY) {
++		if (!ret && HCD_HW_ACCESSIBLE(hcd))
++			salina_start_xhci_poller(xhci);
++		else
++			salina_stop_xhci_poller(xhci);
++	}
++	return ret;
+ }
+ 
+ static int xhci_pci_poweroff_late(struct usb_hcd *hcd, bool do_wakeup)
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index 0da252711b545836192eac1ddc54ede3f6560e26..914c08722a33d42d0d6997d13a23ff3604cfab3e 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -6,6 +6,7 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/interrupt.h>
++#include <linux/device.h>
+ #include <linux/pci.h>
+ #include <linux/types.h>
+ #include <linux/io.h>
+@@ -60,7 +61,7 @@ static int dev_ioremap_bar(struct pci_dev *dev, int bar_nr, resource_size_t min_
+     return 0;
+ }
+ 
+-static void unmap_bar(void) {
++static void unmap_bar(void *data) {
+     if(salina_xhci.xhci_bar) {
+         iounmap(salina_xhci.xhci_bar);
+         salina_xhci.xhci_bar = NULL;
+@@ -70,12 +71,10 @@ static void unmap_bar(void) {
+ static int init_bar(struct pci_dev *own_pdev) {
+     int ret = dev_ioremap_bar(own_pdev, 0, SALINA_XHCI_BAR_SIZE, &salina_xhci.xhci_bar);
+     if (ret)
+-        goto unmap;
+-    return 0;
++        return ret;
+ 
+-unmap:
+-    unmap_bar();
+-    return ret;
++    /* Keep the private mapping until HCD teardown (including reset) ends. */
++    return devm_add_action_or_reset(&own_pdev->dev, unmap_bar, NULL);
+ }
+ 
+ static u32 phys_readl(u64 addr) {
+@@ -360,11 +359,9 @@ int xhci_salina_init(struct pci_dev *pdev)
+     }
+ 
+     ret = xhci_salina_phy_init();
+-    if (ret) {
+-        unmap_bar();
++    if (ret)
+         return dev_err_probe(&pdev->dev, ret,
+                              "PS5 Salina xHCI PHY initialization failed\n");
+-    }
+     pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
+ 
+     dev_info(&pdev->dev, "PS5 Salina xHCI PHY initialized\n");
+@@ -438,11 +435,6 @@ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us) {
+     return 0;
+ }
+ 
+-void xhci_salina_exit(void)
+-{
+-    unmap_bar();
+-}
+-
+ static bool ring_has_event_pending(struct xhci_ring *ring)
+ {
+ 	struct xhci_segment *seg;
+@@ -467,23 +459,24 @@ static void salina_xhci_poll_fn(struct work_struct *w)
+ {
+     struct salina_xhci_poller *p =
+         container_of(w, struct salina_xhci_poller, work.work);
+-    struct xhci_hcd *xhci = p->xhci;
++    struct xhci_hcd *xhci = READ_ONCE(p->xhci);
+     struct xhci_ring *er;
+ 	unsigned long flags;
+ 
+-    if (!p->running || !xhci)
++    if (!READ_ONCE(p->running) || !xhci)
+         return;
+ 
+-    er = xhci->interrupters[0]->event_ring;
+-    if (!er)
+-        goto resched;
+-
+     if (!spin_trylock_irqsave(&xhci->lock, flags)) {
+         pr_debug("Salina poller: lock busy, rescheduling\n");
+         goto resched;
+     }
+ 
+-    if (!HCD_HW_ACCESSIBLE(xhci_to_hcd(xhci)))
++    if (!HCD_HW_ACCESSIBLE(xhci_to_hcd(xhci)) ||
++        !xhci->interrupters || !xhci->interrupters[0])
++        goto unlock;
++
++    er = xhci->interrupters[0]->event_ring;
++    if (!er)
+         goto unlock;
+ 
+     u32 status = readl(&xhci->op_regs->status);
+@@ -512,20 +505,19 @@ unlock:
+     spin_unlock_irqrestore(&xhci->lock, flags);
+ 
+ resched:
+-    schedule_delayed_work(&p->work,
+-        msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
++    if (READ_ONCE(p->running))
++        schedule_delayed_work(&p->work,
++            msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
+ }
+ 
+ void salina_start_xhci_poller(struct xhci_hcd *xhci)
+ {
+-    if (salina_poll.running)
+-		return;
+-
+-    memset(&salina_poll, 0, sizeof(salina_poll));
+-    salina_poll.xhci = xhci;
+-    salina_poll.running = true;
++    if (READ_ONCE(salina_poll.running))
++        return;
+ 
+     INIT_DELAYED_WORK(&salina_poll.work, salina_xhci_poll_fn);
++    WRITE_ONCE(salina_poll.xhci, xhci);
++    WRITE_ONCE(salina_poll.running, true);
+ 
+     schedule_delayed_work(&salina_poll.work,
+                   msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
+@@ -533,13 +525,15 @@ void salina_start_xhci_poller(struct xhci_hcd *xhci)
+     xhci_info(xhci, "Salina: software IRQ poller enabled\n");
+ }
+ 
+-void salina_stop_xhci_poller(void)
++void salina_stop_xhci_poller(struct xhci_hcd *xhci)
+ {
+-    if (!salina_poll.running)
+-		return;
++    if (READ_ONCE(salina_poll.xhci) != xhci)
++        return;
++
++    /* Start/stop are serialized by HCD probe, remove and device PM. */
++    WRITE_ONCE(salina_poll.running, false);
+     cancel_delayed_work_sync(&salina_poll.work);
+-    salina_poll.running = false;
+-    salina_poll.xhci = NULL;
++    WRITE_ONCE(salina_poll.xhci, NULL);
+ }
+ 
+ static bool salina_kept_running;
+@@ -556,20 +550,22 @@ static bool salina_has_wakeup_descendant(struct usb_hcd *hcd)
+ 	return false;
+ }
+ 
+-bool xhci_salina_suspend(struct xhci_hcd *xhci, bool do_wakeup)
++int xhci_salina_suspend(struct xhci_hcd *xhci, bool do_wakeup)
+ {
+ 	struct usb_hcd *hcd = xhci_to_hcd(xhci);
+ 	struct pci_dev *pdev = to_pci_dev(hcd->self.controller);
+ 	unsigned long flags;
++	int ret;
+ 
+ 	if (!(xhci->quirks & XHCI_PS5_SALINA_PHY) ||
+ 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+-		return false;
++		return 0;
+ 
+-	if (pci_enable_device(pdev))
+-		return false;
++	ret = pci_enable_device(pdev);
++	if (ret)
++		return ret;
+ 
+-	salina_stop_xhci_poller();
++	salina_stop_xhci_poller(xhci);
+ 
+ 	/*
+ 	 * Drain already-queued event TRBs and clear stale interrupt status
+@@ -600,7 +596,7 @@ bool xhci_salina_suspend(struct xhci_hcd *xhci, bool do_wakeup)
+ 	}
+ 
+ 	salina_kept_running = true;
+-	return true;
++	return 1;
+ }
+ 
+ bool xhci_salina_resume(struct xhci_hcd *xhci)
+diff --git a/drivers/usb/host/xhci-ps5.h b/drivers/usb/host/xhci-ps5.h
+index 8b8761904a394c01ec7b74da8b63943629aa64e0..2b80edc668067497d535eae280049f731043a58c 100644
+--- a/drivers/usb/host/xhci-ps5.h
++++ b/drivers/usb/host/xhci-ps5.h
+@@ -3,9 +3,8 @@
+ 
+ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us);
+ int xhci_salina_init(struct pci_dev *pdev);
+-void xhci_salina_exit(void);
+-bool xhci_salina_suspend(struct xhci_hcd *xhci, bool do_wakeup);
++int xhci_salina_suspend(struct xhci_hcd *xhci, bool do_wakeup);
+ bool xhci_salina_resume(struct xhci_hcd *xhci);
+ 
+ void salina_start_xhci_poller(struct xhci_hcd *xhci);
+-void salina_stop_xhci_poller(void);
+\ No newline at end of file
++void salina_stop_xhci_poller(struct xhci_hcd *xhci);
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index b56f6a05794eeb482b5b1c9fd6087e3e60c214e4..7bef1f35d2879d6363c82841a638e576b5c6cce3 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -702,6 +702,10 @@ void xhci_stop(struct usb_hcd *hcd)
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+ 	struct xhci_interrupter *ir = xhci->interrupters[0];
+ 
++	/* Also covers usb_add_hcd() failure after starting the shared HCD. */
++	if (xhci->quirks & XHCI_PS5_SALINA_PHY)
++		salina_stop_xhci_poller(xhci);
++
+ 	mutex_lock(&xhci->mutex);
+ 
+ 	/* Only halt host and free memory after both hcds are removed */
+@@ -760,6 +764,9 @@ void xhci_shutdown(struct usb_hcd *hcd)
+ {
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+ 
++	if (xhci->quirks & XHCI_PS5_SALINA_PHY)
++		salina_stop_xhci_poller(xhci);
++
+ 	if (xhci->quirks & XHCI_SPURIOUS_REBOOT)
+ 		usb_disable_xhci_ports(to_pci_dev(hcd->self.sysdev));
+ 
