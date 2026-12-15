@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.8] – unreleased
+## [v3.5.8] – 2026-12-15
 Pre-release on top of v3.5.7. Reuses v3.4.11's loader; the kernel is v3.5.7's with #184 and #185.
 - SPCIE and ICC (Delta, #184; `ps5-oberon-spcie-lifecycle.patch`): bounded hardware waits with initialization failures passed on, serialized ICC requests, replies checked for length and checksum and no longer overwritten by duplicates, the supplier published only after initialization, checked BAR access for the RTC and Salina xHCI, paired PM notifications, and a device link from Salina xHCI to SPCIE. Tested by its author on a base PS5 on 7.3.9: boot, enumeration, shutdown, s2idle
 - Salina SATA, xHCI and Ethernet (Delta, #185; `ps5-oberon-salina-lifecycle.patch`, `ps5-oberon-mts-lifecycle.patch`): ICC power requests checked, the xHCI PHY initialized once, its mappings kept until HCD teardown, the IRQ poller synchronized with suspend, shutdown and removal; Ethernet waits for the DMA stop acknowledgement before reusing rings, orders IRQ, NAPI and workqueue lifetimes, passes PHY errors on and keeps TX buffers with their descriptors. Tested by its author on Salina C0: cold boot, shutdown, suspend/resume, USB, Bluetooth, Ethernet reconnection, sustained transfers
