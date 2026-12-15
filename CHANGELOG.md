@@ -2,6 +2,12 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.8] – unreleased
+Pre-release on top of v3.5.7. Reuses v3.4.11's loader; the kernel is v3.5.7's with #184 and #185.
+- SPCIE and ICC (Delta, #184; `ps5-oberon-spcie-lifecycle.patch`): bounded hardware waits with initialization failures passed on, serialized ICC requests, replies checked for length and checksum and no longer overwritten by duplicates, the supplier published only after initialization, checked BAR access for the RTC and Salina xHCI, paired PM notifications, and a device link from Salina xHCI to SPCIE. Tested by its author on a base PS5 on 7.3.9: boot, enumeration, shutdown, s2idle
+- Salina SATA, xHCI and Ethernet (Delta, #185; `ps5-oberon-salina-lifecycle.patch`, `ps5-oberon-mts-lifecycle.patch`): ICC power requests checked, the xHCI PHY initialized once, its mappings kept until HCD teardown, the IRQ poller synchronized with suspend, shutdown and removal; Ethernet waits for the DMA stop acknowledgement before reusing rings, orders IRQ, NAPI and workqueue lifetimes, passes PHY errors on and keeps TX buffers with their descriptors. Tested by its author on Salina C0: cold boot, shutdown, suspend/resume, USB, Bluetooth, Ethernet reconnection, sustained transfers
+- Checked here: rmux's patch and all 30 series patches apply in build order on 7.3.9, and every file including `linux/ps5.h` compiles without warnings. Not run on a console here
+
 ## [v3.5.7] – 2026-12-14
 Pre-release on top of v3.5.6. Reuses v3.4.11's loader; the kernel is v3.5.6's with #180.
 - `ps5-m2-install --boot` stops before copying `/boot` when an update is staged (it would reach only the USB drive's `/boot` at the next power-off) or when `/boot/loader` names a boot version whose `/ostree/boot.N` on the M.2 isn't ostree's own link to an existing folder (#178). niouna's USB-free install ended with that link dangling and `bootc` failing with `readlinkat: No such file or directory`
