@@ -28,3 +28,5 @@ ps5-oberon-gfx-admission.patch          # acknowledge initial GFX request before
 ps5-oberon-ttm-dma-lifetime.patch       # SG coverage and backing DMA mapping lifetime
 ps5-oberon-gpuvm-kfd-completion.patch   # checked PASID invalidation and completion propagation
 ps5-oberon-spcie-lifecycle.patch # bounded initialization and ICC/consumer lifetime
+ps5-oberon-salina-lifecycle.patch # Salina SATA and xHCI lifecycle
+ps5-oberon-mts-lifecycle.patch # Salina Ethernet lifecycle, PHY and DMA ownership
