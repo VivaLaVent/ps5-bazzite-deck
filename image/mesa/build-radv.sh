@@ -12,7 +12,7 @@ base=$(rpm -q --qf '%{VERSION}\n' mesa-vulkan-drivers | sed -n 1p)
 # Bazzite builds with Terra and disables it afterwards; libdrm-devel must match the installed libdrm.
 # Arch on every -devel package: a bare name next to its .i686 is satisfied by the i686 one alone.
 dnf5 config-manager setopt terra.enabled=1 terra-mesa.enabled=1
-x64=(libdrm-devel expat-devel zlib-ng-compat-devel libzstd-devel elfutils-libelf-devel wayland-devel libffi-devel
+x64=(glibc-devel libstdc++-devel libdrm-devel expat-devel zlib-ng-compat-devel libzstd-devel elfutils-libelf-devel wayland-devel libffi-devel
      libxcb-devel libXau-devel libX11-devel libxshmfence-devel libXrandr-devel libXrender-devel libXext-devel
      libXxf86vm-devel libXfixes-devel libdisplay-info-devel)
 x32=(glibc-devel libstdc++-devel libdrm-devel expat-devel zlib-ng-compat-devel libzstd-devel elfutils-libelf-devel
