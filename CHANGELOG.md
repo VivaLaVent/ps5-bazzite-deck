@@ -3,8 +3,13 @@
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.5.9] – unreleased
-Pre-release on top of v3.5.8. Reuses v3.4.11's loader; the kernel is v3.5.8's with #187.
+Pre-release on top of v3.5.8. New loader: v3.4.11's without its 13.60 low-memory patch `0004`, which the kernel does now (#194). The kernel is v3.5.8's with #187, #192, #193 and #194.
+- Memory reclaim in the kernel at early boot (Delta, #194; `ps5-tmr-reclaim.patch`): on a recognized loader memory layout it validates the TMR table and gives the locked memory back as RAM, on base and Slim and the Pro's DDR5 window alike; protected regions stay reserved, an unknown layout is left alone, and a kernel or initrd overlapping protected memory stops the start. The loader's opt-in `lowmem_reclaim.txt` (`0004`) is removed. Kernel log lines start with `ps5: TMR:`
+- PCI configuration and ICC validation (Delta, #192; `ps5-oberon-pci-config.patch`, `ps5-oberon-icc-validation.patch`, `ps5-oberon-sata-applicability.patch`): configuration accesses serialized and checked, Salina ARI scans limited, ICC requests and replies bounded, replies and notifications checked for the buzzer, fan, HDMI, CEC, RTC, SPCIE and USB-C DisplayPort, SATA generation checked before the device starts. Requests that were wrong and used to pass may now be refused and logged
+- Telemetry lifecycle (Delta, #193; `ps5-oberon-telemetry-lifecycle.patch`): telemetry ownership kept across suspend and resume, rail samples checked for consistency, supported firmware profiles in one place. `ps5-report` adds CPU counters and a platform inventory
 - Rail telemetry on the Slim (Delta, #187, zero_f23): the CPU and GPU power, voltage and current sensors from #137 accepted only the original PS5's SMU firmware 0x00335a00, so on a Slim (0x004a1400) they failed with error 95. Both are accepted now; another version logs `Oberon telemetry: unsupported SMU firmware` and stays off. Checked here: the series applies on 7.3.9 and `mp1.o` builds; not on a Slim
+- Checked here for #192 to #194: rmux's patch and all 35 series patches apply in build order on 7.3.9; the touched files and every file including `linux/ps5.h` compile without warnings. Not run on a console here
+- #151 closed: suyashh_'s Slim on 10.01 starts with the v3.5.4 loader
 
 ## [v3.5.8] – 2026-12-15
 Pre-release on top of v3.5.7. Reuses v3.4.11's loader; the kernel is v3.5.7's with #184 and #185.
