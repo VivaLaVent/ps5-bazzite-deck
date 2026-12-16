@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.9] – unreleased
+## [v3.5.9] – 2026-12-16
 Pre-release on top of v3.5.8. New loader: v3.4.11's without its 13.60 low-memory patch `0004`, which the kernel does now (#194). The kernel is v3.5.8's with #187, #192, #193 and #194.
 - Memory reclaim in the kernel at early boot (Delta, #194; `ps5-tmr-reclaim.patch`): on a recognized loader memory layout it validates the TMR table and gives the locked memory back as RAM, on base and Slim and the Pro's DDR5 window alike; protected regions stay reserved, an unknown layout is left alone, and a kernel or initrd overlapping protected memory stops the start. The loader's opt-in `lowmem_reclaim.txt` (`0004`) is removed. Kernel log lines start with `ps5: TMR:`
 - PCI configuration and ICC validation (Delta, #192; `ps5-oberon-pci-config.patch`, `ps5-oberon-icc-validation.patch`, `ps5-oberon-sata-applicability.patch`): configuration accesses serialized and checked, Salina ARI scans limited, ICC requests and replies bounded, replies and notifications checked for the buzzer, fan, HDMI, CEC, RTC, SPCIE and USB-C DisplayPort, SATA generation checked before the device starts. Requests that were wrong and used to pass may now be refused and logged
