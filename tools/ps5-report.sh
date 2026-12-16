@@ -41,6 +41,336 @@ if missing:
     print("    (removed on purpose? if not: sudo rpm-ostree kargs " + " ".join("--append-if-missing=" + k for k in missing) + ")")
 PYEOF
 }
+# T1 collector: embedded to retain installed and bash <(curl ...) report operation.
+# Workers are independent; only allowlisted output is emitted and the normal mask applies.
+telemetry_cpu_collect() {
+  local -a runner=(timeout -k 2s 40s python3 -I - --seconds 5)
+  if [ "$1" = sudo ]; then runner=(sudo -n "${runner[@]}"); fi
+  "${runner[@]}" <<'PS5_CPU_PY'
+#!/usr/bin/env python3
+"""Bounded CLK-01 evidence capture via the existing Linux perf MSR PMU.
+No forced workload, frequency or idle policy changes; conditional estimates only.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+
+CPU = Path('/sys/devices/system/cpu')
+EVENTS = ('aperf', 'mperf', 'tsc')
+
+
+def read(p):
+    try:
+        return p.read_text().strip()
+    except OSError as exc:
+        return {'errno': exc.errno}
+
+
+def snapshot(cpus):
+    policies = {}
+    for p in sorted((CPU / 'cpufreq').glob('policy[0-9]*')):
+        policies[p.name] = {a: read(p / a) for a in (
+            'affected_cpus', 'scaling_cur_freq', 'cpuinfo_avg_freq',
+            'scaling_governor', 'scaling_min_freq', 'scaling_max_freq')}
+    idle = {}
+    for n in cpus:
+        d = CPU / f'cpu{n}'
+        idle[str(n)] = {s.name: {a: read(s / a) for a in ('name', 'time', 'usage')}
+                        for s in sorted((d / 'cpuidle').glob('state[0-9]*'))}
+    stat = read(Path('/proc/stat'))
+    return {'monotonic_ns': time.monotonic_ns(), 'policy': policies,
+            'cpuidle': idle, 'proc_stat_cpu': [l for l in stat.splitlines()
+                if re.match(r'^cpu(?:\d+)?\s', l)] if isinstance(stat, str) else stat,
+            'owner_policy': read(Path('/sys/kernel/debug/ps5_mp1/clock_policy'))}
+
+
+def parse(stderr):
+    rows = {}
+    duplicate = set()
+    seen = set()
+    for line in stderr.splitlines():
+        f = [x.strip() for x in line.split(';')]
+        if len(f) < 6 or not re.fullmatch(r'CPU\d+', f[0]):
+            continue
+        match = re.fullmatch(r'msr/(aperf|mperf|tsc)/', f[3])
+        if not match:
+            continue
+        cpu, event = f[0], match[1]
+        key = (cpu, event)
+        if key in seen:
+            duplicate.add(cpu)
+        seen.add(key)
+        try:
+            count, ns, pct = int(f[1]), int(f[4]), float(f[5])
+        except ValueError:
+            continue
+        if count < 0 or ns <= 0 or not 99.9 <= pct <= 100:
+            continue
+        rows.setdefault(cpu, {})[event] = {'count': count, 'running_ns': ns, 'running_pct': pct}
+    result = {}
+    for cpu, r in rows.items():
+        if cpu in duplicate or set(r) != set(EVENTS):
+            continue
+        ns = [r[e]['running_ns'] for e in EVENTS]
+        if max(ns) - min(ns) > max(ns)*0.01:
+            continue
+        a, m, t = [r[e]['count'] for e in EVENTS]
+        if not a or not m or not t:
+            continue
+        ref = t / r['tsc']['running_ns'] * 1000
+        result[cpu] = {'raw': r, 'aperf_over_mperf': a/m,
+                       'mperf_over_tsc': m/t, 'tsc_mhz': ref}
+        # Conservative experimental admission, not architectural validation.
+        # Retain raw counter evidence even when no usable estimate is emitted.
+        if 0.25 <= m/t < 0.50:
+            # Diagnostic only: not counted as an activity-qualified estimate.
+            result[cpu]['estimate_status'] = 'exploratory-moderate-activity'
+            result[cpu]['exploratory_active_mhz'] = a/m*ref
+        elif not 0.50 <= m/t <= 1.01:
+            result[cpu]['estimate_status'] = 'activity-outside-qualified-window'
+        else:
+            result[cpu]['estimate_status'] = 'conditional-active-estimate'
+            result[cpu]['conditional_active_mhz'] = a/m*ref
+    return result
+
+
+def topology(cpus):
+    return {str(n): {key: read(CPU / f'cpu{n}' / 'topology' / key)
+                     for key in ('physical_package_id', 'core_id', 'thread_siblings_list')}
+            for n in cpus}
+
+
+def public_snapshot(meta):
+    """Stable output shape, without raw journal/policy strings or inferred idle clocks."""
+    rows = []
+    ratios = meta.get('ratios', {}) if meta.get('status') == 'complete' else {}
+    for cpu in meta.get('expected_affinity_cpus', []):
+        r = ratios.get(f'CPU{cpu}', {})
+        topology = meta.get('topology', {}).get(str(cpu), {})
+        row = {'logical_cpu': cpu, 'topology': topology,
+               'status': r.get('estimate_status', 'counter-unavailable'),
+               'activity_proxy': r.get('mperf_over_tsc'),
+               'tsc_reference_mhz': r.get('tsc_mhz'),
+               'aperf_mperf_ratio': r.get('aperf_over_mperf'),
+               'conditional_active_mhz': r.get('conditional_active_mhz'),
+               'exploratory_active_mhz': r.get('exploratory_active_mhz')}
+        rows.append(row)
+    return {'schema': 'ps5-cpu-clock-snapshot/1', 'kernel': meta.get('kernel'),
+            'status': meta.get('status'), 'seconds_requested': meta.get('seconds_requested'),
+            'online_cpu_list': meta.get('online_cpu_list'),
+            'scope': 'logical CPUs in collector affinity; not independent physical-core calibration',
+            'estimate_note': meta.get('estimate_note'), 'cpus': rows}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--seconds', type=int, default=5, choices=range(2,31))
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error('run with sudo')
+    cpus = sorted(os.sched_getaffinity(0))
+    topo_before = topology(cpus)
+    online_before = read(CPU / 'online')
+    perf = shutil.which('perf')
+    events = {e: read(Path('/sys/bus/event_source/devices/msr/events') / e) for e in EVENTS}
+    meta = {'schema': 'ps5-cpu-counter-capture/3', 'kernel': os.uname().release,
+            'boot_id': read(Path('/proc/sys/kernel/random/boot_id')),
+            'seconds_requested': args.seconds, 'events': events,
+            'expected_affinity_cpus': cpus, 'before': snapshot(cpus),
+            'estimate_note': 'Conditional on MPERF/TSC reference equality; 50–101% MPERF/TSC gate is provisional; 25–50% diagnostic estimates are exploratory only. Neither is electrical residency or physical calibration.'}
+    out = err = ''
+    if not perf or not all(isinstance(v,str) and re.fullmatch(r'event=0x[0-9a-fA-F]+',v) for v in events.values()):
+        meta['status'] = 'perf or named events unavailable'
+    else:
+        cmd = [perf,'stat','-a','-A','-x',';','--no-big-num','-e',','.join('msr/'+e+'/' for e in EVENTS),'--','sleep',str(args.seconds)]
+        try:
+            proc = subprocess.run(cmd,capture_output=True,text=True,timeout=args.seconds+20,env=dict(os.environ,LC_ALL='C'))
+            out,err = proc.stdout,proc.stderr
+            meta['returncode'] = proc.returncode
+            meta['ratios'] = parse(err) if proc.returncode == 0 else {}
+            meta['status'] = 'complete' if proc.returncode == 0 else 'perf failed'
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            meta['status'] = type(exc).__name__
+    meta['after'] = snapshot(cpus)
+    topo_after = topology(cpus)
+    meta['topology'] = topo_before
+    meta['online_cpu_list'] = online_before
+    if meta['boot_id'] != read(Path('/proc/sys/kernel/random/boot_id')) or cpus != sorted(os.sched_getaffinity(0)) or topo_before != topo_after or online_before != read(CPU / 'online'):
+        meta['status'] = 'context-changed'
+        meta['ratios'] = {}
+    meta['valid_counter_records'] = len(meta.get('ratios', {}))
+    meta['conditional_estimates'] = sum('conditional_active_mhz' in row for row in meta.get('ratios', {}).values())
+    meta['exploratory_estimates'] = sum('exploratory_active_mhz' in row for row in meta.get('ratios', {}).values())
+    result = public_snapshot(meta)
+    print('  CPU clock capture: ' + str(result['status']))
+    print('  CPU records: %d valid, %d conditional, %d exploratory (not calibrated)' % (
+        meta['valid_counter_records'], meta['conditional_estimates'], meta['exploratory_estimates']))
+    print('  CPU_CLOCK_JSON=' + json.dumps(result, separators=(',', ':'), allow_nan=False))
+    return 0 if meta['status'] == 'complete' and meta['valid_counter_records'] else 1
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+PS5_CPU_PY
+}
+telemetry_inventory_collect() {
+  local -a runner=(timeout -k 2s 40s python3 -I -)
+  if [ "$1" = sudo ]; then runner=(sudo -n "${runner[@]}"); fi
+  "${runner[@]}" <<'PS5_INV_PY'
+#!/usr/bin/env python3
+"""PLATFORM-01 schema 2: read existing, allowlisted Linux attributes only.
+No raw PCI/SMN/MSR access, no firmware queries, no network interfaces or serials.
+"""
+import datetime, errno, json, pathlib, re, subprocess
+P=pathlib.Path
+SCHEMA='ps5-platform-inventory/5'
+MODEL=re.compile(r'(?:unknown|original|revised-original|slim|pro|CFI-[0-9]{4}[A-Z]?)',re.I)
+FW=re.compile(r'(?:unknown|[0-9]{1,2}(?:\.[0-9]{1,4}){1,4})')
+def read(p, pattern=None):
+    try: v=p.read_text().strip()
+    except OSError as e: return {'status':{errno.ENOENT:'absent',errno.EACCES:'inaccessible',errno.EPERM:'inaccessible',errno.EOPNOTSUPP:'unsupported'}.get(e.errno,'error'),'errno':e.errno}
+    except UnicodeError: return {'status':'invalid'}
+    if pattern and not re.fullmatch(pattern,v): return {'status':'unrecognized'}
+    return {'status':'observed','value':v}
+def attrs(p, fields): return {name:read(p/name, pattern) for name,pattern in fields.items()}
+def bound(p):
+    try: return {'status':'observed','value':p.resolve(strict=True).name} if p.is_symlink() else {'status':'absent'}
+    except OSError: return {'status':'inaccessible'}
+def match_dir(p,pattern): return [d for d in sorted(p.glob('*')) if re.fullmatch(pattern,d.name)]
+def names(p):
+    try: return sorted(x.name for x in p.iterdir())
+    except OSError: return []
+# Strict message formats; never export arbitrary journal lines or trailing text.
+ADMISSION_PATTERNS = (
+    (r'reporting (start|restart) acknowledged', ('operation',), 'reporting-acknowledged'),
+    (r'profile-candidate smu=(0x[0-9a-fA-F]{8})', ('smu_version',), 'candidate-observed'),
+    (r'admission result=registered smu=(0x[0-9a-fA-F]{8}) interface=(\d{1,10})', ('smu_version','driver_interface'), 'registered'),
+    (r'admission result=skipped stage=(platform|hwmon-config) ret=(-?\d{1,10})', ('stage','ret'), 'skipped'),
+    (r'admission result=disabled stage=(pm-notifier|reboot-notifier|report-start|hwmon-register) ret=(-?\d{1,10}) uncertain=([01])', ('stage','ret','uncertain'), 'disabled'),
+    (r'unsupported SMU firmware (0x[0-9a-fA-F]{8})', ('smu_version',), 'unsupported-firmware'),
+    (r'start stage=driver-if ret=(-?\d{1,10}) interface=(\d{1,10})', ('ret','driver_interface'), 'interface-refused'),
+    (r'platform=viola profile=unqualified; rail reporting not enabled', (), 'viola-unqualified'),
+    (r'start stage=(smu-version|start-command) ret=(-?\d{1,10})', ('stage','ret'), 'start-refused'),
+    (r'start stage=buffer-read pass=([01]) rail=([01]) ret=(-?\d{1,10})', ('pass','rail','ret'), 'buffer-refused'),
+    (r'start stage=buffer-nonzero pass=([01]) rail=([01]) mask=(0x[0-7])', ('pass','rail','mask'), 'buffer-nonzero'),
+    (r'start stage=ownership owned=([01]) uncertain=([01])', ('owned','uncertain'), 'ownership-refused'),
+    (r'resume start refused: (-?\d{1,10})', ('ret',), 'resume-refused'),
+    (r'stop failed: (-?\d{1,10}); state unknown', ('ret',), 'stop-uncertain'),
+)
+def parse_admission(text):
+    events=[]
+    for line in text.splitlines():
+        line=line.removeprefix('mp1: ')
+        if not line.startswith('Oberon telemetry: '):continue
+        msg=line.removeprefix('Oberon telemetry: ')
+        for pattern,keys,outcome in ADMISSION_PATTERNS:
+            m=re.fullmatch(pattern,msg)
+            if m:
+                events.append({'event':outcome,**dict(zip(keys,m.groups()))});break
+    return events[-64:]
+def boot_admission():
+    try:
+        p=subprocess.run(['journalctl','-k','-b','--no-pager','-q','-o','cat','--grep=^(mp1: )?Oberon telemetry:','-n','128'],capture_output=True,text=True,errors='replace',timeout=8)
+    except (OSError,subprocess.TimeoutExpired):return {'status':'unavailable','events':[]}
+    if p.returncode:return {'status':'unavailable','returncode':p.returncode,'events':[]}
+    events=parse_admission(p.stdout)
+    return {'status':'observed' if events else 'no-matching-events','events':events}
+def collect(root=P('/'), model='unknown', gameos='unknown', provenance=None):
+    if not MODEL.fullmatch(model) or not FW.fullmatch(gameos): raise ValueError('Use family or CFI model (no serial), and numeric GameOS version or unknown')
+    sys=root/'sys'; cpu=root/'proc/cpuinfo'; result={'schema':SCHEMA,'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'model':{'value':model,'status':'owner-reported' if model!='unknown' else 'unknown'},'gameos':{'value':gameos,'status':'owner-reported' if gameos!='unknown' else 'unknown'},'kernel':read(root/'proc/sys/kernel/osrelease',r'[A-Za-z0-9._+\-]+'),'method':'existing allowlisted sysfs/proc attributes; no hardware state changes','pci':[], 'usb':[], 'cpu':[], 'cpufreq':[], 'drm':[], 'hwmon':[], 'perf_named_events':{}}
+    image=read(root/'usr/share/ps5-bazzite-bootc/VERSION')
+    result['image']={k:v for line in image.get('value','').splitlines() if '=' in line for k,v in [line.split('=',1)] if k in {'version','kernel','deck'} and re.fullmatch(r'[A-Za-z0-9._+\-]+',v)}
+    # Kernel source identity only if supplied from this local build's provenance.
+    result['source']={}
+    if provenance:
+        for line in read(provenance).get('value','').splitlines():
+            k,sep,v=line.partition('=')
+            if sep and k in {'upstream','canonical_base','candidate_tree','rpm_sha256'} and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}',v): result['source'][k]={'status':'local-build-provenance','value':v}
+    result['cpu_identity']={k.strip():v.strip() for line in read(cpu).get('value','').split('\n\n')[0].splitlines() if ':' in line for k,v in [line.split(':',1)] if k.strip() in {'vendor_id','cpu family','model','stepping','model name','microcode'} and re.fullmatch(r'[A-Za-z0-9 ()_.\-]+',v.strip())}
+    for p in match_dir(sys/'bus/pci/devices',r'[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]'):
+        result['pci'].append({'bdf':p.name,**attrs(p,{k:r'0x[0-9a-fA-F]+' for k in ('vendor','device','revision','class','subsystem_vendor','subsystem_device')}),'driver':bound(p/'driver')})
+    for p in match_dir(sys/'bus/usb/devices',r'(?:usb\d+|\d+-\d+(?:\.\d+)*(?::\d+\.\d+)?)'):
+        result['usb'].append({'port':p.name,**attrs(p,{'idVendor':r'[0-9a-fA-F]{4}','idProduct':r'[0-9a-fA-F]{4}','bcdDevice':r'[0-9a-fA-F]{4}','speed':r'\d+(?:\.\d+)?','bDeviceClass':r'[0-9a-fA-F]{2}','bInterfaceClass':r'[0-9a-fA-F]{2}'}),'driver':bound(p/'driver')})
+    for p in match_dir(sys/'devices/system/cpu',r'cpu\d+'):
+        result['cpu'].append({'cpu':p.name,**attrs(p/'topology',{'core_id':r'\d+','physical_package_id':r'\d+','thread_siblings_list':r'[0-9,\-]+'})})
+    for p in match_dir(sys/'devices/system/cpu/cpufreq',r'policy\d+'):
+        result['cpufreq'].append({'policy':p.name,**attrs(p,{'scaling_driver':r'[A-Za-z0-9_\-]+','affected_cpus':r'[0-9 ,\-]+','related_cpus':r'[0-9 ,\-]+','scaling_min_freq':r'\d+','scaling_max_freq':r'\d+'}),'cpuinfo_avg_freq_present':(p/'cpuinfo_avg_freq').exists(),'scaling_cur_freq_present':(p/'scaling_cur_freq').exists(),'note':'presence only; actual rate semantics not qualified'})
+    for p in match_dir(sys/'class/drm',r'card\d+-[A-Za-z0-9\-]+'):
+        result['drm'].append({'connector':p.name,'status':read(p/'status',r'connected|disconnected|unknown')})
+    for p in match_dir(sys/'class/hwmon',r'hwmon\d+'):
+        name=read(p/'name',r'[A-Za-z0-9_\-]+')
+        if name.get('status')!='observed': continue
+        result['hwmon'].append({'name':name,'instance':p.name,'attributes':[x for x in names(p) if re.fullmatch(r'(?:power|in|curr|temp|fan|freq)\d+_(?:input|average|label)|pwm\d+(?:_enable)?',x)], 'pwm_units':'raw duty 0..255 (where standard ABI applies); not RPM','peak_raw_diagnostic_present':(p/'telemetry_peak_raw').exists() if name['value']=='oberon_rails' else False})
+    for event in ('aperf','mperf','tsc'):
+        result['perf_named_events'][event]=read(sys/'bus/event_source/devices/msr/events'/event,r'event=0x[0-9a-fA-F]+')
+    policy=read(sys/'kernel/debug/ps5_mp1/clock_policy')
+    result['mp1']={'status':policy['status'],'fields':{}}
+    for line in policy.get('value','').splitlines():
+        k,sep,v=line.partition(' ')
+        if sep and k in {'telemetry_smu_version','telemetry_driver_if','telemetry_owned','telemetry_uncertain','telemetry_cached_gfx_clock_valid','telemetry_cached_gfx_clock_mhz','telemetry_cached_gfx_clock_remaining_ms'} and re.fullmatch(r'0x[0-9a-fA-F]+|\d+',v):result['mp1']['fields'][k]=v
+    result['mp1']['note']='Only acknowledged existing reporting identity where exported; absent is not unsupported. Pro identity not inferred; no new firmware query.'
+    # No marketing model inferred from PCI alone. Distinguish family candidates.
+    families={'0x13fb':'oberon-13fb','0x13fc':'oberon-13fc','0x13db':'oberon-13db','0x13da':'viola-13da','0x13dc':'viola-13dc'}
+    result['gpu_candidates']=[{'bdf':d['bdf'],'pci_family':families[d['device']['value']]} for d in result['pci'] if d['vendor'].get('value')=='0x1002' and d['device'].get('value') in families]
+    status=read(sys/'kernel/debug/ps5_mp1/telemetry_status')
+    result['telemetry_admission']={'status':status['status'],'fields':{},'note':'Boot admission result and last observed replies; observed is not admitted. No new firmware query.'}
+    for line in status.get('value','').splitlines():
+        k,sep,v=line.partition(' ')
+        if sep and k in {'hwmon_reachable','init_attempted','init_result','provider_registered','owned','uncertain','observed_smu_valid','observed_if_valid','observed_smu_version','observed_driver_if','admitted_smu_version','admitted_driver_if','viola_firmware_active','viola_version_observed','viola_observed_version','df_query_attempted','df_query_blocked','df_context_valid','df_cache_recent'} and re.fullmatch(r'0x[0-9a-fA-F]+|-?\d+',v):
+            result['telemetry_admission']['fields'][k]=v
+
+    # Presence only: some of these attributes can issue firmware requests if read.
+    # Do not read metrics tables, raw registers, clock files or throttling values here.
+    result['telemetry_capabilities']={'gpu':[], 'pmu':[], 'fan':[], 'note':'Attribute presence is not a supported value, calibrated measurement or authorization to query.'}
+    for g in result['gpu_candidates']:
+        d=sys/'bus/pci/devices'/g['bdf']
+        result['telemetry_capabilities']['gpu'].append({**g,'attributes':{a:('present' if (d/a).exists() else 'not-observed') for a in ('gpu_metrics','gpu_busy_percent','mem_busy_percent','pp_dpm_sclk','pp_dpm_mclk','pp_dpm_fclk','pp_dpm_socclk','throttle_status')}})
+    for d in match_dir(sys/'bus/event_source/devices',r'(?:amd_df|amd_l3|amd_umc)(?:_\d+)?'):
+        result['telemetry_capabilities']['pmu'].append({'name':d.name,'type':read(d/'type',r'\d+'),'named_events':[n for n in names(d/'events') if re.fullmatch(r'[A-Za-z0-9_\-]+',n)]})
+    for h in result['hwmon']:
+        if h['name']['value'] not in ('ps5_fan','amdgpu'):continue
+        result['telemetry_capabilities']['fan'].append({'provider':h['name']['value'],'instance':h['instance'],'tachometer_attributes':[a for a in h['attributes'] if re.fullmatch(r'fan\d+_input',a)],'pwm_attributes':[a for a in h['attributes'] if re.fullmatch(r'pwm\d+',a)]})
+
+    result['boot_telemetry_admission']=boot_admission() if root==P('/') else {'status':'not-collected','events':[]}
+    # Installed package provenance only, not arbitrary command outputs.
+    if root==P('/'):
+        try:
+            p=subprocess.run(['rpm','-q','--qf','%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\\n','linux-ps5'],capture_output=True,text=True,timeout=5)
+            if p.returncode==0 and re.fullmatch(r'linux-ps5-[A-Za-z0-9._+\-]+',p.stdout.strip()):result['kernel_rpm']={'status':'observed','value':p.stdout.strip()}
+        except (OSError,subprocess.TimeoutExpired):pass
+    return result
+
+if __name__ == '__main__':
+    result = collect()
+    candidates = ', '.join(x['pci_family'] for x in result['gpu_candidates']) or 'not observed'
+    print('  Platform GPU candidates: ' + candidates)
+    print('  Platform admission evidence: ' + result['boot_telemetry_admission']['status'])
+    print('  PLATFORM_INVENTORY_JSON=' + json.dumps(result, separators=(',', ':'), allow_nan=False))
+PS5_INV_PY
+}
+telemetry_collect() {
+  local privilege=unprivileged rc
+  echo; echo "=== Telemetry collection (read-only)"
+  if (( EUID == 0 )); then privilege=root
+  elif sudo -n true >/dev/null 2>&1; then privilege=sudo; fi
+  if [ "$privilege" = unprivileged ]; then
+    echo "  CPU clock capture: unavailable (requires existing sudo authorization)"
+  else
+    # The CPU worker may emit a valid unavailable snapshot with a nonzero exit.
+    rc=0; telemetry_cpu_collect "$privilege" 2>/dev/null || rc=$?
+    printf '  CPU collector exit: %s\n' "$rc"
+    [ "$rc" = 0 ] || echo "  CPU capture incomplete or unavailable; continuing report"
+  fi
+  rc=0; telemetry_inventory_collect "$privilege" 2>/dev/null || rc=$?
+  printf '  Inventory collector exit: %s\n' "$rc"
+  [ "$rc" = 0 ] || echo "  Inventory capture unavailable; continuing report"
+  echo "  Capability presence is not a valid measurement. No automatic Pro query or peak read."
+  return 0
+}
 case "${1:-}" in --mask) mask; exit ;; --edid) edid; exit ;; --kargs) shift; kargs "$@"; exit ;; esac
 OUT=~/ps5-report-$(date +%Y%m%d-%H%M).txt
 sudo -v < /dev/tty || true
@@ -220,6 +550,40 @@ if [ -x /usr/bin/ps5-perf ]; then
 elif command -v ps5-perf >/dev/null; then
   ps5-perf status | sed 's/^/  /'
 fi
+echo "  Telemetry admission (boot log; absent does not mean unsupported):"
+ADM=$(k | grep -E 'Oberon telemetry: (profile-candidate |reporting (start|restart) acknowledged|admission result=|unsupported SMU firmware |platform=viola |start stage=|resume start refused:|stop failed:)' | last 16)
+if [ -n "$ADM" ]; then sed 's/^/    /' <<< "$ADM"; else echo "    no matching messages"; fi
+RAILS=; RAIL_COUNT=0; for h in /sys/class/hwmon/hwmon*; do
+  if [ "$(cat "$h/name" 2>/dev/null)" = oberon_rails ]; then RAILS=$h; RAIL_COUNT=$((RAIL_COUNT+1)); fi
+done
+if [ "$RAIL_COUNT" -gt 1 ]; then echo "  Electrical provider: ambiguous ($RAIL_COUNT instances)"; RAILS=; fi
+if [ -n "$RAILS" ]; then
+  echo "  Electrical provider: present (GPU and CPU rails; not total console power)"
+  telemetry_numeric() {
+    local path=$1 label=$2 unit=$3 value
+    if [ ! -e "$path" ]; then printf '    %s: not exposed\n' "$label"
+    elif value=$(timeout 2 cat "$path" 2>/dev/null) && [[ "$value" =~ ^[0-9]+$ ]]; then
+      printf '    %s: %s %s\n' "$label" "$value" "$unit"
+    else printf '    %s: unavailable\n' "$label"; fi
+  }
+  telemetry_numeric "$RAILS/power1_input" 'GPU rail live power' uW
+  telemetry_numeric "$RAILS/in0_input" 'GPU rail live voltage' mV
+  telemetry_numeric "$RAILS/curr1_input" 'GPU rail live current' mA
+  telemetry_numeric "$RAILS/power2_input" 'CPU rail live power' uW
+  telemetry_numeric "$RAILS/in1_input" 'CPU rail live voltage' mV
+  telemetry_numeric "$RAILS/curr2_input" 'CPU rail live current' mA
+  echo "    Sequential observations, not simultaneous power measurements."
+  if [ -e "$RAILS/telemetry_peak_raw" ]; then
+    echo "  Firmware maximum candidates: explicit root-only diagnostic available; not sampled by ps5-report"
+  else echo "  Firmware maximum candidates: not exposed"; fi
+else echo "  Electrical provider: unavailable (see admission above)"; fi
+if [ -n "$FH" ]; then
+  PWM=$(timeout 2 cat "$FH/pwm1" 2>/dev/null)
+  if [[ "$PWM" =~ ^[0-9]{1,3}$ ]] && (( 10#$PWM <= 255 )); then
+    printf '  Fan duty: %s/255 (%s%%), not RPM\n' "$PWM" "$(awk -v p="$PWM" 'BEGIN {printf "%.1f", p*100/255}')"
+  else echo "  Fan duty: unavailable"; fi
+  [ -e "$FH/fan1_input" ] && echo "  Tachometer attribute present (not sampled)" || echo "  Tachometer attribute not observed"
+fi
 IDLE=$(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null)
 STATES=$(cat /sys/devices/system/cpu/cpu0/cpuidle/state*/name 2>/dev/null | tr '\n' ' ')
 echo "  CPU idle: driver ${IDLE:-unavailable}, states ${STATES:-none}"
@@ -277,6 +641,7 @@ echo "  crashed since the start: ${CRASHED:-none}"
 sudo journalctl -b "_UID=$(id -u)" --no-pager -o cat 2>/dev/null | grep -i gamescope | grep -iE 'error|fail|abort|crash|segfault' | tail -6 | sed 's/^/  gamescope: /'
 echo "  boot: $(systemd-analyze 2>/dev/null | head -1)"
 systemctl --failed --no-legend 2>/dev/null | head -8 | sed 's/^/  failed: /'
+telemetry_collect
 } < /dev/null 2>&1 | tee "$OUT.tmp"   # btmgmt and friends read stdin: they would eat pasted lines
 # never the unfiltered copy: a failed filter saves nothing rather than the addresses
 mask < "$OUT.tmp" > "$OUT" && [ -s "$OUT" ] || { rm -f "$OUT"; echo "could not hide the addresses: nothing saved, copy the text above instead"; }
