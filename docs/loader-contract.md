@@ -23,7 +23,7 @@ and in the release notes.
 | `.ps5-bootc-sync.json` | `ps5-bootc-sync` | which deployment the root files belong to, and the options it wrote |
 
 Memory reclamation is handled automatically by the PS5 kernel during early boot.
-The loader no longer uses `lowmem_reclaim.txt`; remove that file when testing with an older loader to avoid its legacy opt-in reclaim path. The kernel validates the TMR table before reclaiming eligible memory, preserves protected regions, and retains conservative reservations on discovery failure. The Pro DDR5 window uses the same mechanism.
+The loader no longer uses `lowmem_reclaim.txt`; remove that file when testing with an older loader to avoid its legacy opt-in reclaim path. The kernel matches the known retail loader E820 layouts, validates the TMR table before reclaiming eligible memory, and preserves protected regions including those below the base/Slim release window. The Pro DDR5 window uses the same mechanism. On a recognized layout, failure to validate the table retains the conservative window (including 1–16 MiB on base/Slim); unknown layouts are left unchanged without probing. A detected kernel or initrd overlap with protected memory stops boot rather than risking DMA into those pages. Reclaim does not release mixed or already partially reclaimed E820 ranges. Use the conservative loader and no manual `memmap=` or `mem=` overrides when testing.
 
 Two limits of the loader matter here. The standard loader's `path-override.txt` redirects `bzImage` and
 `initrd.img` only (bazzite-bootc-loader also `cmdline.txt` and `vram.txt`), so `ROLLBACK.txt` has the
