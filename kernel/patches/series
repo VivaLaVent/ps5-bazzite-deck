@@ -30,3 +30,6 @@ ps5-oberon-gpuvm-kfd-completion.patch   # checked PASID invalidation and complet
 ps5-oberon-spcie-lifecycle.patch # bounded initialization and ICC/consumer lifetime
 ps5-oberon-salina-lifecycle.patch # Salina SATA and xHCI lifecycle
 ps5-oberon-mts-lifecycle.patch # Salina Ethernet lifecycle, PHY and DMA ownership
+ps5-oberon-pci-config.patch
+ps5-oberon-icc-validation.patch
+ps5-oberon-sata-applicability.patch
