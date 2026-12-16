@@ -53,7 +53,7 @@ diff --git a/arch/x86/platform/ps5/tmr.c b/arch/x86/platform/ps5/tmr.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/x86/platform/ps5/tmr.c
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,484 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PS5 early-boot TMR-aware memory map.
@@ -119,9 +119,12 @@ new file mode 100644
 +
 +static struct ps5_tmr_range tmrs[TMR_COUNT] __initdata;
 +static unsigned int nr_tmrs __initdata;
-+static const char *table_reject_reason __initdata;
-+static const char *reclaim_refuse_reason __initdata;
-+static unsigned int map_failures __initdata;
++/* Mutable init-only state; the reason strings themselves are immutable. */
++static struct {
++	const char *reject_reason;
++	const char *refuse_reason;
++	unsigned int map_failures;
++} tmr_diagnostics __initdata;
 +static struct e820_table candidate __initdata;
 +static struct e820_table scratch __initdata;
 +
@@ -185,7 +188,7 @@ new file mode 100644
 +	if (get_unaligned_le32(p) != HPSM_MAGIC)
 +		return false;
 +	if (get_unaligned_le32(p + 4) != 0) {
-+		table_reject_reason = "version is not 0";
++		tmr_diagnostics.reject_reason = "version is not 0";
 +		return false;
 +	}
 +
@@ -199,7 +202,7 @@ new file mode 100644
 +		size = get_unaligned_le64(s + 16);
 +		if (!size || !IS_ALIGNED(addr | size, TMR_ALIGN) ||
 +		    addr >= TMR_LIMIT || size > TMR_LIMIT - addr) {
-+			table_reject_reason = "malformed entry";
++			tmr_diagnostics.reject_reason = "malformed entry";
 +			return false;
 +		}
 +		tmrs[nr_tmrs++] = (struct ps5_tmr_range) {
@@ -209,13 +212,13 @@ new file mode 100644
 +	}
 +
 +	if (nr_tmrs < 4) {
-+		table_reject_reason = "fewer than 4 active entries";
++		tmr_diagnostics.reject_reason = "fewer than 4 active entries";
 +		return false;
 +	}
 +	if (!tmr_has_anchor(VCN_TMR_START, SZ_4M) ||
 +	    !tmr_has_anchor(MP3_TMR_START, SZ_8M) ||
 +	    !tmr_has_anchor(pro ? PRO_HV_TMR_START : BASE_HV_START, HV_TMR_SIZE)) {
-+		table_reject_reason = "fixed anchor TMR missing";
++		tmr_diagnostics.reject_reason = "fixed anchor TMR missing";
 +		return false;
 +	}
 +	return true;
@@ -238,15 +241,15 @@ new file mode 100644
 +			total += min(b, hi) - max(a, lo);
 +	}
 +	if (moving < 4) {
-+		reclaim_refuse_reason = "fewer than 4 moving TMRs";
++		tmr_diagnostics.refuse_reason = "fewer than 4 moving TMRs";
 +		return false;
 +	}
 +	if (!total) {
-+		reclaim_refuse_reason = "no TMR intersects the release window";
++		tmr_diagnostics.refuse_reason = "no TMR intersects the release window";
 +		return false;
 +	}
 +	if (total > SZ_256M) {
-+		reclaim_refuse_reason = "TMRs cover more than 256 MiB of the window";
++		tmr_diagnostics.refuse_reason = "TMRs cover more than 256 MiB of the window";
 +		return false;
 +	}
 +	return true;
@@ -261,7 +264,7 @@ new file mode 100644
 +		return false;
 +	p = early_memremap(pa, PAGE_SIZE);
 +	if (!p) {
-+		map_failures++;
++		tmr_diagnostics.map_failures++;
 +		return false;
 +	}
 +	valid = tmr_decode_table(p, pro);
@@ -326,7 +329,7 @@ new file mode 100644
 +
 +/* Split only existing entries of the requested type; never create RAM in gaps. */
 +static bool __init tmr_rewrite_range(u64 lo, u64 hi, enum e820_type from,
-+			   enum e820_type to, u64 *changed)
++				     enum e820_type to, u64 *changed)
 +{
 +	unsigned int i;
 +	u64 bytes = 0;
@@ -345,7 +348,9 @@ new file mode 100644
 +		}
 +		x = max(a, lo);
 +		y = min(b, hi);
-+		if (!tmr_append_entry(a, x, from) || !tmr_append_entry(x, y, to) || !tmr_append_entry(y, b, from))
++		if (!tmr_append_entry(a, x, from) ||
++		    !tmr_append_entry(x, y, to) ||
++		    !tmr_append_entry(y, b, from))
 +			return false;
 +		bytes += y - x;
 +	}
@@ -490,11 +495,12 @@ new file mode 100644
 +	pro = layout == TMR_LAYOUT_PRO;
 +	pa = tmr_find_table(pro);
 +	if (!pa) {
-+		if (table_reject_reason)
-+			pr_warn("HPSM table rejected: %s\n", table_reject_reason);
++		if (tmr_diagnostics.reject_reason)
++			pr_warn("HPSM table rejected: %s\n",
++				tmr_diagnostics.reject_reason);
 +		else
 +			pr_warn("no HPSM table found (%u mapping failures)\n",
-+				map_failures);
++				tmr_diagnostics.map_failures);
 +		goto conservative;
 +	}
 +
@@ -503,7 +509,7 @@ new file mode 100644
 +	tmr_check_boot_objects();
 +
 +	if (!tmr_release_allowed(pro)) {
-+		pr_warn("reclaim refused: %s\n", reclaim_refuse_reason);
++		pr_warn("reclaim refused: %s\n", tmr_diagnostics.refuse_reason);
 +		goto conservative;
 +	}
 +
