@@ -33,3 +33,4 @@ ps5-oberon-mts-lifecycle.patch # Salina Ethernet lifecycle, PHY and DMA ownershi
 ps5-oberon-pci-config.patch
 ps5-oberon-icc-validation.patch
 ps5-oberon-sata-applicability.patch
+ps5-oberon-telemetry-lifecycle.patch # Oberon telemetry lifecycle and reporting
