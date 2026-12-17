@@ -2,6 +2,11 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.11] – unreleased
+Pre-release on top of v3.5.10. Reuses v3.5.10's loader; the kernel and image are v3.5.10's with #200.
+- USB power management on the Ariel xHCI controllers (Delta, #200; `ps5-oberon-ariel-lpm.patch`, `99-ps5-usb-power.rules`): USB 3 link power management (U1/U2) through the xHCI LPM quirk when the controller's exit latencies are in range (U1 up to 10 µs, U2 up to 2047 µs), logged as `PS5 Ariel LPM:`; `xhci_pci.ps5_ariel_lpm=0` turns it off. Runtime PM: the controllers go to D3hot when idle (D3cold stays off); USB devices behind them and usb-storage disks autosuspend after 2 s; the Bluetooth chips are left out and UAS is not forced. The Salina controller keeps its settings
+- Checked here: rmux's patch and all 36 series patches apply in build order on 7.3.9, and `xhci-pci.o` builds without warnings. The udev rules were not run on a console here
+
 ## [v3.5.10] – 2026-12-16
 Pre-release: v3.5.9 again, with its image. Same kernel and loader as v3.5.9.
 - Image: the RADV build installs `glibc-devel` and `libstdc++-devel` for x86_64 too (#197). Bazzite's base dropped gcc-c++ between 14 and 16 December; dnf5 then met gcc-c++'s `libstdc++-devel` with the i686 package listed for the 32-bit build, and the 64-bit build stopped at `bits/c++config.h: No such file or directory`. Every image build of 16 December failed on it, `:stable` included (it builds v3.5.4's tree, so it keeps failing until a release with this fix is Stable; its last good image stays)
