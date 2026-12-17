@@ -1,0 +1,34 @@
+diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -98,4 +98,9 @@
+ 
+ static struct hc_driver __read_mostly xhci_pci_hc_driver;
+ 
++/* Ariel USB3 LPM is enabled by default; allow a boot-time override. */
++static bool ps5_ariel_lpm = true;
++module_param(ps5_ariel_lpm, bool, 0444);
++MODULE_PARM_DESC(ps5_ariel_lpm, "Enable capability-gated PS5 Ariel USB3 LPM");
++
+ static int xhci_pci_setup(struct usb_hcd *hcd);
+@@ -252,4 +252,20 @@
+ {
+ 	struct pci_dev                  *pdev = to_pci_dev(dev);
+ 
++	/* Ariel advertises exit latencies but needs the LPM support quirk.
++	 * Keep the USB core and xHCI endpoint, tier and latency checks intact.
++	 */
++	if (IS_ENABLED(CONFIG_X86_PS5) && pdev->vendor == PCI_VENDOR_ID_AMD &&
++	    (pdev->device == PCI_DEVICE_ID_AMD_ARIEL_TYPEA_XHCI ||
++	     pdev->device == PCI_DEVICE_ID_AMD_ARIEL_TYPEC_XHCI)) {
++		u32 u1 = FIELD_GET(HCS_U1_LATENCY, xhci->hcs_params3);
++		u32 u2 = FIELD_GET(HCS_U2_LATENCY, xhci->hcs_params3);
++
++		if (ps5_ariel_lpm && u1 && u1 <= 10 && u2 && u2 <= 2047)
++			xhci->quirks |= XHCI_LPM_SUPPORT;
++		dev_info(dev, "PS5 Ariel LPM: HCSPARAMS3=%#x U1=%u U2=%u enabled=%u\n",
++			 xhci->hcs_params3, u1, u2,
++			 !!(xhci->quirks & XHCI_LPM_SUPPORT));
++	}
++
+ 	/* Look for vendor-specific quirks */
