@@ -53,7 +53,7 @@ diff --git a/arch/x86/platform/ps5/tmr.c b/arch/x86/platform/ps5/tmr.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/x86/platform/ps5/tmr.c
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,483 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PS5 early-boot TMR-aware memory map.
@@ -450,14 +450,13 @@ new file mode 100644
 +	u64 end = pro ? PRO_END : LOW_END;
 +
 +	/*
-+	 * Without a validated table, moving base/Slim TMRs may also occupy
-+	 * the normally usable 1--16 MiB range. Do not expose those pages.
++	 * Without a validated table, keep the loader's own map below 16 MiB.
++	 * Reserving 1--16 MiB empties ZONE_DMA, and drivers that allocate with
++	 * GFP_DMA (the PS5 Wi-Fi driver among them) then fail to probe. Only
++	 * a validated table can say where a moving TMR sits below 16 MiB.
 +	 */
-+	if (!valid) {
-+		if (!pro)
-+			start = MOVING_LOW_START;
++	if (!valid)
 +		tmr_check_boot_range(start, end);
-+	}
 +
 +	memcpy(&candidate, e820_table, sizeof(candidate));
 +	if (!tmr_reserve_range(start, end) || (valid && !tmr_protect_ranges()))
