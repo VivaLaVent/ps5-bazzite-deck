@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.11] – unreleased
+## [v3.5.11] – 2026-12-17
 Pre-release on top of v3.5.10. Reuses v3.5.10's loader; the kernel and image are v3.5.10's with #200.
 - USB power management on the Ariel xHCI controllers (Delta, #200; `ps5-oberon-ariel-lpm.patch`, `99-ps5-usb-power.rules`): USB 3 link power management (U1/U2) through the xHCI LPM quirk when the controller's exit latencies are in range (U1 up to 10 µs, U2 up to 2047 µs), logged as `PS5 Ariel LPM:`; `xhci_pci.ps5_ariel_lpm=0` turns it off. Runtime PM: the controllers go to D3hot when idle (D3cold stays off); USB devices behind them and usb-storage disks autosuspend after 2 s; the Bluetooth chips are left out and UAS is not forced. The Salina controller keeps its settings
 - Checked here: rmux's patch and all 36 series patches apply in build order on 7.3.9, and `xhci-pci.o` builds without warnings. The udev rules were not run on a console here
