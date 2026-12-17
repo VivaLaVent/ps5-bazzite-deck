@@ -33,8 +33,5 @@ LABEL="ps5_ariel_usb_end"
 # PCI and USB parent matches must be separate rules (udev same-parent semantics).
 ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd*", ATTRS{vendor}=="0x1022", ATTRS{device}=="0x13ed|0x13ee", ENV{.PS5_ARIEL_DISK}="1"
 ENV{.PS5_ARIEL_DISK}=="1", DRIVERS=="usb-storage", ATTR{device/type}=="0", TEST=="device/power/autosuspend_delay_ms", TEST=="device/power/control", ENV{.PS5_ARIEL_SCSI}="1"
-# This fixed flash model reports removable media; periodic TEST UNIT READY
-# prevents suspension. Preserve explicit polling settings and other media readers.
-ENV{.PS5_ARIEL_SCSI}=="1", ATTRS{idVendor}=="6557", ATTRS{idProduct}=="0121", ATTR{events_poll_msecs}=="-1", ATTR{events}=="media_change", ATTR{events_poll_msecs}="0"
 ENV{.PS5_ARIEL_SCSI}=="1", ATTR{device/power/autosuspend_delay_ms}="2000"
 ENV{.PS5_ARIEL_SCSI}=="1", ATTR{device/power/autosuspend_delay_ms}=="2000", ATTR{device/power/control}="auto"
