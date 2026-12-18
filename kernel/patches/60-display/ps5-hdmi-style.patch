@@ -1,0 +1,255 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 07:11:18 +0000
+Subject: [PATCH] PS5: HDMI: kernel coding style
+
+checkpatch's whitespace fixes in hdmi.c: a blank line after declarations and between functions, no double
+blank lines. The disassembly is identical before and after.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 46a413de2..b5cb266c5 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -212,6 +212,7 @@ static bool edid_hf_vrr(const u8 *edid, size_t size)
+ 	}
+ 	return false;
+ }
++
+ /*
+  * Gamescope offers HDR only to a display whose EDID lists BT.2020 RGB. Some TVs list BT.2020 YCC alone
+  * (TCL P7K, #110): HDR works on them from the desktop, which doesn't ask, and Game Mode says the display has
+@@ -350,6 +351,7 @@ static void i2c_write(u16 reg, u8 value)
+ static void i2c_cmd_2_1(u16 reg, u8 unk)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 2;
+ 	hdr->minor = 1;
+ 	hdr->count = 1;
+@@ -357,6 +359,7 @@ static void i2c_cmd_2_1(u16 reg, u8 unk)
+ 	i2c_ctx.msg_cur += sizeof(*hdr);
+ 
+ 	struct i2c_cmd_2_1 *cmd = (struct i2c_cmd_2_1 *)i2c_ctx.msg_cur;
++
+ 	cmd->length = 1;
+ 	cmd->reg_low = reg & 0xff;
+ 	cmd->reg_high = reg >> 8;
+@@ -370,6 +373,7 @@ static void i2c_cmd_2_1(u16 reg, u8 unk)
+ static void i2c_delay(u16 time)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 3;
+ 	hdr->minor = 1;
+ 	hdr->count = 1;
+@@ -377,6 +381,7 @@ static void i2c_delay(u16 time)
+ 	i2c_ctx.msg_cur += sizeof(*hdr);
+ 
+ 	struct i2c_cmd_delay *cmd = (struct i2c_cmd_delay *)i2c_ctx.msg_cur;
++
+ 	cmd->length = 0;
+ 	cmd->time_low = time & 0xff;
+ 	cmd->time_high = time >> 8;
+@@ -390,6 +395,7 @@ static void i2c_delay(u16 time)
+ static void i2c_mask(u16 reg, u8 value, u8 mask)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 2;
+ 	hdr->minor = 3;
+ 	hdr->count = 1;
+@@ -397,6 +403,7 @@ static void i2c_mask(u16 reg, u8 value, u8 mask)
+ 	i2c_ctx.msg_cur += sizeof(*hdr);
+ 
+ 	struct i2c_cmd_mask *cmd = (struct i2c_cmd_mask *)i2c_ctx.msg_cur;
++
+ 	cmd->length = 1;
+ 	cmd->reg_low = reg & 0xff;
+ 	cmd->reg_high = reg >> 8;
+@@ -411,6 +418,7 @@ static void i2c_mask(u16 reg, u8 value, u8 mask)
+ static void i2c_waitset(u16 reg, u8 value)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 3;
+ 	hdr->minor = 2;
+ 	hdr->count = 1;
+@@ -418,6 +426,7 @@ static void i2c_waitset(u16 reg, u8 value)
+ 	i2c_ctx.msg_cur += sizeof(*hdr);
+ 
+ 	struct i2c_cmd_waitset *cmd = (struct i2c_cmd_waitset *)i2c_ctx.msg_cur;
++
+ 	cmd->length = 0;
+ 	cmd->reg_low = reg & 0xff;
+ 	cmd->reg_high = reg >> 8;
+@@ -431,6 +440,7 @@ static void i2c_waitset(u16 reg, u8 value)
+ static void i2c_waitclear(u16 reg, u8 value)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 3;
+ 	hdr->minor = 3;
+ 	hdr->count = 1;
+@@ -438,6 +448,7 @@ static void i2c_waitclear(u16 reg, u8 value)
+ 	i2c_ctx.msg_cur += sizeof(*hdr);
+ 
+ 	struct i2c_cmd_waitclear *cmd = (struct i2c_cmd_waitclear *)i2c_ctx.msg_cur;
++
+ 	cmd->length = 0;
+ 	cmd->reg_low = reg & 0xff;
+ 	cmd->reg_high = reg >> 8;
+@@ -451,6 +462,7 @@ static void i2c_waitclear(u16 reg, u8 value)
+ static void i2c_cmd_3_5(u16 reg, u8 value)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 3;
+ 	hdr->minor = 5;
+ 	hdr->count = 1;
+@@ -458,6 +470,7 @@ static void i2c_cmd_3_5(u16 reg, u8 value)
+ 	i2c_ctx.msg_cur += sizeof(*hdr);
+ 
+ 	struct i2c_cmd_3_5 *cmd = (struct i2c_cmd_3_5 *)i2c_ctx.msg_cur;
++
+ 	cmd->length = 0;
+ 	cmd->reg_low = reg & 0xff;
+ 	cmd->reg_high = reg >> 8;
+@@ -471,6 +484,7 @@ static void i2c_cmd_3_5(u16 reg, u8 value)
+ static void i2c_cmd_4_16(void *data, size_t size)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 4;
+ 	hdr->minor = 16;
+ 	hdr->count = 1;
+@@ -487,6 +501,7 @@ static void i2c_cmd_4_16(void *data, size_t size)
+ static void i2c_cmd_5_1(u8 value)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 5;
+ 	hdr->minor = 1;
+ 	hdr->count = 1;
+@@ -494,6 +509,7 @@ static void i2c_cmd_5_1(u8 value)
+ 	i2c_ctx.msg_cur += sizeof(*hdr);
+ 
+ 	struct i2c_cmd_5_1 *cmd = (struct i2c_cmd_5_1 *)i2c_ctx.msg_cur;
++
+ 	cmd->value = value;
+ 	i2c_ctx.msg_cur += sizeof(*cmd);
+ 	hdr->length += sizeof(*cmd);
+@@ -546,10 +562,10 @@ static void flava3_send_hdcp_mode(void)
+ 		pr_warn("flava3: HDCP mode %d not sent: %d\n", mode, ret);
+ }
+ 
+-
+ static void i2c_cmd_5_3(u8 unk)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 5;
+ 	hdr->minor = 3;
+ 	hdr->count = 1;
+@@ -557,6 +573,7 @@ static void i2c_cmd_5_3(u8 unk)
+ 	i2c_ctx.msg_cur += sizeof(*hdr);
+ 
+ 	struct i2c_cmd_5_3 *cmd = (struct i2c_cmd_5_3 *)i2c_ctx.msg_cur;
++
+ 	cmd->value = unk;
+ 	i2c_ctx.msg_cur += sizeof(*cmd);
+ 	hdr->length += sizeof(*cmd);
+@@ -567,6 +584,7 @@ static void i2c_cmd_5_3(u8 unk)
+ static void i2c_cmd_5_4(u8 event)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 5;
+ 	hdr->minor = 4;
+ 	hdr->count = 1;
+@@ -574,6 +592,7 @@ static void i2c_cmd_5_4(u8 event)
+ 	i2c_ctx.msg_cur += sizeof(*hdr);
+ 
+ 	struct i2c_cmd_5_4 *cmd = (struct i2c_cmd_5_4 *)i2c_ctx.msg_cur;
++
+ 	cmd->value = event;
+ 	i2c_ctx.msg_cur += sizeof(*cmd);
+ 	hdr->length += sizeof(*cmd);
+@@ -584,6 +603,7 @@ static void i2c_cmd_5_4(u8 event)
+ static void i2c_cmd_5_5(u8 event)
+ {
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 5;
+ 	hdr->minor = 5;
+ 	hdr->count = 1;
+@@ -591,6 +611,7 @@ static void i2c_cmd_5_5(u8 event)
+ 	i2c_ctx.msg_cur += sizeof(*hdr);
+ 
+ 	struct i2c_cmd_5_5 *cmd = (struct i2c_cmd_5_5 *)i2c_ctx.msg_cur;
++
+ 	cmd->value = event;
+ 	i2c_ctx.msg_cur += sizeof(*cmd);
+ 	hdr->length += sizeof(*cmd);
+@@ -617,6 +638,7 @@ static void i2c_cmd_4_2(void)
+ 	i2c_init(0);
+ 
+ 	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
++
+ 	hdr->major = 4;
+ 	hdr->minor = 2;
+ 	hdr->count = 7;
+@@ -655,6 +677,7 @@ static void sceSetEdidSequence(int sequence)
+ static void sceSetWaitPllSequence(void)
+ {
+ 	static u8 data[] = {0x0a, 0x15, 0x02, 0x00, 0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0x21, 0xff, 0xff, 0x03, 0x08, 0x01, 0x01, 0x00, 0x64, 0x00, 0x00};
++
+ 	i2c_init(0);
+ 	i2c_cmd_4_16(data, sizeof(data));
+ 	i2c_exec();
+@@ -1153,6 +1176,7 @@ static void frl_check_fn(struct work_struct *work)
+ 	if (cb)
+ 		cb();
+ }
++
+ static DECLARE_DELAYED_WORK(frl_check_work, frl_check_fn);
+ 
+ /*
+@@ -1196,6 +1220,7 @@ static void verde_frl_check_fn(struct work_struct *work)
+ 	if (cb)
+ 		cb();
+ }
++
+ static DECLARE_DELAYED_WORK(verde_frl_check_work, verde_frl_check_fn);
+ 
+ /*
+@@ -1415,7 +1440,6 @@ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+ }
+ 
+ 
+-
+ static void setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+ {
+ 	u8 vic = drm_match_cea_mode(mode);
+@@ -1549,7 +1573,6 @@ bool ps5_hdmi_ic_is_flava3(void)
+ }
+ EXPORT_SYMBOL(ps5_hdmi_ic_is_flava3);
+ 
+-
+ /*
+  * VERDE with hdmi.verde_vrr: the official range rule (dm_ps5_parse_vrr_range() and the PS5 freesync code in
+  * amdgpu_dm_update_freesync_caps()). Only the AMD VSDB counts: its supported bit, a minimum, a maximum above it
+@@ -1868,6 +1891,7 @@ static void vrr_follow_fn(struct work_struct *work)
+ out:
+ 	vrr_follow_unmute();
+ }
++
+ static DECLARE_DELAYED_WORK(vrr_follow_work, vrr_follow_fn);
+ 
+ void sceHdmiSetVrrMode(bool on)
+@@ -1990,6 +2014,7 @@ static void setHdmiAudioConfigBasic(int channels)
+ static void setAudioConfigAdditional(int channels)
+ {
+ 	u8 val = 0x00;
++
+ 	switch (channels) {
+ 	case 3: val = 0x02; break;
+ 	case 4: val = 0x03; break;

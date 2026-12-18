@@ -1,0 +1,972 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:41:58 +1100
+Subject: [PATCH] PS5: harden SPCIE initialization and ICC lifecycle
+
+Bound hardware waits, serialize ICC requests and validate replies.
+Publish the supplier after initialization and guard shared BAR access.
+Pair PM notifications and link Salina xHCI to its supplier.
+Preserve the existing hardware sequences and terminal power commands.
+
+diff --git a/drivers/ps5/ps5_rtc.c b/drivers/ps5/ps5_rtc.c
+index 418d48d4d..429bc067e 100644
+--- a/drivers/ps5/ps5_rtc.c
++++ b/drivers/ps5/ps5_rtc.c
+@@ -64,22 +64,31 @@ struct ps5_rtc {
+ static struct ps5_rtc *ps5_rtc;
+ static void *ps5_rtc_group;
+ 
+-static u32 ps5_rtc_reg(u32 offset)
++static int ps5_rtc_reg(u32 offset, u32 *value)
+ {
+-	return spcie_pervasive0_4000_read(offset - 0x4000);
++	return spcie_pervasive0_4000_read(offset - 0x4000, value);
+ }
+ 
+ static int ps5_rtc_counter(u32 *counter)
+ {
+ 	u32 before, after, first, second;
+ 	unsigned int i;
++	int ret;
+ 
+ 	for (i = 0; i < PS5_RTC_ATTEMPTS; i++) {
+-		before = ps5_rtc_reg(PS5_RTC_STATUS);
+-		first = ps5_rtc_reg(PS5_RTC_COUNTER);
++		ret = ps5_rtc_reg(PS5_RTC_STATUS, &before);
++		if (ret)
++			return ret;
++		ret = ps5_rtc_reg(PS5_RTC_COUNTER, &first);
++		if (ret)
++			return ret;
+ 		usleep_range(100, 200);
+-		second = ps5_rtc_reg(PS5_RTC_COUNTER);
+-		after = ps5_rtc_reg(PS5_RTC_STATUS);
++		ret = ps5_rtc_reg(PS5_RTC_COUNTER, &second);
++		if (ret)
++			return ret;
++		ret = ps5_rtc_reg(PS5_RTC_STATUS, &after);
++		if (ret)
++			return ret;
+ 		if (before == ~0U || after == ~0U || first == ~0U || second == ~0U)
+ 			return -EIO;
+ 		if ((before & PS5_RTC_VALID) != PS5_RTC_VALID ||
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index bd85bfd3c..10e0b0cdd 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -9,7 +9,9 @@
+ #include <linux/ps5.h>
+ #include <linux/dmi.h>
+ #include <linux/delay.h>
++#include <linux/iopoll.h>
+ #include <linux/kfifo.h>
++#include <linux/spinlock.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/suspend.h>
+ 
+@@ -17,6 +19,9 @@
+ #define SPCIE_SUBFUNC_ICC	12
+ #define NUM_IRQS		16
+ 
++#define SPCIE_INIT_POLL_US	10
++#define SPCIE_INIT_TIMEOUT_US	1000000
++
+ #define ICC_QUERY_OFFSET	0
+ #define ICC_REPLY_OFFSET	0x800
+ 
+@@ -53,24 +58,31 @@ struct spcie_icc_dev {
+ 	struct pci_dev *pdev;
+ 	struct spcie_dev *sdev;
+ 	struct input_dev *idev;
+-	struct mutex lock;
+ 	wait_queue_head_t wq;
+ 	void __iomem *icc_doorbell_base;
+ 	void __iomem *icc_base;
+ 	u16 icc_send_xtn_id;
+ 	u8 notification[ICC_MSG_MAX_SIZE];
+ 	u16 notification_length;
++	/* Protect the IRQ-to-request handoff. */
++	spinlock_t reply_lock;
+ 	u8 reply[ICC_MSG_MAX_SIZE];
+ 	u16 reply_length;
+ 	bool reply_ready;
++	bool reply_pending;
+ 	bool suspended;
+ };
+ 
+ struct spcie_dev {
+ 	struct pci_dev *pdev;
++	u32 chip_revision_id;
+ 	struct spcie_icc_dev *icc_dev;
+ 	void __iomem *bar2;
+ 	void __iomem *pervasive0;
++	struct notifier_block pm_nb;
++	bool pm_registered;
++	bool pm_prepared;
++	bool shutdown_started;
+ };
+ 
+ struct icc_notification {
+@@ -83,9 +95,32 @@ static DEFINE_KFIFO(icc_notification_fifo, struct icc_notification, ICC_NOTIFICA
+ static DEFINE_SPINLOCK(icc_notification_lock);
+ static struct work_struct icc_notification_work;
+ 
++/* Serialize supplier probe and teardown. */
++static DEFINE_MUTEX(spcie_lifecycle_lock);
++/* Serialize BAR access and withdrawal. */
++static DEFINE_SPINLOCK(spcie_bar_lock);
+ static struct spcie_dev *sdev;
+ static struct spcie_icc_dev *icc_dev;
+ 
++/* Serialize requests independently of device lifetime. */
++static DEFINE_MUTEX(icc_query_lock);
++static struct spcie_icc_dev *icc_query_dev;
++
++static void icc_query_publish(struct spcie_icc_dev *dev)
++{
++	mutex_lock(&icc_query_lock);
++	icc_query_dev = dev;
++	mutex_unlock(&icc_query_lock);
++}
++
++static void icc_query_close(void)
++{
++	/* Drain requests before disabling IRQs. */
++	mutex_lock(&icc_query_lock);
++	icc_query_dev = NULL;
++	mutex_unlock(&icc_query_lock);
++}
++
+ static bool spcie_initialized = false;
+ static u32 spcie_chip_revision_id = 0;
+ 
+@@ -117,7 +152,8 @@ static DEFINE_MUTEX(icc_led_lock);
+ static u8 icc_led_last[ICC_MSG_MAX_SIZE];
+ static size_t icc_led_last_size;
+ 
+-static struct notifier_block spcie_pm_nb;
++static int spcie_pm_notify(struct notifier_block *nb, unsigned long action,
++			   void *data);
+ 
+ static bool wake_beep = true;
+ module_param(wake_beep, bool, 0644);
+@@ -136,7 +172,7 @@ static u16 icc_checksum(struct icc_msg *msg)
+ 	return checksum;
+ }
+ 
+-static int icc_send(u8 *query)
++static int icc_send(struct spcie_icc_dev *icc_dev, u8 *query)
+ {
+ 	struct icc_msg *msg;
+ 
+@@ -162,47 +198,70 @@ static int icc_send(u8 *query)
+ 
+ int icc_query(u8 *query, u8 *reply)
+ {
++	struct spcie_icc_dev *icc_dev;
+ 	struct icc_msg *msg;
+-	u16 checksum, expected;
++	u16 checksum, expected, length;
++	unsigned long flags;
+ 	int ret;
+ 
+-	mutex_lock(&icc_dev->lock);
++	mutex_lock(&icc_query_lock);
++	icc_dev = icc_query_dev;
++	if (!icc_dev) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
+ 
+-	icc_dev->reply_ready = false;
++	spin_lock_irqsave(&icc_dev->reply_lock, flags);
++	icc_dev->reply_pending = true;
++	WRITE_ONCE(icc_dev->reply_ready, false);
++	icc_dev->reply_length = 0;
++	spin_unlock_irqrestore(&icc_dev->reply_lock, flags);
+ 
+-	icc_send(query);
++	icc_send(icc_dev, query);
+ 
+-	ret = wait_event_timeout(icc_dev->wq, icc_dev->reply_ready,
++	ret = wait_event_timeout(icc_dev->wq, READ_ONCE(icc_dev->reply_ready),
+ 		msecs_to_jiffies(ICC_TIMEOUT_MSECS));
++
++	/* Close the slot; icc_query_lock keeps the reply private. */
++	spin_lock_irqsave(&icc_dev->reply_lock, flags);
++	icc_dev->reply_pending = false;
++	length = icc_dev->reply_length;
++	spin_unlock_irqrestore(&icc_dev->reply_lock, flags);
++
+ 	if (ret == 0) {
+ 		dev_err(&icc_dev->pdev->dev, "timeout\n");
+-		mutex_unlock(&icc_dev->lock);
+-		return -ETIMEDOUT;
++		ret = -ETIMEDOUT;
++		goto out_unlock;
+ 	}
+ 
+-	if (icc_dev->reply_length < sizeof(*msg)) {
+-		mutex_unlock(&icc_dev->lock);
+-		return -EPROTO;
++	if (length < sizeof(*msg) || length > ICC_MSG_MAX_SIZE) {
++		dev_err(&icc_dev->pdev->dev, "invalid ICC reply length: %u\n", length);
++		ret = -EPROTO;
++		goto out_unlock;
+ 	}
+-	memcpy(reply, icc_dev->reply, icc_dev->reply_length);
+ 
+-	msg = (struct icc_msg *)reply;
+-	if (msg->length < sizeof(*msg) ||
+-	    msg->length > icc_dev->reply_length) {
+-		mutex_unlock(&icc_dev->lock);
+-		return -EPROTO;
++	msg = (struct icc_msg *)icc_dev->reply;
++	if (msg->length != length) {
++		dev_err(&icc_dev->pdev->dev, "ICC reply length changed\n");
++		ret = -EPROTO;
++		goto out_unlock;
+ 	}
+ 	expected = msg->checksum;
+ 	msg->checksum = 0;
+ 	checksum = icc_checksum(msg);
+ 	if (checksum != expected) {
+ 		dev_err(&icc_dev->pdev->dev, "checksum mismatch\n");
+-		mutex_unlock(&icc_dev->lock);
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto out_unlock;
+ 	}
+ 
+-	mutex_unlock(&icc_dev->lock);
+-	return 0;
++	/* Keep the successful-reply checksum cleared. */
++	memcpy(reply, icc_dev->reply, length);
++
++	ret = 0;
++out_unlock:
++	mutex_unlock(&icc_query_lock);
++	return ret;
+ }
+ EXPORT_SYMBOL(icc_query);
+ 
+@@ -594,6 +653,41 @@ static bool icc_button_wakeup(struct spcie_icc_dev *icc_dev, struct icc_msg *msg
+ 	return true;
+ }
+ 
++/*
++ * Reply IDs are not verified across services. A late reply can still
++ * be mistaken for the next transaction.
++ */
++static void icc_receive_reply(struct spcie_icc_dev *icc_dev,
++			      const struct icc_msg *msg)
++{
++	unsigned long flags;
++	bool accepted;
++	u16 length;
++
++	spin_lock_irqsave(&icc_dev->reply_lock, flags);
++	accepted = icc_dev->reply_pending && !icc_dev->reply_ready;
++	if (accepted) {
++		length = msg->length;
++		icc_dev->reply_length = length;
++		/* Preserve the received length for validation. */
++		if (length >= sizeof(*msg) && length <= ICC_MSG_MAX_SIZE)
++			memcpy(icc_dev->reply, msg, length);
++	}
++
++	writew(0, icc_dev->icc_base + ICC_REG_EMW);
++	writew(1, icc_dev->icc_base + ICC_REG_EMR);
++	writel(ICC_ACK, icc_dev->icc_doorbell_base + ICC_REG_DOORBELL);
++
++	if (accepted)
++		WRITE_ONCE(icc_dev->reply_ready, true);
++	spin_unlock_irqrestore(&icc_dev->reply_lock, flags);
++
++	if (accepted)
++		wake_up(&icc_dev->wq);
++	else
++		dev_warn_ratelimited(&icc_dev->pdev->dev, "ICC reply without open receive slot\n");
++}
++
+ static irqreturn_t icc_interrupt(int irq, void *dev)
+ {
+ 	struct spcie_icc_dev *icc_dev = dev;
+@@ -627,19 +721,7 @@ static irqreturn_t icc_interrupt(int irq, void *dev)
+ 				if (!icc_button_wakeup(icc_dev, (struct icc_msg *)icc_dev->notification))
+ 					icc_notification_handler(msg->service_id, icc_dev->notification);
+ 			} else if (msg->msg_type & ICC_MSG_TYPE_REPLY) {
+-				icc_dev->reply_length =
+-					clamp_t(u16, msg->length, sizeof(*msg), ICC_MSG_MAX_SIZE);
+-				memcpy(icc_dev->reply, msg, icc_dev->reply_length);
+-				msg = (struct icc_msg *)icc_dev->reply;
+-				msg->length = icc_dev->reply_length;
+-
+-				writew(0, icc_dev->icc_base + ICC_REG_EMW);
+-				writew(1, icc_dev->icc_base + ICC_REG_EMR);
+-
+-				writel(ICC_ACK, icc_dev->icc_doorbell_base + ICC_REG_DOORBELL);
+-
+-				icc_dev->reply_ready = true;
+-				wake_up(&icc_dev->wq);
++				icc_receive_reply(icc_dev, msg);
+ 			} else {
+ 				dev_err(&icc_dev->pdev->dev, "unknown query\n");
+ 			}
+@@ -708,6 +790,8 @@ static void spcie_power_button_remove(struct spcie_icc_dev *icc_dev)
+ /* Stop the producer before draining work and releasing its input device. */
+ static void spcie_icc_quiesce(struct spcie_dev *sdev, int vector)
+ {
++	/* Close admission before draining IRQs and work. */
++	icc_query_close();
+ 	writel(0, icc_dev->icc_doorbell_base + ICC_REG_INTR_MASK);
+ 	devm_free_irq(&sdev->pdev->dev, vector, icc_dev);
+ 	cancel_work_sync(&icc_notification_work);
+@@ -730,8 +814,8 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+ 
+ 	INIT_WORK(&icc_notification_work, icc_notification_work_func);
+ 
+-	mutex_init(&icc_dev->lock);
+ 	init_waitqueue_head(&icc_dev->wq);
++	spin_lock_init(&icc_dev->reply_lock);
+ 
+ 	icc_dev->icc_doorbell_base = sdev->bar2 + ICC_DOORBELL_OFFSET;
+ 	icc_dev->icc_base = sdev->pervasive0;
+@@ -768,6 +852,9 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+ 	}
+ 	enable_irq(vector);
+ 
++	/* Bootstrap requests precede supplier publication. */
++	icc_query_publish(icc_dev);
++
+ 	/* Set DMI info */
+ 	static char hw_model[32] = {0}, hw_info[32] = {0};
+ 	if (icc_nvs_read(2, 0x30, 0x20, hw_model) == 0) {
+@@ -828,37 +915,117 @@ static int spcie_icc_shutdown(struct spcie_dev *sdev)
+ 
+ bool spcie_is_initialized(void)
+ {
+-	return spcie_initialized;
++	return smp_load_acquire(&spcie_initialized);
+ }
+ EXPORT_SYMBOL(spcie_is_initialized);
+ 
+ u32 spcie_get_chip_id(void)
+ {
+-	return spcie_chip_revision_id & 0xff0000;
++	return READ_ONCE(spcie_chip_revision_id) & 0xff0000;
+ }
+ EXPORT_SYMBOL(spcie_get_chip_id);
+ 
+ u32 spcie_get_revision_id(void)
+ {
+-	return spcie_chip_revision_id & 0xffff;
++	return READ_ONCE(spcie_chip_revision_id) & 0xffff;
+ }
+ EXPORT_SYMBOL(spcie_get_revision_id);
+ 
+-u32 spcie_bar2_180000_read(u32 reg)
++/*
++ * Link during consumer probe. Hold a device reference, not the BAR
++ * spinlock or lifecycle mutex, across the sleeping device_link_add().
++ */
++int spcie_link_consumer(struct device *consumer, u32 *chip_id)
+ {
+-	return readl(sdev->bar2 + 0x180000 + reg);
++	struct device *supplier = NULL;
++	struct device_link *link;
++	unsigned long flags;
++	int ret = -EPROBE_DEFER;
++
++	if (!consumer || !chip_id ||
++	    READ_ONCE(consumer->links.status) != DL_DEV_PROBING)
++		return -EINVAL;
++
++	spin_lock_irqsave(&spcie_bar_lock, flags);
++	if (sdev)
++		supplier = get_device(&sdev->pdev->dev);
++	spin_unlock_irqrestore(&spcie_bar_lock, flags);
++	if (!supplier)
++		return ret;
++
++	link = device_link_add(consumer, supplier, DL_FLAG_AUTOREMOVE_CONSUMER);
++	if (!link) {
++		ret = -EINVAL;
++		goto out;
++	}
++	/* Reject a link that lost the supplier unbind race. */
++	if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE)
++		goto out;
++
++	spin_lock_irqsave(&spcie_bar_lock, flags);
++	if (sdev && &sdev->pdev->dev == supplier) {
++		*chip_id = sdev->chip_revision_id & 0xff0000;
++		ret = 0;
++	}
++	spin_unlock_irqrestore(&spcie_bar_lock, flags);
++out:
++	put_device(supplier);
++	return ret;
+ }
+-EXPORT_SYMBOL(spcie_bar2_180000_read);
++EXPORT_SYMBOL_GPL(spcie_link_consumer);
+ 
+-void spcie_bar2_180000_write(u32 reg, u32 val)
++/* Validate a relative BAR offset under spcie_bar_lock. */
++static bool spcie_bar_reg_valid(struct spcie_dev *dev, unsigned int bar,
++				 u32 base, u32 reg)
+ {
+-	writel(val, sdev->bar2 + 0x180000 + reg);
++	resource_size_t len = pci_resource_len(dev->pdev, bar);
++
++	return !(reg & 3) && len >= (resource_size_t)base + sizeof(u32) &&
++	       reg <= len - base - sizeof(u32);
+ }
+-EXPORT_SYMBOL(spcie_bar2_180000_write);
+ 
+-u32 spcie_pervasive0_4000_read(u32 reg)
++int spcie_bar2_180000_update_bits(u32 reg, u32 mask, u32 value)
+ {
+-	return readl(sdev->pervasive0 + 0x4000 + reg);
++	unsigned long flags;
++	int ret = -ENODEV;
++	u32 old;
++
++	spin_lock_irqsave(&spcie_bar_lock, flags);
++	if (!sdev)
++		goto out;
++	if (!spcie_bar_reg_valid(sdev, 2, 0x180000, reg)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	old = readl(sdev->bar2 + 0x180000 + reg);
++	/* Preserve writes even when the value is unchanged. */
++	writel((old & ~mask) | (value & mask), sdev->bar2 + 0x180000 + reg);
++	ret = 0;
++out:
++	spin_unlock_irqrestore(&spcie_bar_lock, flags);
++	return ret;
++}
++EXPORT_SYMBOL(spcie_bar2_180000_update_bits);
++
++int spcie_pervasive0_4000_read(u32 reg, u32 *value)
++{
++	unsigned long flags;
++	int ret = -ENODEV;
++
++	if (!value)
++		return -EINVAL;
++	spin_lock_irqsave(&spcie_bar_lock, flags);
++	if (!sdev)
++		goto out;
++	if (!spcie_bar_reg_valid(sdev, 4, 0x4000, reg)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	*value = readl(sdev->pervasive0 + 0x4000 + reg);
++	ret = 0;
++out:
++	spin_unlock_irqrestore(&spcie_bar_lock, flags);
++	return ret;
+ }
+ EXPORT_SYMBOL(spcie_pervasive0_4000_read);
+ 
+@@ -900,6 +1067,8 @@ static int spcie_init_dev(struct spcie_dev *sdev, int dev_ip)
+ 		offset1 = 0x42428;
+ 		offset2 = 0x7010;
+ 		break;
++	default:
++		return -EINVAL;
+ 	}
+ 
+ 	writel(readl(bar + offset0) | 0x10, bar + offset0);
+@@ -910,8 +1079,11 @@ static int spcie_init_dev(struct spcie_dev *sdev, int dev_ip)
+ 			break;
+ 		udelay(10);
+ 		if (!--retries) {
+-			printk("[ERROR]: cannot stop the transaction(%X): %X\n", offset0, val);
+-			break;
++			dev_err(&sdev->pdev->dev,
++				"SPCIE IP %d transaction stop timed out (status %#x)\n",
++				dev_ip, val);
++			/* Pending transactions preclude reset. */
++			return -ETIMEDOUT;
+ 		}
+ 	}
+ 
+@@ -937,7 +1109,7 @@ static int spcie_init_dev(struct spcie_dev *sdev, int dev_ip)
+ 			writel(7, sdev->pervasive0 + 0x7c18);
+ 			break;
+ 		case 3:
+-			if (spcie_get_chip_id() == 0x110000) {
++			if ((sdev->chip_revision_id & 0xff0000) == 0x110000) {
+ 				writel(7, sdev->pervasive0 + 0x74cc);
+ 			} else {
+ 				writel(1, sdev->pervasive0 + 0x74cc);
+@@ -971,28 +1143,85 @@ static int spcie_init_dev(struct spcie_dev *sdev, int dev_ip)
+ 
+ static int spcie_init(struct spcie_dev *sdev)
+ {
++	u32 val;
++	int ret;
++
+ 	writel(1, sdev->pervasive0 + 0x22004);
+-	while ((readl(sdev->pervasive0 + 0x22000) & 7) != 4);
++	ret = readl_poll_timeout(sdev->pervasive0 + 0x22000, val,
++				 (val & 7) == 4, SPCIE_INIT_POLL_US,
++				 SPCIE_INIT_TIMEOUT_US);
++	if (ret) {
++		dev_err(&sdev->pdev->dev,
++			"SPCIE initialization entry timed out (status %#x)\n", val);
++		return ret;
++	}
+ 
+-	spcie_init_dev(sdev, 0);
+-	if (spcie_get_chip_id() == 0x110000)
+-		spcie_init_dev(sdev, 1);
+-	spcie_init_dev(sdev, 2);
+-	spcie_init_dev(sdev, 3);
+-	spcie_init_dev(sdev, 4);
++	ret = spcie_init_dev(sdev, 0);
++	if (ret)
++		return ret;
++	if ((sdev->chip_revision_id & 0xff0000) == 0x110000) {
++		ret = spcie_init_dev(sdev, 1);
++		if (ret)
++			return ret;
++	}
++	ret = spcie_init_dev(sdev, 2);
++	if (ret)
++		return ret;
++	ret = spcie_init_dev(sdev, 3);
++	if (ret)
++		return ret;
++	ret = spcie_init_dev(sdev, 4);
++	if (ret)
++		return ret;
+ 
+ 	writel(1, sdev->bar2 + 0x18004c);
+ 	writel(1, sdev->pervasive0 + 0x7c08);
+ 
+ 	writel(0, sdev->bar2 + 0x18004c);
+ 	writel(0, sdev->pervasive0 + 0x22004);
+-	while ((readl(sdev->pervasive0 + 0x22000) & 4) != 0);
++	ret = readl_poll_timeout(sdev->pervasive0 + 0x22000, val,
++				 !(val & 4), SPCIE_INIT_POLL_US,
++				 SPCIE_INIT_TIMEOUT_US);
++	if (ret)
++		dev_err(&sdev->pdev->dev,
++			"SPCIE initialization exit timed out (status %#x)\n", val);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+-static int spcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
++static void spcie_publish(struct spcie_dev *dev)
+ {
++	unsigned long flags;
++
++	spin_lock_irqsave(&spcie_bar_lock, flags);
++	WRITE_ONCE(sdev, dev);
++	smp_store_release(&spcie_initialized, true);
++	spin_unlock_irqrestore(&spcie_bar_lock, flags);
++}
++
++static void spcie_unpublish(void)
++{
++	unsigned long flags;
++
++	/* Drain MMIO before devres releases the BARs. */
++	spin_lock_irqsave(&spcie_bar_lock, flags);
++	smp_store_release(&spcie_initialized, false);
++	WRITE_ONCE(sdev, NULL);
++	spin_unlock_irqrestore(&spcie_bar_lock, flags);
++}
++
++/* Notifier callbacks must not take spcie_lifecycle_lock. */
++static void spcie_pm_unregister(struct spcie_dev *dev)
++{
++	if (!dev->pm_registered)
++		return;
++	unregister_pm_notifier(&dev->pm_nb);
++	dev->pm_registered = false;
++}
++
++static int spcie_probe_locked(struct pci_dev *pdev)
++{
++	struct spcie_dev *sdev;
+ 	u32 chip_revision, chip_id0, chip_id1;
+ 	char *chip_name, *rev_name;
+ 	int ret;
+@@ -1028,12 +1257,13 @@ static int spcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 
+ 	if ((chip_revision & 0xff000000) == 0x11000000) {
+ 		chip_name = "Salina";
+-		spcie_chip_revision_id = 0x110000;
++		sdev->chip_revision_id = 0x110000;
+ 	} else if ((chip_revision & 0xff000000) == 0x12000000) {
+ 		chip_name = "Salina2";
+-		spcie_chip_revision_id = 0x120000;
++		sdev->chip_revision_id = 0x120000;
+ 	} else {
+-		panic("unknown subsys %08x\n", chip_revision);
++		return dev_err_probe(&pdev->dev, -ENODEV,
++				     "Unsupported SPCIE revision %08x\n", chip_revision);
+ 	}
+ 
+ 	switch (chip_revision & 0xffff) {
+@@ -1043,10 +1273,11 @@ static int spcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	case 0x201: rev_name = "B1"; break;
+ 	case 0x300: rev_name = "C0"; break;
+ 	default:
+-		panic("unknown subsys %08x\n", chip_revision);
++		return dev_err_probe(&pdev->dev, -ENODEV,
++				     "Unsupported SPCIE revision %08x\n", chip_revision);
+ 	}
+ 
+-	spcie_chip_revision_id |= (chip_revision & 0xffff);
++	sdev->chip_revision_id |= (chip_revision & 0xffff);
+ 
+ 	dev_info(&sdev->pdev->dev, "%s %s\n", chip_name, rev_name);
+ 
+@@ -1064,38 +1295,74 @@ static int spcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 		return ret;
+ 	}
+ 
+-	spcie_initialized = true;
++	sdev->pm_nb.notifier_call = spcie_pm_notify;
++	ret = register_pm_notifier(&sdev->pm_nb);
++	if (ret) {
++		spcie_icc_remove(sdev);
++		sdev->icc_dev = NULL;
++		icc_dev = NULL;
++		pci_free_irq_vectors(pdev);
++		return ret;
++	}
+ 
++	sdev->pm_registered = true;
+ 	pci_set_drvdata(pdev, sdev);
+-	register_pm_notifier(&spcie_pm_nb);
++	WRITE_ONCE(spcie_chip_revision_id, sdev->chip_revision_id);
++	spcie_publish(sdev);
+ 
+-	ps5_rtc_register(pdev);
++	/* Optional RTC registration requires a published supplier. */
++	ret = ps5_rtc_register(pdev);
++	if (ret && ret != -ENODEV)
++		dev_warn(&pdev->dev, "Optional RTC registration failed: %d\n", ret);
+ 	return 0;
+ }
+ 
++static int spcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
++{
++	int ret;
++
++	mutex_lock(&spcie_lifecycle_lock);
++	ret = sdev ? -EBUSY : spcie_probe_locked(pdev);
++	mutex_unlock(&spcie_lifecycle_lock);
++	return ret;
++}
++
+ static void spcie_remove(struct pci_dev *pdev)
+ {
+-	struct spcie_dev *sdev = pci_get_drvdata(pdev);
+-	if (sdev) {
++	struct spcie_dev *dev = pci_get_drvdata(pdev);
++
++	mutex_lock(&spcie_lifecycle_lock);
++	if (dev) {
++		spcie_unpublish();
++		spcie_pm_unregister(dev);
+ 		ps5_rtc_unregister(pdev);
+-		WRITE_ONCE(spcie_initialized, false);
+-		unregister_pm_notifier(&spcie_pm_nb);
+-		spcie_icc_remove(sdev);
++		spcie_icc_remove(dev);
++		dev->icc_dev = NULL;
+ 		icc_dev = NULL;
+ 		pci_free_irq_vectors(pdev);
++		pci_set_drvdata(pdev, NULL);
++		WRITE_ONCE(spcie_chip_revision_id, 0);
+ 	}
++	mutex_unlock(&spcie_lifecycle_lock);
+ }
+ 
+ static void spcie_shutdown(struct pci_dev *pdev)
+ {
+-	struct spcie_dev *sdev = pci_get_drvdata(pdev);
+-	if (sdev) {
++	struct spcie_dev *dev;
++
++	mutex_lock(&spcie_lifecycle_lock);
++	dev = pci_get_drvdata(pdev);
++	if (dev && !dev->shutdown_started) {
++		dev->shutdown_started = true;
++		spcie_pm_unregister(dev);
+ 		ps5_rtc_unregister(pdev);
+-		spcie_icc_shutdown(sdev);
++		/* Keep ICC available for the final power command. */
++		spcie_icc_shutdown(dev);
+ 	}
++	mutex_unlock(&spcie_lifecycle_lock);
+ }
+ 
+-static void spcie_sleep_enter(void)
++static void spcie_sleep_enter(struct spcie_icc_dev *icc_dev)
+ {
+ 	WRITE_ONCE(icc_dev->suspended, true);
+ 
+@@ -1106,7 +1373,7 @@ static void spcie_sleep_enter(void)
+ 	}
+ }
+ 
+-static void spcie_sleep_exit(void)
++static void spcie_sleep_exit(struct spcie_icc_dev *icc_dev)
+ {
+ 	struct input_dev *idev = icc_dev->idev;
+ 
+@@ -1132,22 +1399,27 @@ static void spcie_sleep_exit(void)
+ static int spcie_pm_notify(struct notifier_block *nb, unsigned long action,
+ 			   void *data)
+ {
++	struct spcie_dev *dev = container_of(nb, struct spcie_dev, pm_nb);
++
++	/* The PM core serializes events; pair only handled PREPAREs. */
+ 	switch (action) {
+ 	case PM_SUSPEND_PREPARE:
+-		spcie_sleep_enter();
++		if (!spcie_is_initialized() || dev->pm_prepared)
++			break;
++		dev->pm_prepared = true;
++		spcie_sleep_enter(dev->icc_dev);
+ 		break;
+ 	case PM_POST_SUSPEND:
+-		spcie_sleep_exit();
++		if (!dev->pm_prepared)
++			break;
++		dev->pm_prepared = false;
++		spcie_sleep_exit(dev->icc_dev);
+ 		break;
+ 	}
+ 
+ 	return NOTIFY_DONE;
+ }
+ 
+-static struct notifier_block spcie_pm_nb = {
+-	.notifier_call = spcie_pm_notify,
+-};
+-
+ static int spcie_suspend_noirq(struct device *dev)
+ {
+ 	pci_save_state(to_pci_dev(dev));
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index 434eef399..0da252711 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -19,12 +19,7 @@
+ #include "xhci-trace.h"
+ #include "xhci-ring.h"
+ 
+-/* External SPCIE driver functions */
+-extern bool spcie_is_initialized(void);
+-extern u32 spcie_get_chip_id(void);
+-extern u32 spcie_bar2_180000_read(u32 reg);
+-extern void spcie_bar2_180000_write(u32 reg, u32 val);
+-extern u32 spcie_pervasive0_4000_read(u32 reg);
++#include <linux/ps5.h>
+ 
+ #define SALINA_XHCI_BAR_SIZE            0x140000
+ #define SALINA_POLL_INTERVAL_MS         1
+@@ -98,18 +93,14 @@ static u8 usb_get_length(u8 usb_n) {
+     return (u8)((phys_readl(0x9bf44) >> (usb_n*8))&0x1f);
+ }
+ 
+-inline void spcie_phy_bit_set(u32 reg, u32 bit) {
+-    u32 val_old = spcie_bar2_180000_read(reg);
+-    spcie_bar2_180000_write(reg, val_old | BIT(bit));
+-}
+-
+-inline void spcie_phy_bit_unset(u32 reg, u32 bit) {
+-    u32 val_old = spcie_bar2_180000_read(reg);
+-    spcie_bar2_180000_write(reg, val_old & ~BIT(bit));
++static int spcie_phy_bit_set(u32 reg, u32 bit)
++{
++    return spcie_bar2_180000_update_bits(reg, BIT(bit), BIT(bit));
+ }
+ 
+-inline u32 spcie_config_read(u32 reg) {
+-    return spcie_pervasive0_4000_read(reg);
++static int spcie_phy_bit_unset(u32 reg, u32 bit)
++{
++    return spcie_bar2_180000_update_bits(reg, BIT(bit), 0);
+ }
+ 
+ inline u32 xhci_read(u64 offset, u32 reg) {
+@@ -187,20 +178,25 @@ static inline u32 usb_trace_trim(u8 usb_n, u32 usb_length) {
+     }
+ }
+ 
+-static void salina_usb_phy_config_step_1(u8 usb_n) {
+-
++static int salina_usb_phy_config_step_1(u8 usb_n)
++{
+     u64 offset = usb_phy_offset(usb_n);
+     u32 val32;
+     u32 usb_efuse;
+     u32 usb_length;
++    int ret;
+ 
+-    val32 = spcie_config_read(0x6c);
++    ret = spcie_pervasive0_4000_read(0x6c, &val32);
++    if (ret)
++        return ret;
+     if ((val32 >> 0x19 & val32 >> 0x11 & 1) == 0) {
+         printk("[USB%d] eFuse not blown for usb\n", usb_n);
+         usb_efuse = 0x98;
+-    }
+-    else {
+-        usb_efuse = (spcie_config_read(0x44) >> (usb_n*5+0x10)) & 0x1f;
++    } else {
++        ret = spcie_pervasive0_4000_read(0x44, &val32);
++        if (ret)
++            return ret;
++        usb_efuse = (val32 >> (usb_n * 5 + 0x10)) & 0x1f;
+     }
+ 
+ 	xhci_write(offset, 0x800, 0x480a);
+@@ -223,6 +219,7 @@ static void salina_usb_phy_config_step_1(u8 usb_n) {
+ 
+     xhci_and(offset, 0x818, 0xfffffff0);
+     xhci_or(offset, 0x818, usb_length);
++    return 0;
+ }
+ 
+ static int salina_usb_phy_config_step_2(u8 usb_n) {
+@@ -255,7 +252,7 @@ static int salina_usb_phy_config_step_2(u8 usb_n) {
+ 
+     if (!measure) {
+         printk("Something went wrong while waiting for USB init\n");
+-        return -1;
++        return -ETIMEDOUT;
+     }
+ 
+     u32 calibration = (u32)((0xb9000 / (u64)measure) / 1000);
+@@ -286,26 +283,48 @@ static void salina_usb_phy_config_step_4(void) {
+     }
+ }
+ 
+-static int xhci_salina_phy_init(void) {
++static int xhci_salina_phy_init(void)
++{
++    int ret;
+ 
+-    spcie_phy_bit_set(0x24, 1);
+-    spcie_phy_bit_set(0x24, 0);
+-    spcie_phy_bit_unset(0x24, 1);
++    ret = spcie_phy_bit_set(0x24, 1);
++    if (ret)
++        return ret;
++    ret = spcie_phy_bit_set(0x24, 0);
++    if (ret)
++        return ret;
++    ret = spcie_phy_bit_unset(0x24, 1);
++    if (ret)
++        return ret;
+ 
+-    salina_usb_phy_config_step_1(0);
++    ret = salina_usb_phy_config_step_1(0);
++    if (ret)
++        return ret;
+     if (salina_xhci.revision == 0x110000) {
+-        salina_usb_phy_config_step_1(1);
+-        salina_usb_phy_config_step_1(2);
++        ret = salina_usb_phy_config_step_1(1);
++        if (ret)
++            return ret;
++        ret = salina_usb_phy_config_step_1(2);
++        if (ret)
++            return ret;
+     }
+ 
+-    spcie_phy_bit_unset(0x24, 0);
++    ret = spcie_phy_bit_unset(0x24, 0);
++    if (ret)
++        return ret;
+ 
+     udelay(2000);
+ 
+-    if(salina_usb_phy_config_step_2(0)) return -1;
++    ret = salina_usb_phy_config_step_2(0);
++    if (ret)
++        return ret;
+     if (salina_xhci.revision == 0x110000) {
+-        if(salina_usb_phy_config_step_2(1)) return -1;
+-        if(salina_usb_phy_config_step_2(2)) return -1;
++        ret = salina_usb_phy_config_step_2(1);
++        if (ret)
++            return ret;
++        ret = salina_usb_phy_config_step_2(2);
++        if (ret)
++            return ret;
+     }
+ 
+     salina_usb_phy_config_step_3(0);
+@@ -321,17 +340,15 @@ static int xhci_salina_phy_init(void) {
+     return 0;
+ }
+ 
+-int xhci_salina_init(struct pci_dev *pdev) {
+-
++int xhci_salina_init(struct pci_dev *pdev)
++{
+     int ret;
+ 
+-	if (!spcie_is_initialized()) {
+-		dev_warn(&pdev->dev, "spcie not initialized, deferring\n");
+-		return -EPROBE_DEFER;
+-	}
+-
+-    salina_xhci.revision = spcie_get_chip_id();
+-    if (salina_xhci.revision!=0x110000 && salina_xhci.revision!=0x120000) {
++    ret = spcie_link_consumer(&pdev->dev, &salina_xhci.revision);
++    if (ret)
++        return dev_err_probe(&pdev->dev, ret,
++                             "SPCIE supplier dependency unavailable\n");
++    if (salina_xhci.revision != 0x110000 && salina_xhci.revision != 0x120000) {
+         dev_warn(&pdev->dev, "PS5 Salina revision unknown %08x\n", salina_xhci.revision);
+         return -ENODEV;
+     }
+@@ -342,7 +359,12 @@ int xhci_salina_init(struct pci_dev *pdev) {
+         return ret;
+     }
+ 
+-    xhci_salina_phy_init();
++    ret = xhci_salina_phy_init();
++    if (ret) {
++        unmap_bar();
++        return dev_err_probe(&pdev->dev, ret,
++                             "PS5 Salina xHCI PHY initialization failed\n");
++    }
+     pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
+ 
+     dev_info(&pdev->dev, "PS5 Salina xHCI PHY initialized\n");
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 0660eb978..28a0313d3 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -71,12 +71,12 @@ enum icc_service_id {
+ };
+ 
+ bool spcie_is_initialized(void);
++int spcie_link_consumer(struct device *consumer, u32 *chip_id);
+ 
+ u32 spcie_get_chip_id(void);
+ u32 spcie_get_revision_id(void);
+-u32 spcie_bar2_180000_read(u32 reg);
+-void spcie_bar2_180000_write(u32 reg, u32 val);
+-u32 spcie_pervasive0_4000_read(u32 reg);
++int spcie_bar2_180000_update_bits(u32 reg, u32 mask, u32 value);
++int spcie_pervasive0_4000_read(u32 reg, u32 *value);
+ 
+ int icc_query(u8 *query, u8 *reply);
+ int ps5_rtc_register(struct pci_dev *pdev);

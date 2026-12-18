@@ -1,0 +1,711 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 08:39:02 +0000
+Subject: [PATCH] PS5: Salina: one register map for the glue
+
+Name the Salina glue registers in <linux/ps5/salina.h>: the five
+sub-units with their control, status, PHY and reset registers, the
+attach handshake, the chip ID, stepping and eFuse words, and the
+glue and per-port PHY windows inside the xHCI BAR. SPCIE, SATA PHY, xHCI
+PHY and RTC each used bare offsets into the same two windows, and the
+SATA driver kept a private copy of part of the map.
+
+The sub-unit map (GbE, SATA0, SATA1, USB, SPI flash) and the reset
+sequence follow the GameOS research; the meaning of each reset write
+pair is inferred, and the names say only where they are written.
+
+No functional change: the object code is identical; only line numbers
+in the printk and WARN records differ.
+
+diff --git a/drivers/ata/ahci_salina_phy.c b/drivers/ata/ahci_salina_phy.c
+index c5e85ae10..faa6005ca 100644
+--- a/drivers/ata/ahci_salina_phy.c
++++ b/drivers/ata/ahci_salina_phy.c
+@@ -31,12 +31,12 @@ static inline void port_wr(struct salina_sata_phy *p, u32 off, u32 val)
+ 
+ static inline void lane_sel(struct salina_sata_phy *p, u32 sel, u32 val)
+ {
+-	writel(val, p->glue_phy + SALINA_GLUE_PHY_BASE + sel);
++	writel(val, p->glue_phy + SALINA_PHY_BASE + sel);
+ }
+ 
+ static inline u32 efuse_rd(struct salina_sata_phy *p, u32 off)
+ {
+-	return readl(p->glue_pcs + SALINA_GLUE_PCS_BASE + off);
++	return readl(p->glue_pcs + SALINA_SYS_BASE + off);
+ }
+ 
+ static u32 trace_len(struct salina_sata_phy *p, u32 raw)
+@@ -56,23 +56,23 @@ int salina_sata_phy_init(struct salina_sata_phy *p)
+ 	u32 a, b, c, d, e, f, rc;
+ 	bool tx_hi;
+ 
+-	sel = (p->devid != SALINA_DEVID_A) ? SALINA_PHY_SEL_B : SALINA_PHY_SEL_A;
++	sel = (p->devid != SALINA_DEVID_A) ? SALINA_PHY_SATA1 : SALINA_PHY_SATA0;
+ 	lane_sel(p, sel, 2);
+ 	lane_sel(p, sel, 3);
+ 	lane_sel(p, sel, 1);
+ 
+-	efuse = efuse_rd(p, SALINA_EFUSE_TRIM);
++	efuse = efuse_rd(p, SALINA_EFUSE_SATA_TRIM);
+ 	valid = efuse_rd(p, SALINA_EFUSE_VALID);
+ 
+ 	trim[0] = trim[1] = trim[2] = trim[3] = 0x10;
+ 	trim[4] = trim[5] = 0x28;
+ 
+-	if (valid & SALINA_EFUSE_VALID_A) {
++	if (valid & SALINA_EFUSE_VALID_SATA_A) {
+ 		trim[4] = efuse & 0x3f;
+ 		trim[2] = efuse >> 6 & 0x1f;
+ 		trim[0] = efuse >> 0xb & 0x1f;
+ 	}
+-	if (valid & SALINA_EFUSE_VALID_B) {
++	if (valid & SALINA_EFUSE_VALID_SATA_B) {
+ 		trim[5] = efuse >> 0x10 & 0x3f;
+ 		trim[3] = efuse >> 0x16 & 0x1f;
+ 		trim[1] = efuse >> 0x1b;
+diff --git a/drivers/ata/ahci_salina_phy.h b/drivers/ata/ahci_salina_phy.h
+index f09038a10..3fe7ffc3f 100644
+--- a/drivers/ata/ahci_salina_phy.h
++++ b/drivers/ata/ahci_salina_phy.h
+@@ -5,21 +5,11 @@
+ #include <linux/types.h>
+ #include <linux/io.h>
+ #include <linux/ps5/ids.h>
++#include <linux/ps5/salina.h>
+ 
+ #define SALINA_DEVID_A		((u32)PCI_DEVICE_ID_SONY_PS5_AHCI_A << 16 | PCI_VENDOR_ID_SONY)
+ #define SALINA_DEVID_B		((u32)PCI_DEVICE_ID_SONY_PS5_AHCI_B << 16 | PCI_VENDOR_ID_SONY)
+ 
+-#define SALINA_GLUE_PHY_BASE	0x180000
+-#define SALINA_GLUE_PCS_BASE	0x4000
+-
+-#define SALINA_EFUSE_TRIM	0x48
+-#define SALINA_EFUSE_VALID	0x6c
+-#define SALINA_EFUSE_VALID_A	0x40000
+-#define SALINA_EFUSE_VALID_B	0x4000000
+-
+-#define SALINA_PHY_SEL_A	0x2c
+-#define SALINA_PHY_SEL_B	0x30
+-
+ #define SALINA_PHY_RDY		BIT(0)
+ #define SALINA_PHY_RDY_REG	0xdc
+ 
+diff --git a/drivers/net/ethernet/sony/mts_phy.c b/drivers/net/ethernet/sony/mts_phy.c
+index 6bebc78b0..b61ef83b4 100644
+--- a/drivers/net/ethernet/sony/mts_phy.c
++++ b/drivers/net/ethernet/sony/mts_phy.c
+@@ -13,6 +13,7 @@
+ #include <linux/mii.h>
+ #include <linux/netdevice.h>
+ #include <linux/ps5.h>
++#include <linux/ps5/salina.h>
+ #include "mts.h"
+ 
+ /* bit 15 is write-arm on write and done-flag on read */
+@@ -451,7 +452,7 @@ static int gbe_phy_static_init(struct gbe_priv *p)
+ 	netdev_info(p->netdev, "PHY tune: chip=%#x rev=%#x\n", chip, rev);
+ 
+ 	if (chip == PS5_SALINA_CHIP_SALINA) {
+-		if (rev == 0x0100) {
++		if (rev == SALINA_STEP_A0) {
+ 			netdev_info(p->netdev, "PHY tune: path A (0x110100)\n");
+ 			ret = gbe_smi_paged(p, 0x704d, 0x0000, 0x9698);
+ 			if (ret)
+@@ -462,7 +463,7 @@ static int gbe_phy_static_init(struct gbe_priv *p)
+ 			ret = gbe_smi_paged(p, 0x4444, 0x0044, 0x8ecc);
+ 			if (ret)
+ 				return ret;
+-		} else if (rev == 0x0200) {
++		} else if (rev == SALINA_STEP_B0) {
+ 			netdev_info(p->netdev, "PHY tune: path C (0x110200)\n");
+ 			ret = gbe_smi_paged(p, 0x5010, 0x0000, 0x96a0);
+ 			if (ret)
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index 0b57353ee..887745870 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -7,6 +7,7 @@
+ #include <linux/input.h>
+ #include <linux/pci.h>
+ #include <linux/ps5.h>
++#include <linux/ps5/salina.h>
+ #include <linux/dmi.h>
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
+@@ -971,13 +972,13 @@ EXPORT_SYMBOL(spcie_is_initialized);
+ 
+ u32 spcie_get_chip_id(void)
+ {
+-	return READ_ONCE(spcie_chip_revision_id) & 0xff0000;
++	return READ_ONCE(spcie_chip_revision_id) & PS5_SALINA_CHIP_MASK;
+ }
+ EXPORT_SYMBOL(spcie_get_chip_id);
+ 
+ u32 spcie_get_revision_id(void)
+ {
+-	return READ_ONCE(spcie_chip_revision_id) & 0xffff;
++	return READ_ONCE(spcie_chip_revision_id) & SALINA_REVISION_STEP_MASK;
+ }
+ EXPORT_SYMBOL(spcie_get_revision_id);
+ 
+@@ -1014,7 +1015,7 @@ int spcie_link_consumer(struct device *consumer, u32 *chip_id)
+ 
+ 	spin_lock_irqsave(&spcie_bar_lock, flags);
+ 	if (sdev && &sdev->pdev->dev == supplier) {
+-		*chip_id = sdev->chip_revision_id & 0xff0000;
++		*chip_id = sdev->chip_revision_id & PS5_SALINA_CHIP_MASK;
+ 		ret = 0;
+ 	}
+ 	spin_unlock_irqrestore(&spcie_bar_lock, flags);
+@@ -1043,13 +1044,13 @@ int spcie_bar2_180000_update_bits(u32 reg, u32 mask, u32 value)
+ 	spin_lock_irqsave(&spcie_bar_lock, flags);
+ 	if (!sdev)
+ 		goto out;
+-	if (!spcie_bar_reg_valid(sdev, 2, 0x180000, reg)) {
++	if (!spcie_bar_reg_valid(sdev, 2, SALINA_PHY_BASE, reg)) {
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
+-	old = readl(sdev->bar2 + 0x180000 + reg);
++	old = readl(sdev->bar2 + SALINA_PHY_BASE + reg);
+ 	/* Preserve writes even when the value is unchanged. */
+-	writel((old & ~mask) | (value & mask), sdev->bar2 + 0x180000 + reg);
++	writel((old & ~mask) | (value & mask), sdev->bar2 + SALINA_PHY_BASE + reg);
+ 	ret = 0;
+ out:
+ 	spin_unlock_irqrestore(&spcie_bar_lock, flags);
+@@ -1067,11 +1068,11 @@ int spcie_pervasive0_4000_read(u32 reg, u32 *value)
+ 	spin_lock_irqsave(&spcie_bar_lock, flags);
+ 	if (!sdev)
+ 		goto out;
+-	if (!spcie_bar_reg_valid(sdev, 4, 0x4000, reg)) {
++	if (!spcie_bar_reg_valid(sdev, 4, SALINA_SYS_BASE, reg)) {
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
+-	*value = readl(sdev->pervasive0 + 0x4000 + reg);
++	*value = readl(sdev->pervasive0 + SALINA_SYS_BASE + reg);
+ 	ret = 0;
+ out:
+ 	spin_unlock_irqrestore(&spcie_bar_lock, flags);
+@@ -1087,45 +1088,45 @@ static int spcie_init_dev(struct spcie_dev *sdev, int dev_ip)
+ 	int retries = 10000;
+ 
+ 	switch (dev_ip) {
+-	case 0:
++	case SALINA_UNIT_GBE:
+ 		bar = sdev->bar2;
+-		offset0 = 0x142020;
+-		offset1 = 0x142028;
+-		offset2 = 0x180020;
++		offset0 = SALINA_GBE_CTRL;
++		offset1 = SALINA_GBE_STATUS;
++		offset2 = SALINA_PHY_BASE + SALINA_PHY_GBE;
+ 		break;
+-	case 1:
++	case SALINA_UNIT_SATA0:
+ 		bar = sdev->bar2;
+-		offset0 = 0x143820;
+-		offset1 = 0x143828;
+-		offset2 = 0x18002c;
++		offset0 = SALINA_SATA0_CTRL;
++		offset1 = SALINA_SATA0_STATUS;
++		offset2 = SALINA_PHY_BASE + SALINA_PHY_SATA0;
+ 		break;
+-	case 2:
++	case SALINA_UNIT_SATA1:
+ 		bar = sdev->bar2;
+-		offset0 = 0x144820;
+-		offset1 = 0x144828;
+-		offset2 = 0x180030;
++		offset0 = SALINA_SATA1_CTRL;
++		offset1 = SALINA_SATA1_STATUS;
++		offset2 = SALINA_PHY_BASE + SALINA_PHY_SATA1;
+ 		break;
+-	case 3:
++	case SALINA_UNIT_USB:
+ 		bar = sdev->bar2;
+-		offset0 = 0x144020;
+-		offset1 = 0x144028;
+-		offset2 = 0x180024;
++		offset0 = SALINA_USB_CTRL;
++		offset1 = SALINA_USB_STATUS;
++		offset2 = SALINA_PHY_BASE + SALINA_PHY_USB;
+ 		break;
+-	case 4:
++	case SALINA_UNIT_SFLASH:
+ 		bar = sdev->pervasive0;
+-		offset0 = 0x42420;
+-		offset1 = 0x42428;
+-		offset2 = 0x7010;
++		offset0 = SALINA_SFLASH_CTRL;
++		offset1 = SALINA_SFLASH_STATUS;
++		offset2 = SALINA_SFLASH_POST;
+ 		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+ 
+-	writel(readl(bar + offset0) | 0x10, bar + offset0);
++	writel(readl(bar + offset0) | SALINA_UNIT_CTRL_STOP, bar + offset0);
+ 
+ 	while (1) {
+ 		val = readl(bar + offset1);
+-		if ((val & 0x10) == 0 && (val & 0x20) == 0 && (val & 0x40) == 0 && (val & 0x80) == 0)
++		if (!(val & SALINA_UNIT_STATUS_BUSY))
+ 			break;
+ 		udelay(10);
+ 		if (!--retries) {
+@@ -1137,54 +1138,59 @@ static int spcie_init_dev(struct spcie_dev *sdev, int dev_ip)
+ 		}
+ 	}
+ 
+-	writel(readl(bar + offset0) | 0x1, bar + offset0);
++	writel(readl(bar + offset0) | SALINA_UNIT_CTRL_RESET, bar + offset0);
+ 
+-	if (dev_ip == 4) {
++	if (dev_ip == SALINA_UNIT_SFLASH) {
+ 		writel(1, sdev->pervasive0 + offset2);
+-		writel(3, sdev->pervasive0 + 0x74b4);
++		writel(3, sdev->pervasive0 + SALINA_SFLASH_RESET);
+ 	} else {
+ 		writel(3, sdev->bar2 + offset2);
+ 
+ 		switch (dev_ip) {
+-		case 0:
+-			writel(1, sdev->pervasive0 + 0x74c8);
+-			writel(0x1f, sdev->pervasive0 + 0x7c28);
++		case SALINA_UNIT_GBE:
++			writel(1, sdev->pervasive0 + SALINA_GBE_RESET);
++			writel(0x1f, sdev->pervasive0 + SALINA_GBE_RESET_MASK);
+ 			break;
+-		case 1:
+-			writel(3, sdev->pervasive0 + 0x74c4);
+-			writel(7, sdev->pervasive0 + 0x7c14);
++		case SALINA_UNIT_SATA0:
++			writel(3, sdev->pervasive0 + SALINA_SATA0_RESET);
++			writel(7, sdev->pervasive0 + SALINA_SATA0_RESET_MASK);
+ 			break;
+-		case 2:
+-			writel(3, sdev->pervasive0 + 0x7498);
+-			writel(7, sdev->pervasive0 + 0x7c18);
++		case SALINA_UNIT_SATA1:
++			writel(3, sdev->pervasive0 + SALINA_SATA1_RESET);
++			writel(7, sdev->pervasive0 + SALINA_SATA1_RESET_MASK);
+ 			break;
+-		case 3:
++		case SALINA_UNIT_USB:
+ 			if ((sdev->chip_revision_id & PS5_SALINA_CHIP_MASK) ==
+ 			    PS5_SALINA_CHIP_SALINA) {
+-				writel(7, sdev->pervasive0 + 0x74cc);
++				writel(7, sdev->pervasive0 + SALINA_USB_RESET);
+ 			} else {
+-				writel(1, sdev->pervasive0 + 0x74cc);
++				writel(1, sdev->pervasive0 + SALINA_USB_RESET);
+ 			}
+-			writel(0xf, sdev->pervasive0 + 0x7c1c);
++			writel(0xf, sdev->pervasive0 + SALINA_USB_RESET_MASK);
+ 			break;
+ 		}
+ 	}
+ 
+-	writel(readl(bar + offset0) & ~0x11, bar + offset0);
++	writel(readl(bar + offset0) &
++	       ~(SALINA_UNIT_CTRL_STOP | SALINA_UNIT_CTRL_RESET), bar + offset0);
+ 
+-	if (dev_ip == 4) {
++	if (dev_ip == SALINA_UNIT_SFLASH) {
+ 		writel(0, sdev->pervasive0 + offset2);
+-	} else if (dev_ip == 0) {
++	} else if (dev_ip == SALINA_UNIT_GBE) {
+ 		writel(0, sdev->bar2 + offset2);
+ 
+-		writel(readl(sdev->pervasive0 + 0x7c28) & ~8, sdev->pervasive0 + 0x7c28);
+-		writel(readl(sdev->pervasive0 + 0x7c28) & ~1, sdev->pervasive0 + 0x7c28);
++		writel(readl(sdev->pervasive0 + SALINA_GBE_RESET_MASK) & ~8,
++		       sdev->pervasive0 + SALINA_GBE_RESET_MASK);
++		writel(readl(sdev->pervasive0 + SALINA_GBE_RESET_MASK) & ~1,
++		       sdev->pervasive0 + SALINA_GBE_RESET_MASK);
+ 
+ 		writel(1, sdev->bar2 + offset2);
+ 		writel(0, sdev->bar2 + offset2);
+ 
+-		writel(readl(sdev->pervasive0 + 0x7c28) | 8, sdev->pervasive0 + 0x7c28);
+-		writel(readl(sdev->pervasive0 + 0x7c28) | 1, sdev->pervasive0 + 0x7c28);
++		writel(readl(sdev->pervasive0 + SALINA_GBE_RESET_MASK) | 8,
++		       sdev->pervasive0 + SALINA_GBE_RESET_MASK);
++		writel(readl(sdev->pervasive0 + SALINA_GBE_RESET_MASK) | 1,
++		       sdev->pervasive0 + SALINA_GBE_RESET_MASK);
+ 
+ 		udelay(680);
+ 	}
+@@ -1197,41 +1203,41 @@ static int spcie_init(struct spcie_dev *sdev)
+ 	u32 val;
+ 	int ret;
+ 
+-	writel(1, sdev->pervasive0 + 0x22004);
+-	ret = readl_poll_timeout(sdev->pervasive0 + 0x22000, val,
+-				 (val & 7) == 4, SPCIE_INIT_POLL_US,
+-				 SPCIE_INIT_TIMEOUT_US);
++	writel(1, sdev->pervasive0 + SALINA_HANDSHAKE_REQUEST);
++	ret = readl_poll_timeout(sdev->pervasive0 + SALINA_HANDSHAKE_STATUS, val,
++				 (val & SALINA_HANDSHAKE_STATE) == SALINA_HANDSHAKE_READY,
++				 SPCIE_INIT_POLL_US, SPCIE_INIT_TIMEOUT_US);
+ 	if (ret) {
+ 		dev_err(&sdev->pdev->dev,
+ 			"SPCIE initialization entry timed out (status %#x)\n", val);
+ 		return ret;
+ 	}
+ 
+-	ret = spcie_init_dev(sdev, 0);
++	ret = spcie_init_dev(sdev, SALINA_UNIT_GBE);
+ 	if (ret)
+ 		return ret;
+ 	if ((sdev->chip_revision_id & PS5_SALINA_CHIP_MASK) == PS5_SALINA_CHIP_SALINA) {
+-		ret = spcie_init_dev(sdev, 1);
++		ret = spcie_init_dev(sdev, SALINA_UNIT_SATA0);
+ 		if (ret)
+ 			return ret;
+ 	}
+-	ret = spcie_init_dev(sdev, 2);
++	ret = spcie_init_dev(sdev, SALINA_UNIT_SATA1);
+ 	if (ret)
+ 		return ret;
+-	ret = spcie_init_dev(sdev, 3);
++	ret = spcie_init_dev(sdev, SALINA_UNIT_USB);
+ 	if (ret)
+ 		return ret;
+-	ret = spcie_init_dev(sdev, 4);
++	ret = spcie_init_dev(sdev, SALINA_UNIT_SFLASH);
+ 	if (ret)
+ 		return ret;
+ 
+-	writel(1, sdev->bar2 + 0x18004c);
+-	writel(1, sdev->pervasive0 + 0x7c08);
++	writel(1, sdev->bar2 + SALINA_PHY_BASE + SALINA_PHY_RELEASE);
++	writel(1, sdev->pervasive0 + SALINA_GLUE_RELEASE);
+ 
+-	writel(0, sdev->bar2 + 0x18004c);
+-	writel(0, sdev->pervasive0 + 0x22004);
+-	ret = readl_poll_timeout(sdev->pervasive0 + 0x22000, val,
+-				 !(val & 4), SPCIE_INIT_POLL_US,
++	writel(0, sdev->bar2 + SALINA_PHY_BASE + SALINA_PHY_RELEASE);
++	writel(0, sdev->pervasive0 + SALINA_HANDSHAKE_REQUEST);
++	ret = readl_poll_timeout(sdev->pervasive0 + SALINA_HANDSHAKE_STATUS, val,
++				 !(val & SALINA_HANDSHAKE_READY), SPCIE_INIT_POLL_US,
+ 				 SPCIE_INIT_TIMEOUT_US);
+ 	if (ret)
+ 		dev_err(&sdev->pdev->dev,
+@@ -1297,19 +1303,21 @@ static int spcie_probe_locked(struct pci_dev *pdev)
+ 
+ 	pci_set_master(pdev);
+ 
+-	chip_revision = readl(sdev->pervasive0 + 0x4000);
++	chip_revision = readl(sdev->pervasive0 + SALINA_SYS_BASE +
++			      SALINA_SYS_REVISION);
+ 	dev_info(&sdev->pdev->dev, "Chip revision: %08x\n", chip_revision);
+ 
+-	chip_id0 = readl(sdev->pervasive0 + 0x4008);
++	chip_id0 = readl(sdev->pervasive0 + SALINA_SYS_BASE + SALINA_SYS_CHIP_ID0);
+ 	dev_info(&sdev->pdev->dev, "Chip ID0: %08x\n", chip_id0);
+ 
+-	chip_id1 = readl(sdev->pervasive0 + 0x4004);
++	chip_id1 = readl(sdev->pervasive0 + SALINA_SYS_BASE + SALINA_SYS_CHIP_ID1);
+ 	dev_info(&sdev->pdev->dev, "Chip ID1: %08x\n", chip_id1);
+ 
+-	if ((chip_revision & 0xff000000) == 0x11000000) {
++	if ((chip_revision & SALINA_REVISION_GEN_MASK) == SALINA_REVISION_GEN_SALINA) {
+ 		chip_name = "Salina";
+ 		sdev->chip_revision_id = PS5_SALINA_CHIP_SALINA;
+-	} else if ((chip_revision & 0xff000000) == 0x12000000) {
++	} else if ((chip_revision & SALINA_REVISION_GEN_MASK) ==
++		   SALINA_REVISION_GEN_SALINA2) {
+ 		chip_name = "Salina2";
+ 		sdev->chip_revision_id = PS5_SALINA_CHIP_SALINA2;
+ 	} else {
+@@ -1317,18 +1325,28 @@ static int spcie_probe_locked(struct pci_dev *pdev)
+ 				     "Unsupported SPCIE revision %08x\n", chip_revision);
+ 	}
+ 
+-	switch (chip_revision & 0xffff) {
+-	case 0x100: rev_name = "A0"; break;
+-	case 0x101: rev_name = "A1"; break;
+-	case 0x200: rev_name = "B0"; break;
+-	case 0x201: rev_name = "B1"; break;
+-	case 0x300: rev_name = "C0"; break;
++	switch (chip_revision & SALINA_REVISION_STEP_MASK) {
++	case SALINA_STEP_A0:
++		rev_name = "A0";
++		break;
++	case SALINA_STEP_A1:
++		rev_name = "A1";
++		break;
++	case SALINA_STEP_B0:
++		rev_name = "B0";
++		break;
++	case SALINA_STEP_B1:
++		rev_name = "B1";
++		break;
++	case SALINA_STEP_C0:
++		rev_name = "C0";
++		break;
+ 	default:
+ 		return dev_err_probe(&pdev->dev, -ENODEV,
+ 				     "Unsupported SPCIE revision %08x\n", chip_revision);
+ 	}
+ 
+-	sdev->chip_revision_id |= (chip_revision & 0xffff);
++	sdev->chip_revision_id |= (chip_revision & SALINA_REVISION_STEP_MASK);
+ 
+ 	dev_info(&sdev->pdev->dev, "%s %s\n", chip_name, rev_name);
+ 
+diff --git a/drivers/rtc/ps5_rtc.c b/drivers/rtc/ps5_rtc.c
+index 3ea3538ca..d6478b0fa 100644
+--- a/drivers/rtc/ps5_rtc.c
++++ b/drivers/rtc/ps5_rtc.c
+@@ -14,6 +14,7 @@
+ #include <linux/module.h>
+ #include <linux/pci.h>
+ #include <linux/ps5.h>
++#include <linux/ps5/salina.h>
+ #include <linux/rtc.h>
+ #include <linux/delay.h>
+ #include <linux/slab.h>
+@@ -66,7 +67,7 @@ static void *ps5_rtc_group;
+ 
+ static int ps5_rtc_reg(u32 offset, u32 *value)
+ {
+-	return spcie_pervasive0_4000_read(offset - 0x4000, value);
++	return spcie_pervasive0_4000_read(offset - SALINA_SYS_BASE, value);
+ }
+ 
+ static int ps5_rtc_counter(u32 *counter)
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index fb3f218ba..c19d6d140 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -22,6 +22,7 @@
+ #include "xhci-ring.h"
+ 
+ #include <linux/ps5.h>
++#include <linux/ps5/salina.h>
+ 
+ #define SALINA_XHCI_BAR_SIZE 0x140000
+ #define SALINA_POLL_INTERVAL_MS 1
+@@ -169,17 +170,23 @@ inline void xhci_bit_toggle(u64 offset, u32 reg, u32 bit)
+ 	xhci_bit_unset(offset, reg, bit);
+ }
+ 
++/* Windows in the xHCI BAR: the USB glue block and one PHY per USB2 port. */
++#define SALINA_XHCI_GLUE		0x100000
++#define SALINA_XHCI_PHY0		0x120000
++#define SALINA_XHCI_PHY1		0x124000
++#define SALINA_XHCI_PHY2		0x128000
++
+ static inline u64 usb_phy_offset(u8 usb_n)
+ {
+ 	switch (usb_n) {
+ 	case 0:
+-		return 0x120000;
++		return SALINA_XHCI_PHY0;
+ 	case 1:
+-		return 0x124000;
++		return SALINA_XHCI_PHY1;
+ 	case 2:
+-		return 0x128000;
++		return SALINA_XHCI_PHY2;
+ 	default:
+-		return 0x120000;
++		return SALINA_XHCI_PHY0;
+ 	}
+ }
+ 
+@@ -217,14 +224,15 @@ static int salina_usb_phy_config_step_1(u8 usb_n)
+ 	u32 usb_length;
+ 	int ret;
+ 
+-	ret = spcie_pervasive0_4000_read(0x6c, &val32);
++	ret = spcie_pervasive0_4000_read(SALINA_EFUSE_VALID, &val32);
+ 	if (ret)
+ 		return ret;
+-	if (((val32 >> 0x19) & (val32 >> 0x11) & 1) == 0) {
++	if (((val32 >> SALINA_EFUSE_VALID_USB_B) &
++	     (val32 >> SALINA_EFUSE_VALID_USB_A) & 1) == 0) {
+ 		printk("[USB%d] eFuse not blown for usb\n", usb_n);
+ 		usb_efuse = 0x98;
+ 	} else {
+-		ret = spcie_pervasive0_4000_read(0x44, &val32);
++		ret = spcie_pervasive0_4000_read(SALINA_EFUSE_USB_TRIM, &val32);
+ 		if (ret)
+ 			return ret;
+ 		usb_efuse = (val32 >> (usb_n * 5 + 0x10)) & 0x1f;
+@@ -323,13 +331,13 @@ static int xhci_salina_phy_init(void)
+ {
+ 	int ret;
+ 
+-	ret = spcie_phy_bit_set(0x24, 1);
++	ret = spcie_phy_bit_set(SALINA_PHY_USB, 1);
+ 	if (ret)
+ 		return ret;
+-	ret = spcie_phy_bit_set(0x24, 0);
++	ret = spcie_phy_bit_set(SALINA_PHY_USB, 0);
+ 	if (ret)
+ 		return ret;
+-	ret = spcie_phy_bit_unset(0x24, 1);
++	ret = spcie_phy_bit_unset(SALINA_PHY_USB, 1);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -345,7 +353,7 @@ static int xhci_salina_phy_init(void)
+ 			return ret;
+ 	}
+ 
+-	ret = spcie_phy_bit_unset(0x24, 0);
++	ret = spcie_phy_bit_unset(SALINA_PHY_USB, 0);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -369,7 +377,7 @@ static int xhci_salina_phy_init(void)
+ 		salina_usb_phy_config_step_3(2);
+ 	}
+ 
+-	xhci_bit_unset(0x100000, 0x4, 0);
++	xhci_bit_unset(SALINA_XHCI_GLUE, 0x4, 0);
+ 
+ 	salina_usb_phy_config_step_4();
+ 
+@@ -413,7 +421,7 @@ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us)
+ 	int ret;
+ 
+ 	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA)
+-		xhci_bit_unset(0x100000, 0x0, 2);
++		xhci_bit_unset(SALINA_XHCI_GLUE, 0x0, 2);
+ 
+ 	state = readl(&xhci->op_regs->status);
+ 
+@@ -443,20 +451,20 @@ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us)
+ 		return ret;
+ 
+ 	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
+-		xhci_bit_toggle(0x100000, 0x0, 1);
+-		xhci_bit_toggle(0x100000, 0x0, 17);
+-		xhci_bit_toggle(0x100000, 0x0, 25);
++		xhci_bit_toggle(SALINA_XHCI_GLUE, 0x0, 1);
++		xhci_bit_toggle(SALINA_XHCI_GLUE, 0x0, 17);
++		xhci_bit_toggle(SALINA_XHCI_GLUE, 0x0, 25);
+ 		udelay(10000);
+ 		udelay(10000);
+ 		udelay(10000);
+ 	}
+ 
+-	xhci_bit_unset(0x100000, 0x0, 1);
++	xhci_bit_unset(SALINA_XHCI_GLUE, 0x0, 1);
+ 	udelay(10000);
+ 	udelay(10000);
+ 
+ 	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
+-		xhci_bit_set(0x100000, 0x0, 2);
++		xhci_bit_set(SALINA_XHCI_GLUE, 0x0, 2);
+ 		udelay(10000);
+ 		udelay(10000);
+ 	}
+diff --git a/include/linux/ps5/salina.h b/include/linux/ps5/salina.h
+new file mode 100644
+index 000000000..eebb53e63
+--- /dev/null
++++ b/include/linux/ps5/salina.h
+@@ -0,0 +1,94 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Salina glue (PCI 104d:9107) register map, shared by the SPCIE, SATA,
++ * xHCI and RTC drivers. Linux maps two windows: PCI BAR 2 ("bar2") and
++ * PCI BAR 4 ("pervasive"). The GameOS research calls them BAR0 and BAR2.
++ *
++ * The glue resets five sub-units at attach and resume (research F-035,
++ * F-062, F-085): stop the unit, wait for its status to go idle, reset it,
++ * then run a per-unit write pair in the pervasive window. Unit 0 is GbE
++ * by elimination; the meaning of each write pair is inferred.
++ */
++#ifndef _LINUX_PS5_SALINA_H
++#define _LINUX_PS5_SALINA_H
++
++#include <linux/bits.h>
++
++/* Sub-units, in reset order; SATA0 exists only on Salina (gen 1). */
++enum salina_unit {
++	SALINA_UNIT_GBE		= 0,
++	SALINA_UNIT_SATA0	= 1,
++	SALINA_UNIT_SATA1	= 2,
++	SALINA_UNIT_USB		= 3,
++	SALINA_UNIT_SFLASH	= 4,
++};
++
++/* BAR 2: sub-unit control and status. */
++#define SALINA_GBE_CTRL			0x142020
++#define SALINA_GBE_STATUS		0x142028
++#define SALINA_SATA0_CTRL		0x143820
++#define SALINA_SATA0_STATUS		0x143828
++#define SALINA_SATA1_CTRL		0x144820
++#define SALINA_SATA1_STATUS		0x144828
++#define SALINA_USB_CTRL			0x144020
++#define SALINA_USB_STATUS		0x144028
++
++#define SALINA_UNIT_CTRL_RESET		BIT(0)
++#define SALINA_UNIT_CTRL_STOP		BIT(4)
++#define SALINA_UNIT_STATUS_BUSY		GENMASK(7, 4)
++
++/* BAR 2: PHY window, one register per unit (USB and SATA PHY init, F-076). */
++#define SALINA_PHY_BASE			0x180000
++#define SALINA_PHY_GBE			0x20
++#define SALINA_PHY_USB			0x24
++#define SALINA_PHY_SATA0		0x2c
++#define SALINA_PHY_SATA1		0x30
++#define SALINA_PHY_RELEASE		0x4c
++
++/* Pervasive (BAR 4): chip ID, eFuse and RTC window. */
++#define SALINA_SYS_BASE			0x4000
++#define SALINA_SYS_REVISION		0x00	/* [31:24] generation, [15:0] stepping */
++#define SALINA_SYS_CHIP_ID1		0x04
++#define SALINA_SYS_CHIP_ID0		0x08
++#define SALINA_EFUSE_USB_TRIM		0x44	/* 5 bits per port from bit 16 */
++#define SALINA_EFUSE_SATA_TRIM		0x48
++#define SALINA_EFUSE_VALID		0x6c
++#define SALINA_EFUSE_VALID_USB_A	17	/* bit numbers */
++#define SALINA_EFUSE_VALID_USB_B	25
++#define SALINA_EFUSE_VALID_SATA_A	BIT(18)
++#define SALINA_EFUSE_VALID_SATA_B	BIT(26)
++
++#define SALINA_REVISION_GEN_MASK	0xff000000
++#define SALINA_REVISION_GEN_SALINA	0x11000000
++#define SALINA_REVISION_GEN_SALINA2	0x12000000
++#define SALINA_REVISION_STEP_MASK	0xffff
++#define SALINA_STEP_A0			0x100
++#define SALINA_STEP_A1			0x101
++#define SALINA_STEP_B0			0x200
++#define SALINA_STEP_B1			0x201
++#define SALINA_STEP_C0			0x300
++
++/* Pervasive (BAR 4): attach handshake with the glue. */
++#define SALINA_HANDSHAKE_STATUS		0x22000
++#define SALINA_HANDSHAKE_REQUEST	0x22004
++#define SALINA_HANDSHAKE_STATE		GENMASK(2, 0)
++#define SALINA_HANDSHAKE_READY		4
++#define SALINA_GLUE_RELEASE		0x7c08
++
++/* Pervasive (BAR 4): SPI flash unit (unit 4). */
++#define SALINA_SFLASH_CTRL		0x42420
++#define SALINA_SFLASH_STATUS		0x42428
++#define SALINA_SFLASH_POST		0x7010
++#define SALINA_SFLASH_RESET		0x74b4
++
++/* Pervasive (BAR 4): per-unit reset write pairs (F-062). */
++#define SALINA_GBE_RESET		0x74c8
++#define SALINA_GBE_RESET_MASK		0x7c28
++#define SALINA_SATA0_RESET		0x74c4
++#define SALINA_SATA0_RESET_MASK		0x7c14
++#define SALINA_SATA1_RESET		0x7498
++#define SALINA_SATA1_RESET_MASK		0x7c18
++#define SALINA_USB_RESET		0x74cc
++#define SALINA_USB_RESET_MASK		0x7c1c
++
++#endif /* _LINUX_PS5_SALINA_H */

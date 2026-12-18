@@ -1,0 +1,272 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:01:38 +1100
+Subject: [PATCH] PS5: MP1: cached DF clock profiles, ownership and lifecycle
+
+Added in the commit "PS5: revert VRAM eviction priority and improve GPU memory reliability".
+
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index 9b7deb4a5..a8a7c446b 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -626,6 +626,42 @@ static bool clock_gpu_ready, clock_gpu_needs_set;
+ enum clock_owner { CLOCK_OWNER_UNKNOWN, CLOCK_OWNER_HOST, CLOCK_OWNER_BOOST };
+ static enum clock_owner clock_owner;
+ 
++/* Snapshot of the last successful explicit diagnostic, never an actual
++ * instantaneous memory clock. Readers must not initiate mailbox traffic.
++ */
++#define MP1_DF_CACHE_MS 30000
++static struct {
++	u32 state, fclk, uclk;
++	unsigned long sampled;
++	bool valid;
++} df_clock_cache;
++
++/* Invalidate observation context on managed ownership/lifecycle boundaries.
++ * This is not evidence that a DF P-state actually changed.
++ */
++static u64 df_clock_context_epoch;
++
++static void df_clock_invalidate_locked(void)
++{
++	lockdep_assert_held(&mp1_mbox_mutex);
++	df_clock_cache.valid = false;
++	df_clock_context_epoch++;
++}
++
++static void clock_owner_set_locked(enum clock_owner owner)
++{
++	lockdep_assert_held(&mp1_mbox_mutex);
++	df_clock_invalidate_locked();
++	clock_owner = owner;
++}
++
++static bool df_clock_context_valid_locked(void)
++{
++	lockdep_assert_held(&mp1_mbox_mutex);
++	return clock_policy_active && !clock_faulted && !clock_suspended &&
++	       clock_owner != CLOCK_OWNER_UNKNOWN;
++}
++
+ bool ps5_mp1_clock_active(void)
+ {
+ 	return READ_ONCE(clock_policy_active);
+@@ -962,7 +998,7 @@ static int clock_exit_locked(void)
+ 	clock_pstate = -1;
+ 	clock_gpu_ready = false;
+ 	clock_gpu_needs_set = true;
+-	clock_owner = ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_HOST;
++	clock_owner_set_locked(ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_HOST);
+ 	if (ret)
+ 		clock_faulted = true;
+ 	else if (was_boost)
+@@ -1030,7 +1066,7 @@ static int power_apply_locked(u32 budget)
+ 	ret = clock_exit_locked();
+ 	if (!ret) {
+ 		ret = mp1_universal_mode_request_locked(params);
+-		clock_owner = ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_BOOST;
++		clock_owner_set_locked(ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_BOOST);
+ 	}
+ 	if (ret) {
+ 		power_last_error = ret;
+@@ -1114,7 +1150,7 @@ int ps5_mp1_clock_set_cpu(unsigned int pstate)
+ 	ret = mp1_universal_mode_request_locked(params);
+ 	clock_pstate = -1;
+ 	clock_gpu_needs_set = true;
+-	clock_owner = ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_BOOST;
++	clock_owner_set_locked(ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_BOOST);
+ 	if (!ret && !clock_first_entry_verified) {
+ 		u32 mhz;
+ 
+@@ -1269,6 +1305,7 @@ void ps5_mp1_clock_gpu_invalidate(void)
+ 	if (!ps5_mp1_clock_active())
+ 		return;
+ 	guard(mutex)(&mp1_mbox_mutex);
++	df_clock_invalidate_locked();
+ 	clock_gpu_ready = false;
+ 	demand_gpu_sample_until = 0;
+ 	clock_gpu_needs_set = true;
+@@ -1292,12 +1329,13 @@ static int clock_pm_event(struct notifier_block *nb, unsigned long action,
+ 		ret = clock_host_locked(5);
+ 		if (ret)
+ 			return notifier_from_errno(ret);
++		df_clock_invalidate_locked();
+ 		clock_suspended = true;
+ 		break;
+ 	case PM_POST_SUSPEND:
+ 	case PM_POST_HIBERNATION:
+ 	case PM_POST_RESTORE:
+-		clock_owner = CLOCK_OWNER_UNKNOWN;
++		clock_owner_set_locked(CLOCK_OWNER_UNKNOWN);
+ 		clock_pstate = -1;
+ 		clock_gpu_ready = false;
+ 		demand_gpu_sample_until = 0;
+@@ -1377,7 +1415,7 @@ static void clock_enable(int exit_ret)
+ 	}
+ 	clock_pm_registered = true;
+ 	guard(mutex)(&mp1_mbox_mutex);
+-	clock_owner = exit_ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_HOST;
++	clock_owner_set_locked(exit_ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_HOST);
+ 	ret = exit_ret ?: clock_query_checked_locked(&mhz);
+ 	clock_faulted = !!ret;
+ 	/* The separate rail monitor must complete its firmware and ownership
+@@ -1899,27 +1937,16 @@ static const struct hwmon_channel_info * const telemetry_channels[] = {
+ 			   HWMON_C_INPUT | HWMON_C_LABEL),
+ 	NULL
+ };
+-/* Experimental diagnostic, not a standard hwmon instantaneous frequency.
++/* Explicit firmware profile lookup, not a standard hwmon frequency.
+  * Read only on demand, on the same known firmware profile as rail reporting.
+- * The test mailbox results are clocks associated with a DF P-state; neither
+- * an actual frequency counter nor an effective GDDR data rate.
++ * The returned values describe a DF P-state, not an instantaneous clock
++ * measurement or an effective GDDR data rate.
+  */
+ #define MP1_QUERY_DF_PSTATE 0x13
+ #define MP1_DF_FCLK_PROFILE 0x38
+ #define MP1_DF_UCLK_PROFILE 0x39
+ static bool df_clock_attempted, df_clock_blocked;
+ static unsigned long df_clock_next;
+-/* Snapshot of the last successful explicit diagnostic, never an actual
+- * instantaneous memory clock. Readers must not initiate mailbox traffic.
+- */
+-#define MP1_DF_CACHE_MS 30000
+-static struct {
+-	u32 state, fclk, uclk;
+-	unsigned long sampled;
+-	bool valid;
+-} df_clock_cache;
+-
+-
+ static ssize_t df_clock_profile_show(struct device *dev,
+ 				     struct device_attribute *attr, char *buf)
+ {
+@@ -1930,7 +1957,8 @@ static ssize_t df_clock_profile_show(struct device *dev,
+ 	/* Don't queue extra diagnostic traffic behind normal clock management. */
+ 	if (!mutex_trylock(&mp1_mbox_mutex))
+ 		return -EAGAIN;
+-	if (!telemetry_owned || telemetry_uncertain || df_clock_blocked) {
++	if (!telemetry_owned || telemetry_uncertain || df_clock_blocked ||
++	    !df_clock_context_valid_locked()) {
+ 		ret = -ENODATA;
+ 		goto out;
+ 	}
+@@ -1996,8 +2024,14 @@ static ssize_t df_clock_profile_show(struct device *dev,
+ /* Public, cache-only snapshot. Age is since the last explicit observation,
+  * not a firmware sample timestamp or a guarantee of current DF residency.
+  */
+-static ssize_t df_clock_profile_cached_show(struct device *dev,
+-					    struct device_attribute *attr, char *buf)
++enum df_clock_cache_field {
++	DF_CLOCK_CACHE_ALL,
++	DF_CLOCK_CACHE_FCLK,
++	DF_CLOCK_CACHE_UCLK,
++	DF_CLOCK_CACHE_CONTEXT,
++};
++
++static ssize_t df_clock_cached_show(char *buf, enum df_clock_cache_field field)
+ {
+ 	unsigned long now;
+ 	ssize_t ret = -ENODATA;
+@@ -2006,28 +2040,78 @@ static ssize_t df_clock_profile_cached_show(struct device *dev,
+ 		return -EAGAIN;
+ 	now = jiffies;
+ 	if (!telemetry_owned || telemetry_uncertain || df_clock_blocked ||
+-	    !df_clock_cache.valid)
++	    !df_clock_cache.valid || !df_clock_context_valid_locked())
+ 		goto out;
+ 	if (time_after_eq(now, df_clock_cache.sampled +
+ 			  msecs_to_jiffies(MP1_DF_CACHE_MS))) {
+ 		df_clock_cache.valid = false;
+ 		goto out;
+ 	}
+-	ret = sysfs_emit(buf,
+-			 "state=%u fclk_profile_mhz=%u uclk_profile_mhz=%u age_ms=%u\n",
+-			 df_clock_cache.state, df_clock_cache.fclk, df_clock_cache.uclk,
+-			 jiffies_to_msecs(now - df_clock_cache.sampled));
++	switch (field) {
++	case DF_CLOCK_CACHE_ALL:
++		ret = sysfs_emit(buf,
++				 "state=%u fclk_profile_mhz=%u uclk_profile_mhz=%u age_ms=%u\n",
++				 df_clock_cache.state, df_clock_cache.fclk, df_clock_cache.uclk,
++				 jiffies_to_msecs(now - df_clock_cache.sampled));
++		break;
++	case DF_CLOCK_CACHE_FCLK:
++		ret = sysfs_emit(buf, "%u\n", df_clock_cache.fclk);
++		break;
++	case DF_CLOCK_CACHE_UCLK:
++		ret = sysfs_emit(buf, "%u\n", df_clock_cache.uclk);
++		break;
++	case DF_CLOCK_CACHE_CONTEXT:
++		ret = sysfs_emit(buf,
++				 "state=%u fclk_profile_mhz=%u uclk_profile_mhz=%u age_ms=%u owner=%s epoch=%llu\n",
++				 df_clock_cache.state, df_clock_cache.fclk, df_clock_cache.uclk,
++				 jiffies_to_msecs(now - df_clock_cache.sampled),
++				 clock_owner == CLOCK_OWNER_HOST ? "host" : "boost",
++				 (unsigned long long)df_clock_context_epoch);
++		break;
++	}
+ out:
+ 	mutex_unlock(&mp1_mbox_mutex);
+ 	return ret;
+ }
+ 
++static ssize_t df_clock_profile_cached_show(struct device *dev,
++					    struct device_attribute *attr, char *buf)
++{
++	return df_clock_cached_show(buf, DF_CLOCK_CACHE_ALL);
++}
++
++/* Scalar views of the same qualified snapshot, never fresh firmware reads. */
++static ssize_t df_fclk_profile_cached_mhz_show(struct device *dev,
++					       struct device_attribute *attr, char *buf)
++{
++	return df_clock_cached_show(buf, DF_CLOCK_CACHE_FCLK);
++}
++
++static ssize_t df_uclk_profile_cached_mhz_show(struct device *dev,
++					       struct device_attribute *attr, char *buf)
++{
++	return df_clock_cached_show(buf, DF_CLOCK_CACHE_UCLK);
++}
++
++/* Atomic context view; separate ABI leaves the original snapshot intact. */
++static ssize_t df_clock_profile_context_cached_show(struct device *dev,
++						    struct device_attribute *attr, char *buf)
++{
++	return df_clock_cached_show(buf, DF_CLOCK_CACHE_CONTEXT);
++}
++
+ /* Root-only, explicit read; no timer or background polling. */
+ static DEVICE_ATTR(df_clock_profile, 0400, df_clock_profile_show, NULL);
+ static DEVICE_ATTR_RO(df_clock_profile_cached);
++static DEVICE_ATTR_RO(df_fclk_profile_cached_mhz);
++static DEVICE_ATTR_RO(df_uclk_profile_cached_mhz);
++static DEVICE_ATTR_RO(df_clock_profile_context_cached);
+ static struct attribute *telemetry_extra_attrs[] = {
+ 	&dev_attr_df_clock_profile.attr,
+ 	&dev_attr_df_clock_profile_cached.attr,
++	&dev_attr_df_fclk_profile_cached_mhz.attr,
++	&dev_attr_df_uclk_profile_cached_mhz.attr,
++	&dev_attr_df_clock_profile_context_cached.attr,
+ 	NULL,
+ };
+ static const struct attribute_group telemetry_extra_group = {
+@@ -2092,7 +2176,7 @@ static int telemetry_start(void)
+ 	}
+ 	memset(telemetry_samples, 0, sizeof(telemetry_samples));
+ 	memset(telemetry_cache, 0, sizeof(telemetry_cache));
+-	df_clock_cache.valid = false;
++	df_clock_invalidate_locked();
+ 	gfx_clock_valid = false;
+ 	gfx_clock_attempted = false;
+ 	telemetry_owned = true;
+@@ -2106,7 +2190,7 @@ static int telemetry_stop(void)
+ 	int ret;
+ 
+ 	guard(mutex)(&mp1_mbox_mutex);
+-	df_clock_cache.valid = false;
++	df_clock_invalidate_locked();
+ 	gfx_clock_valid = false;
+ 	gfx_clock_attempted = false;
+ 	if (telemetry_uncertain)

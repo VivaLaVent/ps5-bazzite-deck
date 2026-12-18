@@ -21,5 +21,5 @@ installed beside the system driver in `/usr/lib64/directmesh/`. From v3.0 it is 
 - **v1.4, not the newest:** v1.4.1 is withdrawn upstream for GPU hangs on a BC-250. Move the pin only to a version its
   author's installer uses.
 - `0004` isn't applied (PS5 Pro only, a chip DirectMesh doesn't cover), nor `0005` (DirectMesh opens the compute queue itself, so `AMD_PS5_COMPUTE_QUEUE=0` has no effect on it: users combine it with `ps5-directmesh --system`).
-- Its source asks for a kernel with the GFX1013 PASID TLB invalidation (ours: `kernel/patches/ps5-gpu.patch`) and "compute GFXOFF
+- Its source asks for a kernel with the GFX1013 PASID TLB invalidation (ours: `kernel/patches/40-mp1/ps5-gpu.patch`) and "compute GFXOFF
   fixes" made for the BC-250; whether the PS5 needs the latter is not known.

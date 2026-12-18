@@ -1,0 +1,34 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 07:11:16 +0000
+Subject: [PATCH] PS5: platform: kernel style for the power-off and restart
+ handlers
+
+Function braces on their own line (arch/x86/platform/ps5/ps5.c). Whitespace only: the compiled code is
+unchanged.
+
+diff --git a/arch/x86/platform/ps5/ps5.c b/arch/x86/platform/ps5/ps5.c
+index bec916cbd..3679a960f 100644
+--- a/arch/x86/platform/ps5/ps5.c
++++ b/arch/x86/platform/ps5/ps5.c
+@@ -12,15 +12,18 @@
+ 
+ #define PS5_DEFAULT_TSC_FREQ 1596300000
+ 
+-static __noreturn void ps5_power_off(void) {
++static __noreturn void ps5_power_off(void)
++{
+ 	icc_power_shutdown();
+ }
+ 
+-static __noreturn void ps5_emergency_restart(void) {
++static __noreturn void ps5_emergency_restart(void)
++{
+ 	icc_power_reboot();
+ }
+ 
+-static __noreturn void ps5_restart(char *cmd) {
++static __noreturn void ps5_restart(char *cmd)
++{
+ 	ps5_emergency_restart();
+ }
+ 

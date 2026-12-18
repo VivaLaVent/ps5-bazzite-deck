@@ -1,0 +1,26 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:11:02 +0000
+Subject: [PATCH] drm/amdgpu/gmc10: MMIO PASID flush path on every GFX1013
+ device
+
+hw_init turns off KIQ PASID flushes for every GC 10.1.3 device, but the
+checked MMIO path only ran for 13fe/13db/13fb, leaving the revised
+console (13fc) and the Pro IDs with neither. Select it by IP version.
+
+Ported from ps5-linux-patches #83.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c
+index e1ce643e7..0d50a0b61 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c
+@@ -361,9 +361,8 @@ static int gmc_v10_0_flush_gpu_tlb_pasid_checked(struct amdgpu_device *adev,
+ {
+ 	uint16_t queried;
+ 	int vmid, i, r, matched = 0;
++	/* Every GFX1013 device: hw_init turns off KIQ PASID flushes for all. */
+ 	bool gfx1013_pasid_path =
+-		(adev->pdev->device == 0x13FE || adev->pdev->device == 0x13DB ||
+-		 adev->pdev->device == 0x13FB) &&
+ 		amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3);
+ 
+ 	for (vmid = 1; vmid < AMDGPU_NUM_VMID; vmid++) {

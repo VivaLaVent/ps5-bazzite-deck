@@ -1,0 +1,82 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 07:46:22 +0000
+Subject: [PATCH] PS5: RTC: move the clock driver to drivers/rtc as RTC_DRV_PS5
+
+ps5_rtc.c is an RTC class driver and now lives with the others, behind
+its own option (bool, default y, depends on X86_PS5). The file keeps its
+name, so its log prefix stays ps5_rtc. The Salina SPCIE driver registers
+it at probe; with the option off, ps5.h's stubs return -ENODEV, which
+SPCIE already treats as "no clock". With the default the kernel is
+unchanged.
+
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index 2d24926dd..94444e25e 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -4,4 +4,3 @@ obj-y += gpufreq.o
+ obj-$(CONFIG_PS5_BUZZER) += buzzer.o
+ obj-$(CONFIG_PS5_CEC) += ps5-cec.o
+ obj-$(CONFIG_PS5_LED) += led/
+-obj-y += ps5_rtc.o
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index dcf9bdaea..a089ec504 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -1352,6 +1352,15 @@ config RTC_DRV_GAMECUBE
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called "rtc-gamecube".
+ 
++config RTC_DRV_PS5
++	bool "Sony PlayStation 5 RTC"
++	depends on X86_PS5
++	default y
++	help
++	  The PS5's real-time clock: the Salina seconds counter plus the
++	  correction Sony's system keeps in the console's registry, read
++	  only. Registered as the Salina SPCIE device probes.
++
+ config RTC_DRV_WM831X
+ 	tristate "Wolfson Microelectronics WM831x RTC"
+ 	depends on MFD_WM831X
+diff --git a/drivers/rtc/Makefile b/drivers/rtc/Makefile
+index 0347645b0..fc0d5465f 100644
+--- a/drivers/rtc/Makefile
++++ b/drivers/rtc/Makefile
+@@ -141,6 +141,7 @@ obj-$(CONFIG_RTC_DRV_PL031)	+= rtc-pl031.o
+ obj-$(CONFIG_RTC_DRV_PM8XXX)	+= rtc-pm8xxx.o
+ obj-$(CONFIG_RTC_DRV_POLARFIRE_SOC)	+= rtc-mpfs.o
+ obj-$(CONFIG_RTC_DRV_PS3)	+= rtc-ps3.o
++obj-$(CONFIG_RTC_DRV_PS5)	+= ps5_rtc.o
+ obj-$(CONFIG_RTC_DRV_PXA)	+= rtc-pxa.o
+ obj-$(CONFIG_RTC_DRV_R7301)	+= rtc-r7301.o
+ obj-$(CONFIG_RTC_DRV_R9701)	+= rtc-r9701.o
+diff --git a/drivers/ps5/ps5_rtc.c b/drivers/rtc/ps5_rtc.c
+similarity index 100%
+rename from drivers/ps5/ps5_rtc.c
+rename to drivers/rtc/ps5_rtc.c
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 21fbc3b10..a01ad72e7 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -3,6 +3,7 @@
+ #ifndef _LINUX_PS5_H
+ #define _LINUX_PS5_H
+ 
++#include <linux/errno.h>
+ #include <linux/ktime.h>
+ #include <linux/types.h>
+ #include <drm/drm_modes.h>
+@@ -79,8 +80,13 @@ int spcie_bar2_180000_update_bits(u32 reg, u32 mask, u32 value);
+ int spcie_pervasive0_4000_read(u32 reg, u32 *value);
+ 
+ int icc_query(u8 *query, size_t query_size, u8 *reply, size_t reply_size);
++#if IS_ENABLED(CONFIG_RTC_DRV_PS5)
+ int ps5_rtc_register(struct pci_dev *pdev);
+ void ps5_rtc_unregister(struct pci_dev *pdev);
++#else
++static inline int ps5_rtc_register(struct pci_dev *pdev) { return -ENODEV; }
++static inline void ps5_rtc_unregister(struct pci_dev *pdev) { }
++#endif
+ 
+ void hdmiSystemResume(void);
+ void sceHdmiInitVideoConfig(void);

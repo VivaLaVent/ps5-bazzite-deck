@@ -1,40 +1,64 @@
-# One patch per part of the console, applied in this order on Linux 7.3.9 + rmux's shitshow linux.patch (without the files ps5-rmux.patch carries) (build.sh)
-ps5-rmux.patch                 # rmux's part of the files Linux 7.3.6 to 7.3.8 changed under his patch; the PS5 keeps CTA-861's RGB range default
-ps5-s2idle.patch               # suspend-to-idle (Dasloh, PR #4)
-ps5-display.patch              # the FLAVA3/VERDE display stack and HDMI chip: modes, 4K120, VRR, HDR, HDCP, EDID fixes, audio channels
-ps5-gpu.patch                  # GPU clock governor with a temperature limit; KFD TLB flush (#57, #77)
-ps5-cpufreq.patch              # schedutil rate limit 10 ms; off on the Pro
-ps5-fan.patch                  # the console's firmware fan control at an 80 °C target, the kernel curve on request
-ps5-bluetooth.patch            # Pro, MediaTek (#71) and IW620 (#75) Bluetooth; Salina xHCI kept in D0 (#78) and not killed by a burst (#83)
-ps5-rtc.patch                  # the console clock, read-only (official ps5_rtc, wired into our Salina driver): correct time at boot (#91, #111)
-ps5-mt7921-no-fw-ps.patch      # MT7921 firmware power saving off on the PS5 (official e59a883)
-ps5-scanout-segment.patch      # amdgpu.ps5_scanout_segment=256: a VRAM window framebuffer pins can always clear for themselves
-ps5-black-screen-fix.patch     # amdgpu.ps5_dentist_kick, amdgpu.ps5_underflow_recovery: the black screen at boot with tsc=nowatchdog
-ps5-vcn-hevc-chroma.patch      # VCN 2.0.3: HEVC P-frame chroma with the VCN 2.0.2 SRAM layout (#115)
-ps5-gpu-reset.patch            # no full GPU reset on PS5 (official #81); GFX10 soft recovery that keeps the display (#118)
-ps5-s2idle-bt-wake.patch       # DualSense/Bluetooth PS-button wake from s2idle on Salina xHCI (#119)
-ps5-pt-gtt.patch               # GPU page tables may use system memory when VRAM is full, with an identity IOMMU domain (#127)
-ps5-override-tmds.patch        # hdmi.tmds_khz: a max TMDS clock in place of an EDID that under-reports it (niko86c, #133)
-ps5-hdmi-sink-modes.patch      # VERDE: the sink's own 1440p timings (1440p144); the EDID range limit without a max TMDS clock (PS5-CachyOS)
+# Every PS5 kernel patch, applied in this order on Linux + kernel/base/linux.patch (without the files 00-base/ps5-rmux.patch
+# carries) by build.sh. Folders group the patches by part of the console; the order here is the apply order.
+00-base/ps5-rmux.patch                             # rmux's part of the files Linux 7.3.6 to 7.3.8 changed under his patch; the PS5 keeps CTA-861's RGB range default
+10-power/ps5-s2idle.patch                          # suspend-to-idle (Dasloh, PR #4)
+60-display/ps5-display.patch                       # the FLAVA3/VERDE display stack and HDMI chip: modes, 4K120, VRR, HDR, HDCP, EDID fixes, audio channels
+40-mp1/ps5-gpu.patch                               # GPU clock governor with a temperature limit; KFD TLB flush (#57, #77)
+20-platform/ps5-cpufreq.patch                      # schedutil rate limit 10 ms; off on the Pro
+40-mp1/ps5-fan.patch                               # the console's firmware fan control at an 80 °C target, the kernel curve on request
+70-connectivity/ps5-bluetooth.patch                # Pro, MediaTek (#71) and IW620 (#75) Bluetooth; Salina xHCI kept in D0 (#78) and not killed by a burst (#83)
+30-salina/ps5-rtc.patch                            # the console clock, read-only (official ps5_rtc, wired into our Salina driver): correct time at boot (#91, #111)
+70-connectivity/ps5-mt7921-no-fw-ps.patch          # MT7921 firmware power saving off on the PS5 (official e59a883)
+50-gpu/ps5-scanout-segment.patch                   # amdgpu.ps5_scanout_segment=256: a VRAM window framebuffer pins can always clear for themselves
+60-display/ps5-black-screen-fix.patch              # amdgpu.ps5_dentist_kick, amdgpu.ps5_underflow_recovery: the black screen at boot with tsc=nowatchdog
+50-gpu/ps5-vcn-hevc-chroma.patch                   # VCN 2.0.3: HEVC P-frame chroma with the VCN 2.0.2 SRAM layout (#115)
+50-gpu/ps5-gpu-reset.patch                         # no full GPU reset on PS5 (official #81); GFX10 soft recovery that keeps the display (#118)
+70-connectivity/ps5-s2idle-bt-wake.patch           # DualSense/Bluetooth PS-button wake from s2idle on Salina xHCI (#119)
+50-gpu/ps5-pt-gtt.patch                            # GPU page tables may use system memory when VRAM is full, with an identity IOMMU domain (#127)
+60-display/ps5-override-tmds.patch                 # hdmi.tmds_khz: a max TMDS clock in place of an EDID that under-reports it (niko86c, #133)
+60-display/ps5-hdmi-sink-modes.patch               # VERDE: the sink's own 1440p timings (1440p144); the EDID range limit without a max TMDS clock (PS5-CachyOS)
 # Consolidated Oberon experimental enablement (Linux 7.3.8)
-ps5-oberon-power-fan-hwmon.patch
-ps5-oberon-gpuvm-fence-memory.patch
-ps5-oberon-gfx-ip-lifecycle.patch
-ps5-oberon-acpi-idle.patch
-ps5-oberon-acpi-match-hardening.patch
-ps5-oberon-spcie-icc-lifetime.patch
-ps5-oberon-df-profile-context.patch     # cached DF clock profiles, ownership and lifecycle
-ps5-oberon-gfx-admission.patch          # acknowledge initial GFX request before admitting HOST policy
-ps5-oberon-ttm-dma-lifetime.patch       # SG coverage and backing DMA mapping lifetime
-ps5-oberon-gpuvm-kfd-completion.patch   # checked PASID invalidation and completion propagation
-ps5-oberon-spcie-lifecycle.patch # bounded initialization and ICC/consumer lifetime
-ps5-oberon-salina-lifecycle.patch # Salina SATA and xHCI lifecycle
-ps5-oberon-mts-lifecycle.patch # Salina Ethernet lifecycle, PHY and DMA ownership
-ps5-oberon-pci-config.patch
-ps5-oberon-icc-validation.patch
-ps5-oberon-sata-applicability.patch
-ps5-oberon-telemetry-lifecycle.patch # Oberon telemetry lifecycle and reporting
-ps5-oberon-telemetry-kexec.patch # Oberon telemetry admission after a kexec warm reboot
-ps5-tmr-reclaim.patch          # early TMR discovery and E820 memory reclamation
-ps5-oberon-ariel-lpm.patch      # Ariel USB3 link power management
-ps5-oberon-core-rank.patch      # Oberon core 0 ranked below cores 1-7 for scheduling (ITMT)
+40-mp1/ps5-oberon-power-fan-hwmon.patch
+50-gpu/ps5-oberon-gpuvm-fence-memory.patch
+50-gpu/ps5-oberon-gfx-ip-lifecycle.patch
+10-power/ps5-oberon-acpi-idle.patch
+20-platform/ps5-oberon-acpi-match-hardening.patch
+30-salina/ps5-oberon-spcie-icc-lifetime.patch
+40-mp1/ps5-oberon-df-profile-context.patch         # cached DF clock profiles, ownership and lifecycle
+40-mp1/ps5-oberon-gfx-admission.patch              # acknowledge initial GFX request before admitting HOST policy
+50-gpu/ps5-oberon-ttm-dma-lifetime.patch           # SG coverage and backing DMA mapping lifetime
+50-gpu/ps5-oberon-gpuvm-kfd-completion.patch       # checked PASID invalidation and completion propagation
+30-salina/ps5-oberon-spcie-lifecycle.patch         # bounded initialization and ICC/consumer lifetime
+30-salina/ps5-oberon-salina-lifecycle.patch        # Salina SATA and xHCI lifecycle
+30-salina/ps5-oberon-mts-lifecycle.patch           # Salina Ethernet lifecycle, PHY and DMA ownership
+20-platform/ps5-oberon-pci-config.patch
+30-salina/ps5-oberon-icc-validation.patch
+30-salina/ps5-oberon-sata-applicability.patch
+40-mp1/ps5-oberon-telemetry-lifecycle.patch        # Oberon telemetry lifecycle and reporting
+40-mp1/ps5-oberon-telemetry-kexec.patch           # Oberon telemetry admission after a kexec warm reboot
+20-platform/ps5-tmr-reclaim.patch                  # early TMR discovery and E820 memory reclamation
+30-salina/ps5-oberon-ariel-lpm.patch               # Ariel USB3 link power management
+20-platform/ps5-oberon-core-rank.patch            # Oberon core 0 ranked below cores 1-7 for scheduling (ITMT)
+30-salina/ps5-mts-vlan-rx.patch                    # Ethernet 802.1Q receive (upstream #84)
+20-platform/ps5-viola-cpu-name.patch               # PS5 Pro CPU name (upstream #68)
+20-platform/ps5-platform-style.patch               # kernel coding style, no code change
+30-salina/ps5-salina-style.patch                   # xHCI helper reformatted, SPCIE whitespace, no code change
+40-mp1/ps5-mp1-style.patch                         # kernel coding style, no code change
+40-mp1/ps5-remove-devfreq-gpufreq.patch            # rmux's unused devfreq GPU clock driver
+60-display/ps5-hdmi-style.patch                    # kernel coding style, no code change
+20-platform/ps5-kconfig-optional.patch             # PS5_BUZZER, PS5_LED, PS5_CEC options (default y)
+30-salina/ps5-rtc-to-drivers-rtc.patch             # the clock driver in drivers/rtc as RTC_DRV_PS5
+30-salina/ps5-mts-to-ethernet-sony.patch           # the Ethernet driver in drivers/net/ethernet/sony
+30-salina/ps5-icc-catalog.patch                    # ICC format, services and command names in <linux/ps5/icc.h>, no code change
+20-platform/ps5-hardware-ids.patch                 # PCI, GPU and Salina IDs in <linux/ps5/ids.h>, no code change
+30-salina/ps5-salina-regs.patch                    # Salina glue register map in <linux/ps5/salina.h>, no code change
+20-platform/ps5-research-catalog.patch             # every decoded GameOS value in <linux/ps5/>, no code change
+20-platform/ps5-identity.patch                     # ps5_identity(): which console, set once at boot
+30-salina/ps5-icc-request.patch                    # icc_msg_init()/icc_exchange(): one ICC request builder
+30-salina/ps5-salina-iopoll.patch                  # Salina reset and SATA PHY waits on readl_poll_timeout_atomic()
+30-salina/ps5-icc-shutdown-poll.patch              # ICC polls at power-off/reboot, drops late replies (#83)
+30-salina/ps5-buzzer-stop.patch                    # buzzer pattern stop without deadlock (#83)
+50-gpu/ps5-gfx1013-pasid-flush.patch               # MMIO PASID flush on every GFX1013 ID (#83)
+70-connectivity/ps5-iw620-lk-cleanup.patch         # IW620 link key work cleanup (#83)
+20-platform/ps5-identity-sysfs.patch               # /sys/firmware/ps5: the identity for userspace
+30-salina/ps5-sata-empty-port.patch                # an empty SATA function probes as absent, not -110

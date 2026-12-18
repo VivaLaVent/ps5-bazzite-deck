@@ -1,0 +1,96 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:48:48 +1100
+Subject: [PATCH] PS5: validate Oberon ACPI stub descriptors and LAPIC topology
+
+Check the observed FADT register lengths and GAS descriptors, and require
+unique enabled local APICs and one matching LINT1 NMI per processor before
+activating the existing compatibility path. Preserve the unmatched fallback,
+raw tables, IRQ routing and C1 limit.
+
+diff --git a/arch/x86/kernel/acpi/boot.c b/arch/x86/kernel/acpi/boot.c
+index 22f31c4c7..3ef4bfd11 100644
+--- a/arch/x86/kernel/acpi/boot.c
++++ b/arch/x86/kernel/acpi/boot.c
+@@ -1672,10 +1672,12 @@ static bool __init oberon_table_match(const struct acpi_table_header *t,
+ 	return !sum;
+ }
+ 
+-static bool __init oberon_stub_gas(const struct acpi_generic_address *gas)
++static bool __init oberon_stub_gas(const struct acpi_generic_address *gas,
++				   u8 width, u8 access)
+ {
+ 	return gas->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY &&
+-	       gas->address == 0x9bf60;
++	       gas->address == 0x9bf60 && gas->bit_width == width &&
++	       !gas->bit_offset && gas->access_width == access;
+ }
+ 
+ static bool oberon_fadt_ok __initdata;
+@@ -1690,9 +1692,11 @@ static int __init oberon_match_fadt(struct acpi_table_header *table)
+ 	if (f->flags != 0x13d || f->sci_interrupt != 9 || f->smi_command ||
+ 	    f->pm1a_event_block != 0x9bf60 ||
+ 	    f->pm1a_control_block != 0x9bf60 || f->pm_timer_block != 0x9bf60 ||
+-	    !oberon_stub_gas(&f->xpm1a_event_block) ||
+-	    !oberon_stub_gas(&f->xpm1a_control_block) ||
+-	    !oberon_stub_gas(&f->xpm_timer_block) ||
++	    f->pm1_event_length != 4 || f->pm1_control_length != 2 ||
++	    f->pm_timer_length != 4 || f->pm2_control_length ||
++	    !oberon_stub_gas(&f->xpm1a_event_block, 32, 3) ||
++	    !oberon_stub_gas(&f->xpm1a_control_block, 16, 2) ||
++	    !oberon_stub_gas(&f->xpm_timer_block, 32, 3) ||
+ 	    f->pm1b_event_block || f->pm1b_control_block || f->pm2_control_block ||
+ 	    f->gpe0_block || f->gpe1_block || f->gpe0_block_length ||
+ 	    f->gpe1_block_length || f->xgpe0_block.address || f->xgpe1_block.address ||
+@@ -1709,7 +1713,10 @@ static int __init oberon_match_madt(struct acpi_table_header *table)
+ 	const struct acpi_table_madt *m = (const void *)table;
+ 	const u8 *p = (const u8 *)m + sizeof(*m);
+ 	const u8 *end = (const u8 *)m + 268;
+-	unsigned int lapic = 0, nmi = 0;
++	/* The observed 16-CPU namespace has one enabled LAPIC and LINT1 NMI
++	 * per processor. Count alone is insufficient to identify this layout.
++	 */
++	u32 processors = 0, apics = 0, nmis = 0;
+ 
+ 	if (!oberon_table_match(table, 268, 3) ||
+ 	    m->address != 0xfee00000 || m->flags)
+@@ -1718,16 +1725,33 @@ static int __init oberon_match_madt(struct acpi_table_header *table)
+ 		if (end - p < 2 || p[1] < 2 || p[1] > end - p)
+ 			return -EINVAL;
+ 		if (p[0] == ACPI_MADT_TYPE_LOCAL_APIC &&
+-		    p[1] == sizeof(struct acpi_madt_local_apic))
+-			lapic++;
+-		else if (p[0] == ACPI_MADT_TYPE_LOCAL_APIC_NMI &&
+-			 p[1] == sizeof(struct acpi_madt_local_apic_nmi))
+-			nmi++;
+-		else
++		    p[1] == sizeof(struct acpi_madt_local_apic)) {
++			const struct acpi_madt_local_apic *lapic = (const void *)p;
++
++			if (lapic->processor_id >= 16 || lapic->id >= 16 ||
++			    lapic->lapic_flags != ACPI_MADT_ENABLED ||
++			    (processors & (1U << lapic->processor_id)) ||
++			    (apics & (1U << lapic->id)))
++				return -EINVAL;
++			processors |= 1U << lapic->processor_id;
++			apics |= 1U << lapic->id;
++		} else if (p[0] == ACPI_MADT_TYPE_LOCAL_APIC_NMI &&
++			   p[1] == sizeof(struct acpi_madt_local_apic_nmi)) {
++			const struct acpi_madt_local_apic_nmi *nmi = (const void *)p;
++
++			/* 0x5: active high, edge triggered, as in the matched MADT. */
++			if (nmi->processor_id >= 16 || nmi->lint != 1 ||
++			    nmi->inti_flags != 0x5 ||
++			    (nmis & (1U << nmi->processor_id)))
++				return -EINVAL;
++			nmis |= 1U << nmi->processor_id;
++		} else {
+ 			return -EINVAL;
++		}
+ 		p += p[1];
+ 	}
+-	oberon_madt_ok = lapic == 16 && nmi == 16;
++	oberon_madt_ok = processors == 0xffff && apics == 0xffff &&
++			 nmis == processors;
+ 	return oberon_madt_ok ? 0 : -EINVAL;
+ }
+ 

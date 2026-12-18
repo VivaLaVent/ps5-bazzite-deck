@@ -1,0 +1,476 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:01:38 +1100
+Subject: [PATCH] PS5: amdgpu: checked PASID invalidation and completion
+ propagation
+
+Added in the commit "PS5: revert VRAM eviction priority and improve GPU memory reliability".
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.c
+index 39bff4bb1..0102c4019 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.c
+@@ -763,7 +763,11 @@ void amdgpu_gmc_flush_gpu_tlb(struct amdgpu_device *adev, uint32_t vmid,
+ 	fence = amdgpu_job_submit(job);
+ 	mutex_unlock(&adev->mman.default_entity.lock);
+ 
+-	dma_fence_wait(fence, false);
++	r = dma_fence_wait(fence, false);
++	if (!r)
++		r = dma_fence_get_status(fence);
++	if (r < 0)
++		dev_err(adev->dev, "SDMA GPU TLB flush fence failed (%d)!\n", r);
+ 	dma_fence_put(fence);
+ 
+ 	return;
+@@ -773,6 +777,19 @@ void amdgpu_gmc_flush_gpu_tlb(struct amdgpu_device *adev, uint32_t vmid,
+ 	dev_err(adev->dev, "Error flushing GPU TLB using the SDMA (%d)!\n", r);
+ }
+ 
++/* Preserve the legacy void callback for other GMC implementations. */
++static int amdgpu_gmc_flush_pasid_mmio(struct amdgpu_device *adev, u16 pasid,
++                                      u32 type, bool all_hub, u32 inst)
++{
++	const struct amdgpu_gmc_funcs *funcs = adev->gmc.gmc_funcs;
++
++	if (funcs->flush_gpu_tlb_pasid_checked)
++		return funcs->flush_gpu_tlb_pasid_checked(adev, pasid, type, all_hub, inst);
++	if (funcs->flush_gpu_tlb_pasid)
++		funcs->flush_gpu_tlb_pasid(adev, pasid, type, all_hub, inst);
++	return 0;
++}
++
+ int amdgpu_gmc_flush_gpu_tlb_pasid(struct amdgpu_device *adev, uint16_t pasid,
+ 				   uint32_t flush_type, bool all_hub,
+ 				   uint32_t inst)
+@@ -787,30 +804,31 @@ int amdgpu_gmc_flush_gpu_tlb_pasid(struct amdgpu_device *adev, uint16_t pasid,
+ 	 * A GPU reset should flush all TLBs anyway, so no need to do
+ 	 * this while one is ongoing.
+ 	 */
+-	if (!down_read_trylock(&adev->reset_domain->sem))
++	if (!down_read_trylock(&adev->reset_domain->sem)) {
++		/* On the checked PS5 PASID path a skipped flush must not
++		 * publish completion or authorize DMA unmapping. Do not
++		 * wait for reset while the caller may hold VM/KFD locks. */
++		if (!adev->gmc.flush_pasid_uses_kiq &&
++		    (adev->pdev->device == 0x13FE || adev->pdev->device == 0x13DB ||
++		     adev->pdev->device == 0x13FB) &&
++		    amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3))
++			return -EAGAIN;
+ 		return 0;
++	}
+ 
+ 	if (!adev->gmc.flush_pasid_uses_kiq || !ring->sched.ready) {
+ 
+-		if (!adev->gmc.gmc_funcs->flush_gpu_tlb_pasid) {
+-			r = 0;
+-			goto error_unlock_reset;
++		if (adev->gmc.flush_tlb_needs_extra_type_2) {
++			r = amdgpu_gmc_flush_pasid_mmio(adev, pasid, 2, all_hub, inst);
++			if (r)
++				goto error_unlock_reset;
+ 		}
+-
+-		if (adev->gmc.flush_tlb_needs_extra_type_2)
+-			adev->gmc.gmc_funcs->flush_gpu_tlb_pasid(adev, pasid,
+-								 2, all_hub,
+-								 inst);
+-
+-		if (adev->gmc.flush_tlb_needs_extra_type_0 && flush_type == 2)
+-			adev->gmc.gmc_funcs->flush_gpu_tlb_pasid(adev, pasid,
+-								 0, all_hub,
+-								 inst);
+-
+-		adev->gmc.gmc_funcs->flush_gpu_tlb_pasid(adev, pasid,
+-							 flush_type, all_hub,
+-							 inst);
+-		r = 0;
++		if (adev->gmc.flush_tlb_needs_extra_type_0 && flush_type == 2) {
++			r = amdgpu_gmc_flush_pasid_mmio(adev, pasid, 0, all_hub, inst);
++			if (r)
++				goto error_unlock_reset;
++		}
++		r = amdgpu_gmc_flush_pasid_mmio(adev, pasid, flush_type, all_hub, inst);
+ 	} else {
+ 		/* 2 dwords flush + 8 dwords fence */
+ 		ndw = kiq->pmf->invalidate_tlbs_size + 8;
+@@ -853,11 +871,15 @@ int amdgpu_gmc_flush_gpu_tlb_pasid(struct amdgpu_device *adev, uint16_t pasid,
+ 			r = amdgpu_fence_wait_polling(ring, seq, MAX_KIQ_REG_WAIT);
+ 		}
+ 
+-		if (cnt > MAX_KIQ_REG_TRY) {
++		/* A submitted flush is complete only when its fence is observed. */
++		if (r > 0) {
++			r = 0;
++		} else if (amdgpu_reset_pending(adev->reset_domain)) {
++			r = -EAGAIN;
++		} else {
+ 			dev_err(adev->dev, "timeout waiting for kiq fence\n");
+ 			r = -ETIME;
+-		} else
+-			r = 0;
++		}
+ 	}
+ 
+ error_unlock_reset:
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.h
+index 6ef99a61e..0642ae7d9 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.h
+@@ -158,6 +158,9 @@ struct amdgpu_gmc_funcs {
+ 	void (*flush_gpu_tlb_pasid)(struct amdgpu_device *adev, uint16_t pasid,
+ 				    uint32_t flush_type, bool all_hub,
+ 				    uint32_t inst);
++	/* Optional status-returning PASID invalidation. */
++	int (*flush_gpu_tlb_pasid_checked)(struct amdgpu_device *adev, uint16_t pasid,
++				    uint32_t flush_type, bool all_hub, uint32_t inst);
+ 	/* flush the vm tlb via ring */
+ 	uint64_t (*emit_flush_gpu_tlb)(struct amdgpu_ring *ring, unsigned vmid,
+ 				       uint64_t pd_addr);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index 7a260aecb..9cf5c336d 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -1731,18 +1731,20 @@ int amdgpu_vm_flush_compute_tlb(struct amdgpu_device *adev,
+ 				uint32_t flush_type,
+ 				uint32_t xcc_mask)
+ {
+-	uint64_t tlb_seq = amdgpu_vm_tlb_seq(vm);
++	uint64_t tlb_seq, last_flushed_seq;
+ 	bool all_hub = false;
+ 	int xcc = 0, r = 0;
+ 
+ 	WARN_ON_ONCE(!vm->is_compute_context);
+ 
+-	/*
+-	 * It can be that we race and lose here, but that is extremely unlikely
+-	 * and the worst thing which could happen is that we flush the changes
+-	 * into the TLB once more which is harmless.
+-	 */
+-	if (atomic64_xchg(&vm->kfd_last_flushed_seq, tlb_seq) == tlb_seq)
++	/* An empty instance mask cannot acknowledge an invalidation. */
++	if (!xcc_mask)
++		return -EINVAL;
++
++	/* Do not publish a sequence until its requested flushes succeed. */
++	last_flushed_seq = atomic64_read(&vm->kfd_last_flushed_seq);
++	tlb_seq = amdgpu_vm_tlb_seq(vm);
++	if (last_flushed_seq == tlb_seq)
+ 		return 0;
+ 
+ 	if (adev->family == AMDGPU_FAMILY_AI ||
+@@ -1755,6 +1757,12 @@ int amdgpu_vm_flush_compute_tlb(struct amdgpu_device *adev,
+ 		if (r)
+ 			break;
+ 	}
++	/* If another caller published first, leave its sequence intact.
++	 * A redundant later flush is preferable to skipping unfinished work.
++	 */
++	if (!r)
++		atomic64_cmpxchg(&vm->kfd_last_flushed_seq, last_flushed_seq,
++				 tlb_seq);
+ 	return r;
+ }
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_tlb_fence.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_tlb_fence.c
+index f2f143a6b..b4a5cc4ca 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_tlb_fence.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_tlb_fence.c
+@@ -51,20 +51,26 @@ static const char *amdgpu_tlb_fence_get_timeline_name(struct dma_fence *f)
+ static void amdgpu_tlb_fence_work(struct work_struct *work)
+ {
+ 	struct amdgpu_tlb_fence *f = container_of(work, typeof(*f), work);
+-	int r;
++	int r, dep_status = 0;
+ 
+ 	if (f->dependency) {
+-		dma_fence_wait(f->dependency, false);
++		dep_status = dma_fence_wait(f->dependency, false);
++		if (!dep_status)
++			dep_status = dma_fence_get_status(f->dependency);
+ 		dma_fence_put(f->dependency);
+ 		f->dependency = NULL;
+ 	}
+ 
++	/* Flush even after a failed dependency: updates may be partial. */
+ 	r = amdgpu_gmc_flush_gpu_tlb_pasid(f->adev, f->pasid, 2, true, 0);
+ 	if (r) {
+ 		dev_err(f->adev->dev, "TLB flush failed for PASID %d.\n",
+ 			f->pasid);
+-		dma_fence_set_error(&f->base, r);
++	} else if (dep_status < 0) {
++		r = dep_status;
+ 	}
++	if (r)
++		dma_fence_set_error(&f->base, r);
+ 
+ 	dma_fence_signal(&f->base);
+ 	dma_fence_put(&f->base);
+diff --git a/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c
+index 316abfd84..e1ce643e7 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c
+@@ -232,7 +232,7 @@ static bool gmc_v10_0_get_atc_vmid_pasid_mapping_info(
+  *
+  * Flush the TLB for the requested page table.
+  */
+-static void gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
++static int gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
+ 					     uint32_t vmid, uint32_t vmhub,
+ 					     uint32_t flush_type,
+ 					     bool gfx1013_pasid_path)
+@@ -270,7 +270,7 @@ static void gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
+ 	    (amdgpu_sriov_runtime(adev) || !amdgpu_sriov_vf(adev))) {
+ 		amdgpu_gmc_fw_reg_write_reg_wait(adev, req, ack, inv_req,
+ 						 1 << vmid, GET_INST(GC, 0));
+-		return;
++		return 0;
+ 	}
+ 
+ 	/* This path is needed before KIQ/MES/GFXOFF are set up */
+@@ -289,13 +289,18 @@ static void gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
+ 		for (i = 0; i < adev->usec_timeout; i++) {
+ 			/* a read return value of 1 means semaphore acuqire */
+ 			tmp = RREG32_RLC_NO_KIQ(sem, hub_ip);
+-			if (tmp & 0x1)
++			if ((tmp & 0x1) && (!gfx1013_pasid_path || tmp != ~0U))
+ 				break;
+ 			udelay(1);
+ 		}
+ 
+-		if (i >= adev->usec_timeout)
++		if (i >= adev->usec_timeout) {
+ 			DRM_ERROR("Timeout waiting for sem acquire in VM flush!\n");
++			if (gfx1013_pasid_path) {
++				spin_unlock(&adev->gmc.invalidate_lock);
++				return -ETIMEDOUT;
++			}
++		}
+ 	}
+ 
+ 	WREG32_RLC_NO_KIQ(req, inv_req, hub_ip);
+@@ -311,8 +316,7 @@ static void gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
+ 	/* Wait for ACK with a delay.*/
+ 	for (i = 0; i < adev->usec_timeout; i++) {
+ 		tmp = RREG32_RLC_NO_KIQ(ack, hub_ip);
+-		tmp &= 1 << vmid;
+-		if (tmp)
++		if ((tmp & (1 << vmid)) && (!gfx1013_pasid_path || tmp != ~0U))
+ 			break;
+ 
+ 		udelay(1);
+@@ -324,9 +328,13 @@ static void gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
+ 
+ 	spin_unlock(&adev->gmc.invalidate_lock);
+ 
+-	if (i >= adev->usec_timeout)
++	if (i >= adev->usec_timeout) {
+ 		dev_err(adev->dev, "Timeout waiting for VM flush hub: %d!\n",
+ 			vmhub);
++		if (gfx1013_pasid_path)
++			return -ETIMEDOUT;
++	}
++	return 0;
+ }
+ 
+ static void gmc_v10_0_flush_gpu_tlb(struct amdgpu_device *adev, uint32_t vmid,
+@@ -347,12 +355,12 @@ static void gmc_v10_0_flush_gpu_tlb(struct amdgpu_device *adev, uint32_t vmid,
+  *
+  * Flush the TLB for the requested pasid.
+  */
+-static void gmc_v10_0_flush_gpu_tlb_pasid(struct amdgpu_device *adev,
++static int gmc_v10_0_flush_gpu_tlb_pasid_checked(struct amdgpu_device *adev,
+ 					  uint16_t pasid, uint32_t flush_type,
+ 					  bool all_hub, uint32_t inst)
+ {
+ 	uint16_t queried;
+-	int vmid, i, matched = 0;
++	int vmid, i, r, matched = 0;
+ 	bool gfx1013_pasid_path =
+ 		(adev->pdev->device == 0x13FE || adev->pdev->device == 0x13DB ||
+ 		 adev->pdev->device == 0x13FB) &&
+@@ -369,22 +377,18 @@ static void gmc_v10_0_flush_gpu_tlb_pasid(struct amdgpu_device *adev,
+ 
+ 		if (all_hub) {
+ 			for_each_set_bit(i, adev->vmhubs_mask,
+-					 AMDGPU_MAX_VMHUBS)
+-				if (gfx1013_pasid_path)
+-					gmc_v10_0_flush_gpu_tlb_internal(
+-						adev, vmid, i, flush_type, true);
+-				else
+-					gmc_v10_0_flush_gpu_tlb(
+-						adev, vmid, i, flush_type);
++					 AMDGPU_MAX_VMHUBS) {
++				r = gmc_v10_0_flush_gpu_tlb_internal(
++					adev, vmid, i, flush_type, gfx1013_pasid_path);
++				if (r)
++					return r;
++			}
+ 		} else {
+-			if (gfx1013_pasid_path)
+-				gmc_v10_0_flush_gpu_tlb_internal(
+-					adev, vmid, AMDGPU_GFXHUB(0),
+-					flush_type, true);
+-			else
+-				gmc_v10_0_flush_gpu_tlb(
+-					adev, vmid, AMDGPU_GFXHUB(0),
+-					flush_type);
++			r = gmc_v10_0_flush_gpu_tlb_internal(
++				adev, vmid, AMDGPU_GFXHUB(0),
++				flush_type, gfx1013_pasid_path);
++			if (r)
++				return r;
+ 		}
+ 	}
+ 
+@@ -400,10 +404,21 @@ static void gmc_v10_0_flush_gpu_tlb_pasid(struct amdgpu_device *adev,
+ 			      pasid);
+ 		for (vmid = adev->vm_manager.first_kfd_vmid;
+ 		     vmid < AMDGPU_NUM_VMID; vmid++)
+-			for_each_set_bit(i, adev->vmhubs_mask, AMDGPU_MAX_VMHUBS)
+-				gmc_v10_0_flush_gpu_tlb_internal(adev, vmid, i,
+-								 flush_type, true);
++			for_each_set_bit(i, adev->vmhubs_mask, AMDGPU_MAX_VMHUBS) {
++				r = gmc_v10_0_flush_gpu_tlb_internal(adev, vmid, i,
++								    flush_type, true);
++				if (r)
++					return r;
++			}
+ 	}
++	return 0;
++}
++
++static void gmc_v10_0_flush_gpu_tlb_pasid(struct amdgpu_device *adev,
++					  uint16_t pasid, uint32_t flush_type,
++					  bool all_hub, uint32_t inst)
++{
++	gmc_v10_0_flush_gpu_tlb_pasid_checked(adev, pasid, flush_type, all_hub, inst);
+ }
+ 
+ static uint64_t gmc_v10_0_emit_flush_gpu_tlb(struct amdgpu_ring *ring,
+@@ -596,6 +611,7 @@ static unsigned int gmc_v10_0_get_vbios_fb_size(struct amdgpu_device *adev)
+ static const struct amdgpu_gmc_funcs gmc_v10_0_gmc_funcs = {
+ 	.flush_gpu_tlb = gmc_v10_0_flush_gpu_tlb,
+ 	.flush_gpu_tlb_pasid = gmc_v10_0_flush_gpu_tlb_pasid,
++	.flush_gpu_tlb_pasid_checked = gmc_v10_0_flush_gpu_tlb_pasid_checked,
+ 	.emit_flush_gpu_tlb = gmc_v10_0_emit_flush_gpu_tlb,
+ 	.emit_pasid_mapping = gmc_v10_0_emit_pasid_mapping,
+ 	.get_vm_pde = gmc_v10_0_get_vm_pde,
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c b/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c
+index 3984b2c3b..6d4857592 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c
+@@ -1423,9 +1423,13 @@ static int kfd_ioctl_map_memory_to_gpu(struct file *filep,
+ 	/* Flush TLBs after waiting for the page table updates to complete */
+ 	for (i = 0; i < args->n_devices; i++) {
+ 		peer_pdd = kfd_process_device_data_by_id(p, devices_arr[i]);
+-		if (WARN_ON_ONCE(!peer_pdd))
+-			continue;
+-		kfd_flush_tlb(peer_pdd);
++		if (WARN_ON_ONCE(!peer_pdd)) {
++			err = -EINVAL;
++			break;
++		}
++		err = kfd_flush_tlb(peer_pdd);
++		if (err)
++			break;
+ 	}
+ 	kfree(devices_arr);
+ 
+@@ -1504,16 +1508,26 @@ static int kfd_ioctl_unmap_memory_from_gpu(struct file *filep,
+ 			pr_debug("Sync memory failed, wait interrupted by user signal\n");
+ 			goto sync_memory_failed;
+ 		}
++		/* Complete all required flushes before releasing any DMA mappings.
++		 * n_success still counts completed PTE unmaps; the existing retry
++		 * path repeats synchronization and these checks for every peer. */
++		for (i = 0; i < args->n_devices; i++) {
++			peer_pdd = kfd_process_device_data_by_id(p, devices_arr[i]);
++			if (WARN_ON_ONCE(!peer_pdd)) {
++				err = -EINVAL;
++				goto sync_memory_failed;
++			}
++			err = kfd_flush_tlb(peer_pdd);
++			if (err)
++				goto sync_memory_failed;
++		}
+ 	}
+ 
+-	/* Flush TLBs after waiting for the page table updates to complete */
++	/* Remove DMA mappings only after required flushes succeeded. */
+ 	for (i = 0; i < args->n_devices; i++) {
+ 		peer_pdd = kfd_process_device_data_by_id(p, devices_arr[i]);
+ 		if (WARN_ON_ONCE(!peer_pdd))
+ 			continue;
+-		if (flush_tlb)
+-			kfd_flush_tlb(peer_pdd);
+-
+ 		/* Remove dma mapping after tlb flush to avoid IO_PAGE_FAULT */
+ 		err = amdgpu_amdkfd_gpuvm_dmaunmap_mem(mem, peer_pdd->drm_priv);
+ 		if (err)
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
+index 7b10ba4d1..c219e529a 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
+@@ -1545,7 +1545,10 @@ static int restore_process_queues_nocpsch(struct device_queue_manager *dqm,
+ 				dqm->dev->adev,
+ 				qpd->vmid,
+ 				qpd->page_table_base);
+-		kfd_flush_tlb(pdd);
++		ret = kfd_flush_tlb(pdd);
++		/* Leave eviction flags and queue accounting intact on failure. */
++		if (ret)
++			goto out;
+ 	}
+ 
+ 	/* Take a safe reference to the mm_struct, which may otherwise
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_priv.h b/drivers/gpu/drm/amd/amdkfd/kfd_priv.h
+index ccb7bbde1..3b76e0922 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_priv.h
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_priv.h
+@@ -1602,12 +1602,12 @@ void kfd_signal_poison_consumed_event(struct kfd_node *dev, u32 pasid);
+ void kfd_signal_sigbus_delayed_fn(struct work_struct *work);
+ void kfd_signal_process_terminate_event(struct kfd_process *p);
+ 
+-static inline void kfd_flush_tlb(struct kfd_process_device *pdd)
++static inline int kfd_flush_tlb(struct kfd_process_device *pdd)
+ {
+ 	struct amdgpu_device *adev = pdd->dev->adev;
+ 	struct amdgpu_vm *vm = drm_priv_to_vm(pdd->drm_priv);
+ 
+-	amdgpu_vm_flush_compute_tlb(adev, vm, TLB_FLUSH_HEAVYWEIGHT,
++	return amdgpu_vm_flush_compute_tlb(adev, vm, TLB_FLUSH_HEAVYWEIGHT,
+ 				    pdd->dev->xcc_mask);
+ }
+ 
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_svm.c b/drivers/gpu/drm/amd/amdkfd/kfd_svm.c
+index 94dc5c1c2..6a13c3da2 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_svm.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_svm.c
+@@ -1622,15 +1622,25 @@ svm_range_map_to_gpus(struct svm_range *prange, unsigned long offset,
+ 
+ 		if (fence) {
+ 			r = dma_fence_wait(fence, false);
++			if (!r) {
++				int status = dma_fence_get_status(fence);
++
++				if (status < 0)
++					r = status;
++			}
+ 			dma_fence_put(fence);
+ 			fence = NULL;
+ 			if (r) {
+-				pr_debug("failed %d to dma fence wait\n", r);
++				pr_debug("failed %d to complete SVM map fence\n", r);
+ 				break;
+ 			}
+ 		}
+ 
+-		kfd_flush_tlb(pdd);
++		/* Keep bitmap_mapped conservative; the PTE update may have
++		 * completed even when invalidation did not. */
++		r = kfd_flush_tlb(pdd);
++		if (r)
++			break;
+ 	}
+ 
+ 	return r;

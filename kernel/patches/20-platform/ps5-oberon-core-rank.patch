@@ -1,0 +1,71 @@
+From: Delta <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:55:04 +0000
+Subject: [PATCH] PS5: cpufreq: rank Oberon core 0 below cores 1-7 for
+ scheduling (ITMT)
+
+Firmware holds core 0 (CPUs 0-1) below the other cores by design: GameOS
+keeps its own work there. ps5-cpufreq now gives core 0 a lower ITMT
+preferred-core priority than cores 1-7 and enables ITMT, the mechanism
+amd-pstate uses for preferred cores, so the scheduler places busy threads
+on cores 1-7 first. Scheduler hint only: no SMU message, clock or policy
+change. Oberon only (the Pro and non-Oberon paths return earlier).
+ps5_cpufreq.core_rank=0 keeps every core equal.
+
+diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
+index c249240dd..e71b854fc 100644
+--- a/drivers/cpufreq/ps5-cpufreq.c
++++ b/drivers/cpufreq/ps5-cpufreq.c
+@@ -12,6 +12,7 @@
+ #include <linux/slab.h>
+ #include <linux/tick.h>
+ #include <linux/workqueue.h>
++#include <asm/topology.h>
+ 
+ #define PS5_SMU_MSG_SET_PSTATE		0x0b
+ 
+@@ -423,6 +424,36 @@ static struct cpufreq_driver ps5_cpufreq_driver = {
+ 	.boost_enabled	= false,
+ };
+ 
++/*
++ * Firmware holds core 0 (CPUs 0 and 1) below the others in Universal Mode, by
++ * Sony's design: GameOS keeps its own work there. Rank it lowest so the
++ * scheduler's preferred-core (ITMT) packing puts busy threads on cores 1-7
++ * first. Scheduler hint only: no SMU message, no clock or policy change.
++ * ps5_cpufreq.core_rank=0 leaves every core equal.
++ */
++#define PS5_CORE_PRIO_PREFERRED		100
++#define PS5_CORE_PRIO_CORE0		50
++
++static bool core_rank = true;
++module_param(core_rank, bool, 0444);
++MODULE_PARM_DESC(core_rank, "Rank core 0 below cores 1-7 for the scheduler (default: on)");
++
++static void ps5_core_rank_init(void)
++{
++	int cpu, ret;
++
++	if (!core_rank || !IS_ENABLED(CONFIG_SCHED_MC_PRIO))
++		return;
++	for_each_possible_cpu(cpu)
++		sched_set_itmt_core_prio(topology_core_id(cpu) == 0 ?
++					 PS5_CORE_PRIO_CORE0 : PS5_CORE_PRIO_PREFERRED, cpu);
++	ret = sched_set_itmt_support();
++	if (ret)
++		pr_warn("Oberon: core ranking unavailable: %d\n", ret);
++	else
++		pr_info("Oberon: core 0 ranked below cores 1-7 for scheduling\n");
++}
++
+ static int __init ps5_cpufreq_init(void)
+ {
+ 	struct pci_dev *pdev = NULL;
+@@ -463,6 +494,8 @@ static int __init ps5_cpufreq_init(void)
+ 		cpufreq_unregister_governor(&oberon_governor);
+ 		demand_registered = false;
+ 	}
++	if (!ret)
++		ps5_core_rank_init();
+ 	return ret;
+ }
+ module_init(ps5_cpufreq_init);

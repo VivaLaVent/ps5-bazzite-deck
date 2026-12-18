@@ -1,0 +1,691 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:29:28 +1100
+Subject: [PATCH] PS5: MP1: Oberon telemetry lifecycle and reporting
+
+From the commit "Improve Oberon telemetry lifecycle and integrate platform reporting":
+
+Preserve checked telemetry ownership across ordinary suspend/resume, validate coherent rail samples, and consolidate supported firmware profile checks. Retain explicit experimental peak diagnostics and add admission evidence.
+
+Integrate independent CPU counter and platform inventory collection into ps5-report, with failure isolation and existing report masking. CPU estimates remain conditional or exploratory; unsupported providers remain unavailable.
+
+R14 consolidated kernel built and locally tested on original Oberon. Slim and revised-original qualification, Pro provider compatibility, extended RAS disposition, final resume regression, and production image qualification remain open.
+
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index 17a3a3d1c..56b7c8cb7 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -1392,6 +1392,8 @@ static int clock_pm_event(struct notifier_block *nb, unsigned long action,
+ }
+ static struct notifier_block clock_pm_nb = { .notifier_call = clock_pm_event };
+ 
++static void telemetry_diag_show(struct seq_file *m);
++
+ static int clock_policy_show(struct seq_file *m, void *unused)
+ {
+ 	guard(mutex)(&mp1_mbox_mutex);
+@@ -1420,11 +1422,12 @@ static int clock_policy_show(struct seq_file *m, void *unused)
+ 		   clock_gpu_boot_rejects, clock_gpu_boot_ack_mhz,
+ 		   clock_gpu_boot_first_rejected, clock_gpu_boot_first_recovered);
+ 	seq_printf(m, "adaptive_power_enabled %d\n", oberon_adaptive_power);
++	telemetry_diag_show(m);
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(clock_policy);
+ 
+-static bool clock_candidate(void)
++static bool mp1_oberon_platform(void)
+ {
+ 	struct pci_dev *gpu = NULL, *southbridge;
+ 	bool candidate = false;
+@@ -1446,6 +1449,11 @@ static bool clock_candidate(void)
+ 	return candidate;
+ }
+ 
++static bool clock_candidate(void)
++{
++	return mp1_oberon_platform();
++}
++
+ static void clock_enable(int exit_ret)
+ {
+ 	u32 mhz;
+@@ -1668,6 +1676,7 @@ void ps5_mp1_viola_init(void)
+ 
+ 	pr_info("Set BAPM params (Viola)\n");
+ 	mp1_set_bapm_param_set_all(mp1_viola_bapm_param_set());
++	pr_info("Oberon telemetry: platform=viola profile=unqualified; rail reporting not enabled\n");
+ }
+ EXPORT_SYMBOL(ps5_mp1_viola_init);
+ 
+@@ -1728,6 +1737,8 @@ static struct miscdevice mp1_misc_device = {
+ /* Rail reporting; no clock, voltage or BAPM policy changes. */
+ 
+ 
++#define MP1_TELEMETRY_DRIVER_IF 8
++#define MP1_TELEMETRY_GET_DRIVER_IF 0x03
+ #define MP1_TELEMETRY_START 0x1b
+ #define MP1_TELEMETRY_STOP  0x1c
+ #define MP1_TELEMETRY_BASE  0x3b109b0
+@@ -1736,7 +1747,15 @@ static struct miscdevice mp1_misc_device = {
+ /* All state and SMN reads are serialized by the existing MP1 mutex. */
+ static struct device *mp1_hwmon;
+ static bool telemetry_supported;
+-static bool telemetry_owned, telemetry_uncertain, telemetry_restart;
++static bool telemetry_owned, telemetry_uncertain;
++enum telemetry_restart_mode {
++	TELEMETRY_RESTART_NONE,
++	TELEMETRY_RESTART_SUSPEND,
++	TELEMETRY_RESTART_HIBERNATE,
++	TELEMETRY_RESTART_RESTORE,
++};
++static enum telemetry_restart_mode telemetry_restart;
++static u32 telemetry_smu_version, telemetry_driver_if;
+ static bool telemetry_notifiers;
+ struct mp1_rail_sample {
+ 	u32 raw[3];
+@@ -1842,46 +1861,181 @@ static int telemetry_scale(u32 raw, u32 scale, u32 limit, long *val)
+ 	return 0;
+ }
+ 
++/* Temporary T1 qualification counters: boot cumulative, under MP1 mutex.
++ * Classify the existing decision only; never read or alter firmware here.
++ */
++enum telemetry_diag_reason {
++	TEL_DIAG_UNAVAILABLE,
++	TEL_DIAG_READ_FIRST,
++	TEL_DIAG_READ_SECOND,
++	TEL_DIAG_TORN,
++	TEL_DIAG_SCALE_POWER,
++	TEL_DIAG_SCALE_VOLTAGE,
++	TEL_DIAG_SCALE_CURRENT,
++	TEL_DIAG_ZERO_VOLTAGE,
++	TEL_DIAG_CONSISTENCY,
++	TEL_DIAG_FIRST_CHANGE,
++	TEL_DIAG_STALE,
++	TEL_DIAG_SAMPLE_OK,
++	TEL_DIAG_WIDE_CONSISTENCY_OK,
++	TEL_DIAG_CACHE_HIT,
++	TEL_DIAG_COUNT,
++};
++static const char * const telemetry_diag_names[] = {
++	[TEL_DIAG_UNAVAILABLE] = "unavailable",
++	[TEL_DIAG_READ_FIRST] = "read_first",
++	[TEL_DIAG_READ_SECOND] = "read_second",
++	[TEL_DIAG_TORN] = "torn",
++	[TEL_DIAG_SCALE_POWER] = "scale_power",
++	[TEL_DIAG_SCALE_VOLTAGE] = "scale_voltage",
++	[TEL_DIAG_SCALE_CURRENT] = "scale_current",
++	[TEL_DIAG_ZERO_VOLTAGE] = "zero_voltage",
++	[TEL_DIAG_CONSISTENCY] = "consistency",
++	[TEL_DIAG_FIRST_CHANGE] = "first_change",
++	[TEL_DIAG_STALE] = "stale",
++	[TEL_DIAG_SAMPLE_OK] = "sample_ok",
++	[TEL_DIAG_WIDE_CONSISTENCY_OK] = "wide_consistency_ok",
++	[TEL_DIAG_CACHE_HIT] = "cache_hit",
++};
++static u64 telemetry_diag[2][3][TEL_DIAG_COUNT];
++
++struct telemetry_mismatch {
++	long vals[3];
++	u64 last_uw, max_uw;
++};
++static struct telemetry_mismatch telemetry_mismatches[2][3];
++
++static int telemetry_diag_owner(void)
++{
++	return clock_owner == CLOCK_OWNER_HOST ? 0 :
++	       clock_owner == CLOCK_OWNER_BOOST ? 1 : 2;
++}
++
++static void telemetry_diag_mismatch(int rail, const long vals[3], u64 difference)
++{
++	struct telemetry_mismatch *m = &telemetry_mismatches[rail][telemetry_diag_owner()];
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	memcpy(m->vals, vals, sizeof(m->vals));
++	m->last_uw = difference;
++	if (difference > m->max_uw)
++		m->max_uw = difference;
++}
++
++static void telemetry_diag_note(int rail, enum telemetry_diag_reason reason)
++{
++	int owner = telemetry_diag_owner();
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	telemetry_diag[rail][owner][reason]++;
++}
++
++static void telemetry_diag_show(struct seq_file *m)
++{
++	static const char * const rails[] = { "gfx", "cpu" };
++	static const char * const owners[] = { "host", "boost", "unknown" };
++	int rail, owner, reason;
++	bool cached_clock;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	seq_printf(m, "telemetry_owned %u\ntelemetry_uncertain %u\n",
++		   (unsigned int)telemetry_owned,
++		   (unsigned int)telemetry_uncertain);
++	seq_printf(m, "telemetry_smu_version 0x%08x\ntelemetry_driver_if %u\n",
++		   telemetry_smu_version, telemetry_driver_if);
++	/* Observe only the existing hwmon getter cache; never issue a query
++	 * here. This is a recent observation, not a synchronous clock read. */
++	cached_clock = gfx_clock_attempted && gfx_clock_valid &&
++		       !gfx_clock_blocked && !clock_faulted && !clock_suspended &&
++		       telemetry_owned && !telemetry_uncertain &&
++		       time_before(jiffies, gfx_clock_next);
++	seq_printf(m, "telemetry_cached_gfx_clock_valid %u\n",
++		   (unsigned int)cached_clock);
++	if (cached_clock)
++		seq_printf(m, "telemetry_cached_gfx_clock_mhz %u\n",
++			   gfx_clock_mhz);
++	for (rail = 0; rail < 2; rail++) {
++		for (owner = 0; owner < 3; owner++) {
++			struct telemetry_mismatch *d = &telemetry_mismatches[rail][owner];
++
++			for (reason = 0; reason < TEL_DIAG_COUNT; reason++)
++				seq_printf(m, "tel_%s_%s_%s %llu\n", rails[rail],
++					   owners[owner], telemetry_diag_names[reason],
++					   telemetry_diag[rail][owner][reason]);
++			seq_printf(m, "tel_%s_%s_last_mismatch_uw %llu\n", rails[rail], owners[owner], d->last_uw);
++			seq_printf(m, "tel_%s_%s_max_mismatch_uw %llu\n", rails[rail], owners[owner], d->max_uw);
++			seq_printf(m, "tel_%s_%s_last_rejected_power_uw %ld\n", rails[rail], owners[owner], d->vals[0]);
++			seq_printf(m, "tel_%s_%s_last_rejected_voltage_mv %ld\n", rails[rail], owners[owner], d->vals[1]);
++			seq_printf(m, "tel_%s_%s_last_rejected_current_ma %ld\n", rails[rail], owners[owner], d->vals[2]);
++		}
++	}
++}
++
+ static int telemetry_sample(int rail, long vals[3])
+ {
+ 	struct mp1_rail_sample *s = &telemetry_samples[rail];
+ 	u32 raw[3], again[3];
+ 	u64 product, difference;
++	bool wide_consistency;
+ 	int ret;
+ 
+ 	lockdep_assert_held(&mp1_mbox_mutex);
+-	if (!telemetry_owned || telemetry_uncertain)
++	if (!telemetry_owned || telemetry_uncertain) {
++		telemetry_diag_note(rail, TEL_DIAG_UNAVAILABLE);
+ 		return -ENODATA;
++	}
+ 	ret = telemetry_read_raw(rail, raw);
+-	if (ret)
++	if (ret) {
++		telemetry_diag_note(rail, TEL_DIAG_READ_FIRST);
+ 		goto invalid;
++	}
+ 	ret = telemetry_read_raw(rail, again);
+-	if (ret)
++	if (ret) {
++		telemetry_diag_note(rail, TEL_DIAG_READ_SECOND);
+ 		goto invalid;
++	}
+ 	/* Reject a torn sample rather than interpreting it as a sensor value. */
+ 	if (memcmp(raw, again, sizeof(raw))) {
++		telemetry_diag_note(rail, TEL_DIAG_TORN);
+ 		ret = -EAGAIN;
+ 		goto invalid;
+ 	}
+ 	ret = telemetry_scale(raw[0], 1000000, 250000000, &vals[0]);
+-	if (ret)
++	if (ret) {
++		telemetry_diag_note(rail, TEL_DIAG_SCALE_POWER);
+ 		goto invalid;
++	}
+ 	ret = telemetry_scale(raw[1], 1000, 2000, &vals[1]);
+-	if (ret)
++	if (ret) {
++		telemetry_diag_note(rail, TEL_DIAG_SCALE_VOLTAGE);
+ 		goto invalid;
++	}
+ 	ret = telemetry_scale(raw[2], 1000, 250000, &vals[2]);
+-	if (ret)
++	if (ret) {
++		telemetry_diag_note(rail, TEL_DIAG_SCALE_CURRENT);
+ 		goto invalid;
++	}
+ 	if (!vals[1]) {
++		telemetry_diag_note(rail, TEL_DIAG_ZERO_VOLTAGE);
+ 		ret = -ENODATA;
+ 		goto invalid;
+ 	}
+-	/* mV * mA = uW. Loose consistency check, not a calibration. */
++	/* mV * mA = uW. Qualification tolerance, not a calibration. */
+ 	product = (u64)vals[1] * vals[2];
+ 	difference = product > vals[0] ? product - vals[0] : vals[0] - product;
+-	if (difference > (u64)vals[0] / 20 + 100000) {
+-		ret = -ENODATA;
+-		goto invalid;
++	/* Independent firmware fields can disagree at
++	 * normal transitions. Retain the old limit as an attribution
++	 * threshold, but reject tuples beyond 15% + 0.1 W.
++	 * Never synthesize power from voltage and current. */
++	wide_consistency = difference > (u64)vals[0] / 20 + 100000;
++	if (difference > (u64)vals[0] * 15 / 100 + 100000) {
++		telemetry_diag_note(rail, TEL_DIAG_CONSISTENCY);
++		telemetry_diag_mismatch(rail, vals, difference);
++		/* Do not publish this tuple or renew its freshness. Preserve
++		 * the last accepted observation so a later coherent, changed
++		 * tuple can recover without an artificial first-sample loss. */
++		telemetry_cache[rail].valid = false;
++		return -ENODATA;
+ 	}
+ 	if (!s->seen || memcmp(s->raw, raw, sizeof(raw))) {
+ 		s->changed_once = s->seen;
+@@ -1890,9 +2044,18 @@ static int telemetry_sample(int rail, long vals[3])
+ 		memcpy(s->raw, raw, sizeof(raw));
+ 	}
+ 	/* No firmware sequence number: require observed change, not just reads. */
+-	if (!s->changed_once || time_after(jiffies, s->changed +
+-					msecs_to_jiffies(MP1_TELEMETRY_FRESH_MS)))
++	if (!s->changed_once) {
++		telemetry_diag_note(rail, TEL_DIAG_FIRST_CHANGE);
+ 		return -ENODATA;
++	}
++	if (time_after(jiffies, s->changed +
++		       msecs_to_jiffies(MP1_TELEMETRY_FRESH_MS))) {
++		telemetry_diag_note(rail, TEL_DIAG_STALE);
++		return -ENODATA;
++	}
++	if (wide_consistency)
++		telemetry_diag_note(rail, TEL_DIAG_WIDE_CONSISTENCY_OK);
++	telemetry_diag_note(rail, TEL_DIAG_SAMPLE_OK);
+ 	return 0;
+ invalid:
+ 	memset(s, 0, sizeof(*s));
+@@ -1910,11 +2073,14 @@ static int telemetry_hwmon_sample_locked(int rail, long vals[3])
+ 	int ret;
+ 
+ 	lockdep_assert_held(&mp1_mbox_mutex);
+-	if (!telemetry_owned || telemetry_uncertain)
++	if (!telemetry_owned || telemetry_uncertain) {
++		telemetry_diag_note(rail, TEL_DIAG_UNAVAILABLE);
+ 		return -ENODATA;
++	}
+ 	if (c->valid && time_before(jiffies, c->expires) && s->changed_once &&
+ 	    !time_after(jiffies, s->changed + msecs_to_jiffies(MP1_TELEMETRY_FRESH_MS))) {
+ 		memcpy(vals, c->vals, sizeof(c->vals));
++		telemetry_diag_note(rail, TEL_DIAG_CACHE_HIT);
+ 		return 0;
+ 	}
+ 	c->valid = false;
+@@ -2158,7 +2324,53 @@ static DEVICE_ATTR_RO(df_clock_profile_cached);
+ static DEVICE_ATTR_RO(df_fclk_profile_cached_mhz);
+ static DEVICE_ATTR_RO(df_uclk_profile_cached_mhz);
+ static DEVICE_ATTR_RO(df_clock_profile_context_cached);
++/* Native report candidates F-030/F-061: max-hold P/V/I and combined power.
++ * Units and reset epoch are not yet qualified on Linux. Keep raw binary32
++ * separate from standard hwmon readings; no clear or mailbox operation.
++ * Explicit root-only snapshot, no polling; refuse busy or unknown ownership.
++ */
++static bool telemetry_profile_supported(u32 version);
++
++static ssize_t telemetry_peak_raw_show(struct device *dev,
++                                      struct device_attribute *attr, char *buf)
++{
++	static const u8 reg[] = { 47, 48, 49, 53, 54, 55, 32 };
++	u32 first[ARRAY_SIZE(reg)], second[ARRAY_SIZE(reg)];
++	int i, ret;
++	ssize_t len = 0;
++
++	if (!mutex_trylock(&mp1_mbox_mutex))
++		return -EAGAIN;
++	if (!telemetry_supported || !telemetry_owned || telemetry_uncertain ||
++	    mp1_viola || telemetry_driver_if != MP1_TELEMETRY_DRIVER_IF ||
++	    !telemetry_profile_supported(telemetry_smu_version)) {
++		ret = -ENODATA;
++		goto out;
++	}
++	for (i = 0; i < ARRAY_SIZE(reg); i++) {
++		ret = pcirc_smn_read(0x3b10900 + reg[i] * 4, &first[i]);
++		if (ret)
++			goto out;
++	}
++	for (i = 0; i < ARRAY_SIZE(reg); i++) {
++		ret = pcirc_smn_read(0x3b10900 + reg[i] * 4, &second[i]);
++		if (ret)
++			goto out;
++	}
++	len = sysfs_emit(buf, "schema=1 smu=0x%08x interface=%u epoch=unknown\n",
++			 telemetry_smu_version, telemetry_driver_if);
++	for (i = 0; i < ARRAY_SIZE(reg); i++)
++		len += sysfs_emit_at(buf, len, "c2pmsg_%u first=0x%08x second=0x%08x\n",
++				     reg[i], first[i], second[i]);
++	ret = len;
++out:
++	mutex_unlock(&mp1_mbox_mutex);
++	return ret;
++}
++static DEVICE_ATTR(telemetry_peak_raw, 0400, telemetry_peak_raw_show, NULL);
++
+ static struct attribute *telemetry_extra_attrs[] = {
++	&dev_attr_telemetry_peak_raw.attr,
+ 	&dev_attr_df_clock_profile.attr,
+ 	&dev_attr_df_clock_profile_cached.attr,
+ 	&dev_attr_df_fclk_profile_cached_mhz.attr,
+@@ -2179,51 +2391,104 @@ static const struct hwmon_chip_info telemetry_chip = {
+ 	.info = telemetry_channels,
+ };
+ 
+-static int telemetry_start(void)
++/* Firmware protocol qualification is separate from clock policy admission. */
++static bool telemetry_profile_supported(u32 version)
++{
++	return version == 0x00335a00 || version == 0x004a1400;
++}
++
++static int telemetry_start(enum telemetry_restart_mode mode)
+ {
+ 	struct mp1_msg msg = {};
+-	u32 raw[3];
++	u32 raw[3], first[2][3], version;
++	bool retained = false;
+ 	int rail, pass, ret;
+ 
+ 	guard(mutex)(&mp1_mbox_mutex);
+-	if (telemetry_uncertain || telemetry_owned)
++	/* A restart is a single-use permission from our acknowledged STOP,
++	 * not a second cold acquisition of the report provider.
++	 */
++	if (mode != TELEMETRY_RESTART_NONE) {
++		enum telemetry_restart_mode pending = telemetry_restart;
++
++		telemetry_restart = TELEMETRY_RESTART_NONE;
++		if (pending == TELEMETRY_RESTART_NONE)
++			return 0;
++		if (pending != mode)
++			return -EBUSY;
++	} else if (telemetry_restart != TELEMETRY_RESTART_NONE) {
+ 		return -EBUSY;
++	}
++	if (telemetry_uncertain || telemetry_owned) {
++		pr_warn("Oberon telemetry: start stage=ownership owned=%u uncertain=%u\n",
++			(unsigned int)telemetry_owned, (unsigned int)telemetry_uncertain);
++		return -EBUSY;
++	}
+ 	/* Known firmware candidates; interface and ownership checks still apply. */
+ 	ret = mp1fw_sendmsg_locked(&msg, PPSMC_MSG_GetSmuVersion);
+-	if (ret)
++	if (ret) {
++		pr_warn("Oberon telemetry: start stage=smu-version ret=%d\n", ret);
+ 		return ret;
+-	switch (msg.resp_val) {
+-	case 0x00335a00: /* Original Oberon */
+-	case 0x004a1400: /* Slim candidate */
+-		break;
+-	default:
++	}
++	version = msg.resp_val;
++	if (mode == TELEMETRY_RESTART_NONE)
++		pr_info("Oberon telemetry: profile-candidate smu=0x%08x\n", version);
++	if (mode != TELEMETRY_RESTART_NONE && version != telemetry_smu_version) {
++		pr_warn("Oberon telemetry: firmware changed across suspend\n");
++		return -EOPNOTSUPP;
++	}
++	if (!telemetry_profile_supported(version)) {
+ 		pr_warn("Oberon telemetry: unsupported SMU firmware 0x%08x\n",
+ 			msg.resp_val);
+ 		return -EOPNOTSUPP;
+ 	}
+ 	msg = (struct mp1_msg){};
+-	ret = mp1fw_sendmsg_locked(&msg, 0x03); /* GetDriverIfVersion */
+-	if (ret || msg.resp_val != 8)
++	ret = mp1fw_sendmsg_locked(&msg, MP1_TELEMETRY_GET_DRIVER_IF);
++	if (ret || msg.resp_val != MP1_TELEMETRY_DRIVER_IF) {
++		pr_warn("Oberon telemetry: start stage=driver-if ret=%d interface=%u\n",
++			ret, msg.resp_val);
+ 		return ret ?: -EOPNOTSUPP;
+-	/* Zero readings alone cannot prove ownership. Refuse existing reports;
+-	 * opt-in is restricted to the tested, dedicated Linux configuration.
++	}
++	/* Cold acquisition and hibernation/restore still require zero reports.
++	 * An acknowledged STOP in this ordinary suspend cycle permits retained
++	 * data, but changing reports remain ambiguous. Stable words alone do
++	 * not prove inactivity; the paired STOP acknowledgement is essential.
+ 	 */
+ 	for (pass = 0; pass < 2; pass++) {
+ 		for (rail = 0; rail < 2; rail++) {
+ 			ret = telemetry_read_raw(rail, raw);
+-			if (ret)
++			if (ret) {
++				pr_warn("Oberon telemetry: start stage=buffer-read pass=%d rail=%d ret=%d\n",
++					pass, rail, ret);
+ 				return ret;
+-			if (raw[0] || raw[1] || raw[2])
++			}
++			if (mode == TELEMETRY_RESTART_SUSPEND) {
++				if (!pass)
++					memcpy(first[rail], raw, sizeof(raw));
++				else if (memcmp(first[rail], raw, sizeof(raw))) {
++					pr_warn("Oberon telemetry: restart refused: report changed rail=%d\n",
++						rail);
++					return -EBUSY;
++				}
++				retained |= raw[0] || raw[1] || raw[2];
++			} else if (raw[0] || raw[1] || raw[2]) {
++				pr_warn("Oberon telemetry: start stage=buffer-nonzero pass=%d rail=%d mask=0x%x\n",
++					pass, rail, (raw[0] ? 1U : 0U) |
++					(raw[1] ? 2U : 0U) | (raw[2] ? 4U : 0U));
+ 				return -EBUSY;
++			}
+ 		}
+ 		if (!pass)
+ 			msleep(25);
+ 	}
++	if (retained)
++		pr_info("Oberon telemetry: paired restart with stable retained reports\n");
+ 	msg = (struct mp1_msg){ .arg = 0x41 };
+ 	ret = mp1fw_sendmsg_locked(&msg, MP1_TELEMETRY_START);
+ 	if (ret) {
+ 		/* Timeout/error after submission leaves firmware state ambiguous. */
+ 		telemetry_uncertain = true;
++		pr_warn("Oberon telemetry: start stage=start-command ret=%d\n", ret);
+ 		return ret;
+ 	}
+ 	memset(telemetry_samples, 0, sizeof(telemetry_samples));
+@@ -2231,17 +2496,21 @@ static int telemetry_start(void)
+ 	df_clock_invalidate_locked();
+ 	gfx_clock_valid = false;
+ 	gfx_clock_attempted = false;
++	telemetry_smu_version = version;
++	telemetry_driver_if = MP1_TELEMETRY_DRIVER_IF; /* checked above */
+ 	telemetry_owned = true;
+-	pr_info("Oberon telemetry: reporting start acknowledged\n");
++	pr_info("Oberon telemetry: reporting %s acknowledged\n",
++		mode == TELEMETRY_RESTART_NONE ? "start" : "restart");
+ 	return 0;
+ }
+ 
+-static int telemetry_stop(void)
++static int telemetry_stop(enum telemetry_restart_mode mode)
+ {
+ 	struct mp1_msg msg = {};
+ 	int ret;
+ 
+ 	guard(mutex)(&mp1_mbox_mutex);
++	telemetry_restart = TELEMETRY_RESTART_NONE;
+ 	df_clock_invalidate_locked();
+ 	gfx_clock_valid = false;
+ 	gfx_clock_attempted = false;
+@@ -2257,6 +2526,7 @@ static int telemetry_stop(void)
+ 		telemetry_uncertain = true;
+ 		pr_warn("Oberon telemetry: stop failed: %d; state unknown\n", ret);
+ 	} else {
++		telemetry_restart = mode;
+ 		pr_info("Oberon telemetry: reporting stop acknowledged\n");
+ 	}
+ 	return ret;
+@@ -2269,29 +2539,30 @@ static int telemetry_pm_event(struct notifier_block *nb, unsigned long action,
+ 
+ 	switch (action) {
+ 	case PM_SUSPEND_PREPARE:
++		ret = telemetry_stop(TELEMETRY_RESTART_SUSPEND);
++		break;
+ 	case PM_HIBERNATION_PREPARE:
++		ret = telemetry_stop(TELEMETRY_RESTART_HIBERNATE);
++		break;
+ 	case PM_RESTORE_PREPARE:
+-		/* Read state while holding the same mutex as sysfs readers. */
+-		mutex_lock(&mp1_mbox_mutex);
+-		telemetry_restart = telemetry_owned;
+-		mutex_unlock(&mp1_mbox_mutex);
+-		ret = telemetry_stop();
+-		if (ret) {
+-			telemetry_restart = false;
+-			return notifier_from_errno(ret);
+-		}
++		ret = telemetry_stop(TELEMETRY_RESTART_RESTORE);
+ 		break;
+ 	case PM_POST_SUSPEND:
++		ret = telemetry_start(TELEMETRY_RESTART_SUSPEND);
++		goto post;
+ 	case PM_POST_HIBERNATION:
++		ret = telemetry_start(TELEMETRY_RESTART_HIBERNATE);
++		goto post;
+ 	case PM_POST_RESTORE:
+-		if (telemetry_restart) {
+-			telemetry_restart = false;
+-			ret = telemetry_start();
+-			if (ret)
+-				pr_warn("Oberon telemetry: resume start refused: %d\n", ret);
+-		}
+-		break;
++		ret = telemetry_start(TELEMETRY_RESTART_RESTORE);
++		goto post;
++	default:
++		return NOTIFY_OK;
+ 	}
++	return ret ? notifier_from_errno(ret) : NOTIFY_OK;
++post:
++	if (ret)
++		pr_warn("Oberon telemetry: resume start refused: %d\n", ret);
+ 	return NOTIFY_OK;
+ }
+ static struct notifier_block telemetry_pm_nb = { .notifier_call = telemetry_pm_event };
+@@ -2299,57 +2570,72 @@ static struct notifier_block telemetry_pm_nb = { .notifier_call = telemetry_pm_e
+ static int telemetry_reboot_event(struct notifier_block *nb, unsigned long action,
+ 				  void *unused)
+ {
+-	telemetry_stop();
++	telemetry_stop(TELEMETRY_RESTART_NONE);
+ 	return NOTIFY_DONE;
+ }
+ static struct notifier_block telemetry_reboot_nb = { .notifier_call = telemetry_reboot_event };
+ 
++static void telemetry_enable_existing_power_policy(void)
++{
++	/* Every matching non-Pro board with the known rail protocol may use
++	 * the experimental allowance range. Stock remains the default.
++	 * Thermal retention qualification is independent of that range. */
++	if (ps5_mp1_autonomous_available()) {
++		guard(mutex)(&mp1_mbox_mutex);
++		clock_power_limit_mw = GFX_ALLOWANCE_EXPERIMENTAL_MAX_MW;
++		if (oberon_graphics_max_mw > clock_power_limit_mw) {
++			pr_warn("Oberon: requested allowance clamped to %u mW on this board\n",
++				clock_power_limit_mw);
++			oberon_graphics_max_mw = clock_power_limit_mw;
++		}
++		WRITE_ONCE(clock_power_tuning, true);
++		pr_info("Oberon: checked power policy available, ceiling %u mW\n",
++			clock_power_limit_mw);
++	}
++}
++
+ static void telemetry_init(void)
+ {
++	const char *stage;
+ 	int ret;
+ 
+ 	/* IDs alone cannot qualify the telemetry protocol. telemetry_start()
+ 	 * still requires the exact known SMU/interface profile, idle report
+ 	 * buffer and acknowledged ownership before publishing any sensors. */
+-	if (!clock_candidate() || mp1_viola)
++	if (!mp1_oberon_platform() || mp1_viola) {
++		pr_info("Oberon telemetry: admission result=skipped stage=platform ret=%d\n",
++			-EOPNOTSUPP);
+ 		return;
++	}
++	stage = "pm-notifier";
+ 	ret = register_pm_notifier(&telemetry_pm_nb);
+ 	if (ret)
+ 		goto fail;
++	stage = "reboot-notifier";
+ 	ret = register_reboot_notifier(&telemetry_reboot_nb);
+ 	if (ret) {
+ 		unregister_pm_notifier(&telemetry_pm_nb);
+ 		goto fail;
+ 	}
+ 	telemetry_notifiers = true;
+-	ret = telemetry_start();
++	stage = "report-start";
++	ret = telemetry_start(TELEMETRY_RESTART_NONE);
+ 	if (ret)
+ 		goto fail;
++	stage = "hwmon-register";
+ 	mp1_hwmon = hwmon_device_register_with_info(mp1_misc_device.this_device,
+ 						   "oberon_rails", NULL,
+ 						   &telemetry_chip, telemetry_extra_groups);
+ 	if (IS_ERR(mp1_hwmon)) {
+ 		ret = PTR_ERR(mp1_hwmon);
+ 		mp1_hwmon = NULL;
+-		telemetry_stop();
++		telemetry_stop(TELEMETRY_RESTART_NONE);
+ 		goto fail;
+ 	}
+ 	WRITE_ONCE(telemetry_supported, true);
+-	/* Every matching non-Pro board with the known rail protocol may use
+-	 * the experimental allowance range. Stock remains the default.
+-	 * Thermal retention qualification is independent of that range. */
+-	if (ps5_mp1_autonomous_available()) {
+-		guard(mutex)(&mp1_mbox_mutex);
+-		clock_power_limit_mw = GFX_ALLOWANCE_EXPERIMENTAL_MAX_MW;
+-		if (oberon_graphics_max_mw > clock_power_limit_mw) {
+-			pr_warn("Oberon: requested allowance clamped to %u mW on this board\n",
+-				clock_power_limit_mw);
+-			oberon_graphics_max_mw = clock_power_limit_mw;
+-		}
+-		WRITE_ONCE(clock_power_tuning, true);
+-		pr_info("Oberon: checked power policy available, ceiling %u mW\n",
+-			clock_power_limit_mw);
+-	}
++	pr_info("Oberon telemetry: admission result=registered smu=0x%08x interface=%u\n",
++		telemetry_smu_version, telemetry_driver_if);
++	telemetry_enable_existing_power_policy();
+ 	return;
+ fail:
+ 	/* Keep notifiers if state is ambiguous so suspend fails closed. */
+@@ -2358,6 +2644,8 @@ static void telemetry_init(void)
+ 		unregister_pm_notifier(&telemetry_pm_nb);
+ 		telemetry_notifiers = false;
+ 	}
++	pr_warn("Oberon telemetry: admission result=disabled stage=%s ret=%d uncertain=%u\n",
++		stage, ret, (unsigned int)telemetry_uncertain);
+ 	pr_warn("Oberon telemetry unavailable: %d\n", ret);
+ }
+ 
+@@ -2370,7 +2658,7 @@ static void telemetry_exit(void)
+ 	if (mp1_hwmon)
+ 		hwmon_device_unregister(mp1_hwmon);
+ 	if (telemetry_owned)
+-		telemetry_stop();
++		telemetry_stop(TELEMETRY_RESTART_NONE);
+ }
+ #else
+ bool ps5_mp1_rail_monitor_supported(void)
+@@ -2385,7 +2673,12 @@ int ps5_mp1_read_gfxclk_cached(u32 *mhz)
+ {
+ 	return -EOPNOTSUPP;
+ }
+-static inline void telemetry_init(void) { }
++static void telemetry_diag_show(struct seq_file *m) { }
++static inline void telemetry_init(void)
++{
++	pr_info("Oberon telemetry: admission result=skipped stage=hwmon-config ret=%d\n",
++		-EOPNOTSUPP);
++}
+ static inline void telemetry_exit(void) { }
+ #endif
+ 

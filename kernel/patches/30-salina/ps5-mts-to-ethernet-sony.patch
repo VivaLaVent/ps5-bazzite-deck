@@ -1,0 +1,121 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 07:46:45 +0000
+Subject: [PATCH] PS5: Ethernet: move the MTS driver to
+ drivers/net/ethernet/sony
+
+The PS5's Ethernet controller driver (mts) is a MAC driver with its own
+PHY handling, and does not use phylib, yet it lived under
+drivers/net/phy/mts behind PHYLIB. It moves to a new Sony vendor
+directory, drivers/net/ethernet/sony, behind NET_VENDOR_SONY (default
+y). The option keeps its name, CONFIG_MTS, and the module is still
+called mts. With the defaults the kernel is unchanged.
+
+diff --git a/drivers/net/ethernet/Kconfig b/drivers/net/ethernet/Kconfig
+index 8581ccba1..aff0d6f31 100644
+--- a/drivers/net/ethernet/Kconfig
++++ b/drivers/net/ethernet/Kconfig
+@@ -174,6 +174,7 @@ source "drivers/net/ethernet/sis/Kconfig"
+ source "drivers/net/ethernet/sfc/Kconfig"
+ source "drivers/net/ethernet/smsc/Kconfig"
+ source "drivers/net/ethernet/socionext/Kconfig"
++source "drivers/net/ethernet/sony/Kconfig"
+ source "drivers/net/ethernet/spacemit/Kconfig"
+ source "drivers/net/ethernet/stmicro/Kconfig"
+ source "drivers/net/ethernet/sun/Kconfig"
+diff --git a/drivers/net/ethernet/Makefile b/drivers/net/ethernet/Makefile
+index 2b1153d35..6e39a0d9d 100644
+--- a/drivers/net/ethernet/Makefile
++++ b/drivers/net/ethernet/Makefile
+@@ -88,6 +88,7 @@ obj-$(CONFIG_NET_VENDOR_SOLARFLARE) += sfc/
+ obj-$(CONFIG_NET_VENDOR_SGI) += sgi/
+ obj-$(CONFIG_NET_VENDOR_SMSC) += smsc/
+ obj-$(CONFIG_NET_VENDOR_SOCIONEXT) += socionext/
++obj-$(CONFIG_NET_VENDOR_SONY) += sony/
+ obj-$(CONFIG_NET_VENDOR_SPACEMIT) += spacemit/
+ obj-$(CONFIG_NET_VENDOR_STMICRO) += stmicro/
+ obj-$(CONFIG_NET_VENDOR_SUN) += sun/
+diff --git a/drivers/net/ethernet/sony/Kconfig b/drivers/net/ethernet/sony/Kconfig
+new file mode 100644
+index 000000000..f51aa56de
+--- /dev/null
++++ b/drivers/net/ethernet/sony/Kconfig
+@@ -0,0 +1,26 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config NET_VENDOR_SONY
++	bool "Sony devices"
++	default y
++	depends on X86_PS5 || COMPILE_TEST
++	help
++	  If you have a network device from Sony, such as the PlayStation 5's
++	  Ethernet, say Y.
++
++	  Note that the answer to this question doesn't directly affect the
++	  kernel: saying N will just cause the configurator to skip all
++	  the questions about Sony devices.
++
++if NET_VENDOR_SONY
++
++config MTS
++	tristate "MediaTek Star Gigabit Ethernet"
++	depends on PCI && X86_PS5
++	help
++	  Driver for the MediaTek Star based Gigabit Ethernet controller
++	  (104d:9104) found on the PlayStation 5.
++
++	  To compile this driver as a module, choose M here. The module
++	  will be called mts.
++
++endif # NET_VENDOR_SONY
+diff --git a/drivers/net/phy/mts/Makefile b/drivers/net/ethernet/sony/Makefile
+similarity index 100%
+rename from drivers/net/phy/mts/Makefile
+rename to drivers/net/ethernet/sony/Makefile
+diff --git a/drivers/net/phy/mts/mts.h b/drivers/net/ethernet/sony/mts.h
+similarity index 100%
+rename from drivers/net/phy/mts/mts.h
+rename to drivers/net/ethernet/sony/mts.h
+diff --git a/drivers/net/phy/mts/mts_main.c b/drivers/net/ethernet/sony/mts_main.c
+similarity index 100%
+rename from drivers/net/phy/mts/mts_main.c
+rename to drivers/net/ethernet/sony/mts_main.c
+diff --git a/drivers/net/phy/mts/mts_phy.c b/drivers/net/ethernet/sony/mts_phy.c
+similarity index 100%
+rename from drivers/net/phy/mts/mts_phy.c
+rename to drivers/net/ethernet/sony/mts_phy.c
+diff --git a/drivers/net/phy/Kconfig b/drivers/net/phy/Kconfig
+index 9f4d781ab..b4ef927fd 100644
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -492,4 +492,3 @@ config XILINX_GMII2RGMII
+ 	  Ethernet physical media devices and the Gigabit Ethernet controller.
+ 
+ endif # PHYLIB
+-source "drivers/net/phy/mts/Kconfig"
+diff --git a/drivers/net/phy/Makefile b/drivers/net/phy/Makefile
+index 63c2689d2..25c4a3c24 100644
+--- a/drivers/net/phy/Makefile
++++ b/drivers/net/phy/Makefile
+@@ -75,7 +75,6 @@ obj-$(CONFIG_MARVELL_88X2222_PHY)	+= marvell-88x2222.o
+ obj-$(CONFIG_MAXLINEAR_GPHY)	+= mxl-gpy.o
+ obj-$(CONFIG_MAXLINEAR_86110_PHY)	+= mxl-86110.o
+ obj-y				+= mediatek/
+-obj-$(CONFIG_MTS)		+= mts/
+ obj-$(CONFIG_MESON_GXL_PHY)	+= meson-gxl.o
+ obj-$(CONFIG_MICREL_PHY)	+= micrel.o
+ obj-$(CONFIG_MICROCHIP_PHY)	+= microchip.o
+diff --git a/drivers/net/phy/mts/Kconfig b/drivers/net/phy/mts/Kconfig
+deleted file mode 100644
+index 94cb83981..000000000
+--- a/drivers/net/phy/mts/Kconfig
++++ /dev/null
+@@ -1,10 +0,0 @@
+-# SPDX-License-Identifier: GPL-2.0-only
+-config MTS
+-	tristate "MediaTek Star Gigabit Ethernet"
+-	depends on PCI && X86_PS5
+-	help
+-	  Driver for the MediaTek Star based Gigabit Ethernet controller
+-	  (104d:9104) found on the PlayStation 5.
+-
+-	  To compile this driver as a module, choose M here. The module
+-	  will be called mts.

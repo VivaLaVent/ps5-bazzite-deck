@@ -1,0 +1,143 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:01:38 +1100
+Subject: [PATCH] PS5: amdgpu: TTM SG coverage and backing DMA mapping lifetime
+
+Added in the commit "PS5: revert VRAM eviction priority and improve GPU memory reliability".
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c
+index 364be96c0..4fabb2478 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c
+@@ -813,6 +813,25 @@ void amdgpu_ttm_tt_set_user_pages(struct ttm_tt *ttm, struct amdgpu_hmm_range *r
+ 		ttm->pages[i] = range ? hmm_pfn_to_page(range->hmm_range.hmm_pfns[i]) : NULL;
+ }
+ 
++/*
++ * Populate the address list only within the BO's page count. A successful
++ * DMA map alone does not guarantee that the list covers the entire BO.
++ */
++static int amdgpu_ttm_sg_to_dma_addresses(struct ttm_tt *ttm,
++					 struct sg_table *sgt)
++{
++	struct sg_dma_page_iter iter;
++	unsigned long i = 0;
++
++	for_each_sgtable_dma_page(sgt, &iter, 0) {
++		if (i >= ttm->num_pages)
++			return -EINVAL;
++		ttm->dma_address[i++] = sg_page_iter_dma_address(&iter);
++	}
++
++	return i == ttm->num_pages ? 0 : -EINVAL;
++}
++
+ /*
+  * amdgpu_ttm_tt_pin_userptr - prepare the sg table with the user pages
+  *
+@@ -828,29 +847,32 @@ static int amdgpu_ttm_tt_pin_userptr(struct ttm_device *bdev,
+ 		DMA_BIDIRECTIONAL : DMA_TO_DEVICE;
+ 	int r;
+ 
++	/* The table header belongs to populate/unpopulate, not this bind. */
++	if (!ttm->sg)
++		return -EINVAL;
++
+ 	/* Allocate an SG array and squash pages into it */
+ 	r = sg_alloc_table_from_pages(ttm->sg, ttm->pages, ttm->num_pages, 0,
+ 				      (u64)ttm->num_pages << PAGE_SHIFT,
+ 				      GFP_KERNEL);
+ 	if (r)
+-		goto release_sg;
++		return r;
+ 
+ 	/* Map SG to device */
+ 	r = dma_map_sgtable(adev->dev, ttm->sg, direction, 0);
+ 	if (r)
+ 		goto release_sg_table;
+ 
+-	/* convert SG to linear array of pages and dma addresses */
+-	drm_prime_sg_to_dma_addr_array(ttm->sg, gtt->ttm.dma_address,
+-				       ttm->num_pages);
++	r = amdgpu_ttm_sg_to_dma_addresses(ttm, ttm->sg);
++	if (r)
++		goto unmap_sg;
+ 
+ 	return 0;
+ 
++unmap_sg:
++	dma_unmap_sgtable(adev->dev, ttm->sg, direction, 0);
+ release_sg_table:
+ 	sg_free_table(ttm->sg);
+-release_sg:
+-	kfree(ttm->sg);
+-	ttm->sg = NULL;
+ 	return r;
+ }
+ 
+@@ -950,20 +972,27 @@ static int amdgpu_ttm_backend_bind(struct ttm_device *bdev,
+ 			return r;
+ 		}
+ 	} else if (ttm->page_flags & TTM_TT_FLAG_EXTERNAL) {
+-		if (!ttm->sg) {
+-			struct dma_buf_attachment *attach;
+-			struct sg_table *sgt;
++		struct dma_buf_attachment *attach = NULL;
++		struct sg_table *sgt = ttm->sg;
+ 
++		if (!sgt) {
+ 			attach = gtt->gobj->import_attach;
++			if (!attach)
++				return -EINVAL;
+ 			sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+ 			if (IS_ERR(sgt))
+ 				return PTR_ERR(sgt);
+-
+-			ttm->sg = sgt;
+ 		}
+ 
+-		drm_prime_sg_to_dma_addr_array(ttm->sg, gtt->ttm.dma_address,
+-					       ttm->num_pages);
++		r = amdgpu_ttm_sg_to_dma_addresses(ttm, sgt);
++		if (r) {
++			/* Only unwind the mapping acquired by this call. */
++			if (attach)
++				dma_buf_unmap_attachment(attach, sgt,
++						 DMA_BIDIRECTIONAL);
++			return r;
++		}
++		ttm->sg = sgt;
+ 	}
+ 
+ 	if (!ttm->num_pages) {
+@@ -1069,7 +1098,13 @@ static void amdgpu_ttm_backend_unbind(struct ttm_device *bdev,
+ 	struct amdgpu_device *adev = amdgpu_ttm_adev(bdev);
+ 	struct amdgpu_ttm_tt *gtt = ttm_to_amdgpu_ttm_tt(ttm);
+ 
+-	/* if the pages have userptr pinning then clear that first */
++	/* Remove the GART entries before releasing their DMA addresses. */
++	if (gtt->bound && gtt->offset != AMDGPU_BO_INVALID_OFFSET) {
++		amdgpu_gart_unbind(adev, gtt->offset, ttm->num_pages);
++		gtt->bound = false;
++	}
++
++	/* Release backing DMA mappings, including BOs without a GART address. */
+ 	if (gtt->userptr) {
+ 		amdgpu_ttm_tt_unpin_userptr(bdev, ttm);
+ 	} else if (ttm->sg && drm_gem_is_imported(gtt->gobj)) {
+@@ -1079,16 +1114,6 @@ static void amdgpu_ttm_backend_unbind(struct ttm_device *bdev,
+ 		dma_buf_unmap_attachment(attach, ttm->sg, DMA_BIDIRECTIONAL);
+ 		ttm->sg = NULL;
+ 	}
+-
+-	if (!gtt->bound)
+-		return;
+-
+-	if (gtt->offset == AMDGPU_BO_INVALID_OFFSET)
+-		return;
+-
+-	/* unbind shouldn't be done for GDS/GWS/OA in ttm_bo_clean_mm */
+-	amdgpu_gart_unbind(adev, gtt->offset, ttm->num_pages);
+-	gtt->bound = false;
+ }
+ 
+ static void amdgpu_ttm_backend_destroy(struct ttm_device *bdev,

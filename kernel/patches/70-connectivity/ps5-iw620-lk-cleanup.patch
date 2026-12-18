@@ -1,0 +1,35 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:11:02 +0000
+Subject: [PATCH] Bluetooth: btusb: PS5 IW620 link key work cleanup
+
+Clear the saved link key when its reply cannot be queued, and cancel the
+work again after hci_unregister_dev(), since an event before the
+unregister can queue it.
+
+Ported from ps5-linux-patches #83.
+
+diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
+index b78a84bae..f51e52c2b 100644
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
+@@ -1431,8 +1431,10 @@ static void btusb_ps5_iw620_lk_work(struct work_struct *work)
+ 	struct btusb_data *data = container_of(work, struct btusb_data,
+ 					       ps5_lk_work);
+ 
+-	if (hci_cmd_sync_submit(data->hdev, btusb_ps5_iw620_lk_sync, NULL, NULL))
++	if (hci_cmd_sync_submit(data->hdev, btusb_ps5_iw620_lk_sync, NULL, NULL)) {
++		memzero_explicit(data->ps5_lk.link_key, sizeof(data->ps5_lk.link_key));
+ 		bt_dev_err(data->hdev, "PS5 IW620: could not queue link key reply");
++	}
+ }
+ 
+ static int btusb_recv_event_ps5_iw620(struct hci_dev *hdev, struct sk_buff *skb)
+@@ -4992,6 +4994,8 @@ static void btusb_disconnect(struct usb_interface *intf)
+ 
+ 	cancel_work_sync(&data->ps5_lk_work);
+ 	hci_unregister_dev(hdev);
++	/* An event before the unregister can queue it again. */
++	cancel_work_sync(&data->ps5_lk_work);
+ 
+ 	if (data->oob_wake_irq) {
+ 		device_init_wakeup(&data->udev->dev, false);

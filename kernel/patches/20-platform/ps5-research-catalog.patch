@@ -1,0 +1,1405 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 08:51:15 +0000
+Subject: [PATCH] PS5: complete <linux/ps5/> from the GameOS research
+
+Record every value the GameOS research has decoded, used or not, so
+later work starts from the full map instead of re-reading the research:
+
+- icc.h: transport limits, the research's service numbering, the full
+  USB-C command map and result codes, PCC status, the gc_reset power
+  command, device power states and the HDMI hotplug reply bit.
+- ids.h: all Sony and APU PCI functions, the Wi-Fi and Bluetooth module
+  IDs, GameOS platform IDs, CPUID models and signatures per console, and
+  the SMU firmware versions seen.
+- salina.h: RTC, timer, SATA trim fields and eFuse defaults, MSI count
+  and the GbE PHY suspend write.
+- mp1.h (new): mailbox and telemetry registers, all placed SMU messages,
+  clock components, BAPM log records and Universal Mode presets.
+- soc.h (new): the Type-C crossbar, GPU IH and reset registers and UMC
+  addressing.
+- titania.h (new): the 90ec MSI forwarding registers.
+- bootparam.h (new): the boot parameter block, board IDs and GDDR6
+  vendors.
+
+The MP1, fan, RTC, Titania, Bluetooth and xHCI drivers now take these
+values from the headers instead of private copies. Where the research
+and working code disagree (active-WGP message IDs, service numbering),
+the headers keep the working value and note the difference.
+
+No functional change: the object code is identical; only line numbers
+in the printk and WARN records differ.
+
+diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
+index c21b7736d..b78a84bae 100644
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
+@@ -50,8 +50,8 @@ static struct usb_driver btusb_driver;
+  * 0x0b accepts one transfer and then NAKs forever. The base PS5 uses
+  * 0e8d:3603 and is not affected by any of the code below.
+  */
+-#define PS5_VIOLA_BT_VID	0x0e8d
+-#define PS5_VIOLA_BT_PID	0x3605
++#define PS5_VIOLA_BT_VID	PS5_BT_USB_VENDOR_MEDIATEK
++#define PS5_VIOLA_BT_PID	PS5_BT_USB_DEVICE_VIOLA
+ #define PS5_VIOLA_BT_IFNUM	3
+ #define PS5_VIOLA_BT_ACL_OUT_EP	0x0d
+ #define PS5_VIOLA_RESET_RETRIES	3
+@@ -68,8 +68,8 @@ static bool btusb_is_ps5_viola(struct usb_device *udev)
+ /* PS5 MT7921 (0e8d:3603): the ISO setup times out, and the reset after it breaks Bluetooth after a kexec (#71) */
+ static bool btusb_is_ps5_mt7921(struct usb_device *udev)
+ {
+-	return le16_to_cpu(udev->descriptor.idVendor) == 0x0e8d &&
+-	       le16_to_cpu(udev->descriptor.idProduct) == 0x3603;
++	return le16_to_cpu(udev->descriptor.idVendor) == PS5_BT_USB_VENDOR_MEDIATEK &&
++	       le16_to_cpu(udev->descriptor.idProduct) == PS5_BT_USB_DEVICE_MT7921;
+ }
+ 
+ static int btusb_ps5_viola_wait_ready(struct hci_dev *hdev)
+@@ -265,7 +265,7 @@ static const struct usb_device_id quirks_table[] = {
+ 	 * generic Bluetooth class, so it matches btusb_table first and the
+ 	 * quirks only take effect from quirks_table.
+ 	 */
+-	{ USB_DEVICE(0x1286, 0x2059),
++	{ USB_DEVICE(PS5_BT_USB_VENDOR_MARVELL, PS5_BT_USB_DEVICE_IW620),
+ 	  .driver_info = BTUSB_MARVELL |
+ 			 BTUSB_IFNUM_0 |
+ 			 BTUSB_BROKEN_EXT_SCAN |
+@@ -4562,8 +4562,10 @@ static int btusb_probe(struct usb_interface *intf,
+ 	 * second bulk OUT endpoint (0x02), the one paired with bulk IN 0x82.
+ 	 * (from ps5-mediatek-fixes 0003, ported to the 7.3 probe code.)
+ 	 */
+-	if (le16_to_cpu(interface_to_usbdev(intf)->descriptor.idVendor) == 0x0e8d &&
+-	    le16_to_cpu(interface_to_usbdev(intf)->descriptor.idProduct) == 0x3603 && ps5_tx_ep) {
++	if (le16_to_cpu(interface_to_usbdev(intf)->descriptor.idVendor) ==
++	    PS5_BT_USB_VENDOR_MEDIATEK &&
++	    le16_to_cpu(interface_to_usbdev(intf)->descriptor.idProduct) ==
++	    PS5_BT_USB_DEVICE_MT7921 && ps5_tx_ep) {
+ 		struct usb_host_interface *alt = intf->cur_altsetting;
+ 		int i;
+ 
+@@ -4854,8 +4856,8 @@ static int btusb_probe(struct usb_interface *intf,
+ 	}
+ 
+ 	INIT_WORK(&data->ps5_lk_work, btusb_ps5_iw620_lk_work);
+-	if (le16_to_cpu(data->udev->descriptor.idVendor) == 0x1286 &&
+-	    le16_to_cpu(data->udev->descriptor.idProduct) == 0x2059) {
++	if (le16_to_cpu(data->udev->descriptor.idVendor) == PS5_BT_USB_VENDOR_MARVELL &&
++	    le16_to_cpu(data->udev->descriptor.idProduct) == PS5_BT_USB_DEVICE_IW620) {
+ 		data->recv_event = btusb_recv_event_ps5_iw620;
+ 		dev_info(&intf->dev, "PS5 IW620: legacy LE, host address resolution; link key re-request\n");
+ 	}
+diff --git a/drivers/ps5/fan.c b/drivers/ps5/fan.c
+index e14caeb8e..bdbf2387b 100644
+--- a/drivers/ps5/fan.c
++++ b/drivers/ps5/fan.c
+@@ -17,39 +17,22 @@
+ #include <linux/mutex.h>
+ #include <linux/pm.h>
+ #include <linux/workqueue.h>
++#include <linux/ps5/bootparam.h>
+ 
+ #define PS5_FAN_PARAM_OFF		4
+ #define PS5_FAN_PARAM_SIZE		0x6ae
+ 
+-#define GDDR6_SAMSUNG		0x01
+-#define GDDR6_HYNIX		0x06
+-#define GDDR6_MICRON		0x0f
+-
+-#define BOARD_MASK_A		0xffffffffffffff00
+-#define BOARD_MASK_B		0xffffffffff00ff00
+-
+-#define BOARD_SANCARLO_1	0x2001010104010400
+-#define BOARD_SANCARLO_2	0x2001010104010500
+-#define BOARD_A_EIGER_1		0x3002010104010400
+-#define BOARD_A_EIGER_2		0x3002010104010500
+-#define BOARD_A_DENALI_1	0x3002010104030400
+-#define BOARD_A_DENALI_2	0x3002010104030500
+-#define BOARD_B_EIGER_DENALI_1	0x3002020101000400
+-#define BOARD_B_EIGER_DENALI_2	0x3002020101000500
+-#define BOARD_D_EIGER_DENALI_1	0x3002040101000400
+-#define BOARD_D_EIGER_DENALI_2	0x3002040101000500
+-
+ static void bootparam_get_config_board_id(u64 *board_id)
+ {
+-	void __iomem *bootparam = ioremap(0x9b000, 0x2000);
+-	*board_id = readq(bootparam + 0x328);
++	void __iomem *bootparam = ioremap(PS5_BOOTPARAM_BASE, PS5_BOOTPARAM_SIZE);
++	*board_id = readq(bootparam + PS5_BOOTPARAM_BOARD_ID);
+ 	iounmap(bootparam);
+ }
+ 
+ static void bootparam_get_config_gddr6_id(u16 *gddr6_id)
+ {
+-	void __iomem *bootparam = ioremap(0x9b000, 0x2000);
+-	*gddr6_id = readw(bootparam + 0x1184);
++	void __iomem *bootparam = ioremap(PS5_BOOTPARAM_BASE, PS5_BOOTPARAM_SIZE);
++	*gddr6_id = readw(bootparam + PS5_BOOTPARAM_GDDR6_ID);
+ 	iounmap(bootparam);
+ }
+ 
+@@ -102,8 +85,8 @@ int icc_fan_update_autoservo_param(void)
+ 
+ 	bootparam_get_config_board_id(&board_id);
+ 	board_id = be64_to_cpu(board_id);
+-	board_mask_a = board_id & BOARD_MASK_A;
+-	board_mask_b = board_id & BOARD_MASK_B;
++	board_mask_a = board_id & PS5_BOARD_MASK_A;
++	board_mask_b = board_id & PS5_BOARD_MASK_B;
+ 
+ 	bootparam_get_config_gddr6_id(&gddr6_id);
+ 	gddr6_vendor = gddr6_id & 0xf;
+@@ -113,21 +96,21 @@ int icc_fan_update_autoservo_param(void)
+ 		board_id, board_mask_a, board_mask_b, gddr6_id, gddr6_vendor,
+ 		gddr6_revision);
+ 
+-	if (board_mask_a == BOARD_SANCARLO_1 || board_mask_a == BOARD_SANCARLO_2) {
++	if (board_mask_a == PS5_BOARD_SANCARLO_1 || board_mask_a == PS5_BOARD_SANCARLO_2) {
+ 		board_name = "Sancarlo";
+ 		param = autoservo_param_sancarlo;
+-	} else if (board_mask_a == BOARD_A_EIGER_1 || board_mask_a == BOARD_A_EIGER_2) {
++	} else if (board_mask_a == PS5_BOARD_A_EIGER_1 || board_mask_a == PS5_BOARD_A_EIGER_2) {
+ 		board_name = "A-Eiger";
+ 		switch (gddr6_vendor) {
+-		case GDDR6_SAMSUNG:
++		case PS5_GDDR6_SAMSUNG:
+ 			gddr6_name = "Samsung";
+ 			param = autoservo_param_a_eiger_samsung;
+ 			break;
+-		case GDDR6_HYNIX:
++		case PS5_GDDR6_HYNIX:
+ 			gddr6_name = "Hynix";
+ 			param = autoservo_param_a_eiger_hynix;
+ 			break;
+-		case GDDR6_MICRON:
++		case PS5_GDDR6_MICRON:
+ 			gddr6_name = "Micron";
+ 			param = autoservo_param_a_eiger_micron;
+ 			break;
+@@ -135,18 +118,18 @@ int icc_fan_update_autoservo_param(void)
+ 			pr_info("FanServo: %s Unknown Vendor 0x%x\n", board_name, gddr6_vendor);
+ 			goto not_updated;
+ 		}
+-	} else if (board_mask_a == BOARD_A_DENALI_1 || board_mask_a == BOARD_A_DENALI_2) {
++	} else if (board_mask_a == PS5_BOARD_A_DENALI_1 || board_mask_a == PS5_BOARD_A_DENALI_2) {
+ 		board_name = "A-Denali";
+ 		switch (gddr6_vendor) {
+-		case GDDR6_SAMSUNG:
++		case PS5_GDDR6_SAMSUNG:
+ 			gddr6_name = "Samsung";
+ 			param = autoservo_param_a_denali_samsung;
+ 			break;
+-		case GDDR6_HYNIX:
++		case PS5_GDDR6_HYNIX:
+ 			gddr6_name = "Hynix";
+ 			param = autoservo_param_a_denali_hynix;
+ 			break;
+-		case GDDR6_MICRON:
++		case PS5_GDDR6_MICRON:
+ 			gddr6_name = "Micron";
+ 			param = autoservo_param_a_denali_micron;
+ 			break;
+@@ -154,42 +137,44 @@ int icc_fan_update_autoservo_param(void)
+ 			pr_info("FanServo: %s Unknown Vendor 0x%x\n", board_name, gddr6_vendor);
+ 			goto not_updated;
+ 		}
+-	} else if (board_mask_b == BOARD_B_EIGER_DENALI_1 || board_mask_b == BOARD_B_EIGER_DENALI_2) {
++	} else if (board_mask_b == PS5_BOARD_B_EIGER_DENALI_1 ||
++		   board_mask_b == PS5_BOARD_B_EIGER_DENALI_2) {
+ 		board_name = "B-Eiger/Denali";
+-		if (gddr6_vendor == GDDR6_SAMSUNG && gddr6_revision == 8) {
++		if (gddr6_vendor == PS5_GDDR6_SAMSUNG && gddr6_revision == 8) {
+ 			gddr6_name = "Samsung D1x";
+ 			param = autoservo_param_b_eiger_denali_samsung_d1x;
+-		} else if (gddr6_vendor == GDDR6_SAMSUNG && gddr6_revision == 9) {
++		} else if (gddr6_vendor == PS5_GDDR6_SAMSUNG && gddr6_revision == 9) {
+ 			gddr6_name = "Samsung D1z";
+ 			param = NULL;
+-		} else if (gddr6_vendor == GDDR6_HYNIX && gddr6_revision == 0) {
++		} else if (gddr6_vendor == PS5_GDDR6_HYNIX && gddr6_revision == 0) {
+ 			gddr6_name = "Hynix 1x";
+ 			param = autoservo_param_b_eiger_denali_hynix_1x_micron_120s;
+-		} else if (gddr6_vendor == GDDR6_HYNIX && gddr6_revision == 1) {
++		} else if (gddr6_vendor == PS5_GDDR6_HYNIX && gddr6_revision == 1) {
+ 			gddr6_name = "Hynix 1y";
+ 			param = autoservo_param_b_eiger_denali_hynix_1y_micron_130s;
+-		} else if (gddr6_vendor == GDDR6_MICRON && gddr6_revision == 0) {
++		} else if (gddr6_vendor == PS5_GDDR6_MICRON && gddr6_revision == 0) {
+ 			gddr6_name = "Micron 120s";
+ 			param = autoservo_param_b_eiger_denali_hynix_1x_micron_120s;
+-		} else if (gddr6_vendor == GDDR6_MICRON && gddr6_revision == 1) {
++		} else if (gddr6_vendor == PS5_GDDR6_MICRON && gddr6_revision == 1) {
+ 			gddr6_name = "Micron 130s";
+ 			param = autoservo_param_b_eiger_denali_hynix_1y_micron_130s;
+ 		} else {
+ 			pr_info("FanServo: %s Unknown Vendor/Revision 0x%x/0x%x\n", board_name, gddr6_vendor, gddr6_revision);
+ 			goto not_updated;
+ 		}
+-	} else if (board_mask_b == BOARD_D_EIGER_DENALI_1 || board_mask_b == BOARD_D_EIGER_DENALI_2) {
++	} else if (board_mask_b == PS5_BOARD_D_EIGER_DENALI_1 ||
++		   board_mask_b == PS5_BOARD_D_EIGER_DENALI_2) {
+ 		board_name = "D-Eiger/Denali";
+-		if (gddr6_vendor == GDDR6_SAMSUNG && gddr6_revision == 9) {
++		if (gddr6_vendor == PS5_GDDR6_SAMSUNG && gddr6_revision == 9) {
+ 			gddr6_name = "Samsung D1z";
+ 			param = autoservo_param_d_eiger_denali_samsung_d1z;
+-		} else if (gddr6_vendor == GDDR6_HYNIX && gddr6_revision == 1) {
++		} else if (gddr6_vendor == PS5_GDDR6_HYNIX && gddr6_revision == 1) {
+ 			gddr6_name = "Hynix 1y";
+ 			param = autoservo_param_d_eiger_denali_hynix_1y;
+-		} else if (gddr6_vendor == GDDR6_MICRON && gddr6_revision == 1) {
++		} else if (gddr6_vendor == PS5_GDDR6_MICRON && gddr6_revision == 1) {
+ 			gddr6_name = "Micron 130s";
+ 			param = autoservo_param_d_eiger_denali_micron_130s_y31j;
+-		} else if (gddr6_vendor == GDDR6_MICRON && gddr6_revision == 2) {
++		} else if (gddr6_vendor == PS5_GDDR6_MICRON && gddr6_revision == 2) {
+ 			gddr6_name = "Micron Y31J";
+ 			param = autoservo_param_d_eiger_denali_micron_130s_y31j;
+ 		} else {
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index c97d54957..813392739 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -20,6 +20,7 @@
+ #include <linux/smp.h>
+ #include <linux/uaccess.h>
+ #include <linux/ps5.h>
++#include <linux/ps5/mp1.h>
+ #include <asm/amd/node.h>
+ #include <asm/setup.h>
+ 
+@@ -56,34 +57,6 @@ struct mp1_query {
+ #define MSR_DPM_WAC_ACC_INDEX	0xC0011076
+ #define MSR_DPM_WAC_DATA	0xC0011077
+ 
+-#define MP1_C2PMSG_56		0x3b109e0
+-#define MP1_C2PMSG_57		0x3b109e4
+-#define MP1_C2PMSG_58		0x3b109e8
+-#define MP1_C2PMSG_59		0x3b109ec
+-#define MP1_C2PMSG_66		0x3b10a08
+-#define MP1_C2PMSG_72		0x3b10a20
+-#define MP1_C2PMSG_81		0x3b10a44
+-#define MP1_C2PMSG_82		0x3b10a48
+-#define MP1_C2PMSG_90		0x3b10a68
+-#define MP1_C2PMSG_96		0x3b10a80
+-#define MP1_C2PMSG_98		0x3b10a88
+-
+-#define PPSMC_MSG_GetSmuVersion				0x02
+-#define PPSMC_MSG_QueryCorePstate			0x0C
+-#define PPSMC_MSG_RequestGfxclk				0x0E
+-#define PPSMC_MSG_QueryGfxclk				0x0F
+-#define PPSMC_MSG_QueryVddcrSocClock			0x11
+-#define PPSMC_MSG_ConfigureS3PwrOffRegisterAddressHigh	0x16
+-#define PPSMC_MSG_ConfigureS3PwrOffRegisterAddressLow	0x17
+-#define PPSMC_MSG_RequestActiveWgp			0x18
+-#define PPSMC_MSG_QueryActiveWgp			0x1E
+-#define PPSMC_MSG_UniversalModeEntry			0x22
+-#define PPSMC_MSG_UniversalModeExit			0x23
+-#define PPSMC_MSG_SleepEntry				0x24
+-#define PPSMC_MSG_GfxCacWeightOperation			0x2F
+-#define PPSMC_MSG_L3CacWeightOperation			0x30
+-#define PPSMC_MSG_GetGfxFrequency			0x37
+-
+ /* PS5 Pro (Viola A0).  The SMU reports 0x1e == 30 active WGPs (60 CUs). */
+ #define PS5PRO_ACTIVE_WGP_COUNT				0x1e
+ 
+@@ -907,7 +880,7 @@ static int mp1_configure_s3_pwr_off_reg_addr_high(u64 addr)
+ 	struct mp1_msg msg = {};
+ 
+ 	msg.arg = addr >> 32;
+-	return mp1fw_sendmsg(&msg, PPSMC_MSG_ConfigureS3PwrOffRegisterAddressHigh);
++	return mp1fw_sendmsg(&msg, PS5_SMC_MSG_CONFIGURE_S3_PWR_OFF_REGISTER_ADDRESS_HIGH);
+ }
+ 
+ static int mp1_configure_s3_pwr_off_reg_addr_low(u64 addr)
+@@ -915,7 +888,7 @@ static int mp1_configure_s3_pwr_off_reg_addr_low(u64 addr)
+ 	struct mp1_msg msg = {};
+ 
+ 	msg.arg = addr & 0xffffffff;
+-	return mp1fw_sendmsg(&msg, PPSMC_MSG_ConfigureS3PwrOffRegisterAddressLow);
++	return mp1fw_sendmsg(&msg, PS5_SMC_MSG_CONFIGURE_S3_PWR_OFF_REGISTER_ADDRESS_LOW);
+ }
+ 
+ void mp1_set_pm1_addr(u64 addr)
+@@ -930,7 +903,7 @@ int mp1_set_sleep_entry(void)
+ 	struct mp1_msg msg = {};
+ 
+ 	msg.arg = 3; /* S3 */
+-	return mp1fw_sendmsg(&msg, PPSMC_MSG_SleepEntry);
++	return mp1fw_sendmsg(&msg, PS5_SMC_MSG_SLEEP_ENTRY);
+ }
+ EXPORT_SYMBOL(mp1_set_sleep_entry);
+ 
+@@ -955,7 +928,7 @@ static int mp1_universal_mode_request_locked(u32 *params)
+ 		return ret;
+ 
+ 	msg.arg = params[0];
+-	return mp1fw_sendmsg_locked(&msg, PPSMC_MSG_UniversalModeEntry);
++	return mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_UNIVERSAL_MODE_ENTRY);
+ }
+ 
+ static int mp1_universal_mode_request(u32 *params)
+@@ -981,7 +954,7 @@ static int mp1_universal_mode_enter(u32 *params)
+ static int mp1_universal_mode_exit(void)
+ {
+ 	struct mp1_msg msg = {};
+-	int ret = mp1fw_sendmsg(&msg, PPSMC_MSG_UniversalModeExit);
++	int ret = mp1fw_sendmsg(&msg, PS5_SMC_MSG_UNIVERSAL_MODE_EXIT);
+ 
+ 	ps5_gpufreq_resync();
+ 	return ret;
+@@ -1015,7 +988,7 @@ static int clock_exit_locked(void)
+ 		return 0;
+ 	was_boost = clock_owner == CLOCK_OWNER_BOOST;
+ 	started_ns = ktime_get_ns();
+-	ret = mp1fw_sendmsg_locked(&msg, PPSMC_MSG_UniversalModeExit);
++	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_UNIVERSAL_MODE_EXIT);
+ 	clock_pstate = -1;
+ 	clock_gpu_ready = false;
+ 	clock_gpu_needs_set = true;
+@@ -1059,7 +1032,7 @@ static int clock_query_checked_locked(u32 *mhz)
+ 	int ret;
+ 
+ 	lockdep_assert_held(&mp1_mbox_mutex);
+-	ret = mp1fw_sendmsg_locked(&msg, PPSMC_MSG_QueryGfxclk);
++	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_QUERY_GFXCLK);
+ 	if (ret)
+ 		return ret;
+ 	if (msg.resp_val < 500 || msg.resp_val > GPU_MHZ_MAX)
+@@ -1268,7 +1241,7 @@ int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
+ 	if (clock_gpu_needs_set || !clock_gpu_boot_acked)
+ 		*issue = true;
+ 	if (*issue) {
+-		ret = mp1fw_sendmsg_locked(&msg, PPSMC_MSG_RequestGfxclk);
++		ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_REQUEST_GFXCLK);
+ 		clock_gpu_needs_set = !!ret;
+ 		if (!clock_gpu_boot_acked) {
+ 			pr_info("Oberon GFX admission: initial=%u request=%u pstate=%d governor=%d faulted=%d ret=%d resp=0x%08x payload=0x%08x\n",
+@@ -1509,7 +1482,7 @@ static int mp1_bapm_set_gfx_cacw(int index, int weight)
+ 	msg.arg = index | 0x20000;
+ 	msg.extra_arg = weight;
+ 	msg.extra = 1;
+-	return mp1fw_sendmsg(&msg, PPSMC_MSG_GfxCacWeightOperation);
++	return mp1fw_sendmsg(&msg, PS5_SMC_MSG_GFX_CAC_WEIGHT_OPERATION);
+ }
+ 
+ static int mp1_bapm_set_l3_cacw(int index, int weight)
+@@ -1519,7 +1492,7 @@ static int mp1_bapm_set_l3_cacw(int index, int weight)
+ 	msg.arg = index | 0x20000;
+ 	msg.extra_arg = weight;
+ 	msg.extra = 1;
+-	return mp1fw_sendmsg(&msg, PPSMC_MSG_L3CacWeightOperation);
++	return mp1fw_sendmsg(&msg, PS5_SMC_MSG_L3_CAC_WEIGHT_OPERATION);
+ }
+ 
+ static int mp1_bapm_write_param(int index, int param)
+@@ -1595,18 +1568,18 @@ int mp1_viola_enable_wgps(void)
+ 	u32 before;
+ 	int ret;
+ 
+-	ret = mp1fw_sendmsg(&msg, PPSMC_MSG_QueryActiveWgp);
++	ret = mp1fw_sendmsg(&msg, PS5_SMC_MSG_QUERY_ACTIVE_WGP);
+ 	if (ret)
+ 		return ret;
+ 	before = msg.resp_val;
+ 	if (before != PS5PRO_ACTIVE_WGP_COUNT) {
+ 		memset(&msg, 0, sizeof(msg));
+ 		msg.arg = PS5PRO_ACTIVE_WGP_COUNT;
+-		ret = mp1fw_sendmsg(&msg, PPSMC_MSG_RequestActiveWgp);
++		ret = mp1fw_sendmsg(&msg, PS5_SMC_MSG_REQUEST_ACTIVE_WGP);
+ 		if (ret)
+ 			return ret;
+ 		memset(&msg, 0, sizeof(msg));
+-		ret = mp1fw_sendmsg(&msg, PPSMC_MSG_QueryActiveWgp);
++		ret = mp1fw_sendmsg(&msg, PS5_SMC_MSG_QUERY_ACTIVE_WGP);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -1622,7 +1595,7 @@ int ps5_mp1_query_gfxclk(u32 *mhz)
+ 	struct mp1_msg msg = {};
+ 	int ret;
+ 
+-	ret = mp1fw_sendmsg(&msg, PPSMC_MSG_QueryGfxclk);
++	ret = mp1fw_sendmsg(&msg, PS5_SMC_MSG_QUERY_GFXCLK);
+ 	if (!ret)
+ 		*mhz = msg.resp_val;
+ 	return ret;
+@@ -1637,7 +1610,7 @@ int ps5_mp1_request_gfxclk(u32 mhz)
+ 	/* The audited thermal/devfreq driver uses the checked clock API. */
+ 	if (ps5_mp1_clock_active())
+ 		return -EBUSY;
+-	return mp1fw_sendmsg(&msg, PPSMC_MSG_RequestGfxclk);
++	return mp1fw_sendmsg(&msg, PS5_SMC_MSG_REQUEST_GFXCLK);
+ }
+ EXPORT_SYMBOL(ps5_mp1_request_gfxclk);
+ 
+@@ -1647,8 +1620,8 @@ int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp)
+ 	int ret;
+ 
+ 	if (ps5_mp1_clock_active() &&
+-	    (msgid == 0x0b || msgid == PPSMC_MSG_UniversalModeEntry ||
+-	     msgid == PPSMC_MSG_UniversalModeExit || msgid == PPSMC_MSG_RequestGfxclk))
++	    (msgid == 0x0b || msgid == PS5_SMC_MSG_UNIVERSAL_MODE_ENTRY ||
++	     msgid == PS5_SMC_MSG_UNIVERSAL_MODE_EXIT || msgid == PS5_SMC_MSG_REQUEST_GFXCLK))
+ 		return -EBUSY;
+ 	ret = mp1fw_sendmsg(&msg, msgid);
+ 	if (!ret && resp)
+@@ -1721,19 +1694,19 @@ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 		return mp1_universal_mode_exit();
+ 
+ 	case MP1_GET_SMU_VERSION:
+-		return mp1_query(arg, PPSMC_MSG_GetSmuVersion);
++		return mp1_query(arg, PS5_SMC_MSG_GET_SMU_VERSION);
+ 
+ 	case MP1_QUERY_CORE_PSTATE:
+-		return mp1_query(arg, PPSMC_MSG_QueryCorePstate);
++		return mp1_query(arg, PS5_SMC_MSG_QUERY_CORE_PSTATE);
+ 
+ 	case MP1_QUERY_ACTIVE_WGP:
+-		return mp1_query(arg, PPSMC_MSG_QueryActiveWgp);
++		return mp1_query(arg, PS5_SMC_MSG_QUERY_ACTIVE_WGP);
+ 
+ 	case MP1_GET_GFX_FREQ:
+-		return mp1_query(arg, PPSMC_MSG_GetGfxFrequency);
++		return mp1_query(arg, PS5_SMC_MSG_GET_GFX_FREQUENCY);
+ 
+ 	case MP1_QUERY_VDDCR_SOC_CLOCK:
+-		return mp1_query(arg, PPSMC_MSG_QueryVddcrSocClock);
++		return mp1_query(arg, PS5_SMC_MSG_QUERY_VDDCR_SOC_CLOCK);
+ 
+ 	default:
+ 		return -ENOTTY;
+@@ -1754,11 +1727,6 @@ static struct miscdevice mp1_misc_device = {
+ #if IS_REACHABLE(CONFIG_HWMON)
+ /* Rail reporting; no clock, voltage or BAPM policy changes. */
+ 
+-#define MP1_TELEMETRY_DRIVER_IF 8
+-#define MP1_TELEMETRY_GET_DRIVER_IF 0x03
+-#define MP1_TELEMETRY_START 0x1b
+-#define MP1_TELEMETRY_STOP  0x1c
+-#define MP1_TELEMETRY_BASE  0x3b109b0
+ #define MP1_TELEMETRY_FRESH_MS 1000
+ 
+ /* All state and SMN reads are serialized by the existing MP1 mutex. */
+@@ -1847,7 +1815,7 @@ static int telemetry_read_raw(int rail, u32 raw[3])
+ 
+ 	lockdep_assert_held(&mp1_mbox_mutex);
+ 	for (i = 0; i < 3; i++) {
+-		ret = pcirc_smn_read(MP1_TELEMETRY_BASE + rail * 24 + i * 4,
++		ret = pcirc_smn_read(MP1_TELEMETRY_GPU_LIVE + rail * 24 + i * 4,
+ 				     &raw[i]);
+ 		if (ret)
+ 			return ret;
+@@ -2184,9 +2152,6 @@ static const struct hwmon_channel_info * const telemetry_channels[] = {
+  * The returned values describe a DF P-state, not an instantaneous clock
+  * measurement or an effective GDDR data rate.
+  */
+-#define MP1_QUERY_DF_PSTATE 0x13
+-#define MP1_DF_FCLK_PROFILE 0x38
+-#define MP1_DF_UCLK_PROFILE 0x39
+ static bool df_clock_attempted, df_clock_blocked;
+ static unsigned long df_clock_next;
+ static ssize_t df_clock_profile_show(struct device *dev,
+@@ -2210,7 +2175,7 @@ static ssize_t df_clock_profile_show(struct device *dev,
+ 	}
+ 	df_clock_attempted = true;
+ 	df_clock_cache.valid = false;
+-	ret = mp1fw_sendmsg_locked(&msg, MP1_QUERY_DF_PSTATE);
++	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_QUERY_DF_PSTATE);
+ 	if (ret)
+ 		goto failed;
+ 	state = msg.resp_val;
+@@ -2220,17 +2185,17 @@ static ssize_t df_clock_profile_show(struct device *dev,
+ 		goto limit;
+ 	}
+ 	msg = (struct mp1_msg){ .arg = state };
+-	ret = mp1fw_test_sendmsg_locked(&msg, MP1_DF_FCLK_PROFILE);
++	ret = mp1fw_test_sendmsg_locked(&msg, PS5_SMC_MSG_QUERY_DF_FCLK_PROFILE);
+ 	if (ret)
+ 		goto failed;
+ 	fclk = msg.resp_val;
+ 	msg = (struct mp1_msg){ .arg = state };
+-	ret = mp1fw_test_sendmsg_locked(&msg, MP1_DF_UCLK_PROFILE);
++	ret = mp1fw_test_sendmsg_locked(&msg, PS5_SMC_MSG_QUERY_DF_UCLK_PROFILE);
+ 	if (ret)
+ 		goto failed;
+ 	uclk = msg.resp_val;
+ 	msg = (struct mp1_msg){};
+-	ret = mp1fw_sendmsg_locked(&msg, MP1_QUERY_DF_PSTATE);
++	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_QUERY_DF_PSTATE);
+ 	if (ret)
+ 		goto failed;
+ 	if (state != msg.resp_val) {
+@@ -2366,18 +2331,18 @@ static ssize_t telemetry_peak_raw_show(struct device *dev,
+ 	if (!mutex_trylock(&mp1_mbox_mutex))
+ 		return -EAGAIN;
+ 	if (!telemetry_supported || !telemetry_owned || telemetry_uncertain ||
+-	    mp1_viola || telemetry_driver_if != MP1_TELEMETRY_DRIVER_IF ||
++	    mp1_viola || telemetry_driver_if != MP1_DRIVER_IF_TELEMETRY ||
+ 	    !telemetry_profile_supported(telemetry_smu_version)) {
+ 		ret = -ENODATA;
+ 		goto out;
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(reg); i++) {
+-		ret = pcirc_smn_read(0x3b10900 + reg[i] * 4, &first[i]);
++		ret = pcirc_smn_read(MP1_SMN_C2PMSG(reg[i]), &first[i]);
+ 		if (ret)
+ 			goto out;
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(reg); i++) {
+-		ret = pcirc_smn_read(0x3b10900 + reg[i] * 4, &second[i]);
++		ret = pcirc_smn_read(MP1_SMN_C2PMSG(reg[i]), &second[i]);
+ 		if (ret)
+ 			goto out;
+ 	}
+@@ -2420,7 +2385,7 @@ static const struct hwmon_chip_info telemetry_chip = {
+ /* Firmware protocol qualification is separate from clock policy admission. */
+ static bool telemetry_profile_supported(u32 version)
+ {
+-	return version == 0x00335a00 || version == 0x004a1400;
++	return version == PS5_SMU_FW_OBERON_REF || version == PS5_SMU_FW_SLIM;
+ }
+ 
+ /* boot_params type_of_loader written by kexec_file_load; the PS5 loader writes 0xff. */
+@@ -2455,7 +2420,7 @@ static bool telemetry_kexec_handover_locked(void)
+ 	if (!populated)
+ 		return false;
+ 
+-	ret = mp1fw_sendmsg_locked(&msg, MP1_TELEMETRY_STOP);
++	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_STOP_TELEMETRY_REPORTING);
+ 	if (ret) {
+ 		pr_warn("Oberon telemetry: kexec handover stop failed: %d\n", ret);
+ 		return false;
+@@ -2493,7 +2458,7 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 		return -EBUSY;
+ 	}
+ 	/* Known firmware candidates; interface and ownership checks still apply. */
+-	ret = mp1fw_sendmsg_locked(&msg, PPSMC_MSG_GetSmuVersion);
++	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_GET_SMU_VERSION);
+ 	if (ret) {
+ 		pr_warn("Oberon telemetry: start stage=smu-version ret=%d\n", ret);
+ 		return ret;
+@@ -2511,8 +2476,8 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 		return -EOPNOTSUPP;
+ 	}
+ 	msg = (struct mp1_msg){};
+-	ret = mp1fw_sendmsg_locked(&msg, MP1_TELEMETRY_GET_DRIVER_IF);
+-	if (ret || msg.resp_val != MP1_TELEMETRY_DRIVER_IF) {
++	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_GET_DRIVER_IF_VERSION);
++	if (ret || msg.resp_val != MP1_DRIVER_IF_TELEMETRY) {
+ 		pr_warn("Oberon telemetry: start stage=driver-if ret=%d interface=%u\n",
+ 			ret, msg.resp_val);
+ 		return ret ?: -EOPNOTSUPP;
+@@ -2556,7 +2521,7 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 		pr_info("Oberon telemetry: %s with stable retained reports\n",
+ 			handover ? "kexec handover" : "paired restart");
+ 	msg = (struct mp1_msg){ .arg = 0x41 };
+-	ret = mp1fw_sendmsg_locked(&msg, MP1_TELEMETRY_START);
++	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_START_TELEMETRY_REPORTING);
+ 	if (ret) {
+ 		/* Timeout/error after submission leaves firmware state ambiguous. */
+ 		telemetry_uncertain = true;
+@@ -2569,7 +2534,7 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 	gfx_clock_valid = false;
+ 	gfx_clock_attempted = false;
+ 	telemetry_smu_version = version;
+-	telemetry_driver_if = MP1_TELEMETRY_DRIVER_IF; /* checked above */
++	telemetry_driver_if = MP1_DRIVER_IF_TELEMETRY; /* checked above */
+ 	telemetry_owned = true;
+ 	pr_info("Oberon telemetry: reporting %s acknowledged\n",
+ 		mode == TELEMETRY_RESTART_NONE ? "start" : "restart");
+@@ -2590,7 +2555,7 @@ static int telemetry_stop(enum telemetry_restart_mode mode)
+ 		return -EIO;
+ 	if (!telemetry_owned)
+ 		return 0;
+-	ret = mp1fw_sendmsg_locked(&msg, MP1_TELEMETRY_STOP);
++	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_STOP_TELEMETRY_REPORTING);
+ 	telemetry_owned = false;
+ 	memset(telemetry_samples, 0, sizeof(telemetry_samples));
+ 	memset(telemetry_cache, 0, sizeof(telemetry_cache));
+diff --git a/drivers/ps5/tpcie.c b/drivers/ps5/tpcie.c
+index 1c0acf162..104603ede 100644
+--- a/drivers/ps5/tpcie.c
++++ b/drivers/ps5/tpcie.c
+@@ -7,14 +7,13 @@
+ #include <linux/msi.h>
+ #include <linux/pci.h>
+ #include <linux/ps5.h>
++#include <linux/ps5/titania.h>
+ #include <linux/serial_core.h>
+ #include <linux/tty_flip.h>
+ 
+ #define TPCIE_SUBFUNC_UART	6
+ #define NUM_IRQS		8
+ 
+-#define UART_OFFSET		0x1010100
+-
+ struct tpcie_dev;
+ 
+ struct tpcie_uart_dev {
+@@ -132,19 +131,21 @@ static irqreturn_t uart_interrupt(int irq, void *dev)
+ 
+ static void tcpie_config_msi(struct tpcie_dev *tdev, int subfunc, struct msi_msg *msg)
+ {
+-	writel(0xffffffff, tdev->bar4 + 0x120214);
+-	writel(0, tdev->bar4 + 0x12020c);
++	writel(0xffffffff, tdev->bar4 + TITANIA_MSI_MASK);
++	writel(0, tdev->bar4 + TITANIA_MSI_UNK_0C);
+ 
+-	writel(msg->address_lo, tdev->bar4 + 0x120204);
+-	writel(msg->address_hi, tdev->bar4 + 0x120208);
++	writel(msg->address_lo, tdev->bar4 + TITANIA_MSI_ADDR_LO);
++	writel(msg->address_hi, tdev->bar4 + TITANIA_MSI_ADDR_HI);
+ 
+-	writel(msg->data & ~0x1f, tdev->bar4 + 0x120210);
++	writel(msg->data & ~TITANIA_MSI_DATA_VECTOR, tdev->bar4 + TITANIA_MSI_DATA);
+ 	if (subfunc == TPCIE_SUBFUNC_UART) {
+-		writel(msg->data & 0x1f, tdev->bar4 + 0x120230);
++		writel(msg->data & TITANIA_MSI_DATA_VECTOR,
++		       tdev->bar4 + TITANIA_MSI_DATA_UART);
+ 	}
+-	writel(msg->data & 0x1f, tdev->bar4 + 0x120210 + subfunc * 4);
++	writel(msg->data & TITANIA_MSI_DATA_VECTOR,
++	       tdev->bar4 + TITANIA_MSI_DATA + subfunc * 4);
+ 
+-	writel(0x33, tdev->bar4 + 0x120200);
++	writel(TITANIA_MSI_CTRL_ENABLE, tdev->bar4 + TITANIA_MSI_CTRL);
+ }
+ 
+ static int tpcie_uart_init(struct tpcie_dev *tdev)
+@@ -160,7 +161,7 @@ static int tpcie_uart_init(struct tpcie_dev *tdev)
+ 	uart_dev->pdev = tdev->pdev;
+ 	uart_dev->tdev = tdev;
+ 	tdev->uart_dev = uart_dev;
+-	uart_dev->uart_base = tdev->bar4 + UART_OFFSET;
++	uart_dev->uart_base = tdev->bar4 + TITANIA_UART_BASE;
+ 
+ 	drv = tty_alloc_driver(1, TTY_DRIVER_REAL_RAW);
+ 	if (IS_ERR(drv))
+diff --git a/drivers/rtc/ps5_rtc.c b/drivers/rtc/ps5_rtc.c
+index d6478b0fa..6c87026e5 100644
+--- a/drivers/rtc/ps5_rtc.c
++++ b/drivers/rtc/ps5_rtc.c
+@@ -27,10 +27,6 @@
+  * driver was found, but nothing Linux does should give that question room.
+  */
+ 
+-#define PS5_RTC_STATUS		0x80cc
+-#define PS5_RTC_COUNTER		0x80d0
+-#define PS5_RTC_VALID		0x300
+-#define PS5_RTC_EPOCH		1325376000LL	/* 2012-01-01 UTC */
+ #define PS5_RTC_ATTEMPTS	16
+ #define PS5_RTC_MIN_UTC		946684800LL	/* 2000-01-01 */
+ #define PS5_RTC_MAX_UTC		4102444799LL	/* 2099-12-31 */
+@@ -77,23 +73,23 @@ static int ps5_rtc_counter(u32 *counter)
+ 	int ret;
+ 
+ 	for (i = 0; i < PS5_RTC_ATTEMPTS; i++) {
+-		ret = ps5_rtc_reg(PS5_RTC_STATUS, &before);
++		ret = ps5_rtc_reg(SALINA_RTC_STATUS, &before);
+ 		if (ret)
+ 			return ret;
+-		ret = ps5_rtc_reg(PS5_RTC_COUNTER, &first);
++		ret = ps5_rtc_reg(SALINA_RTC_COUNTER, &first);
+ 		if (ret)
+ 			return ret;
+ 		usleep_range(100, 200);
+-		ret = ps5_rtc_reg(PS5_RTC_COUNTER, &second);
++		ret = ps5_rtc_reg(SALINA_RTC_COUNTER, &second);
+ 		if (ret)
+ 			return ret;
+-		ret = ps5_rtc_reg(PS5_RTC_STATUS, &after);
++		ret = ps5_rtc_reg(SALINA_RTC_STATUS, &after);
+ 		if (ret)
+ 			return ret;
+ 		if (before == ~0U || after == ~0U || first == ~0U || second == ~0U)
+ 			return -EIO;
+-		if ((before & PS5_RTC_VALID) != PS5_RTC_VALID ||
+-		    (after & PS5_RTC_VALID) != PS5_RTC_VALID)
++		if ((before & SALINA_RTC_VALID) != SALINA_RTC_VALID ||
++		    (after & SALINA_RTC_VALID) != SALINA_RTC_VALID)
+ 			return -EINVAL;
+ 		if (first == second) {
+ 			*counter = second;
+@@ -105,7 +101,7 @@ static int ps5_rtc_counter(u32 *counter)
+ 
+ static int ps5_rtc_utc(u32 counter, s64 correction, s64 *utc)
+ {
+-	if (check_add_overflow((s64)counter + PS5_RTC_EPOCH, correction, utc) ||
++	if (check_add_overflow((s64)counter + SALINA_RTC_EPOCH, correction, utc) ||
+ 	    *utc < PS5_RTC_MIN_UTC || *utc > PS5_RTC_MAX_UTC)
+ 		return -ERANGE;
+ 	return 0;
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index c19d6d140..b3b6ce5c1 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -22,6 +22,7 @@
+ #include "xhci-ring.h"
+ 
+ #include <linux/ps5.h>
++#include <linux/ps5/bootparam.h>
+ #include <linux/ps5/salina.h>
+ 
+ #define SALINA_XHCI_BAR_SIZE 0x140000
+@@ -100,7 +101,8 @@ static u32 phys_readl(u64 addr)
+ 
+ static u8 usb_get_length(u8 usb_n)
+ {
+-	return (u8)((phys_readl(0x9bf44) >> (usb_n * 8)) & 0x1f);
++	return (u8)((phys_readl(PS5_BOOTPARAM_BASE + PS5_BOOTPARAM_USB_TRACE_LEN) >>
++		      (usb_n * 8)) & 0x1f);
+ }
+ 
+ static int spcie_phy_bit_set(u32 reg, u32 bit)
+@@ -230,7 +232,7 @@ static int salina_usb_phy_config_step_1(u8 usb_n)
+ 	if (((val32 >> SALINA_EFUSE_VALID_USB_B) &
+ 	     (val32 >> SALINA_EFUSE_VALID_USB_A) & 1) == 0) {
+ 		printk("[USB%d] eFuse not blown for usb\n", usb_n);
+-		usb_efuse = 0x98;
++		usb_efuse = SALINA_EFUSE_USB_DEFAULT;
+ 	} else {
+ 		ret = spcie_pervasive0_4000_read(SALINA_EFUSE_USB_TRIM, &val32);
+ 		if (ret)
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index d21b04fc5..ab1c2fb3d 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -10,6 +10,7 @@
+ #include <linux/notifier.h>
+ #include <linux/ps5/icc.h>
+ #include <linux/ps5/ids.h>
++#include <linux/ps5/soc.h>
+ 
+ struct drm_connector;
+ struct drm_edid;
+diff --git a/include/linux/ps5/bootparam.h b/include/linux/ps5/bootparam.h
+new file mode 100644
+index 000000000..9845dd2a5
+--- /dev/null
++++ b/include/linux/ps5/bootparam.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * PS5 boot parameter block: a page of board facts the loader leaves in
++ * low memory. Drivers read the board ID, the GDDR6 part and the USB trace
++ * lengths from it.
++ */
++#ifndef _LINUX_PS5_BOOTPARAM_H
++#define _LINUX_PS5_BOOTPARAM_H
++
++#define PS5_BOOTPARAM_BASE		0x9b000
++#define PS5_BOOTPARAM_SIZE		0x2000
++#define PS5_BOOTPARAM_BOARD_ID		0x328	/* u64 */
++#define PS5_BOOTPARAM_USB_TRACE_LEN	0xf44	/* u32, a byte per USB2 port */
++#define PS5_BOOTPARAM_GDDR6_ID		0x1184	/* u16: vendor, revision */
++
++/* Board IDs, compared under one of the two masks. */
++#define PS5_BOARD_MASK_A		0xffffffffffffff00
++#define PS5_BOARD_MASK_B		0xffffffffff00ff00
++
++#define PS5_BOARD_SANCARLO_1		0x2001010104010400
++#define PS5_BOARD_SANCARLO_2		0x2001010104010500
++#define PS5_BOARD_A_EIGER_1		0x3002010104010400
++#define PS5_BOARD_A_EIGER_2		0x3002010104010500
++#define PS5_BOARD_A_DENALI_1		0x3002010104030400
++#define PS5_BOARD_A_DENALI_2		0x3002010104030500
++#define PS5_BOARD_B_EIGER_DENALI_1	0x3002020101000400
++#define PS5_BOARD_B_EIGER_DENALI_2	0x3002020101000500
++#define PS5_BOARD_D_EIGER_DENALI_1	0x3002040101000400
++#define PS5_BOARD_D_EIGER_DENALI_2	0x3002040101000500
++
++/* GDDR6 vendors in the GDDR6 ID. */
++#define PS5_GDDR6_SAMSUNG		0x01
++#define PS5_GDDR6_HYNIX			0x06
++#define PS5_GDDR6_MICRON		0x0f
++
++#endif /* _LINUX_PS5_BOOTPARAM_H */
+diff --git a/include/linux/ps5/icc.h b/include/linux/ps5/icc.h
+index 87a5e742d..34ee049fd 100644
+--- a/include/linux/ps5/icc.h
++++ b/include/linux/ps5/icc.h
+@@ -12,6 +12,7 @@
+ #ifndef _LINUX_PS5_ICC_H
+ #define _LINUX_PS5_ICC_H
+ 
++#include <linux/bits.h>
+ #include <linux/types.h>
+ 
+ #define ICC_MSG_MIN_SIZE	0x20
+@@ -25,6 +26,21 @@
+ #define ICC_MSG_TYPE_REPLY	0x4000
+ #define ICC_MSG_TYPE_NOTIF	0x8000
+ 
++/*
++ * Reply result: two bytes at message offset 0xc (data[0], data[1]), both 0
++ * on success (F-068). Transport contract on GameOS (F-041, F-042, F-066,
++ * F-067): 12 s reply wait, one retry of a send that returns EBUSY, up to 10
++ * notification handlers with a 30-entry deferred ring, a 32-entry message
++ * history, and inbound messages acknowledged by zeroing the mailbox header
++ * word (no reply message per notification).
++ */
++#define ICC_MSG_RESULT_OFFSET		0x0c
++#define ICC_REPLY_TIMEOUT_MS		12000
++#define ICC_SEND_BUSY_RETRIES		1
++#define ICC_NOTIF_HANDLERS_MAX		10
++#define ICC_NOTIF_RING_SIZE		30
++#define ICC_HISTORY_SIZE		32
++
+ struct icc_msg {
+ 	u8 magic;
+ 	u8 service_id;
+@@ -36,6 +52,13 @@ struct icc_msg {
+ 	u8 data[];
+ };
+ 
++/*
++ * Services as the EMC answers them on this hardware. The research inventory
++ * (F-039) is a call-site heuristic and numbers some differently: it lists
++ * 0 NVS/config, 1 misc, 2 configuration, 3 NVS, 4 system power, 5 device
++ * power, 9 LED, 10 fan, 11 thermal, 0x10 HDMI, 0x12 USB-C, 21 BD drive
++ * control and 140 (0x8c) SC firmware update.
++ */
+ enum icc_service_id {
+ 	ICC_SERVICE_ID_CONFIGURATION	= 0x01,
+ 	ICC_SERVICE_ID_GENERAL		= 0x02,
+@@ -58,17 +81,25 @@ enum icc_service_id {
+ 	ICC_SERVICE_ID_FLOYD		= 0x9a,
+ };
+ 
++/* Research name for 0x8c (F-039). */
++#define ICC_SERVICE_ID_SC_FW_UPDATE	ICC_SERVICE_ID_UNKNOWN_8C
++
+ /* GENERAL (2) */
+ #define ICC_CMD_GENERAL_CPU_INFO_SET		0x10
+ #define ICC_CMD_GENERAL_HDMI_CONFIG_GET		0x16
+ #define ICC_CMD_GENERAL_HDCP_STOP		0x1f
++#define ICC_CMD_GENERAL_PCC_STATUS		0x40	/* peak current control (F-029) */
+ 
+ /* NVS (3) */
+ #define ICC_CMD_NVS_WRITE			0x00
+ #define ICC_CMD_NVS_READ			0x01
+ 
+-/* POWER (4): system power only (F-097) */
++/*
++ * POWER (4): system power only (F-097): power-up cause, main-on-standby,
++ * crash wake cause, safe mode, shutdown, and command 13 from gc_reset.
++ */
+ #define ICC_CMD_POWER_CONTROL			0x01
++#define ICC_CMD_POWER_GC_RESET			0x0d
+ 
+ /* DEVICE (5): per-peripheral power (F-040) */
+ #define ICC_CMD_DEVICE_POWER_SET		0x00
+@@ -76,6 +107,9 @@ enum icc_service_id {
+ #define ICC_DEVICE_BD_DRIVE			1
+ #define ICC_DEVICE_USBC_VBUS			2
+ #define ICC_DEVICE_WLAN_BT			3
++#define ICC_DEVICE_STATE_OFF			0	/* inferred */
++#define ICC_DEVICE_STATE_ON			1
++#define ICC_DEVICE_STATE_RESET			4	/* Wi-Fi/BT recovery (F-080) */
+ 
+ /* BUTTON (8) */
+ #define ICC_CMD_BUTTON_NOTIFY_ENABLE		0x01
+@@ -101,15 +135,41 @@ enum icc_service_id {
+ #define ICC_CMD_THERMAL_TEMP_GET		0x01
+ #define ICC_CMD_THERMAL_NOTIFY_ENABLE		0x02
+ 
+-/* HDMI (0x10) */
++/*
++ * HDMI (0x10). GameOS names 51 operations on this service (F-083); their
++ * command IDs are not decoded. The hotplug status reply has bit 0 of byte
++ * 0x14 set while a sink is present (F-069).
++ */
+ #define ICC_CMD_HDMI_I2C_EXEC			0x00
++#define ICC_HDMI_HOTPLUG_OFFSET			0x14
++#define ICC_HDMI_HOTPLUG_PRESENT		BIT(0)
+ 
+-/* USBC (0x12), names from the GameOS command map (F-070) */
++/*
++ * USBC (0x12), names from the GameOS command map (F-070). GameOS sends
++ * reads in the 0x05c7xxxx family and writes in the 0xc766xxxx family.
++ * Unlabelled there: reads 0x00, 0x05, 0x06, 0x10, 0x1b-0x1d, 0x50; write
++ * 0x31. The EMC owns the PD and CC controllers, VBUS, redriver EQ and
++ * PSVR2 auto power-on (F-045).
++ */
++#define ICC_CMD_USBC_DEVPM_USB			0x00	/* write */
++#define ICC_CMD_USBC_GET_PORT_LIST		0x01
+ #define ICC_CMD_USBC_GET_DEV_CONN_STATE		0x0c
+ #define ICC_CMD_USBC_SET_PDCON_OP_MODE		0x10
+ #define ICC_CMD_USBC_GET_PDCON_OP_MODE		0x11
++#define ICC_CMD_USBC_SET_OPT_PDP_ENABLE		0x12
+ #define ICC_CMD_USBC_NOTIFY_SOC_WORKING		0x15
++#define ICC_CMD_USBC_NOTIFY_SOC_DOWNLOAD_STANDBY 0x16
+ #define ICC_CMD_USBC_SET_SUPPORTED_DEVICES	0x19
++#define ICC_CMD_USBC_SET_REDRIVER_EQVAL		0x20
++#define ICC_CMD_USBC_GET_CCC_DEV_CONN_STATE	0x30
++#define ICC_CMD_USBC_GET_FRONT_USB_HS_PORT_TYPE	0x40
++
++/* USB-C results 0x12NN (F-087); these three mean busy after 10 retries. */
++#define ICC_USBC_RESULT_SERVICE			0x12
++#define ICC_USBC_RESULT_BUSY_02			0x1202
++#define ICC_USBC_RESULT_BUSY_08			0x1208
++#define ICC_USBC_RESULT_BUSY_0B			0x120b
++#define ICC_USBC_RETRIES			10
+ 
+ int icc_query(u8 *query, size_t query_size, u8 *reply, size_t reply_size);
+ 
+diff --git a/include/linux/ps5/ids.h b/include/linux/ps5/ids.h
+index f4630d678..c4518a04c 100644
+--- a/include/linux/ps5/ids.h
++++ b/include/linux/ps5/ids.h
+@@ -10,14 +10,39 @@
+ #include <linux/pci_ids.h>
+ #include <linux/types.h>
+ 
+-/* Southbridge (Salina) functions, PCI vendor Sony. */
+-#define PCI_DEVICE_ID_SONY_PS5_STORAGE	0x90eb
+-#define PCI_DEVICE_ID_SONY_PS5_TPCIE	0x90ec	/* Titania bridge */
++/*
++ * Sony functions on bus 0x40 (F-002, CFI-1002A): .0 storage, .1 Titania,
++ * .2-.6 Salina, .7 the Wi-Fi module. Thirteen more functions, 90f3-9102,
++ * have unassigned BARs and no GameOS driver (F-100).
++ */
++#define PCI_DEVICE_ID_SONY_PS5_STORAGE	0x90eb	/* CXD90062GG */
++#define PCI_DEVICE_ID_SONY_PS5_TPCIE	0x90ec	/* Titania glue */
+ #define PCI_DEVICE_ID_SONY_PS5_GBE	0x9104
+-#define PCI_DEVICE_ID_SONY_PS5_AHCI_A	0x9105
+-#define PCI_DEVICE_ID_SONY_PS5_AHCI_B	0x9106
++#define PCI_DEVICE_ID_SONY_PS5_AHCI_A	0x9105	/* SATA0, Salina gen 1 only */
++#define PCI_DEVICE_ID_SONY_PS5_AHCI_B	0x9106	/* SATA1, BD drive */
+ #define PCI_DEVICE_ID_SONY_PS5_SPCIE	0x9107	/* glue: ICC, pervasive, PHYs */
+-#define PCI_DEVICE_ID_SONY_PS5_XHCI	0x9108
++#define PCI_DEVICE_ID_SONY_PS5_XHCI	0x9108	/* USB 2.0, 3 ports */
++#define PCI_DEVICE_ID_SONY_PS5_UNUSED_FIRST 0x90f3
++#define PCI_DEVICE_ID_SONY_PS5_UNUSED_LAST 0x9102
++
++/* APU functions on bus 0x20, AMD "Ariel" names (F-013, F-043, F-098, F-099). */
++#define PS5_APU_ID_HDMI_AUDIO		0x13ea	/* vendor ATI */
++#define PS5_APU_ID_ACP			0x13eb	/* audio DSPs */
++#define PS5_APU_ID_CCP			0x13ec
++#define PS5_APU_ID_XHCI_TYPEC		0x13ed	/* 20:00.5 */
++#define PS5_APU_ID_XHCI_TYPEA		0x13ee	/* 20:00.4 */
++#define PS5_APU_ID_MP4_ZCN		0x13ef	/* SSD I/O coprocessor */
++#define PS5_APU_ID_XHCI_13DD		0x13dd	/* matched by GameOS, not seen */
++#define PS5_APU_ID_XHCI_13DE		0x13de	/* matched by GameOS, not seen */
++
++/* Wireless module (F-002, F-014, F-075). */
++#define PS5_WLAN_VENDOR_MARVELL		0x1b4b
++#define PS5_WLAN_DEVICE_IW620		0x2b56	/* PCIe, 40:00.7 */
++#define PS5_BT_USB_VENDOR_MARVELL	0x1286
++#define PS5_BT_USB_DEVICE_IW620		0x2059	/* Salina xHCI port 3 */
++#define PS5_BT_USB_VENDOR_MEDIATEK	0x0e8d
++#define PS5_BT_USB_DEVICE_MT7921	0x3603	/* some PS5 units */
++#define PS5_BT_USB_DEVICE_VIOLA		0x3605	/* Pro; HCI on interface 3 */
+ 
+ /* SoC GPU, PCI vendor AMD/ATI. */
+ #define PS5_GPU_ID_OBERON_13FB		0x13fb	/* original */
+@@ -29,7 +54,41 @@
+ /* Southbridge chip generation, as SPCIE reports it (bits 23:16). */
+ #define PS5_SALINA_CHIP_MASK		0xff0000
+ #define PS5_SALINA_CHIP_SALINA		0x110000
+-#define PS5_SALINA_CHIP_SALINA2		0x120000
++#define PS5_SALINA_CHIP_SALINA2		0x120000	/* Slim, inferred (F-010) */
++
++/*
++ * GameOS platform IDs: generation | stepping (F-033). The PS5 values are
++ * below; GameOS also accepts 0x10100-0x40100 for older southbridges.
++ */
++#define PS5_PLATFORM_ID_SALINA_A0	0x110100
++#define PS5_PLATFORM_ID_SALINA_B0	0x110200
++#define PS5_PLATFORM_ID_SALINA_C0	0x110300	/* CFI-1002A */
++#define PS5_PLATFORM_ID_SALINA2_A0	0x120100
++#define PS5_PLATFORM_ID_SALINA2_A1	0x120101
++
++/*
++ * CPUs are family 0x17. GameOS keys MP1 behaviour on the CPUID signature,
++ * not the SMU firmware version (F-031): models 0x44-0x48 are Oberon,
++ * 0x4c-0x4d are Viola (the Pro, inferred from its clock peaks, F-089).
++ * Oberon A0 (exactly 0x840f40) has BAPM unsupported (F-081). The UMC code
++ * splits again at 0x840f80 (F-051).
++ */
++#define PS5_CPU_FAMILY			0x17
++#define PS5_CPU_MODEL_OBERON_FIRST	0x44
++#define PS5_CPU_MODEL_OBERON_LAST	0x48
++#define PS5_CPU_MODEL_VIOLA_FIRST	0x4c
++#define PS5_CPU_MODEL_VIOLA_LAST	0x4d
++#define PS5_CPUID_OBERON_FIRST		0x840f40
++#define PS5_CPUID_OBERON_LAST		0x840f8f
++#define PS5_CPUID_OBERON_A0		0x840f40
++#define PS5_CPUID_OBERON_REF		0x840f60	/* CFI-1002A, model 0x46 */
++#define PS5_CPUID_UMC_SPLIT		0x840f80
++#define PS5_CPUID_VIOLA_FIRST		0x840fc0
++#define PS5_CPUID_VIOLA_LAST		0x840fdf
++
++/* SMU firmware versions seen (section 6). */
++#define PS5_SMU_FW_OBERON_REF		0x00335a00	/* CFI-1002A, driver IF 8 */
++#define PS5_SMU_FW_SLIM			0x004a1400
+ 
+ /* PS5 Pro GPU (Viola); Sony's kernel matches both IDs (upstream #66). */
+ static inline bool ps5_is_viola(u16 device)
+diff --git a/include/linux/ps5/mp1.h b/include/linux/ps5/mp1.h
+new file mode 100644
+index 000000000..e1f74e4f8
+--- /dev/null
++++ b/include/linux/ps5/mp1.h
+@@ -0,0 +1,209 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * PS5 MP1 (SMU) interface: mailbox registers, message IDs, telemetry
++ * layout, clock components and the BAPM / Universal Mode records, as far
++ * as the GameOS research decodes them (F-028 to F-034, F-059, F-081 to
++ * F-094, F-102 to F-105). Values the driver does not use yet are kept here
++ * so later work starts from the full map.
++ */
++#ifndef _LINUX_PS5_MP1_H
++#define _LINUX_PS5_MP1_H
++
++#include <linux/bits.h>
++
++/* MP1 C2PMSG mailbox words, reached over SMN. */
++#define MP1_SMN_C2PMSG(n)		(0x3b10900 + 4 * (n))
++
++#define MP1_C2PMSG_56			MP1_SMN_C2PMSG(56)	/* Universal Mode words */
++#define MP1_C2PMSG_57			MP1_SMN_C2PMSG(57)
++#define MP1_C2PMSG_58			MP1_SMN_C2PMSG(58)
++#define MP1_C2PMSG_59			MP1_SMN_C2PMSG(59)
++#define MP1_C2PMSG_66			MP1_SMN_C2PMSG(66)	/* mailbox 0: message */
++#define MP1_C2PMSG_72			MP1_SMN_C2PMSG(72)	/* mailbox 1: message */
++#define MP1_C2PMSG_81			MP1_SMN_C2PMSG(81)	/* mailbox 0: extra arg */
++#define MP1_C2PMSG_82			MP1_SMN_C2PMSG(82)	/* mailbox 0: arg/value */
++#define MP1_C2PMSG_90			MP1_SMN_C2PMSG(90)	/* mailbox 0: response */
++#define MP1_C2PMSG_96			MP1_SMN_C2PMSG(96)	/* mailbox 1: response */
++#define MP1_C2PMSG_98			MP1_SMN_C2PMSG(98)	/* mailbox 1: arg/value */
++
++/*
++ * Telemetry (F-030): IEEE-754 power, voltage and current per rail. GPU
++ * live 44-46, max 47-49; CPU live 50-52, max 53-55; 62 raw max power
++ * temperature, 63, 32 decoded and 33 raw GFX+CPU max. Pro (CPUID models
++ * 0x4c-0x4d) has two more rails, live and max, at SMN 0x3b1052c-0x3b1055c.
++ */
++#define MP1_TELEMETRY_GPU_LIVE		MP1_SMN_C2PMSG(44)
++#define MP1_TELEMETRY_GPU_MAX		MP1_SMN_C2PMSG(47)
++#define MP1_TELEMETRY_CPU_LIVE		MP1_SMN_C2PMSG(50)
++#define MP1_TELEMETRY_CPU_MAX		MP1_SMN_C2PMSG(53)
++#define MP1_TELEMETRY_RAIL_STRIDE	0x18	/* P, V, I live then max */
++#define MP1_TELEMETRY_MAX_POWER_TEMP	MP1_SMN_C2PMSG(62)
++#define MP1_TELEMETRY_63		MP1_SMN_C2PMSG(63)
++#define MP1_TELEMETRY_MAX_GFX_CPU	MP1_SMN_C2PMSG(32)
++#define MP1_TELEMETRY_MAX_GFX_CPU_TEMP	MP1_SMN_C2PMSG(33)
++#define MP1_TELEMETRY_PRO_RAILS_FIRST	0x3b1052c
++#define MP1_TELEMETRY_PRO_RAILS_LAST	0x3b1055c
++
++/* State GameOS dumps on a mailbox timeout (F-059). */
++#define MP1_SMN_HANG_DUMP0		0x3b10528
++#define MP1_SMN_HANG_DUMP1		0x3b10564
++
++/* GameOS mailbox wait: 10 us polls, 200,000 times (about 2 s); a timeout latches. */
++#define MP1_MAILBOX_POLL_US		10
++#define MP1_MAILBOX_POLLS		200000
++
++/*
++ * SMU messages. Named by GameOS and tied to IDs by call site (F-104),
++ * except where the comment says the driver's value comes from elsewhere.
++ */
++#define PS5_SMC_MSG_GET_SMU_VERSION				0x02	/* driver */
++#define PS5_SMC_MSG_GET_DRIVER_IF_VERSION			0x03	/* driver */
++#define PS5_SMC_MSG_SET_DRIVER_TABLE_DRAM_ADDR_HIGH		0x04
++#define PS5_SMC_MSG_SET_DRIVER_TABLE_DRAM_ADDR_LOW		0x05
++#define PS5_SMC_MSG_TRANSFER_TABLE_DRAM2_SMU			0x07
++#define PS5_SMC_MSG_REQUEST_MODE_SWITCH				0x08
++#define PS5_SMC_MSG_REQUEST_CORE_PSTATE				0x0B
++#define PS5_SMC_MSG_QUERY_CORE_PSTATE				0x0C
++/* Used by the driver; GameOS names it but never sends it. */
++#define PS5_SMC_MSG_REQUEST_GFXCLK				0x0E
++#define PS5_SMC_MSG_QUERY_GFXCLK				0x0F
++#define PS5_SMC_MSG_REQUEST_VDDCR_SOC_CLOCK			0x10
++#define PS5_SMC_MSG_QUERY_VDDCR_SOC_CLOCK			0x11
++#define PS5_SMC_MSG_REQUEST_DF_PSTATE				0x12
++#define PS5_SMC_MSG_QUERY_DF_PSTATE				0x13
++#define PS5_SMC_MSG_CONFIGURE_S3_PWR_OFF_REGISTER_ADDRESS_HIGH	0x16
++#define PS5_SMC_MSG_CONFIGURE_S3_PWR_OFF_REGISTER_ADDRESS_LOW	0x17
++/*
++ * Active WGP: the driver uses 0x18 to request and 0x1E to query, on the
++ * Pro. The research ties 0x1E to RequestActiveWgp and leaves QueryActiveWgp
++ * unplaced; the driver's pair is what works on hardware.
++ */
++#define PS5_SMC_MSG_REQUEST_ACTIVE_WGP				0x18	/* driver */
++#define PS5_SMC_MSG_START_TELEMETRY_REPORTING			0x1B
++#define PS5_SMC_MSG_STOP_TELEMETRY_REPORTING			0x1C
++#define PS5_SMC_MSG_CLEAR_TELEMETRY_MAX				0x1D
++#define PS5_SMC_MSG_QUERY_ACTIVE_WGP				0x1E	/* driver */
++#define PS5_SMC_MSG_REQUEST_ACV_CONST				0x21
++#define PS5_SMC_MSG_UNIVERSAL_MODE_ENTRY			0x22
++#define PS5_SMC_MSG_UNIVERSAL_MODE_EXIT				0x23
++#define PS5_SMC_MSG_SLEEP_ENTRY					0x24
++#define PS5_SMC_MSG_BAPM_DRAM_LOG_SET_DRAM_ADDR_HIGH		0x27
++#define PS5_SMC_MSG_BAPM_DRAM_LOG_SET_DRAM_ADDR_LOW		0x28
++#define PS5_SMC_MSG_BAPM_DRAM_LOG_SET_DRAM_SIZE			0x29
++#define PS5_SMC_MSG_START_BAPM_DRAM_LOGGING			0x2A
++#define PS5_SMC_MSG_STOP_BAPM_DRAM_LOGGING			0x2B
++#define PS5_SMC_MSG_CLEAR_BAPM_DRAM_LOGGING_PARAMETERS		0x2D
++#define PS5_SMC_MSG_BAPM_2E					0x2E	/* unnamed */
++#define PS5_SMC_MSG_GFX_CAC_WEIGHT_OPERATION			0x2F
++#define PS5_SMC_MSG_L3_CAC_WEIGHT_OPERATION			0x30
++#define PS5_SMC_MSG_BAPM_WRITE_PARAM				0x33
++#define PS5_SMC_MSG_BAPM_DRIVER_TABLE_VMID			0x34
++#define PS5_SMC_MSG_GET_GFX_FREQUENCY				0x37	/* driver */
++#define PS5_SMC_MSG_QUERY_DF_FCLK_PROFILE			0x38	/* clock component 21 */
++#define PS5_SMC_MSG_QUERY_DF_UCLK_PROFILE			0x39	/* clock component 22 */
++#define PS5_SMC_MSG_BAPM_3C					0x3C	/* unnamed */
++#define PS5_SMC_MSG_BAPM_3D					0x3D	/* unnamed */
++/*
++ * Also named by GameOS, IDs not placed: TestMessage, RequestCorePstateDither,
++ * ChangeGfxMode, InitiateGcRsmuSoftReset, RequestPcieGenSpeed,
++ * SelectCoresForThermalThrottle, UsbS3Entry.
++ */
++
++/* SMU driver interface version the telemetry layout is known for. */
++#define MP1_DRIVER_IF_TELEMETRY		8
++
++/*
++ * Clock components (F-034, F-073, F-105). 0 is GFXCLK (QueryGfxclk);
++ * 1-11 and 14-20 are VDDCR_SOC-rail clocks, SMU instance = component - 1,
++ * read with QueryVddcrSocClock (instance << 16) and set with
++ * RequestVddcrSocClock ((component << 16) | MHz). 12 and 13 are read from
++ * the display block and cannot be set. 21 and 22 query the DF P-state,
++ * then 0x38 / 0x39; 22 is very likely the memory clock. On the Pro, 23
++ * reads GPU register 0x17e7a / 10.
++ */
++#define MP1_CLK_GFX			0
++#define MP1_CLK_DISPCLK			12
++#define MP1_CLK_DPPCLK			13
++#define MP1_CLK_SOC_17			17	/* 1394 MHz, 1045 in Low Energy Mode */
++#define MP1_CLK_DF_FABRIC		21
++#define MP1_CLK_DF_MEMORY		22
++#define MP1_CLK_PRO_23			23
++#define MP1_CLK_PRO_23_GPU_REG		0x17e7a
++#define MP1_CLK_SOC_17_LOW_MHZ		1045
++#define MP1_CLK_SOC_17_MHZ		1394
++#define MP1_CLK_MEM_14GBPS_MHZ		1750	/* GDDR6 14 Gbps */
++
++/*
++ * BAPM DRAM log (F-032, F-086): the header type in bits 31:29 selects the
++ * record size, longer on the Pro.
++ */
++#define MP1_BAPM_LOG_TYPE		GENMASK(31, 29)
++#define MP1_BAPM_LOG_HEADER_SIZE	0x0c
++#define MP1_BAPM_LOG_SIZE_1		0xe8	/* Pro 0x1bc */
++#define MP1_BAPM_LOG_SIZE_1_PRO		0x1bc
++#define MP1_BAPM_LOG_SIZE_2		0x2a0	/* Pro 0x354 */
++#define MP1_BAPM_LOG_SIZE_2_PRO		0x354
++#define MP1_BAPM_LOG_SIZE_3		0xa8
++#define MP1_BAPM_LOG_SIZE_4		0xd0
++#define MP1_BAPM_LOG_SIZE_5		0xa8
++#define MP1_BAPM_LOG_SIZE_6		0x14c
++
++/* BAPM is disabled by this DIP switch and on Oberon A0 (F-081). */
++#define MP1_BAPM_DIP_SWITCH		0xbc
++
++/*
++ * Universal Mode presets (F-089, F-090, F-102): 0x18-byte records of
++ * (sub-index, C2PMSG_56, 57, 58, 59, flag), 0xf0 bytes per half.
++ * 56 = flags | CPU budget mW; 57 = GPU floor << 16 | CPU floor MHz;
++ * 58 = GPU ceiling << 16 | CPU ceiling MHz; 59 [17:0] = GPU budget mW.
++ * The flag makes GameOS lower clock component 17 before entry.
++ */
++#define MP1_UMODE_RECORD_SIZE		0x18
++#define MP1_UMODE_HALF_SIZE		0xf0
++#define MP1_UMODE_FLAG_OFFSET		0x14
++#define MP1_UMODE_56_BIT18		BIT(18)	/* meaning unknown */
++#define MP1_UMODE_59_GPU_BUDGET		GENMASK(17, 0)
++#define MP1_UMODE_SDK_SET2		0x01500000	/* titles at or above use half 1 */
++
++/* Oberon C0 table: two halves, 18,893 mW and 20,000 mW CPU budget. */
++#define MP1_UMODE_C0_CPU_MW_SET1	18893
++#define MP1_UMODE_C0_CPU_MW_SET2	20000
++#define MP1_UMODE_C0_GPU_MW		173000
++#define MP1_UMODE_C0_59_SET1		0x25c6a3c8
++#define MP1_UMODE_C0_59_SET2		0x2802a3c8
++/* Pro (V) table: 13,610 mW, or 16,410 mW for modes 7 and 8. */
++#define MP1_UMODE_V_CPU_MW		13610
++#define MP1_UMODE_V_CPU_MW_HIGH		16410
++#define MP1_UMODE_V_GPU_MW		180000
++
++/* Mode indexes; Oberon has 0-4, the Pro 0-9. */
++enum mp1_umode {
++	MP1_UMODE_DEFAULT		= 0,	/* CPU 3200-3500, GPU 2000-2230 (Pro 2350) */
++	MP1_UMODE_MOSTLY_FIXED		= 1,	/* CPU 3100, GPU 2000 (Pro 1950) */
++	MP1_UMODE_FIXED			= 2,	/* CPU 2500, GPU 1800 (Pro 1700) */
++	MP1_UMODE_BC_BOOST		= 3,	/* Oberon: CPU 3100, GPU 1800 */
++	MP1_UMODE_LOW_ENERGY		= 4,	/* Oberon: GPU 1600, flag set */
++	MP1_UMODE_V_GEN2_ULTRA_BOOST	= 3,	/* Pro */
++	MP1_UMODE_V_GEN2_BASE		= 4,	/* Pro: CPU 3200-3500, GPU 2000-2230 */
++	MP1_UMODE_V_GEN1_BC_BOOST	= 5,	/* Pro: GPU 1800, CPU 3100-3200 */
++	MP1_UMODE_V_GEN0_BC_BOOST	= 6,
++	MP1_UMODE_V_HIGH_CPU		= 7,	/* Pro: CPU 3200-3850, GPU 2000-2350 */
++	MP1_UMODE_V_GEN2_UB_HIGH_CPU	= 8,
++};
++
++#define MP1_UMODE_OBERON_COUNT		5
++#define MP1_UMODE_V_COUNT		10
++
++/*
++ * Diagnostic Universal Mode kinds (F-103): 0 by title SDK version, 1 and 2
++ * force param set 1 or 2 (Oberon), 3 forces the V set (Pro).
++ */
++#define MP1_UMODE_DIAG_AUTO		0
++#define MP1_UMODE_DIAG_SET1		1
++#define MP1_UMODE_DIAG_SET2		2
++#define MP1_UMODE_DIAG_V		3
++
++/* CPU P-state definitions GameOS reads: MHz = FID * 200 / DID (F-060). */
++#define MP1_PSTATE_DEF_COUNT		8
++
++#endif /* _LINUX_PS5_MP1_H */
+diff --git a/include/linux/ps5/salina.h b/include/linux/ps5/salina.h
+index eebb53e63..0c1c4fc52 100644
+--- a/include/linux/ps5/salina.h
++++ b/include/linux/ps5/salina.h
+@@ -57,6 +57,51 @@ enum salina_unit {
+ #define SALINA_EFUSE_VALID_USB_B	25
+ #define SALINA_EFUSE_VALID_SATA_A	BIT(18)
+ #define SALINA_EFUSE_VALID_SATA_B	BIT(26)
++/* SATA trim fields (F-076); unblown defaults 0x28 / 0x10 / 0x10. */
++#define SALINA_EFUSE_SATA_A0		GENMASK(5, 0)
++#define SALINA_EFUSE_SATA_A1		GENMASK(10, 6)
++#define SALINA_EFUSE_SATA_A2		GENMASK(15, 11)
++#define SALINA_EFUSE_SATA_B0		GENMASK(21, 16)
++#define SALINA_EFUSE_SATA_B1		GENMASK(26, 22)
++#define SALINA_EFUSE_SATA_B2		GENMASK(31, 27)
++#define SALINA_EFUSE_SATA_DEFAULT0	0x28
++#define SALINA_EFUSE_SATA_DEFAULT	0x10
++#define SALINA_EFUSE_USB_DEFAULT	0x98
++
++/*
++ * Pervasive (BAR 4): RTC (F-047, F-071). The counter counts seconds since
++ * 2012-01-01 and is valid while both status bits are set. GameOS treats it
++ * as monotonic, never sets it, and has no alarm or wake timer.
++ */
++#define SALINA_RTC_STATUS		0x80cc
++#define SALINA_RTC_COUNTER		0x80d0
++#define SALINA_RTC_VALID		0x300
++#define SALINA_RTC_EPOCH		1325376000LL	/* 2012-01-01 UTC */
++
++/*
++ * Pervasive (BAR 4): timer ("mtktimer", F-046). Two channels; programming
++ * clears the bits outside SALINA_TIMER_CTRL_KEEP, sets 0x32 and waits
++ * 300 us. GameOS registers no watchdog on it.
++ */
++#define SALINA_TIMER_CTRL(n)		(0x20010 + 0x10 * (n))
++#define SALINA_TIMER_VALUE(n)		(0x20014 + 0x10 * (n))
++#define SALINA_TIMER_CHANNELS		2
++#define SALINA_TIMER_CTRL_KEEP		0xffffffc8
++#define SALINA_TIMER_CTRL_START		0x32
++#define SALINA_TIMER_SETTLE_US		300
++
++/* GbE PHY: GameOS appears to write vendor MMD 0x1e register 0x147 on suspend (F-079, inferred). */
++#define SALINA_GBE_PHY_SUSPEND_MMD	0x1e
++#define SALINA_GBE_PHY_SUSPEND_REG	0x147
++
++/*
++ * Other users of the pervasive window on GameOS (F-036): scratch pad (MAC
++ * address), GPIO1 and the SPI flash (unit 4: Puya, Winbond, Adesto or
++ * Microchip NOR, F-049). Their offsets are not decoded.
++ */
++
++/* The glue offers 16 or 32 MSI vectors; the other functions one (F-038). */
++#define SALINA_GLUE_MSI_VECTORS		16
+ 
+ #define SALINA_REVISION_GEN_MASK	0xff000000
+ #define SALINA_REVISION_GEN_SALINA	0x11000000
+diff --git a/include/linux/ps5/soc.h b/include/linux/ps5/soc.h
+new file mode 100644
+index 000000000..a9f7d8977
+--- /dev/null
++++ b/include/linux/ps5/soc.h
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * PS5 SoC facts outside the southbridge: SMN addresses, GPU registers and
++ * memory controller addressing that GameOS uses (research handbook F-045,
++ * F-051, F-052, F-072, F-082, F-088, F-106). Kept for reference where no
++ * Linux driver uses them yet.
++ */
++#ifndef _LINUX_PS5_SOC_H
++#define _LINUX_PS5_SOC_H
++
++#include <linux/bits.h>
++
++/*
++ * Type-C crossbar (TCA_TCPC), SMN. GameOS writes 0x10, then 0x11 or 0x15
++ * for the plug orientation: valid + USB-only mux, never DP alt mode, and
++ * only when the GPU ID is 0x13dc. Do not write it on 0x13fb.
++ */
++#define PS5_SMN_TCA_TCPC		0x16df8814
++#define PS5_TCA_TCPC_VALID		0x10
++#define PS5_TCA_TCPC_USB_NORMAL		0x11
++#define PS5_TCA_TCPC_USB_FLIPPED	0x15
++
++/* GPU IH overflow check on GameOS: IH_STATUS & mask, then log and move on. */
++#define PS5_GC_IH_STATUS		0x1162
++#define PS5_GC_IH_STATUS_OVERFLOW	0x12010
++
++/* GC blocks gc_reset soft-resets (GRBM-class registers, F-082). */
++#define PS5_GC_RESET_REG_0		0xcd40
++#define PS5_GC_RESET_REG_1		0xcd42
++#define PS5_GC_RESET_REG_2		0xcdc0
++#define PS5_GC_RESET_REG_3		0xcdc2
++#define PS5_GC_RESET_REG_FIRST		0xf0ec
++#define PS5_GC_RESET_REG_LAST		0xf0ef
++#define PS5_GC_RESET_REG_2008		0x2008
++#define PS5_SDMA_IDLE_TIMEOUT_MS	1000
++
++/*
++ * UMC over SMN (F-072, F-088): (umc << 20) | 0x50000 | channel * 0x2000 |
++ * offset, two channels per UMC, up to 8 UMCs. PerfMon control at 0xd00,
++ * counters at 0xd04-0xd44, offsets chosen by CPUID (see ids.h).
++ */
++#define PS5_SMN_UMC(umc, ch, off)	(((umc) << 20) | 0x50000 | ((ch) * 0x2000) | (off))
++#define PS5_UMC_MAX			8
++#define PS5_UMC_CHANNELS		2
++#define PS5_UMC_PERFMON_CTL		0xd00
++#define PS5_UMC_PERFMON_FIRST		0xd04
++#define PS5_UMC_PERFMON_LAST		0xd44
++#define PS5_UMC_PERFMON_EVENT_A		0x80000126
++#define PS5_UMC_PERFMON_EVENT_B		0x80000226
++#define PS5_UMC_PERFMON_EVENT_C		0x80000127
++/* UMC init picks memory P-states by comparing the memory clock to these. */
++#define PS5_UMC_MCLK_LOW_MHZ		1750
++#define PS5_UMC_MCLK_HIGH_MHZ		2250
++
++/*
++ * NVMe on 90eb and the M.2 slot: GameOS clears PCIe Relaxed Ordering and
++ * No Snoop in Device Control at attach (F-106). Not applied to Salina.
++ */
++
++#endif /* _LINUX_PS5_SOC_H */
+diff --git a/include/linux/ps5/titania.h b/include/linux/ps5/titania.h
+new file mode 100644
+index 000000000..8d52a5de5
+--- /dev/null
++++ b/include/linux/ps5/titania.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Titania glue (PCI 104d:90ec), BAR 4. It forwards MSI for its children:
++ * each child's MSI address and data are programmed into the glue (F-037).
++ * Child kinds 2 (several subfunctions, incrementing data) and 6 (single)
++ * are known; the UART is subfunction 6.
++ */
++#ifndef _LINUX_PS5_TITANIA_H
++#define _LINUX_PS5_TITANIA_H
++
++#define TITANIA_MSI_CTRL		0x120200
++#define TITANIA_MSI_ADDR_LO		0x120204
++#define TITANIA_MSI_ADDR_HI		0x120208
++#define TITANIA_MSI_UNK_0C		0x12020c
++#define TITANIA_MSI_DATA		0x120210	/* + 4 * subfunction */
++#define TITANIA_MSI_MASK		0x120214
++#define TITANIA_MSI_DATA_UART		0x120230
++
++#define TITANIA_MSI_CTRL_ENABLE		0x33
++#define TITANIA_MSI_DATA_VECTOR		0x1f
++
++#define TITANIA_UART_BASE		0x1010100
++
++#endif /* _LINUX_PS5_TITANIA_H */

@@ -1,0 +1,400 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 10:52:27 +0000
+Subject: [PATCH] PS5: identify the console once at boot
+
+Add ps5_identity(): which PS5 this is (original, revised or Pro), the GPU
+ID and revision, the CPUID signature and whether the CPU model agrees,
+then the Salina generation and SMU firmware version once SPCIE and MP1
+have read them. setup_arch() fills it in right after the CPU is
+identified, reading the SoC GPU at 0000:20:00.0 with early PCI config
+access, and logs one line; SPCIE and MP1 each log theirs when they add
+their part.
+
+Switch the code that worked this out on its own:
+- ACPI: the Oberon table quirks no longer read PCI config themselves.
+- MP1 and the CPU clock driver no longer walk every ATI PCI device.
+- The CPU name covers the model ranges from the GameOS research:
+  0x44-0x48 Oberon and 0x4c-0x4d Viola (was 0x46-0x48 and 0x4d).
+
+amdgpu keeps checking its own device ID, which is the device it drives.
+
+diff --git a/arch/x86/kernel/acpi/boot.c b/arch/x86/kernel/acpi/boot.c
+index 3ef4bfd11..177b8ef55 100644
+--- a/arch/x86/kernel/acpi/boot.c
++++ b/arch/x86/kernel/acpi/boot.c
+@@ -34,7 +34,6 @@
+ #include <asm/irqdomain.h>
+ #include <asm/pci_x86.h>
+ #ifdef CONFIG_PCI_DIRECT
+-#include <asm/pci-direct.h>
+ #endif
+ #include <asm/io_apic.h>
+ #include <asm/apic.h>
+@@ -1779,16 +1778,12 @@ void __init oberon_acpi_apply(void)
+ 
+ static bool __init oberon_acpi_hardware(void)
+ {
+-#ifdef CONFIG_PCI_DIRECT
+-	/* The PS5 GPU is at 0000:20:00.0 on the captured platform. Require
+-	 * a known non-Pro ID here, then the complete FADT/MADT match below.
+-	 * Do not reject a board only because its PCI revision differs. */
+-	return early_pci_allowed() &&
+-	       read_pci_config_16(0x20, 0, 0, PCI_VENDOR_ID) == PCI_VENDOR_ID_ATI &&
+-	       ps5_oberon_gpu_id(read_pci_config_16(0x20, 0, 0, PCI_DEVICE_ID));
+-#else
+-	return false;
+-#endif
++	/*
++	 * A known non-Pro GPU (PS5 identity, read at boot from 0000:20:00.0),
++	 * then the complete FADT/MADT match below. Do not reject a board only
++	 * because its PCI revision differs.
++	 */
++	return ps5_is_oberon();
+ }
+ 
+ static void __init oberon_acpi_init(void)
+diff --git a/arch/x86/kernel/cpu/amd.c b/arch/x86/kernel/cpu/amd.c
+index 0128c9eb2..02bb0e8ee 100644
+--- a/arch/x86/kernel/cpu/amd.c
++++ b/arch/x86/kernel/cpu/amd.c
+@@ -11,6 +11,7 @@
+ #include <linux/random.h>
+ #include <linux/topology.h>
+ #include <linux/platform_data/x86/amd-fch.h>
++#include <linux/ps5/ids.h>
+ #include <asm/processor.h>
+ #include <asm/apic.h>
+ #include <asm/cacheinfo.h>
+@@ -1178,11 +1179,13 @@ static void init_amd(struct cpuinfo_x86 *c)
+ 	clear_cpu_cap(c, X86_FEATURE_APIC_MSRS_FENCE);
+ 
+ 	if (c->x86 == 0x17) {
+-		if (c->x86_model >= 0x46 && c->x86_model <= 0x48)
++		if (c->x86_model >= PS5_CPU_MODEL_OBERON_FIRST &&
++		    c->x86_model <= PS5_CPU_MODEL_OBERON_LAST)
+ 			strscpy(c->x86_model_id, "AMD Custom Zen 2 (Oberon)",
+ 				sizeof(c->x86_model_id));
+-		/* PS5 Pro (Viola) reports family 0x17 model 0x4d. */
+-		else if (c->x86_model == 0x4d)
++		/* PS5 Pro (Viola): family 0x17, models 0x4c-0x4d. */
++		else if (c->x86_model >= PS5_CPU_MODEL_VIOLA_FIRST &&
++			 c->x86_model <= PS5_CPU_MODEL_VIOLA_LAST)
+ 			strscpy(c->x86_model_id, "AMD Custom Zen 2 (Viola)",
+ 				sizeof(c->x86_model_id));
+ 	}
+diff --git a/arch/x86/kernel/setup.c b/arch/x86/kernel/setup.c
+index cda6adb9f..60b2378c9 100644
+--- a/arch/x86/kernel/setup.c
++++ b/arch/x86/kernel/setup.c
+@@ -21,6 +21,7 @@
+ #include <linux/memblock.h>
+ #include <linux/panic_notifier.h>
+ #include <linux/pci.h>
++#include <linux/ps5/model.h>
+ #include <linux/random.h>
+ #include <linux/root_dev.h>
+ #include <linux/static_call.h>
+@@ -956,6 +957,7 @@ void __init setup_arch(char **cmdline_p)
+ 	parse_boot_params();
+ 
+ 	x86_init.oem.arch_setup();
++	ps5_identity_init();
+ 
+ 	/*
+ 	 * Do some memory reservations *before* memory is added to memblock, so
+diff --git a/arch/x86/platform/ps5/Makefile b/arch/x86/platform/ps5/Makefile
+index 9f264d795..98c3e420c 100644
+--- a/arch/x86/platform/ps5/Makefile
++++ b/arch/x86/platform/ps5/Makefile
+@@ -1 +1 @@
+-obj-$(CONFIG_X86_PS5) += ps5.o tmr.o
++obj-$(CONFIG_X86_PS5) += identity.o ps5.o tmr.o
+diff --git a/arch/x86/platform/ps5/identity.c b/arch/x86/platform/ps5/identity.c
+new file mode 100644
+index 000000000..53a0b7d8e
+--- /dev/null
++++ b/arch/x86/platform/ps5/identity.c
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PS5 identity, set once in setup_arch() before ACPI and any driver runs.
++ */
++
++#include <linux/init.h>
++#include <linux/pci_ids.h>
++#include <linux/pci_regs.h>
++#include <linux/printk.h>
++#include <linux/processor.h>
++#include <linux/ps5.h>
++
++#include <asm/cpuid/api.h>
++#include <asm/pci-direct.h>
++
++/* The SoC GPU's fixed address on every PS5 seen so far. */
++#define PS5_GPU_BUS	0x20
++#define PS5_GPU_SLOT	0
++#define PS5_GPU_FUNC	0
++
++/* Written once in setup_arch(), except salina and smu_version, set once later. */
++static struct ps5_identity ps5_ident;
++
++static enum ps5_model __init ps5_model_from_gpu(u16 device)
++{
++	switch (device) {
++	case PS5_GPU_ID_OBERON_13FB:
++		return PS5_MODEL_ORIGINAL;
++	case PS5_GPU_ID_OBERON_13FC:
++	case PS5_GPU_ID_OBERON_13DB:
++		return PS5_MODEL_REVISED;
++	case PS5_GPU_ID_VIOLA_13DA:
++	case PS5_GPU_ID_VIOLA_13DC:
++		return PS5_MODEL_PRO;
++	default:
++		return PS5_MODEL_UNKNOWN;
++	}
++}
++
++static bool __init ps5_cpu_matches(enum ps5_model model, u8 cpu_model)
++{
++	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD ||
++	    boot_cpu_data.x86 != PS5_CPU_FAMILY)
++		return false;
++	if (model == PS5_MODEL_PRO)
++		return cpu_model >= PS5_CPU_MODEL_VIOLA_FIRST &&
++		       cpu_model <= PS5_CPU_MODEL_VIOLA_LAST;
++	return cpu_model >= PS5_CPU_MODEL_OBERON_FIRST &&
++	       cpu_model <= PS5_CPU_MODEL_OBERON_LAST;
++}
++
++void __init ps5_identity_init(void)
++{
++	struct ps5_identity *id = &ps5_ident;
++
++	id->cpu_model = boot_cpu_data.x86_model;
++	id->cpuid = cpuid_eax(1) & ~0xfU;
++
++	if (IS_ENABLED(CONFIG_PCI_DIRECT) && early_pci_allowed() &&
++	    read_pci_config_16(PS5_GPU_BUS, PS5_GPU_SLOT, PS5_GPU_FUNC,
++			       PCI_VENDOR_ID) == PCI_VENDOR_ID_ATI) {
++		id->gpu_device = read_pci_config_16(PS5_GPU_BUS, PS5_GPU_SLOT,
++						    PS5_GPU_FUNC, PCI_DEVICE_ID);
++		id->gpu_revision = read_pci_config_byte(PS5_GPU_BUS, PS5_GPU_SLOT,
++							PS5_GPU_FUNC, PCI_REVISION_ID);
++		id->model = ps5_model_from_gpu(id->gpu_device);
++	}
++	id->cpu_matches = ps5_cpu_matches(id->model, id->cpu_model);
++
++	if (id->model == PS5_MODEL_UNKNOWN)
++		pr_info("PS5: not a recognised console (GPU %04x, CPUID %06x)\n",
++			id->gpu_device, id->cpuid);
++	else
++		pr_info("PS5: %s (GPU %04x rev %02x, CPUID %06x%s)\n",
++			ps5_model_name(id->model), id->gpu_device,
++			id->gpu_revision, id->cpuid,
++			id->cpu_matches ? "" : ", CPU model not in the expected range");
++}
++
++const struct ps5_identity *ps5_identity(void)
++{
++	return &ps5_ident;
++}
++EXPORT_SYMBOL_GPL(ps5_identity);
++
++void ps5_identity_set_salina(u32 chip_revision_id)
++{
++	if (cmpxchg(&ps5_ident.salina, 0, chip_revision_id) == 0)
++		pr_info("PS5: southbridge %s, platform ID %06x\n",
++			(chip_revision_id & PS5_SALINA_CHIP_MASK) ==
++			PS5_SALINA_CHIP_SALINA2 ? "Salina2" : "Salina",
++			chip_revision_id);
++}
++EXPORT_SYMBOL_GPL(ps5_identity_set_salina);
++
++void ps5_identity_set_smu_version(u32 version)
++{
++	if (version && cmpxchg(&ps5_ident.smu_version, 0, version) == 0)
++		pr_info("PS5: SMU firmware %08x\n", version);
++}
++EXPORT_SYMBOL_GPL(ps5_identity_set_smu_version);
++
++const char *ps5_model_name(enum ps5_model model)
++{
++	switch (model) {
++	case PS5_MODEL_ORIGINAL:
++		return "original (Oberon)";
++	case PS5_MODEL_REVISED:
++		return "revised (Oberon)";
++	case PS5_MODEL_PRO:
++		return "Pro (Viola)";
++	default:
++		return "unknown";
++	}
++}
++EXPORT_SYMBOL_GPL(ps5_model_name);
+diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
+index 42b827f65..75965b923 100644
+--- a/drivers/cpufreq/ps5-cpufreq.c
++++ b/drivers/cpufreq/ps5-cpufreq.c
+@@ -460,16 +460,12 @@ static int __init ps5_cpufreq_init(void)
+ 	bool candidate = false;
+ 	int ret;
+ 
+-	while ((pdev = pci_get_device(PCI_VENDOR_ID_ATI, PCI_ANY_ID, pdev))) {
+-		/* The Pro's MP1 never answers P-state requests: the mailbox stays busy, GPU clocks included */
+-		if (ps5_is_viola(pdev->device)) {
+-			pci_dev_put(pdev);
+-			pr_info("PS5 Pro: CPU clock control left to the firmware\n");
+-			return -ENODEV;
+-		}
+-		if (ps5_oberon_gpu_id(pdev->device))
+-			candidate = true;
++	/* The Pro's MP1 never answers P-state requests: the mailbox stays busy, GPU clocks included */
++	if (ps5_is_pro()) {
++		pr_info("PS5 Pro: CPU clock control left to the firmware\n");
++		return -ENODEV;
+ 	}
++	candidate = ps5_is_oberon();
+ 	if (candidate) {
+ 		pdev = pci_get_device(PCI_VENDOR_ID_SONY,
+ 				      PCI_DEVICE_ID_SONY_PS5_SPCIE, NULL);
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index 813392739..7b15c4d2f 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -1416,17 +1416,10 @@ DEFINE_SHOW_ATTRIBUTE(clock_policy);
+ 
+ static bool mp1_oberon_platform(void)
+ {
+-	struct pci_dev *gpu = NULL, *southbridge;
+-	bool candidate = false;
++	struct pci_dev *southbridge;
++	bool candidate;
+ 
+-	while ((gpu = pci_get_device(PCI_VENDOR_ID_ATI, PCI_ANY_ID, gpu))) {
+-		if (ps5_is_viola(gpu->device)) {
+-			pci_dev_put(gpu);
+-			return false;
+-		}
+-		candidate |= ps5_oberon_gpu_id(gpu->device);
+-	}
+-	if (!candidate)
++	if (!ps5_is_oberon())
+ 		return false;
+ 	southbridge = pci_get_device(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_SPCIE,
+ 				     NULL);
+@@ -2534,6 +2527,7 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 	gfx_clock_valid = false;
+ 	gfx_clock_attempted = false;
+ 	telemetry_smu_version = version;
++	ps5_identity_set_smu_version(version);
+ 	telemetry_driver_if = MP1_DRIVER_IF_TELEMETRY; /* checked above */
+ 	telemetry_owned = true;
+ 	pr_info("Oberon telemetry: reporting %s acknowledged\n",
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index 887745870..4fbc7efe0 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -1347,6 +1347,7 @@ static int spcie_probe_locked(struct pci_dev *pdev)
+ 	}
+ 
+ 	sdev->chip_revision_id |= (chip_revision & SALINA_REVISION_STEP_MASK);
++	ps5_identity_set_salina(sdev->chip_revision_id);
+ 
+ 	dev_info(&sdev->pdev->dev, "%s %s\n", chip_name, rev_name);
+ 
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index ab1c2fb3d..6acdd8eda 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -10,6 +10,7 @@
+ #include <linux/notifier.h>
+ #include <linux/ps5/icc.h>
+ #include <linux/ps5/ids.h>
++#include <linux/ps5/model.h>
+ #include <linux/ps5/soc.h>
+ 
+ struct drm_connector;
+diff --git a/include/linux/ps5/model.h b/include/linux/ps5/model.h
+new file mode 100644
+index 000000000..d5ae6c875
+--- /dev/null
++++ b/include/linux/ps5/model.h
+@@ -0,0 +1,78 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * PS5 identity: which console this kernel runs on, worked out once early
++ * in boot and shared by every driver instead of each scanning PCI or
++ * CPUID on its own.
++ *
++ * The console family comes from the SoC GPU at 0000:20:00.0, read with
++ * early PCI config access, and is checked against the CPUID model range
++ * (ids.h). The southbridge generation and the SMU firmware version are
++ * filled in later, once, by the drivers that read them (SPCIE and MP1);
++ * read them with READ_ONCE().
++ */
++#ifndef _LINUX_PS5_MODEL_H
++#define _LINUX_PS5_MODEL_H
++
++#include <linux/types.h>
++
++enum ps5_model {
++	PS5_MODEL_UNKNOWN = 0,		/* not a PS5, or an unrecognised one */
++	PS5_MODEL_ORIGINAL,		/* Oberon GPU 13fb */
++	PS5_MODEL_REVISED,		/* Oberon GPU 13fc or 13db (Slim, inferred) */
++	PS5_MODEL_PRO,			/* Viola GPU 13da or 13dc */
++};
++
++struct ps5_identity {
++	enum ps5_model model;
++	u16 gpu_device;			/* PS5_GPU_ID_*, 0 if not found */
++	u8 gpu_revision;
++	u8 cpu_model;			/* CPUID model, family 0x17 */
++	u32 cpuid;			/* CPUID signature without the stepping */
++	bool cpu_matches;		/* CPU model agrees with the GPU family */
++	u32 salina;			/* PS5_SALINA_CHIP_* | stepping, 0 until SPCIE probes */
++	u32 smu_version;		/* 0 until MP1 reads it */
++};
++
++#if IS_ENABLED(CONFIG_X86_PS5)
++void __init ps5_identity_init(void);
++const struct ps5_identity *ps5_identity(void);
++void ps5_identity_set_salina(u32 chip_revision_id);
++void ps5_identity_set_smu_version(u32 version);
++const char *ps5_model_name(enum ps5_model model);
++#else
++static inline void ps5_identity_init(void) { }
++static inline const struct ps5_identity *ps5_identity(void)
++{
++	static const struct ps5_identity none;
++
++	return &none;
++}
++
++static inline void ps5_identity_set_salina(u32 chip_revision_id) { }
++static inline void ps5_identity_set_smu_version(u32 version) { }
++static inline const char *ps5_model_name(enum ps5_model model) { return "unknown"; }
++#endif
++
++static inline enum ps5_model ps5_model(void)
++{
++	return ps5_identity()->model;
++}
++
++/* Any PS5 model: original, revised or Pro. */
++static inline bool ps5_is_ps5(void)
++{
++	return ps5_model() != PS5_MODEL_UNKNOWN;
++}
++
++/* Oberon (original or revised): the consoles the clock and power work targets. */
++static inline bool ps5_is_oberon(void)
++{
++	return ps5_model() == PS5_MODEL_ORIGINAL || ps5_model() == PS5_MODEL_REVISED;
++}
++
++static inline bool ps5_is_pro(void)
++{
++	return ps5_model() == PS5_MODEL_PRO;
++}
++
++#endif /* _LINUX_PS5_MODEL_H */
