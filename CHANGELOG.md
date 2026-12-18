@@ -2,6 +2,13 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.13] – unreleased
+Pre-release on top of v3.5.12. Reuses v3.5.10's loader. Kernel and image from Delta's foundation rework (#212).
+- Kernel (#212): rmux's patch and config vendored in `kernel/base` (byte-identical to `8de2aff`, sha256 in `SHA256SUMS`); `ps5_vcn.bin` regenerated from linux-firmware 20260622 by `kernel/base/vcn-firmware.sh` (checks both checksums); `kernel/` is GPL-2.0-only. Series regrouped by subsystem (`00-base` to `70-connectivity`) as mails with authors, same apply order; rmux's devfreq GPU driver removed; RTC moved to `drivers/rtc`, Ethernet to `drivers/net/ethernet/sony`; `<linux/ps5/>` headers; `ps5_identity()` (original/revised/Pro from the GPU at 20:00.0: `13fb`, `13fc`/`13db`, `13da`/`13dc`, same IDs as before) used by ACPI, MP1, cpufreq and SPCIE, published in `/sys/firmware/ps5`; one ICC request builder. Kernel check workflow: checkpatch `--strict` on added lines and a W=1 build of every touched object plus amdgpu
+- Fixes in #212: from ps5-linux-patches #83 (ICC power-off and restart queries poll instead of waiting with IRQs off, late ICC replies dropped, SPCIE can't be unbound, buzzer stop deadlock, GFX1013 PASID flush on every Oberon/Viola ID, IW620 link-key cleanup), #84 (Ethernet 802.1Q receive), #68 (Pro CPU name for CPU models 0x4c-0x4d); the empty SATA function (40:00.3) probes as absent instead of failing with -110; `ps5-bt-revive` also catches a failed IW620 HCI Reset at boot
+- Image (#212): `/usr/libexec/ps5/model.sh` replaces the PCI-ID lists in `ps5-perf`, `ps5-first-boot` and DirectMesh (same IDs); `image/system_files` split into `image/features/<feature>/{files,units}`. Checked here: the same 68 installed paths plus `model.sh`, same modes, the same 21 enabled units
+- Checked here: rmux's base byte-identical; Kernel check on `a092e4d` (CI): applies on 7.3.9, no checkpatch findings on new lines, 54 objects and the amdgpu module build with W=1 without warnings. Not checked: an image build, `vcn-firmware.sh` (gitlab.com blocked here), any Slim or Pro
+
 ## [v3.5.12] – 2026-12-18
 Pre-release on top of v3.5.11. Reuses v3.5.10's loader; the kernel and image are v3.5.11's with #204 and #206 to #209.
 - TMR fallback (Delta, #206; `ps5-tmr-reclaim.patch`): without a validated HPSM table the conservative fallback no longer reserves 0x00100000-0x00ffffff on base/Slim. That emptied ZONE_DMA, GFP_DMA allocations failed and moal/wlan_pcie failed to probe with -14 (chokfeng, 4.50, where no table is found). A validated table still reserves any TMR below 16 MiB
