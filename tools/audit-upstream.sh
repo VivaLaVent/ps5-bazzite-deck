@@ -42,7 +42,7 @@ for line in git("diff", "-U0", c + "^", c, "--", "linux.patch").splitlines():
 print(" ".join(sorted(f for f in files if f)))
 PY
 )
-    both=$(for f in $F; do echo "$OURS" | grep -qx "$f" && echo "$f"; done | tr '\n' ' ')
+    both=$(for f in $F; do grep -qx "$f" <<< "$OURS" && echo "$f"; done | tr '\n' ' ')
     echo "| $(git -C "$W/official" log -1 --format='%h | %as | %s' "$c") | $(echo "$F" | wc -w) | ${both:--} |"
   done
 fi

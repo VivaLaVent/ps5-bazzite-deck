@@ -39,7 +39,7 @@ assemble() {
 rm -rf "$W/base-kernel"; mkdir -p "$W/base-kernel"
 git -C "$SRC" archive "$BASE" kernel | tar -x -C "$W/base-kernel" --strip-components=1
 # a BASE from before kernel/base was vendored built from the same rmux commit, byte for byte (kernel/base/SHA256SUMS)
-[ -f "$W/base-kernel/base/linux.patch" ] || cp -r "$SRC/kernel/base" "$W/base-kernel/"
+[ -f "$W/base-kernel/base/linux.patch" ] || cp -R "$SRC/kernel/base" "$W/base-kernel/"
 assemble base "$W/base-kernel"
 assemble head "$SRC/kernel"
 BT=$(git -C "$W/base" rev-parse HEAD); HT=$(git -C "$W/head" rev-parse HEAD)
@@ -93,8 +93,10 @@ fi
 echo "==> W=1 build of every object the PS5 patches touch"
 cp "$SRC/kernel/base/config" "$W/head/.config"
 C=$W/head/.config
-# build.sh's own config edits, then what only a compile check can do without (no BTF, no symbol versions)
-eval "$(grep -E '^(cfg\(\)|cfg |for o in .*cfg )' "$B")"
+# the build's own config (kernel/config/ps5.config), then what only a compile check can do without (no BTF, no symbol versions)
+# shellcheck source=kernel/scripts/config.sh
+. "$SRC/kernel/scripts/config.sh"
+cfg_file "$SRC/kernel/config/ps5.config"
 cfg '# CONFIG_DEBUG_INFO_BTF is not set'
 cfg '# CONFIG_MODVERSIONS is not set'
 cfg '# CONFIG_GENDWARFKSYMS is not set'

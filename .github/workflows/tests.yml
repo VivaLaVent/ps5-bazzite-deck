@@ -14,6 +14,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - name: Shellcheck
+        run: bash tools/shellcheck.sh
       - name: Scripts
         run: for t in tests/*.sh; do bash "$t"; done
       - name: Properties

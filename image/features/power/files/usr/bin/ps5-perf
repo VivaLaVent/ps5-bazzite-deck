@@ -28,6 +28,7 @@ esac
 
 # Existing ps5-perf configuration and boot behaviour follow unchanged.
 CONF=/etc/ps5-bazzite-deck/perf.conf
+# shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
 CPU_BOOST=${CPU_BOOST:-1}; ENABLED=${ENABLED:-1}; PRO_BOOST=${PRO_BOOST:-1}
 boost_set() {   # global knob (acpi-cpufreq) and per-policy knobs (amd_pstate)

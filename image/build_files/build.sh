@@ -204,7 +204,7 @@ cp /tmp/os-release /usr/lib/os-release
 chmod 0600 "/usr/lib/modules/$KVER/initramfs.img"
 
 # --- cleanup, as Bazzite's cleanup.sh
-# shellcheck disable=SC2115
+# shellcheck disable=SC2114,SC2115
 rm -rf /boot/* /usr/lib/sysimage/libdnf5/*
 find /var/* -maxdepth 0 -type d \! -name cache -exec rm -rf {} +
 rm -rf /var/cache/*
