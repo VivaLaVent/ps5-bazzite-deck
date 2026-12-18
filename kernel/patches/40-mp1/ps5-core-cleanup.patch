@@ -1,0 +1,534 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:54:29 +0000
+Subject: [PATCH] PS5: mp1, display, Bluetooth: clean up rmux's exports, logs
+ and core hooks
+
+The second cleanup pass over rmux's base, for the MP1, display and Bluetooth parts. No change on the PS5.
+
+- drivers/ps5 (mp1, fan, gpufreq, hdmi, LED): every export is GPL-only.
+- mp1: the "[MP1ERROR] :" printk() and pr_err() lines are plain pr_err() with the module prefix; the level
+  already says it is an error.
+- Bluetooth: two changes in the Bluetooth core applied to every system, not just the PS5: HIDP's
+  non-blocking sends and L2CAP's "encryption pending" answer for a connection request that arrives before
+  the Encryption Change event. Both now apply only with CONFIG_X86_PS5, so the core is unchanged elsewhere.
+
+diff --git a/drivers/ps5/fan.c b/drivers/ps5/fan.c
+index 6413bf7bd..7de2e029d 100644
+--- a/drivers/ps5/fan.c
++++ b/drivers/ps5/fan.c
+@@ -65,7 +65,7 @@ int icc_fan_update_param(const u8 *param)
+ 	kfree(buf);
+ 	return ret;
+ }
+-EXPORT_SYMBOL(icc_fan_update_param);
++EXPORT_SYMBOL_GPL(icc_fan_update_param);
+ 
+ int icc_fan_update_autoservo_param(void)
+ {
+@@ -198,7 +198,7 @@ int icc_fan_update_autoservo_param(void)
+ 	pr_info("FanServo: Not update\n");
+ 	return 0;
+ }
+-EXPORT_SYMBOL(icc_fan_update_autoservo_param);
++EXPORT_SYMBOL_GPL(icc_fan_update_autoservo_param);
+ 
+ static inline struct ps5_fan_curve ps5_fan_default_curve(void)
+ {
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index 8191ec4a2..969bfa0f3 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -97,7 +97,7 @@ int ps5_soc_temp(int *millidegrees)
+ 		*millidegrees -= 49000;
+ 	return 0;
+ }
+-EXPORT_SYMBOL(ps5_soc_temp);
++EXPORT_SYMBOL_GPL(ps5_soc_temp);
+ 
+ /* Only the original simple_ondemand governor and an unconstrained Default
+  * window are eligible. Read QoS independently of the demand OPP. Never take
+@@ -582,4 +582,4 @@ struct platform_device *ps5_gpufreq_register(struct device *gpu,
+ 					     PLATFORM_DEVID_NONE, &busy_ns,
+ 					     sizeof(busy_ns));
+ }
+-EXPORT_SYMBOL(ps5_gpufreq_register);
++EXPORT_SYMBOL_GPL(ps5_gpufreq_register);
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index cbc83d0fd..a1220e10a 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -725,7 +725,7 @@ void hdmiSystemResume(void)
+ 	}
+ 	sceControlHdmiEvent(1);
+ }
+-EXPORT_SYMBOL(hdmiSystemResume);
++EXPORT_SYMBOL_GPL(hdmiSystemResume);
+ 
+ static void sceDisableEncode(void)
+ {
+@@ -1045,7 +1045,7 @@ void hdmi_set_frl_fallback(void (*cb)(void))
+ {
+ 	WRITE_ONCE(frl_fallback_cb, cb);
+ }
+-EXPORT_SYMBOL(hdmi_set_frl_fallback);
++EXPORT_SYMBOL_GPL(hdmi_set_frl_fallback);
+ 
+ /*
+  * VERDE VRR (the official hdmi.verde_vrr): for sinks with HDMI VRR in the HF-VSDB and an AMD VSDB FreeSync range
+@@ -1228,7 +1228,7 @@ void hdmi_set_vrr_fallback(void (*cb)(void))
+ 		cancel_delayed_work_sync(&verde_frl_check_work);
+ 	}
+ }
+-EXPORT_SYMBOL(hdmi_set_vrr_fallback);
++EXPORT_SYMBOL_GPL(hdmi_set_vrr_fallback);
+ 
+ /* a video setup or mute starts: whatever link check is pending belongs to the old one */
+ static void verde_frl_check_cancel(void)
+@@ -1558,13 +1558,13 @@ bool ps5_hdmi_vrr_possible(void)
+ {
+ 	return vrr_flava3() || (hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_vrr));
+ }
+-EXPORT_SYMBOL(ps5_hdmi_vrr_possible);
++EXPORT_SYMBOL_GPL(ps5_hdmi_vrr_possible);
+ 
+ bool ps5_hdmi_ic_is_flava3(void)
+ {
+ 	return hdmi_ic_type == HDMI_IC_TYPE_FLAVA3;
+ }
+-EXPORT_SYMBOL(ps5_hdmi_ic_is_flava3);
++EXPORT_SYMBOL_GPL(ps5_hdmi_ic_is_flava3);
+ 
+ /*
+  * VERDE with hdmi.verde_vrr: the official range rule (dm_ps5_parse_vrr_range() and the PS5 freesync code in
+@@ -1689,7 +1689,7 @@ int ps5_hdmi_vrr_range(int *min_hz, int *max_hz, const char **src)
+ 	WRITE_ONCE(vrr_min_hz, *min_hz);
+ 	return 0;
+ }
+-EXPORT_SYMBOL(ps5_hdmi_vrr_range);
++EXPORT_SYMBOL_GPL(ps5_hdmi_vrr_range);
+ 
+ /*
+  * VERDE VRR modes, as the official vrr_mode_ok(): the standard 1080p/2160p ones (VICs 16, 63, 97, 117, 118)
+@@ -1723,14 +1723,14 @@ bool ps5_hdmi_verde_vrr(void)
+ {
+ 	return hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_vrr);
+ }
+-EXPORT_SYMBOL(ps5_hdmi_verde_vrr);
++EXPORT_SYMBOL_GPL(ps5_hdmi_verde_vrr);
+ 
+ /* FLAVA3 loses its input when told to ignore MSA timing; VERDE reports in DPCD 0x0007 that it can. */
+ bool ps5_hdmi_keep_ignore_msa(void)
+ {
+ 	return ps5_hdmi_verde_vrr();
+ }
+-EXPORT_SYMBOL(ps5_hdmi_keep_ignore_msa);
++EXPORT_SYMBOL_GPL(ps5_hdmi_keep_ignore_msa);
+ 
+ /* A VRR setup failed for the display whose EDID is the current one. */
+ static bool verde_vrr_failed_now(void)
+@@ -1750,7 +1750,7 @@ int ps5_hdmi_vrr_block(void)
+ 		return 1;
+ 	return verde_vrr_failed_now() ? 2 : 0;
+ }
+-EXPORT_SYMBOL(ps5_hdmi_vrr_block);
++EXPORT_SYMBOL_GPL(ps5_hdmi_vrr_block);
+ 
+ /* This mode can go out with VRR on: VERDE with verde_vrr, a sink with HDMI VRR, a mode the bridge follows, inside the range. */
+ bool ps5_hdmi_verde_vrr_allowed(const struct drm_display_mode *mode)
+@@ -1764,7 +1764,7 @@ bool ps5_hdmi_verde_vrr_allowed(const struct drm_display_mode *mode)
+ 	refresh = drm_mode_vrefresh(mode);
+ 	return refresh >= lo && refresh <= hi;
+ }
+-EXPORT_SYMBOL(ps5_hdmi_verde_vrr_allowed);
++EXPORT_SYMBOL_GPL(ps5_hdmi_verde_vrr_allowed);
+ 
+ /* A VRR setup failed for the display with this EDID crc: fixed refresh for it until the EDID changes. */
+ static void verde_vrr_fail(u32 crc, const char *why)
+@@ -1897,13 +1897,13 @@ void sceHdmiSetVrrMode(bool on)
+ 		WRITE_ONCE(vrr_follow_pending, false);	/* the coming setup unmutes as usual */
+ 	}
+ }
+-EXPORT_SYMBOL(sceHdmiSetVrrMode);
++EXPORT_SYMBOL_GPL(sceHdmiSetVrrMode);
+ 
+ bool sceHdmiGetVrrMode(void)
+ {
+ 	return vrr_requested;
+ }
+-EXPORT_SYMBOL(sceHdmiGetVrrMode);
++EXPORT_SYMBOL_GPL(sceHdmiGetVrrMode);
+ 
+ /* end of a setup: the follow block once the timing packet flows, picture muted until then */
+ static void vrr_follow_after_setup(const struct drm_display_mode *mode)
+@@ -2636,7 +2636,7 @@ void sceHdmiInitVideoConfig(void)
+ 		initVerde();
+ 	}
+ }
+-EXPORT_SYMBOL(sceHdmiInitVideoConfig);
++EXPORT_SYMBOL_GPL(sceHdmiInitVideoConfig);
+ 
+ /* when the bridge was last set up for a mode (any path); see REARM_QUIET_MS */
+ static ktime_t last_video_setup;
+@@ -2656,7 +2656,7 @@ void sceHdmiSetVideoConfig(const struct drm_display_mode *mode, unsigned int bpc
+ 		setHdmiVideoConfigVerde(mode, bpc, yuv422);
+ 	}
+ }
+-EXPORT_SYMBOL(sceHdmiSetVideoConfig);
++EXPORT_SYMBOL_GPL(sceHdmiSetVideoConfig);
+ 
+ void sceHdmiSetHdrConfig(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ {
+@@ -2671,7 +2671,7 @@ void sceHdmiSetHdrConfig(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ 		verde_if.frame = *frame;
+ 	verde_if_update();
+ }
+-EXPORT_SYMBOL(sceHdmiSetHdrConfig);
++EXPORT_SYMBOL_GPL(sceHdmiSetHdrConfig);
+ 
+ void sceHdmiDeviceSetVideoMute(int mute)
+ {
+@@ -2695,7 +2695,7 @@ void sceHdmiDeviceSetVideoMute(int mute)
+ 	}
+ 	i2c_exec();
+ }
+-EXPORT_SYMBOL(sceHdmiDeviceSetVideoMute);
++EXPORT_SYMBOL_GPL(sceHdmiDeviceSetVideoMute);
+ 
+ /* Test switch: the chip is set up for the most channels the TV or receiver advertises, not for what is playing;
+  * reports of silence in stereo, sound only in 7.1, and noise with Dolby Digital point there. 0 keeps that count. */
+@@ -2713,7 +2713,7 @@ void sceHdmiSetAudioConfig(int channels)
+ 		sceHdmiSetAudioConfigVerde(channels);
+ 	}
+ }
+-EXPORT_SYMBOL(sceHdmiSetAudioConfig);
++EXPORT_SYMBOL_GPL(sceHdmiSetAudioConfig);
+ 
+ void sceHdmiSetAudioMute(int mute)
+ {
+@@ -2725,7 +2725,7 @@ void sceHdmiSetAudioMute(int mute)
+ 	}
+ 	i2c_exec();
+ }
+-EXPORT_SYMBOL(sceHdmiSetAudioMute);
++EXPORT_SYMBOL_GPL(sceHdmiSetAudioMute);
+ 
+ /* Longer than the 3.2 s an HDCP failure takes to show after an output start (rmux's base driver: 5 s). */
+ #define HDCP_ABORT_MS	5000
+@@ -2766,7 +2766,7 @@ void sceHdmiOutputMode(void)
+ 	}
+ 	i2c_exec();
+ }
+-EXPORT_SYMBOL(sceHdmiOutputMode);
++EXPORT_SYMBOL_GPL(sceHdmiOutputMode);
+ 
+ int getHdmiConfiguration(void)
+ {
+@@ -2799,7 +2799,7 @@ int getHdmiConfiguration(void)
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL(getHdmiConfiguration);
++EXPORT_SYMBOL_GPL(getHdmiConfiguration);
+ 
+ /* FLAVA3 audio is choppy with the default Naud, Maud is too coarse. */
+ u32 getHdmiDpAudioN(u32 default_n)
+@@ -2809,7 +2809,7 @@ u32 getHdmiDpAudioN(u32 default_n)
+ 
+ 	return default_n;
+ }
+-EXPORT_SYMBOL(getHdmiDpAudioN);
++EXPORT_SYMBOL_GPL(getHdmiDpAudioN);
+ 
+ /*
+  * Monitors whose EDID has no max TMDS clock were held to 165 MHz, which drops 1080p75 (174.5 MHz) and the like.
+@@ -2881,7 +2881,7 @@ bool isHdmiModeValid(const struct drm_display_mode *mode, int force_1080p)
+ 	       mode->vsync_end > mode->vsync_start &&
+ 	       (!hdmi_mode_is_hi_rate(mode) || sink_scdc);
+ }
+-EXPORT_SYMBOL(isHdmiModeValid);
++EXPORT_SYMBOL_GPL(isHdmiModeValid);
+ 
+ /*
+  * The bridge's own modes in standard timings (1080p, 1440p at 60/100/120 Hz, 2160p60), offered
+@@ -3033,7 +3033,7 @@ int ps5_hdmi_add_modes(struct drm_connector *connector)
+ 		pick ? pick->vdisplay : 0, pref_w, pref_h);
+ 	return added;
+ }
+-EXPORT_SYMBOL(ps5_hdmi_add_modes);
++EXPORT_SYMBOL_GPL(ps5_hdmi_add_modes);
+ 
+ /*
+  * FLAVA3 places 1440p as if the syncs were the standard +hsync -vsync; the other polarity shifts the
+@@ -3109,42 +3109,42 @@ void ps5_hdmi_fixup_timing(struct drm_display_mode *m)
+ 			(m->flags & DRM_MODE_FLAG_PVSYNC) ? '+' : '-');
+ 	}
+ }
+-EXPORT_SYMBOL(ps5_hdmi_fixup_timing);
++EXPORT_SYMBOL_GPL(ps5_hdmi_fixup_timing);
+ 
+ bool isHdmiHdrSupported(void)
+ {
+ 	return hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 ||
+ 	       (hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_infoframes));
+ }
+-EXPORT_SYMBOL(isHdmiHdrSupported);
++EXPORT_SYMBOL_GPL(isHdmiHdrSupported);
+ 
+ /* True on VERDE with verde_deep_colour: amdgpu may then build RGB streams deeper than 8 bpc. */
+ bool ps5_hdmi_verde_deep_colour(void)
+ {
+ 	return hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_deep_colour);
+ }
+-EXPORT_SYMBOL(ps5_hdmi_verde_deep_colour);
++EXPORT_SYMBOL_GPL(ps5_hdmi_verde_deep_colour);
+ 
+ /* True on VERDE with verde_frl: 2160p60 RGB may be deeper than 8 bpc, so the connector's max bpc range opens up. */
+ bool ps5_hdmi_verde_frl(void)
+ {
+ 	return hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_frl);
+ }
+-EXPORT_SYMBOL(ps5_hdmi_verde_frl);
++EXPORT_SYMBOL_GPL(ps5_hdmi_verde_frl);
+ 
+ /* True where amdgpu applies ps5_hdmi_bpc_limit(): VERDE with verde_deep_colour or verde_frl. */
+ bool ps5_hdmi_verde_bpc_limited(void)
+ {
+ 	return hdmi_ic_type == HDMI_IC_TYPE_VERDE && (READ_ONCE(verde_deep_colour) || READ_ONCE(verde_frl));
+ }
+-EXPORT_SYMBOL(ps5_hdmi_verde_bpc_limited);
++EXPORT_SYMBOL_GPL(ps5_hdmi_verde_bpc_limited);
+ 
+ /* 2160p60 on VERDE with FRL on and offered: RGB deeper than 8 bpc goes out over FRL, not past the sink's TMDS clock. */
+ bool ps5_hdmi_verde_frl_deep(const struct drm_display_mode *mode)
+ {
+ 	return false;
+ }
+-EXPORT_SYMBOL(ps5_hdmi_verde_frl_deep);
++EXPORT_SYMBOL_GPL(ps5_hdmi_verde_frl_deep);
+ 
+ /*
+  * Highest bpc amdgpu may try for @mode; FLAVA3 keeps the requested value. On VERDE the HDMI side runs at
+@@ -3176,7 +3176,7 @@ unsigned int ps5_hdmi_bpc_limit(const struct drm_display_mode *mode,
+ 			return bpc;
+ 	return 8;
+ }
+-EXPORT_SYMBOL(ps5_hdmi_bpc_limit);
++EXPORT_SYMBOL_GPL(ps5_hdmi_bpc_limit);
+ 
+ static DEFINE_MUTEX(hdmi_edid_lock);
+ static const struct drm_edid *real_edid;
+@@ -3266,7 +3266,7 @@ void hdmi_set_hotplug_handler(void (*handler)(void *data), void *data)
+ 	hotplug_data = data;
+ 	mutex_unlock(&hotplug_lock);
+ }
+-EXPORT_SYMBOL(hdmi_set_hotplug_handler);
++EXPORT_SYMBOL_GPL(hdmi_set_hotplug_handler);
+ 
+ /* ps5-linux-patches #53: HDMI CEC. The CEC driver gets every bridge notification. */
+ static DEFINE_MUTEX(cec_lock);
+@@ -3281,7 +3281,7 @@ void hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *msg)
+ 	cec_data = data;
+ 	mutex_unlock(&cec_lock);
+ }
+-EXPORT_SYMBOL(hdmi_set_cec_handler);
++EXPORT_SYMBOL_GPL(hdmi_set_cec_handler);
+ 
+ /*
+  * A display re-announcing (waking, input switch) wipes the bridge output, and a compositor keeping
+@@ -3431,7 +3431,7 @@ void ps5_hdmi_register_drm(struct drm_device *dev)
+ 	rearm_dev = dev;
+ 	mutex_unlock(&rearm_dev_lock);
+ }
+-EXPORT_SYMBOL(ps5_hdmi_register_drm);
++EXPORT_SYMBOL_GPL(ps5_hdmi_register_drm);
+ 
+ void ps5_hdmi_unregister_drm(struct drm_device *dev)
+ {
+@@ -3441,7 +3441,7 @@ void ps5_hdmi_unregister_drm(struct drm_device *dev)
+ 	mutex_unlock(&rearm_dev_lock);
+ 	cancel_delayed_work_sync(&rearm_work);
+ }
+-EXPORT_SYMBOL(ps5_hdmi_unregister_drm);
++EXPORT_SYMBOL_GPL(ps5_hdmi_unregister_drm);
+ 
+ static u32 last_edid_crc;
+ static bool have_edid_crc;
+@@ -3630,4 +3630,4 @@ void hdmi_notification_handler(struct icc_msg *msg)
+ 		cec_handler(cec_data, msg);
+ 	mutex_unlock(&cec_lock);
+ }
+-EXPORT_SYMBOL(hdmi_notification_handler);
++EXPORT_SYMBOL_GPL(hdmi_notification_handler);
+diff --git a/drivers/ps5/led/core.c b/drivers/ps5/led/core.c
+index 1bf0632ea..c079da0da 100644
+--- a/drivers/ps5/led/core.c
++++ b/drivers/ps5/led/core.c
+@@ -77,7 +77,7 @@ int ps5_led_set_raw(u8 blue, u8 white, u8 orange)
+ 
+ 	return icc_indicator_set_led(buf, sizeof(buf));
+ }
+-EXPORT_SYMBOL(ps5_led_set_raw);
++EXPORT_SYMBOL_GPL(ps5_led_set_raw);
+ 
+ static int ps5_led_probe(struct platform_device *pdev)
+ {
+diff --git a/drivers/ps5/led/presets.c b/drivers/ps5/led/presets.c
+index 0ea50d892..5e6bf69ea 100644
+--- a/drivers/ps5/led/presets.c
++++ b/drivers/ps5/led/presets.c
+@@ -293,4 +293,4 @@ int ps5_led_set_preset(const char *name)
+ 	}
+ 	return -EINVAL;
+ }
+-EXPORT_SYMBOL(ps5_led_set_preset);
++EXPORT_SYMBOL_GPL(ps5_led_set_preset);
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index 7b15c4d2f..3cc7d0a26 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -719,7 +719,7 @@ static int mp1fw_sendmsg_transport_locked(struct mp1_msg *msg, u8 msgid,
+ 
+ 	ret = mp1_stats_waitmsg(MP1_C2PMSG_90, msgid, sample);
+ 	if (ret) {
+-		pr_err("[MP1ERROR] : %s: pre-send wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
++		pr_err("%s: pre-send wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
+ 		return ret;
+ 	}
+ 
+@@ -742,7 +742,7 @@ static int mp1fw_sendmsg_transport_locked(struct mp1_msg *msg, u8 msgid,
+ 
+ 	ret = mp1_stats_waitmsg(MP1_C2PMSG_90, msgid, sample);
+ 	if (ret) {
+-		pr_err("[MP1ERROR] : %s: completion wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
++		pr_err("%s: completion wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
+ 		return ret;
+ 	}
+ 
+@@ -757,7 +757,7 @@ static int mp1fw_sendmsg_transport_locked(struct mp1_msg *msg, u8 msgid,
+ 	msg->resp = resp;
+ 	msg->resp_val = resp_val;
+ 	if (resp != 1) {
+-		pr_err("[MP1ERROR] : %s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
++		pr_err("%s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -799,7 +799,7 @@ static int mp1fw_test_sendmsg_transport_locked(struct mp1_msg *msg, u8 msgid,
+ 
+ 	ret = mp1_stats_waitmsg(MP1_C2PMSG_96, msgid, sample);
+ 	if (ret) {
+-		printk("[MP1ERROR] : %s: pre-send wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
++		pr_err("%s: pre-send wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
+ 		return ret;
+ 	}
+ 	ret = pcirc_smn_write(MP1_C2PMSG_96, 0);
+@@ -815,7 +815,7 @@ static int mp1fw_test_sendmsg_transport_locked(struct mp1_msg *msg, u8 msgid,
+ 		sample->issued = true;
+ 	ret = mp1_stats_waitmsg(MP1_C2PMSG_96, msgid, sample);
+ 	if (ret) {
+-		printk("[MP1ERROR] : %s: completion wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
++		pr_err("%s: completion wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
+ 		return ret;
+ 	}
+ 	ret = pcirc_smn_read(MP1_C2PMSG_96, &resp);
+@@ -825,7 +825,7 @@ static int mp1fw_test_sendmsg_transport_locked(struct mp1_msg *msg, u8 msgid,
+ 	if (ret)
+ 		return ret;
+ 	if ((msgid != 0x75 && resp != 1) || (msgid == 0x75 && resp != 1 && resp != 0xf8)) {
+-		printk("[MP1ERROR] : %s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
++		pr_err("%s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -896,7 +896,7 @@ void mp1_set_pm1_addr(u64 addr)
+ 	mp1_configure_s3_pwr_off_reg_addr_high(addr);
+ 	mp1_configure_s3_pwr_off_reg_addr_low(addr);
+ }
+-EXPORT_SYMBOL(mp1_set_pm1_addr);
++EXPORT_SYMBOL_GPL(mp1_set_pm1_addr);
+ 
+ int mp1_set_sleep_entry(void)
+ {
+@@ -905,7 +905,7 @@ int mp1_set_sleep_entry(void)
+ 	msg.arg = 3; /* S3 */
+ 	return mp1fw_sendmsg(&msg, PS5_SMC_MSG_SLEEP_ENTRY);
+ }
+-EXPORT_SYMBOL(mp1_set_sleep_entry);
++EXPORT_SYMBOL_GPL(mp1_set_sleep_entry);
+ 
+ static int mp1_universal_mode_request_locked(u32 *params)
+ {
+@@ -1581,7 +1581,7 @@ int mp1_viola_enable_wgps(void)
+ 	pr_info("Viola: verified %u WGPs active (was %u)\n", msg.resp_val, before);
+ 	return 0;
+ }
+-EXPORT_SYMBOL(mp1_viola_enable_wgps);
++EXPORT_SYMBOL_GPL(mp1_viola_enable_wgps);
+ 
+ int ps5_mp1_query_gfxclk(u32 *mhz)
+ {
+@@ -1593,7 +1593,7 @@ int ps5_mp1_query_gfxclk(u32 *mhz)
+ 		*mhz = msg.resp_val;
+ 	return ret;
+ }
+-EXPORT_SYMBOL(ps5_mp1_query_gfxclk);
++EXPORT_SYMBOL_GPL(ps5_mp1_query_gfxclk);
+ 
+ /* -EINVAL if the SMU rejects it. */
+ int ps5_mp1_request_gfxclk(u32 mhz)
+@@ -1605,7 +1605,7 @@ int ps5_mp1_request_gfxclk(u32 mhz)
+ 		return -EBUSY;
+ 	return mp1fw_sendmsg(&msg, PS5_SMC_MSG_REQUEST_GFXCLK);
+ }
+-EXPORT_SYMBOL(ps5_mp1_request_gfxclk);
++EXPORT_SYMBOL_GPL(ps5_mp1_request_gfxclk);
+ 
+ int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp)
+ {
+@@ -1662,7 +1662,7 @@ void ps5_mp1_viola_init(void)
+ 	mp1_set_bapm_param_set_all(mp1_viola_bapm_param_set());
+ 	pr_info("Oberon telemetry: platform=viola profile=unqualified; rail reporting not enabled\n");
+ }
+-EXPORT_SYMBOL(ps5_mp1_viola_init);
++EXPORT_SYMBOL_GPL(ps5_mp1_viola_init);
+ 
+ static long mp1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+@@ -2721,7 +2721,7 @@ static inline void telemetry_exit(void) { }
+ 
+ EXPORT_SYMBOL_GPL(ps5_mp1_rail_monitor_supported);
+ EXPORT_SYMBOL_GPL(ps5_mp1_read_gfx_rail);
+-EXPORT_SYMBOL(ps5_mp1_read_gfxclk_cached);
++EXPORT_SYMBOL_GPL(ps5_mp1_read_gfxclk_cached);
+ 
+ static int mp1_stats_show(struct seq_file *m, void *unused)
+ {
+diff --git a/net/bluetooth/hidp/core.c b/net/bluetooth/hidp/core.c
+index f7ce9c4e7..a78946857 100644
+--- a/net/bluetooth/hidp/core.c
++++ b/net/bluetooth/hidp/core.c
+@@ -639,8 +639,9 @@ static int hidp_send_frame(struct socket *sock, unsigned char *data, int len)
+ 		return 0;
+ 
+ 	memset(&msg, 0, sizeof(msg));
+-	/* Keep receiving input when the transmit socket is full. */
+-	msg.msg_flags = MSG_DONTWAIT;
++	/* PS5: keep receiving input when the transmit socket is full. */
++	if (IS_ENABLED(CONFIG_X86_PS5))
++		msg.msg_flags = MSG_DONTWAIT;
+ 
+ 	return kernel_sendmsg(sock, &msg, &iv, 1, len);
+ }
+diff --git a/net/bluetooth/l2cap_core.c b/net/bluetooth/l2cap_core.c
+index 7cef0f130..3d640a431 100644
+--- a/net/bluetooth/l2cap_core.c
++++ b/net/bluetooth/l2cap_core.c
+@@ -4229,7 +4229,7 @@ static void l2cap_connect(struct l2cap_conn *conn, struct l2cap_cmd_hdr *cmd,
+ 	 * "pending" and let l2cap_security_cfm() finish (or block) the
+ 	 * channel once the link is actually encrypted.
+ 	 */
+-	if (psm != cpu_to_le16(L2CAP_PSM_SDP) &&
++	if (IS_ENABLED(CONFIG_X86_PS5) && psm != cpu_to_le16(L2CAP_PSM_SDP) &&
+ 	    !test_bit(HCI_CONN_ENCRYPT, conn->hcon->flags) &&
+ 	    conn->hcon->key_type != 0xff &&
+ 	    (conn->info_state & L2CAP_INFO_FEAT_MASK_REQ_DONE)) {
