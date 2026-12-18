@@ -49,7 +49,8 @@ telemetry_cpu_collect() {
   "${runner[@]}" <<'PS5_CPU_PY'
 #!/usr/bin/env python3
 """Bounded CLK-01 evidence capture via the existing Linux perf MSR PMU.
-No forced workload, frequency or idle policy changes; conditional estimates only.
+No forced workload, frequency or idle policy changes. Busy clock = APERF/MPERF x measured TSC rate
+(MPERF counts at the TSC rate: qualified on original Oberon 13fb, CLK-01, 18 Dec 2026).
 """
 import argparse
 import json
@@ -86,7 +87,31 @@ def snapshot(cpus):
     return {'monotonic_ns': time.monotonic_ns(), 'policy': policies,
             'cpuidle': idle, 'proc_stat_cpu': [l for l in stat.splitlines()
                 if re.match(r'^cpu(?:\d+)?\s', l)] if isinstance(stat, str) else stat,
-            'owner_policy': read(Path('/sys/kernel/debug/ps5_mp1/clock_policy'))}
+            'owner_policy': read(Path('/sys/kernel/debug/ps5_mp1/clock_policy')),
+            'proc_cpuinfo_mhz': cpuinfo_mhz()}
+
+
+def cpuinfo_mhz():
+    """/proc/cpuinfo 'cpu MHz' per logical CPU (the kernel's own APERF/MPERF sample)."""
+    out, cpu = {}, None
+    try:
+        for line in Path('/proc/cpuinfo').read_text().splitlines():
+            k, _, v = line.partition(':')
+            if k.strip() == 'processor':
+                cpu = v.strip()
+            elif k.strip() == 'cpu MHz' and cpu is not None:
+                out[cpu] = float(v)
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def reference_qualified():
+    """CLK-01 qualified the MPERF=TSC reference on the original Oberon GPU (1002:13fb) only."""
+    for d in Path('/sys/bus/pci/devices').glob('*'):
+        if read(d / 'vendor') == '0x1002' and read(d / 'device') == '0x13fb':
+            return True
+    return False
 
 
 def parse(stderr):
@@ -125,17 +150,14 @@ def parse(stderr):
         ref = t / r['tsc']['running_ns'] * 1000
         result[cpu] = {'raw': r, 'aperf_over_mperf': a/m,
                        'mperf_over_tsc': m/t, 'tsc_mhz': ref}
-        # Conservative experimental admission, not architectural validation.
-        # Retain raw counter evidence even when no usable estimate is emitted.
-        if 0.25 <= m/t < 0.50:
-            # Diagnostic only: not counted as an activity-qualified estimate.
-            result[cpu]['estimate_status'] = 'exploratory-moderate-activity'
-            result[cpu]['exploratory_active_mhz'] = a/m*ref
-        elif not 0.50 <= m/t <= 1.01:
-            result[cpu]['estimate_status'] = 'activity-outside-qualified-window'
+        # CLK-01: APERF counts core cycles and MPERF counts at the TSC rate while in C0, so
+        # APERF/MPERF x TSC rate is the clock while busy, and MPERF/TSC is the C0 residency.
+        # Below 0.1% C0 the counts are too small to be meaningful; raw counters are kept.
+        if m/t >= 0.001:
+            result[cpu]['estimate_status'] = 'measured'
+            result[cpu]['active_mhz'] = a/m*ref
         else:
-            result[cpu]['estimate_status'] = 'conditional-active-estimate'
-            result[cpu]['conditional_active_mhz'] = a/m*ref
+            result[cpu]['estimate_status'] = 'c0-too-brief'
     return result
 
 
@@ -147,20 +169,28 @@ def topology(cpus):
 
 def public_snapshot(meta):
     """Stable output shape, without raw journal/policy strings or inferred idle clocks."""
-    rows = []
+    rows, cores = [], {}
     ratios = meta.get('ratios', {}) if meta.get('status') == 'complete' else {}
+    mhz = meta.get('after', {}).get('proc_cpuinfo_mhz', {})
     for cpu in meta.get('expected_affinity_cpus', []):
         r = ratios.get(f'CPU{cpu}', {})
         topology = meta.get('topology', {}).get(str(cpu), {})
         row = {'logical_cpu': cpu, 'topology': topology,
                'status': r.get('estimate_status', 'counter-unavailable'),
-               'activity_proxy': r.get('mperf_over_tsc'),
+               'c0_residency': r.get('mperf_over_tsc'),
                'tsc_reference_mhz': r.get('tsc_mhz'),
                'aperf_mperf_ratio': r.get('aperf_over_mperf'),
-               'conditional_active_mhz': r.get('conditional_active_mhz'),
-               'exploratory_active_mhz': r.get('exploratory_active_mhz')}
+               'active_mhz': r.get('active_mhz'),
+               'proc_cpuinfo_mhz': mhz.get(str(cpu))}
         rows.append(row)
-    return {'schema': 'ps5-cpu-clock-snapshot/1', 'kernel': meta.get('kernel'),
+        if row['active_mhz'] is not None:
+            c = cores.setdefault(str(topology.get('core_id')), {'cpus': [], 'active_mhz': [], 'c0_residency': []})
+            c['cpus'].append(cpu); c['active_mhz'].append(row['active_mhz']); c['c0_residency'].append(row['c0_residency'])
+    return {'schema': 'ps5-cpu-clock-snapshot/2', 'kernel': meta.get('kernel'),
+            'reference_qualified': meta.get('reference_qualified'),
+            'core_ranking_itmt': meta.get('core_ranking_itmt'),
+            'cores': {k: {'cpus': v['cpus'], 'active_mhz': max(v['active_mhz']),
+                          'c0_residency': max(v['c0_residency'])} for k, v in cores.items()},
             'status': meta.get('status'), 'seconds_requested': meta.get('seconds_requested'),
             'online_cpu_list': meta.get('online_cpu_list'),
             'scope': 'logical CPUs in collector affinity; not independent physical-core calibration',
@@ -178,11 +208,13 @@ def main():
     online_before = read(CPU / 'online')
     perf = shutil.which('perf')
     events = {e: read(Path('/sys/bus/event_source/devices/msr/events') / e) for e in EVENTS}
-    meta = {'schema': 'ps5-cpu-counter-capture/3', 'kernel': os.uname().release,
+    meta = {'schema': 'ps5-cpu-counter-capture/4', 'kernel': os.uname().release,
+            'reference_qualified': reference_qualified(),
+            'core_ranking_itmt': read(Path('/sys/kernel/debug/x86/sched_itmt_enabled')),
             'boot_id': read(Path('/proc/sys/kernel/random/boot_id')),
             'seconds_requested': args.seconds, 'events': events,
             'expected_affinity_cpus': cpus, 'before': snapshot(cpus),
-            'estimate_note': 'Conditional on MPERF/TSC reference equality; 50–101% MPERF/TSC gate is provisional; 25–50% diagnostic estimates are exploratory only. Neither is electrical residency or physical calibration.'}
+            'estimate_note': 'active_mhz = APERF/MPERF x measured TSC rate while in C0; c0_residency = MPERF/TSC. MPERF/TSC reference equality qualified on original Oberon 13fb (CLK-01, 18 Dec 2026); reference_qualified=false means unverified on this model. Not electrical residency; scaling_cur_freq is one value per policy and cannot show core 0.'}
     out = err = ''
     if not perf or not all(isinstance(v,str) and re.fullmatch(r'event=0x[0-9a-fA-F]+',v) for v in events.values()):
         meta['status'] = 'perf or named events unavailable'
@@ -204,12 +236,17 @@ def main():
         meta['status'] = 'context-changed'
         meta['ratios'] = {}
     meta['valid_counter_records'] = len(meta.get('ratios', {}))
-    meta['conditional_estimates'] = sum('conditional_active_mhz' in row for row in meta.get('ratios', {}).values())
-    meta['exploratory_estimates'] = sum('exploratory_active_mhz' in row for row in meta.get('ratios', {}).values())
+    meta['measured'] = sum('active_mhz' in row for row in meta.get('ratios', {}).values())
     result = public_snapshot(meta)
     print('  CPU clock capture: ' + str(result['status']))
-    print('  CPU records: %d valid, %d conditional, %d exploratory (not calibrated)' % (
-        meta['valid_counter_records'], meta['conditional_estimates'], meta['exploratory_estimates']))
+    print('  CPU records: %d valid, %d measured%s; core ranking (ITMT): %s' % (
+        meta['valid_counter_records'], meta['measured'],
+        '' if meta['reference_qualified'] else ' (method unverified on this model)',
+        meta['core_ranking_itmt'] if isinstance(meta['core_ranking_itmt'], str) else 'unavailable'))
+    if result['cores']:
+        print('  CPU busy clock per core (MHz @ C0%): ' + '  '.join(
+            'c%s %.0f@%.0f%%' % (k, v['active_mhz'], v['c0_residency']*100)
+            for k, v in sorted(result['cores'].items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 99)))
     print('  CPU_CLOCK_JSON=' + json.dumps(result, separators=(',', ':'), allow_nan=False))
     return 0 if meta['status'] == 'complete' and meta['valid_counter_records'] else 1
 
