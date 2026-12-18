@@ -72,7 +72,7 @@ rm -f cyan_skillfish*.xz
 cd /
 
 # --- the two tools that are also run straight from GitHub (their URLs stay), and upstream's pairing importer,
-#     fetched at build time by build_files/fetch-bt-sync.sh; the PS5 files themselves are in system_files
+#     fetched at build time by build_files/fetch-bt-sync.sh; the PS5 files themselves are in features/
 install -Dm755 "$CTX/deck/tools/ps5-report.sh" /usr/bin/ps5-report
 install -Dm755 "$CTX/deck/tools/ps5-m2-install.sh" /usr/bin/ps5-m2-install
 install -Dm755 "$CTX/build_files/ps5-bt-sync" /usr/bin/ps5-bt-sync
@@ -102,21 +102,18 @@ fi
 bash "$CTX/build_files/bt-mainconf.sh" /etc/bluetooth/main.conf
 bash "$CTX/build_files/automount-skip-mounted.sh"
 
-cp -a "$CTX/system_files/." /
-
-systemctl enable \
-    boot-efi.mount ps5-bootc-sync.service ps5-grow-root.service ps5-kargs-restore.service \
-    ps5-bt-connectable.service ps5-bt-pro-addr.service \
-    ps5-bt-revive.service ps5-bt-import.service ps5-perf.service ps5-first-boot.service \
-    ps5-wifi-repair.service ps5-bootc-channel.service ps5-swapfile.service ps5-selinux-relabel.service \
-    ps5-boot-success.service \
-    sshd.service
+# --- the PS5 files, one folder per feature (features/README.md): each one's files/ is laid over /, and the
+#     units listed in its units file are enabled
+for f in "$CTX"/features/*/; do
+    cp -a "$f/files/." /
+done
+mapfile -t units < <(cat "$CTX"/features/*/units)
+systemctl enable "${units[@]}"
 # The Game Mode hook (/etc/gamescope-session-plus/sessions.d/steam) relies on these in Bazzite's session script
 for k in CLIENT_CONFIG_DIR_ETC post_gamescope_start gamescope_pid; do
     grep -qs "$k" /usr/share/gamescope-session-plus/gamescope-session-plus ||
         echo "::warning::gamescope-session-plus has no $k: Game Mode doesn't restart by itself after a gamescope crash"
 done
-for n in 2 3 4 5 6; do systemctl enable "getty@tty$n.service"; done
 
 
 # Bazzite's hardware setup sets x86 kargs
@@ -133,7 +130,7 @@ printf '[Unit]\nDescription=No greenboot rollbacks on the PS5\n\n[Service]\nType
 dnf5 install -y --setopt=install_weak_deps=False cloud-utils-growpart
 dnf5 clean all
 
-# --- image signature, once a public key ships in system_files
+# --- image signature, once a public key ships in features/updates
 KEY=/etc/pki/containers/ps5-bazzite-bootc.pub
 if [ -f "$KEY" ]; then
     REPO=ghcr.io/vivalavent/ps5-bazzite-bootc

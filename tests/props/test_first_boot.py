@@ -6,7 +6,8 @@ from hypothesis import example, given, strategies as st
 sys.path.insert(0, os.path.dirname(__file__))
 from common import PROFILE, repo_file
 
-SCRIPT = os.environ.get("MUTANT", repo_file("image/system_files/usr/bin/ps5-first-boot"))
+SCRIPT = os.environ.get("MUTANT", repo_file("image/features/install/files/usr/bin/ps5-first-boot"))
+LIB = repo_file("image/features/base/files/usr/libexec/ps5")
 TWO_GB = "0x80000000"
 LIMIT = "ps5_gpufreq.temp_limit=80"
 
@@ -48,7 +49,7 @@ class FirstBoot(unittest.TestCase):
                 os.makedirs(os.path.join(r, "sys/bus/pci/devices/0000:20:00.0"))
                 open(os.path.join(r, "sys/bus/pci/devices/0000:20:00.0/device"), "w").write(gpu + "\n")
             before = snapshot(r)
-            run = lambda: subprocess.run(["bash", SCRIPT], env={**os.environ, "PS5_ROOT": r}, capture_output=True, timeout=30)
+            run = lambda: subprocess.run(["bash", SCRIPT], env={**os.environ, "PS5_ROOT": r, "PS5_LIB": LIB}, capture_output=True, timeout=30)
             self.assertEqual(run().returncode, 0)
             after = snapshot(r)
             self.assertEqual(run().returncode, 0)
@@ -82,7 +83,7 @@ class DiskImage(unittest.TestCase):
     def test_disk_image_vram_matches_first_boot(self):
         """v3.4.3 (#105): the disk image wrote 6 GB while first boot set the default, for the second start only."""
         img = open(repo_file("image/disk/finish-disk-image.sh")).read()
-        fb = open(repo_file("image/system_files/usr/bin/ps5-first-boot")).read()
+        fb = open(repo_file("image/features/install/files/usr/bin/ps5-first-boot")).read()
         written = re.findall(r"echo (0x[0-9a-f]+) > \"\$M/esp/vram.txt\"", img)
         self.assertEqual(written, re.findall(r"echo (0x[0-9a-f]+) > \"\$E/vram.txt\"", fb))
 

@@ -16,7 +16,7 @@ COPY --from=radv /out/ /radv/
 COPY --from=kmods /out/ /kmods/
 COPY image/build_files/ /build_files/
 COPY image/rpm/ /kernel/
-COPY image/system_files/ /system_files/
+COPY image/features/ /features/
 COPY tools/ps5-report.sh tools/ps5-m2-install.sh /deck/tools/
 
 FROM ${BASE_IMAGE}:${BASE_TAG}

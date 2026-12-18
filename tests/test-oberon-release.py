@@ -13,7 +13,21 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE = ROOT / 'image/system_files'
+FEATURES = ROOT / 'image/features'
+
+
+class ImageRoot:
+    """The image's / as build.sh lays the feature folders over it: a file resolves to its feature's copy."""
+    def __init__(self, rel=''):
+        self.rel = rel
+
+    def __truediv__(self, part):
+        rel = f'{self.rel}/{part}'.strip('/')
+        hits = [p for p in FEATURES.glob(f'*/files/{rel}') if p.is_file()]
+        return hits[0] if len(hits) == 1 else ImageRoot(rel)
+
+
+IMAGE = ImageRoot()
 BIN = IMAGE / 'usr/bin'
 POLICY_PATH = IMAGE / 'usr/share/ps5-bazzite-deck/retired-kargs.json'
 
@@ -256,11 +270,13 @@ class Governor(unittest.TestCase):
 
     def test_shell_boot_dispatch(self):
         with tempfile.TemporaryDirectory() as d:
-            p=Path(d); cap=p/'supported'; exe=p/'backend'; conf=p/'conf'; pci=p/'lspci'; script=p/'perf'
+            p=Path(d); cap=p/'supported'; exe=p/'backend'; conf=p/'conf'; script=p/'perf'
             exe.write_text('#!/bin/sh\nprintf "backend: %s\\n" "$*"\n'); exe.chmod(0o755)
-            pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:13fb"\n'); pci.chmod(0o755)
+            dev=p/'root/sys/bus/pci/devices/0000:20:00.0/device'; dev.parent.mkdir(parents=True)
+            def gpu(device):dev.write_text(f'0x{device}\n')
+            gpu('13fb')
             src=(BIN/'ps5-perf').read_text().replace('/sys/module/mp1/parameters/oberon_supported',str(cap)).replace('/usr/libexec/ps5/oberon-power-settings',str(exe)).replace('/etc/ps5-bazzite-deck/perf.conf',str(conf)).replace('/sys/',str(p)+'/fake-sys/')
-            script.write_text(src); script.chmod(0o755); env=dict(os.environ,PATH=str(p)+':'+os.environ['PATH'])
+            script.write_text(src); script.chmod(0o755); env=dict(os.environ,PATH=str(p)+':'+os.environ['PATH'],PS5_LIB=str(FEATURES/'base/files/usr/libexec/ps5'),PS5_ROOT=str(p/'root'))
             (p/'sudo').write_text('#!/bin/sh\nexec "$@"\n'); (p/'sudo').chmod(0o755)
             def run(arg):return subprocess.run(['sh',str(script),arg],capture_output=True,text=True,env=env,check=True).stdout
             cap.write_text('Y\n'); conf.write_text('ENABLED=1\nCPU_BOOST=1\nPRO_BOOST=0\n')
@@ -273,15 +289,15 @@ class Governor(unittest.TestCase):
             conf.write_text('ENABLED=1\nCPU_BOOST=0\nPRO_BOOST=0\n'); self.assertNotIn('backend:',run('boot'))
             conf.write_text('ENABLED=1\nCPU_BOOST=1\nPRO_BOOST=0\n'); cap.write_text('N\n'); self.assertIn('backend: boot-default',run('boot')); self.assertIn('backend: status',run('status')); self.assertNotIn('backend:',run('apply'))
             cap.unlink(); self.assertNotIn('backend:',run('boot')); self.assertNotIn('backend:',run('status'))
-            cap.write_text('N\n'); pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:9999"\n'); self.assertNotIn('backend:',run('boot'))
+            cap.write_text('N\n'); gpu('9999'); self.assertNotIn('backend:',run('boot'))
             for device in ('13fb','13fc','13db'):
-                pci.write_text(f'#!/bin/sh\necho "20:00.0 0300: 1002:{device}"\n')
+                gpu(device)
                 for capability in ('Y','N'):
                     cap.write_text(capability+'\n')
                     self.assertIn('backend: boot-default',run('boot'))
                     self.assertIn('backend: status',run('status'))
-            cap.write_text('Y\n'); pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:13da"\n'); self.assertNotIn('backend:',run('boot'))
-            pci.write_text('#!/bin/sh\necho "20:00.0 0300: 1002:13dc"\n'); self.assertNotIn('backend:',run('boot'))
+            cap.write_text('Y\n'); gpu('13da'); self.assertNotIn('backend:',run('boot'))
+            gpu('13dc'); self.assertNotIn('backend:',run('boot'))
 
 
 class PowerPersistence(unittest.TestCase):

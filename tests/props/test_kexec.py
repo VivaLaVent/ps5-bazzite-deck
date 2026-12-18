@@ -5,7 +5,7 @@ from hypothesis import given, strategies as st
 sys.path.insert(0, os.path.dirname(__file__))
 from common import PROFILE, load_script
 
-kexec = load_script("ps5_kexec", os.environ.get("MUTANT", "image/system_files/usr/bin/ps5-kexec"))
+kexec = load_script("ps5_kexec", os.environ.get("MUTANT", "image/features/reboot/files/usr/bin/ps5-kexec"))
 
 entry = st.fixed_dictionaries({
     "version": st.integers(0, 9) | st.just("x"), "files": st.booleans(), "options": st.booleans(),

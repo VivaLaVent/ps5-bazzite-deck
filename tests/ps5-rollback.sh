@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -uo pipefail
-ROLL=$(cd "$(dirname "$0")/.." && pwd)/image/system_files/usr/lib/dracut/modules.d/90ps5-rollback/ps5-rollback.sh
+ROLL=$(cd "$(dirname "$0")/.." && pwd)/image/features/boot/files/usr/lib/dracut/modules.d/90ps5-rollback/ps5-rollback.sh
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT; E=$D/esp
 A=aaaaaaaaaaaa; O=bbbbbbbbbbbb
 # stands in for ps5-kexec-load: notes what it was given and fails, as on a console where kexec isn't possible

@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from common import PROFILE, load_script
 
 # MUTANT: a modified copy to check that these tests catch what they are meant to
-sync = load_script("ps5_bootc_sync", os.environ.get("MUTANT", "image/system_files/usr/bin/ps5-bootc-sync"))
+sync = load_script("ps5_bootc_sync", os.environ.get("MUTANT", "image/features/updates/files/usr/bin/ps5-bootc-sync"))
 CL = 4096  # FAT cluster
 USER_OPT = "amdgpu.ps5_cu_unlock=3"
 

@@ -33,7 +33,7 @@ if [ -n "$ROOT" ]; then mount -o ro "$ROOT" "$M/root"; else echo "no root partit
 
 fatlabel "$ESP" boot   # LABEL=boot: ps5-kexec, ps5-m2-install and /dev/ps5-boot find it by it
 mount "$ESP" "$M/esp"
-"$HERE/image/system_files/usr/bin/ps5-bootc-sync" --boot "$M/boot" --esp "$M/esp" --sysroot "$M/root"
+"$HERE/image/features/updates/files/usr/bin/ps5-bootc-sync" --boot "$M/boot" --esp "$M/esp" --sysroot "$M/root"
 echo 0x80000000 > "$M/esp/vram.txt"
 ls -l "$M/esp"
 cat "$M/esp/cmdline.txt"

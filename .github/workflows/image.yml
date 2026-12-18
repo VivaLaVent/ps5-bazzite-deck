@@ -141,7 +141,7 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           if [ -z "$COSIGN_PRIVATE_KEY" ]; then
-            [ ! -f "$D/system_files/etc/pki/containers/ps5-bazzite-bootc.pub" ] || { echo "SIGNING_SECRET is missing"; exit 1; }
+            [ ! -f "$D/features/updates/files/etc/pki/containers/ps5-bazzite-bootc.pub" ] || { echo "SIGNING_SECRET is missing"; exit 1; }
             echo "not signed: no SIGNING_SECRET"; exit 0
           fi
           echo "${{ github.token }}" | cosign login ghcr.io -u "${{ github.actor }}" --password-stdin

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -uo pipefail
-S=$(cd "$(dirname "$0")/.." && pwd)/image/system_files/usr/lib/dracut/modules.d/90ps5-ostree-path/ps5-ostree-path.sh
+S=$(cd "$(dirname "$0")/.." && pwd)/image/features/boot/files/usr/lib/dracut/modules.d/90ps5-ostree-path/ps5-ostree-path.sh
 D=$(mktemp -d); trap 'chmod -R u+w "$D"; rm -rf "$D"' EXIT; R=$D/root
 NEW=7b61e90c0bab3465614a6eed644a56e16748e929acfe6839a2b4b7d5823a25bf; OLD=e50295915c05e29ccf81bb366966d1122e6b570af1d853f684e1da85fa5ec70b
 mk() { chmod -R u+w "$D"; rm -rf "$R"; mkdir -p "$R"/ostree/deploy/default/deploy/{aaa.0,bbb.0}; }

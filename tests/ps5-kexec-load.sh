@@ -3,7 +3,7 @@
 # with cpio. Skipped without gcc or cpio.
 set -uo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd); SRC=$R/image/kmods/ps5-kexec-load.c
-export KEXEC_PY=$R/image/system_files/usr/bin/ps5-kexec
+export KEXEC_PY=$R/image/features/reboot/files/usr/bin/ps5-kexec
 for t in gcc cpio; do command -v $t >/dev/null || { echo "skip ps5-kexec-load: no $t"; exit 0; }; done
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 fail=0; check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fail=1; fi; }

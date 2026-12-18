@@ -353,6 +353,8 @@ def collect(root=P('/'), model='unknown', gameos='unknown', provenance=None):
     # No marketing model inferred from PCI alone. Distinguish family candidates.
     families={'0x13fb':'oberon-13fb','0x13fc':'oberon-13fc','0x13db':'oberon-13db','0x13da':'viola-13da','0x13dc':'viola-13dc'}
     result['gpu_candidates']=[{'bdf':d['bdf'],'pci_family':families[d['device']['value']]} for d in result['pci'] if d['vendor'].get('value')=='0x1002' and d['device'].get('value') in families]
+    # The kernel's own identity (/sys/firmware/ps5, kernel-foundation kernels); absent on older kernels.
+    result['kernel_identity']={k:read(sys/'firmware/ps5'/k,r'[a-z]+|0x[0-9a-f]+|[01]') for k in ('model','gpu_device','gpu_revision','cpu_model','cpuid','cpu_matches','salina','smu_version')}
     status=read(sys/'kernel/debug/ps5_mp1/telemetry_status')
     result['telemetry_admission']={'status':status['status'],'fields':{},'note':'Boot admission result and last observed replies; observed is not admitted. No new firmware query.'}
     for line in status.get('value','').splitlines():
@@ -632,7 +634,7 @@ echo "  Memory: $(grep -o '\[[a-z]*\]' /sys/kernel/mm/transparent_hugepage/enabl
 thp_sizes() { for d in /sys/kernel/mm/transparent_hugepage/hugepages-*kB; do [ -r "$d/$1" ] || continue; s=$(grep -o '\[[a-z_]*\]' "$d/$1"); [ "$s" = "[never]" ] || echo "${d##*hugepages-}$s"; done | sort -n | tr '\n' ' '; }
 echo "  Huge page sizes (mTHP): anon $(thp_sizes enabled)| shmem $(thp_sizes shmem_enabled)"
 echo "  HDMI: verde_hdcp=$(cat /sys/module/hdmi/parameters/verde_hdcp 2>/dev/null) flava3_hdcp=$(cat /sys/module/hdmi/parameters/flava3_hdcp 2>/dev/null) audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null)"
-# tsc=nowatchdog and the black screen at boot it brought (kernel/patches/ps5-black-screen-fix.patch)
+# tsc=nowatchdog and the black screen at boot it brought (kernel/patches/60-display/ps5-black-screen-fix.patch)
 echo "  Timers: clocksource $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null), high resolution $(sudo grep -m1 'hres_active' /proc/timer_list 2>/dev/null | grep -q ': *1' && echo on || echo off)"
 echo "  Boot picture: ps5_dentist_kick=$(cat /sys/module/amdgpu/parameters/ps5_dentist_kick 2>/dev/null) ps5_underflow_recovery=$(cat /sys/module/amdgpu/parameters/ps5_underflow_recovery 2>/dev/null)"
 k | grep -e 'display clock divider' -e 'underflowing' -e 'off/on failed' | last 6
