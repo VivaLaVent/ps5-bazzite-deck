@@ -1,0 +1,49 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:33:39 +0000
+Subject: [PATCH] PS5: salina: keep the USB eFuse trim inside its PHY field
+
+On a console whose USB eFuse is not blown, the xHCI PHY setup used rmux's default trim, 0x98, and shifted
+it unmasked into the 5-bit trim field at bits 23:19 of PHY register 0x804. The top bits landed outside the
+field and set bit 26 of the register, whose meaning is unknown.
+
+Write the trim with FIELD_PREP(), so only its 5 bits reach the register: 0x18 for the default, unchanged for
+a blown eFuse (already 5 bits). Consoles with blown USB fuses program exactly as before.
+
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index cf5a86fc1..6384a97e3 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -10,6 +10,7 @@
+ #include <linux/device.h>
+ #include <linux/pci.h>
+ #include <linux/types.h>
++#include <linux/bitfield.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/usb.h>
+@@ -241,9 +242,8 @@ static int salina_usb_phy_config_step_1(u8 usb_n)
+ 	salina_bit_set(offset, SALINA_USB2PHY_800, 5);
+ 	salina_bit_unset(offset, SALINA_USB2PHY_868, 18);
+ 
+-	/* Not masked to the field: the unblown default is wider than 5 bits. */
+ 	salina_and(offset, SALINA_USB2PHY_804, ~SALINA_USB2PHY_804_EFUSE);
+-	salina_or(offset, SALINA_USB2PHY_804, usb_efuse << 19);
++	salina_or(offset, SALINA_USB2PHY_804, FIELD_PREP(SALINA_USB2PHY_804_EFUSE, usb_efuse));
+ 
+ 	usb_length = usb_trace_trim(usb_n, usb_get_length(usb_n));
+ 
+diff --git a/include/linux/ps5/salina.h b/include/linux/ps5/salina.h
+index 2a98f5396..5d2cbb429 100644
+--- a/include/linux/ps5/salina.h
++++ b/include/linux/ps5/salina.h
+@@ -66,6 +66,10 @@ enum salina_unit {
+ #define SALINA_EFUSE_SATA_B2		GENMASK(31, 27)
+ #define SALINA_EFUSE_SATA_DEFAULT0	0x28
+ #define SALINA_EFUSE_SATA_DEFAULT	0x10
++/*
++ * rmux's USB trim for an unblown eFuse. Only its low 5 bits fit the PHY's
++ * trim field (0x18); GameOS's own default is not decoded.
++ */
+ #define SALINA_EFUSE_USB_DEFAULT	0x98
+ 
+ /*
