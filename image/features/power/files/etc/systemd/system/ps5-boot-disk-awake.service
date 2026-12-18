@@ -1,0 +1,10 @@
+[Unit]
+Description=PS5: keep the USB drive the system runs from out of autosuspend
+After=local-fs.target systemd-udev-trigger.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/ps5/boot-disk-awake
+
+[Install]
+WantedBy=multi-user.target
