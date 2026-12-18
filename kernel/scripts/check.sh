@@ -1,0 +1,119 @@
+#!/bin/bash
+# Kernel quality gate: what a change to kernel/ adds to the PS5 kernel, checked the way the kernel checks itself.
+#   1. Assemble the kernel source as kernel/build.sh does, once at BASE and once from the working tree.
+#   2. checkpatch --strict on the difference between the two trees: only lines this change adds are judged, not
+#      old lines it only moves or re-indents.
+#   3. Build every object our patches touch with W=1: none may warn.
+# Usage: kernel/scripts/check.sh [BASE] [WORKDIR]   (BASE: a git ref of this repository, default origin/main)
+# LINUX_URL overrides where the stable kernel is cloned from (any mirror carrying the stable tags).
+# Needs git, make, gcc, flex, bison, bc, libelf and libssl headers; about 3 GB and 5-10 minutes.
+set -euo pipefail
+SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+BASE=${1:-origin/main}
+W=${2:-$(mktemp -d)}
+mkdir -p "$W"
+B=$SRC/kernel/build.sh
+
+# what build.sh pins and how it applies rmux's patch, read from build.sh itself so the two cannot drift
+TAG=$(sed -n 's/^KERNEL_TAG=//p' "$B")
+AMD=drivers/gpu/drm/amd
+EXCLUDES=$(sed -n '/apply --exclude=/,/linux.patch$/p' "$B" | grep -o -- '--exclude=[^ \\]*' | sed "s|\$AMD|$AMD|")
+[ -n "$TAG" ] && [ -n "$EXCLUDES" ] || { echo "could not read the kernel pins from $B"; exit 1; }
+
+echo "==> sources: Linux $TAG, base $BASE"
+[ -d "$W/linux" ] || git clone -q --depth 1 --branch "$TAG" "${LINUX_URL:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}" "$W/linux"
+
+# assemble <name> <kernel dir>: Linux + base/linux.patch + patches/series, committed so the two trees can be compared
+assemble() {
+  local t=$W/$1 p=$2/patches
+  rm -rf "$t"; git -C "$W/linux" worktree prune
+  git -C "$W/linux" -c advice.detachedHead=false worktree add -q --detach "$t" "$TAG"
+  # shellcheck disable=SC2086
+  git -C "$t" apply $EXCLUDES "$2/base/linux.patch"
+  for s in $(grep -o '^[^# ]*\.patch' "$p/series"); do
+    git -C "$t" apply "$p/$s" || { echo "FAIL: $s does not apply ($1)"; return 1; }
+  done
+  git -C "$t" add -A
+  git -C "$t" -c user.name=check -c user.email=check@localhost commit -qm "$1"
+}
+rm -rf "$W/base-kernel"; mkdir -p "$W/base-kernel"
+git -C "$SRC" archive "$BASE" kernel | tar -x -C "$W/base-kernel" --strip-components=1
+# a BASE from before kernel/base was vendored built from the same rmux commit, byte for byte (kernel/base/SHA256SUMS)
+[ -f "$W/base-kernel/base/linux.patch" ] || cp -r "$SRC/kernel/base" "$W/base-kernel/"
+assemble base "$W/base-kernel"
+assemble head "$SRC/kernel"
+BT=$(git -C "$W/base" rev-parse HEAD); HT=$(git -C "$W/head" rev-parse HEAD)
+fail=0
+
+echo "==> checkpatch on what this change adds"
+git -C "$W/head" diff "$BT" "$HT" > "$W/change.diff"
+if [ ! -s "$W/change.diff" ]; then
+  echo "no kernel source change"
+else
+  git -C "$W/head" diff --stat "$BT" "$HT" | tail -1
+  # new files need no MAINTAINERS entry here; the series carries no commit messages to check.
+  # --root lets checkpatch learn the CamelCase names the kernel already has (idVendor and the like);
+  # it keeps that list in a cache file in the current directory, so run it from $W.
+  (cd "$W" && "$W/head/scripts/checkpatch.pl" --strict --root="$W/head" --no-signoff --terse --show-types \
+    --ignore FILE_PATH_CHANGES,COMMIT_MESSAGE,MISSING_SIGN_OFF "$W/change.diff") > "$W/checkpatch.txt" || true
+  # a line that only moved or was re-indented (the same text, ignoring whitespace, is removed in the same file)
+  # is old code: it is not this change's to fix, so only findings on new lines count
+  python3 - "$W/change.diff" "$W/checkpatch.txt" > "$W/findings.txt" << 'EOF'
+import re, sys
+diff = open(sys.argv[1], errors="replace").read().split("\n")
+norm = lambda t: re.sub(r"\s+", "", t)
+removed, where, f = {}, {}, None
+for n, l in enumerate(diff, 1):
+    if l.startswith("+++ b/"):
+        f = l[6:]
+    elif l.startswith("-") and not l.startswith("---") and f:
+        removed.setdefault(f, set()).add(norm(l[1:]))
+    elif l.startswith("+") and f:
+        where[n] = (f, norm(l[1:]))
+moved = 0
+for l in open(sys.argv[2], errors="replace"):
+    m = re.match(r".*?:(\d+): (ERROR|WARNING|CHECK):", l)
+    if not m:
+        continue
+    f, text = where.get(int(m.group(1)), (None, None))
+    if f and text and text in removed.get(f, ()):
+        moved += 1
+    else:
+        print(l, end="")
+print(f"{moved} findings on lines that only moved or were re-indented, not counted", file=sys.stderr)
+EOF
+  head -50 "$W/findings.txt"
+  if [ -s "$W/findings.txt" ]; then
+    echo "FAIL: $(wc -l < "$W/findings.txt") checkpatch findings on new lines"; fail=1
+  else
+    echo "no checkpatch findings on new lines"
+  fi
+fi
+
+echo "==> W=1 build of every object the PS5 patches touch"
+cp "$SRC/kernel/base/config" "$W/head/.config"
+C=$W/head/.config
+# build.sh's own config edits, then what only a compile check can do without (no BTF, no symbol versions)
+eval "$(grep -E '^(cfg\(\)|cfg |for o in .*cfg )' "$B")"
+cfg '# CONFIG_DEBUG_INFO_BTF is not set'
+cfg '# CONFIG_MODVERSIONS is not set'
+cfg '# CONFIG_GENDWARFKSYMS is not set'
+make -s -C "$W/head" olddefconfig
+# every .c our tree changes against plain Linux; amdgpu's own subdirectories (display, pm, amdkfd) only build as
+# part of the amdgpu module, so that module is built whole and its warnings are kept to the files we change
+CHANGED=$(git -C "$W/head" diff --name-only "$TAG" HEAD -- '*.c')
+AMDGPU=drivers/gpu/drm/amd/amdgpu/
+OBJS=$(echo "$CHANGED" | grep -v '^drivers/gpu/drm/amd/' |
+       while read -r f; do d=$(dirname "$f"); grep -qsw "$(basename "${f%.c}").o" "$W/head/$d/Makefile" && echo "${f%.c}.o"; done)
+echo "$(echo "$OBJS" | wc -w) objects, and the amdgpu module ($(echo "$CHANGED" | grep -c '^drivers/gpu/drm/amd/') files)"
+# shellcheck disable=SC2086
+if ! make -C "$W/head" -j"$(nproc)" -k W=1 $OBJS $AMDGPU > "$W/build.log" 2>&1; then
+  grep -E ' error|Error [0-9]' "$W/build.log" | head -20; echo "FAIL: build errors"; fail=1
+fi
+echo "$CHANGED" | sed 's/[.]/\\./g; s/^/^/' > "$W/changed.re"
+if grep -E 'warning:' "$W/build.log" | grep -Ef "$W/changed.re" > "$W/warnings.txt"; then
+  head -40 "$W/warnings.txt"; echo "FAIL: $(wc -l < "$W/warnings.txt") W=1 warnings in files we change"; fail=1
+else
+  echo "no W=1 warnings in the files we change"
+fi
+exit $fail

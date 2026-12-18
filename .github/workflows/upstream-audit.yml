@@ -1,6 +1,6 @@
 name: Upstream audit
-# Weekly: do the kernel and loader patches still apply to rmux's newest kernel branch and the newest
-# upstream loader? The report is the run's summary. Every X.Y release starts from it (docs/releasing.md).
+# Weekly: what is new on ps5-linux/ps5-linux-patches since our last review, and do the loader patches still apply
+# to the newest upstream loader? The report is the run's summary. Every X.Y release starts from it (docs/releasing.md).
 on:
   schedule:
     - cron: "17 5 * * 1"

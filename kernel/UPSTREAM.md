@@ -1,0 +1,32 @@
+# Upstream review: ps5-linux/ps5-linux-patches
+
+This kernel is built from rmux's patch set (`8de2aff`, kept in `base/`) and our `patches/series`. It is
+not rebased onto `ps5-linux/ps5-linux-patches`: the two forked from the same commit (`53809a3`, #66, 1 November
+2026) and have since gone their own ways in the display stack, the CPU clock driver and most PS5 drivers. Instead,
+each upstream commit is reviewed and either ported here as a patch of our own (credited to it), held with a
+reason, or recorded as already covered.
+
+`tools/audit-upstream.sh` lists upstream commits after `UPSTREAM_REVIEWED` (`upstream.env`) every week. Review
+them here, then move `UPSTREAM_REVIEWED` forward.
+
+Decisions: **port** (bring the change into our code), **hold** (not now; the reason says when), **have** (our
+tree already does it), **n/a** (does not apply to our tree).
+
+| Upstream | Change | Decision | Notes |
+|---|---|---|---|
+| `fdc3eeb` #67 | HDMI FRL, 4:2:0 fallback, ALLM and bounded recovery on by default | hold | Our display stack is a different one; ALLM, 4:2:0 fallback and recovery policy are candidates for the display work |
+| `495ea3d` #68 | Name the PS5 Pro (Viola) CPU | have | `patches/20-platform/ps5-viola-cpu-name.patch` |
+| `f683ac4` #71 | MT7921 Bluetooth pairing and kexec; fan probe on all models | have | `ps5-bluetooth.patch`, `ps5-fan.patch` |
+| `3c4b1b2` #72 | Automatic USB-C DisplayPort | hold | User feature; with the USB-C work |
+| `5f6b5d3` #74 | VERDE HDMI limited to 8 bpc | have | `ps5-display.patch` keeps every PS5 connector at 8 bpc |
+| `c5f999d` #75 | Linux 7.3.1; IW620 Bluetooth fixes | have | `ps5-bluetooth.patch`; we are on 7.3.9 |
+| `7842e18` #77 | KFD TLB flush on GFX1013 | have | `ps5-gpu.patch`, `ps5-oberon-gpuvm-kfd-completion.patch` |
+| `1496086` #78 | GPU sensors; fan table hand-over; Salina xHCI runtime PM | have / hold | Runtime-PM hold and shutdown hand-over: have. Sensors: hold for the telemetry calibration work. kexec table restore: to check |
+| `b33e7c5` #81 | HDMI fixes, full-reset guard, RTC, VERDE switches, 7.3.3 | have / hold | Reset guard and read-only RTC: have. VERDE opt-ins: have (on our stack). HDMI plan fixes: hold with #67 |
+| `1472828` #83 | Hangs, panics and error paths | port | ICC replies with IRQs off (power-off, restart), buzzer deadlock, SPCIe bind attributes and power button, xHCI error returns. Ported onto our SPCIe/ICC code |
+| `5323246` #84 | MTS: VLAN-tagged receive | have | `patches/30-salina/ps5-mts-vlan-rx.patch` |
+| `1f633ab`, `c8fe83a` | VERDE HDCP, hotplug guard, HDR EDID, FRL link check, MSA | have / hold | VERDE switches on our stack; the rest with #67 |
+| `0f615dc` #87, `768f934` #90 | New cpufreq driver (core P-states through MP1); Slim model 0x48 | hold | Our cpufreq driver (rmux's, with Oberon telemetry and core ranking) stays; 0x48 we have. The two are not merged without a decision on one driver |
+| `e59a883` #89 | MT7921 firmware power saving off | have | `ps5-mt7921-no-fw-ps.patch` |
+| `da36fbe` #92 | Fan hwmon reads from a cache | have | `ps5-fan.patch` |
+| `e76b7d2` #95 | Experimental ACPI S3 (rest mode) | hold | Not only opt-in: starts the ACPI interpreter with an unrouted SCI, `acpi_disable_pci()`, keeps HDMI audio in D0, and patches the hypervisor with per-firmware offsets (11.20, 12.00, 13.20). Held until the S3 approach is decided |

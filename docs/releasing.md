@@ -43,11 +43,12 @@ kernel RPM and the `:vX.Y.Z` image and redoes the disk image and loader.
 ## X.Y releases rebase
 
 Every X.Y release (not X.Y.Z) starts from the newest upstream loader and kernel patches. rmux's repository was removed
-from GitHub in November 2026: `kernel/build.sh` takes his branch from our mirror,
-[VivaLaVent/ps5-linux-patches-rmux](https://github.com/VivaLaVent/ps5-linux-patches-rmux), so the kernel base moves
-only by our own choice.
+from GitHub in November 2026: his patch set is kept in this repository (`kernel/base`, see its `PROVENANCE.md`),
+so the kernel base moves only by our own choice.
 
-1. Run **Upstream audit** (Actions, or `bash tools/audit-upstream.sh`): which of `kernel/patches/` and
-   `loader/patches/` still apply, which upstream already has, which conflict.
-2. Drop what upstream has, port what conflicts, move the pins (`kernel/build.sh`, `loader/pins.env`).
+1. Run **Upstream audit** (Actions, or `bash tools/audit-upstream.sh`): the commits on ps5-linux/ps5-linux-patches
+   since the last review (`kernel/upstream.env`), and which of `loader/patches/` still apply.
+2. Review the new kernel commits in `kernel/UPSTREAM.md` (port, hold, have, n/a) and move `UPSTREAM_REVIEWED`; port
+   what we take as our own patches; for the loader, drop what upstream has, port what conflicts, move
+   `loader/pins.env`.
 3. Compile the changed files, then release as a pre-release for FLAVA3, VERDE, Pro and original-PS5 testers.
