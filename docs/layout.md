@@ -1,0 +1,60 @@
+# Where things are, and where a change goes
+
+The repository builds three things: the kernel RPM (`kernel/`), the loader (`loader/`) and the image (`image/`).
+[building.md](building.md) explains how they are built and released; this page is the map.
+
+## Kernel (`kernel/`, GPL-2.0-only)
+
+```
+kernel/
+  build.sh              the RPM: clones Linux and the Wi-Fi driver, applies the series, runs the builder
+  builder/              the build environment (Dockerfile), the in-container build and the RPM spec
+  config/ps5.config     our kernel options over rmux's config (a Kconfig fragment)
+  base/                 rmux's config, the VCN firmware recipe, where his patch set came from (PROVENANCE.md)
+  patches/series        every kernel patch, in apply order
+  patches/<NN-part>/    the patches, as git mails, grouped by part of the console:
+                          00-base  rmux's part of files the stable kernel changed under his patch
+                          10-power  suspend, idle        20-platform  x86 platform, PCI, CPU, identity
+                          30-salina  southbridge: ICC, SATA, xHCI, Ethernet, RTC, buzzer, LED
+                          40-mp1  SMU, telemetry, fan, clocks   50-gpu  amdgpu, amdkfd
+                          60-display  DCN, HDMI chip, CEC, USB-C DP   70-connectivity  Bluetooth, Wi-Fi
+  patches/mwifiex/      the IW620 Wi-Fi driver's patches and their order (series)
+  scripts/              tree.sh / refresh.sh (series <-> git tree), check.sh (the CI gate),
+                        config.sh (config edits), rmux-base.sh / rmux-verify.sh (rmux's original, checked)
+```
+
+- **A kernel change** is a commit in the tree `scripts/tree.sh` makes, written back with `scripts/refresh.sh`, plus a
+  `series` line in the folder of the part it changes. `scripts/check.sh` must pass (checkpatch on new lines, W=1).
+- **A hardware fact** (register, command ID, PCI ID, firmware value) goes in `include/linux/ps5/` (`icc.h`, `ids.h`,
+  `salina.h`, `mp1.h`, `soc.h`, `titania.h`, `bootparam.h`, `model.h`), with its uncertainty labelled, even if
+  nothing uses it yet. Code names it from there.
+- **A difference between consoles** is decided once, by `ps5_identity()` (`ps5_model()`, `ps5_is_oberon()`,
+  `ps5_is_pro()`), and published to user space in `/sys/firmware/ps5`.
+- **A kernel option** goes in `config/ps5.config`, with a comment line above it saying why.
+- rmux's base (`rmux-*.patch`) is never edited: fixes to his code are patches of our own after it.
+
+## Image (`image/`)
+
+```
+image/
+  Containerfile, build_files/build.sh   Bazzite Deck plus the kernel, drivers, Mesa and the files below
+  features/<feature>/files/             laid over / ; features/<feature>/units: units to enable
+  features/base/files/usr/libexec/ps5/model.sh   which console this is, for scripts
+  kmods/          out-of-tree modules built against the kernel     mesa/   RADV and DirectMesh
+  disk/           the disk image                                    pins.env   pinned kernel RPMs and tools
+```
+
+- **A new PS5 file** goes in the feature it belongs to (`features/README.md` lists them); a service it needs goes in
+  that feature's `units`. A new feature is a new folder; `build.sh` needs no change.
+- **Model-specific behaviour** checks `ps5_is_oberon` / `ps5_is_pro` from `model.sh` when it runs: one image serves
+  every console.
+
+## Loader, tools, tests
+
+- `loader/`: the official ps5-linux-loader with `loader/patches` (`pins.env` pins it).
+- `tools/`: what people run themselves (`ps5-report.sh`, `ps5-m2-install.sh`, `gpt-first-lba.py`; these stay single
+  files, since they are also run straight from GitHub), the release scripts, `audit-upstream.sh` and `shellcheck.sh`.
+- `tests/*.sh`: script tests, each runs on its own (`bash tests/<name>.sh`). `tests/props/`: property tests
+  (`bash tests/props/run.sh`). The Tests workflow runs both and `tools/shellcheck.sh`; the Kernel check workflow
+  runs `kernel/scripts/rmux-verify.sh` and `kernel/scripts/check.sh`.
+- **A bug fix** comes with the test that would have caught it, named in the test's docstring or comment.
