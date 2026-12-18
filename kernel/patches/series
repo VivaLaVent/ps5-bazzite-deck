@@ -69,3 +69,4 @@
 70-connectivity/ps5-iw620-lk-cleanup.patch         # IW620 link key work cleanup (#83)
 20-platform/ps5-identity-sysfs.patch               # /sys/firmware/ps5: the identity for userspace
 30-salina/ps5-sata-empty-port.patch                # an empty SATA function probes as absent, not -110
+20-platform/ps5-kconfig-modules.patch                  # buzzer, LED and CEC can be modules (default still built in)
