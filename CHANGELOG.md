@@ -2,6 +2,14 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.12] – unreleased
+Pre-release on top of v3.5.11. Reuses v3.5.10's loader; the kernel and image are v3.5.11's with #204 and #206 to #209.
+- TMR fallback (Delta, #206; `ps5-tmr-reclaim.patch`): without a validated HPSM table the conservative fallback no longer reserves 0x00100000-0x00ffffff on base/Slim. That emptied ZONE_DMA, GFP_DMA allocations failed and moal/wlan_pcie failed to probe with -14 (chokfeng, 4.50, where no table is found). A validated table still reserves any TMR below 16 MiB
+- Ariel USB power (#209, fixes #205): USB devices with a HID interface (`ID_USB_INTERFACES` class 03) skip the 2 s autosuspend from #200. A 2.4 GHz mouse receiver timed out after 2 to 3 s and a mouse behind a KVM stopped working. Delta's device-specific Emtec media polling override is gone (#204)
+- Oberon telemetry after kexec (Delta, #208; `ps5-oberon-telemetry-kexec.patch`): a kernel started by `kexec_file_load` (boot_params `type_of_loader` 0xd0; the PS5 loader writes 0xff) found the MP1 rail report buffer still filled and was refused (`stage=buffer-nonzero`, `ret=-16`). Only then, once per boot, it sends STOP first and accepts retained reports under the two-read stability rule, then START. Tested by its author on a CFI-1002A (SMU 0x00335a00)
+- Core rank (Delta, #207; `ps5-oberon-core-rank.patch`): ps5-cpufreq gives core 0 a lower ITMT priority and enables ITMT, so busy threads go to cores 1 to 7 first; Oberon only; `ps5_cpufreq.core_rank=0` turns it off. `ps5-report` shows per-core busy clocks from APERF/MPERF and the TSC
+- Checked here: rmux's patch and all 38 series patches apply in build order on 7.3.9; `tmr.o`, `ps5.o`, `ps5-cpufreq.o` and `mp1.o` build without warnings; the udev rules pass `udevadm verify` (systemd 255). Not run on a console here
+
 ## [v3.5.11] – 2026-12-17
 Pre-release on top of v3.5.10. Reuses v3.5.10's loader; the kernel and image are v3.5.10's with #200.
 - USB power management on the Ariel xHCI controllers (Delta, #200; `ps5-oberon-ariel-lpm.patch`, `99-ps5-usb-power.rules`): USB 3 link power management (U1/U2) through the xHCI LPM quirk when the controller's exit latencies are in range (U1 up to 10 µs, U2 up to 2047 µs), logged as `PS5 Ariel LPM:`; `xhci_pci.ps5_ariel_lpm=0` turns it off. Runtime PM: the controllers go to D3hot when idle (D3cold stays off); USB devices behind them and usb-storage disks autosuspend after 2 s; the Bluetooth chips are left out and UAS is not forced. The Salina controller keeps its settings
