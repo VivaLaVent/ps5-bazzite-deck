@@ -1,0 +1,97 @@
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index 56b7c8c..ca2bee5 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -21,6 +21,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/ps5.h>
+ #include <asm/amd/node.h>
++#include <asm/setup.h>
+ 
+ #define MP1_IOC_MAGIC		'M'
+ 
+@@ -2397,11 +2398,53 @@ static bool telemetry_profile_supported(u32 version)
+ 	return version == 0x00335a00 || version == 0x004a1400;
+ }
+ 
++/* boot_params type_of_loader written by kexec_file_load; the PS5 loader writes 0xff. */
++#define TELEMETRY_KEXEC_LOADER	0xd0
++
++static bool telemetry_handover_tried;
++
++/*
++ * After a kexec warm reboot the previous kernel may leave the report buffer
++ * populated, either still reporting or retaining values after its STOP, so
++ * cold acquisition would refuse it. Our own acknowledged STOP takes the place
++ * of the paired suspend STOP. Attempted at most once per boot, and only when
++ * this kernel was started by kexec; caller holds mp1_mbox_mutex.
++ */
++static bool telemetry_kexec_handover_locked(void)
++{
++	struct mp1_msg msg = {};
++	bool populated = false;
++	u32 raw[3];
++	int rail, ret;
++
++	if (telemetry_handover_tried ||
++	    boot_params.hdr.type_of_loader != TELEMETRY_KEXEC_LOADER)
++		return false;
++	telemetry_handover_tried = true;
++
++	for (rail = 0; rail < 2; rail++) {
++		if (telemetry_read_raw(rail, raw))
++			return false;
++		populated |= raw[0] || raw[1] || raw[2];
++	}
++	if (!populated)
++		return false;
++
++	ret = mp1fw_sendmsg_locked(&msg, MP1_TELEMETRY_STOP);
++	if (ret) {
++		pr_warn("Oberon telemetry: kexec handover stop failed: %d\n", ret);
++		return false;
++	}
++	pr_info("Oberon telemetry: kexec handover stop acknowledged\n");
++	msleep(25);	/* let an update already in flight land before the stability check */
++	return true;
++}
++
+ static int telemetry_start(enum telemetry_restart_mode mode)
+ {
+ 	struct mp1_msg msg = {};
+ 	u32 raw[3], first[2][3], version;
+-	bool retained = false;
++	bool retained = false, handover = false;
+ 	int rail, pass, ret;
+ 
+ 	guard(mutex)(&mp1_mbox_mutex);
+@@ -2453,7 +2496,10 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 	 * An acknowledged STOP in this ordinary suspend cycle permits retained
+ 	 * data, but changing reports remain ambiguous. Stable words alone do
+ 	 * not prove inactivity; the paired STOP acknowledgement is essential.
++	 * A kexec boot with a populated buffer is held to the same rule.
+ 	 */
++	if (mode == TELEMETRY_RESTART_NONE)
++		handover = telemetry_kexec_handover_locked();
+ 	for (pass = 0; pass < 2; pass++) {
+ 		for (rail = 0; rail < 2; rail++) {
+ 			ret = telemetry_read_raw(rail, raw);
+@@ -2462,7 +2508,7 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 					pass, rail, ret);
+ 				return ret;
+ 			}
+-			if (mode == TELEMETRY_RESTART_SUSPEND) {
++			if (mode == TELEMETRY_RESTART_SUSPEND || handover) {
+ 				if (!pass)
+ 					memcpy(first[rail], raw, sizeof(raw));
+ 				else if (memcmp(first[rail], raw, sizeof(raw))) {
+@@ -2482,7 +2528,8 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 			msleep(25);
+ 	}
+ 	if (retained)
+-		pr_info("Oberon telemetry: paired restart with stable retained reports\n");
++		pr_info("Oberon telemetry: %s with stable retained reports\n",
++			handover ? "kexec handover" : "paired restart");
+ 	msg = (struct mp1_msg){ .arg = 0x41 };
+ 	ret = mp1fw_sendmsg_locked(&msg, MP1_TELEMETRY_START);
+ 	if (ret) {
