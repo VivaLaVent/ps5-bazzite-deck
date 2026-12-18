@@ -1,0 +1,48 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:11:01 +0000
+Subject: [PATCH] PS5: buzzer: stop a pattern without deadlocking
+
+play_stop() held play_lock across kthread_stop(), but play_fn() takes
+play_lock to exit. Stop the thread without the lock, holding a task
+reference instead.
+
+Ported from ps5-linux-patches #83.
+
+diff --git a/drivers/ps5/buzzer.c b/drivers/ps5/buzzer.c
+index 4471af86d..ea4d3c040 100644
+--- a/drivers/ps5/buzzer.c
++++ b/drivers/ps5/buzzer.c
+@@ -13,6 +13,7 @@
+ #include <linux/delay.h>
+ #include <linux/kthread.h>
+ #include <linux/mutex.h>
++#include <linux/sched/task.h>
+ #include <linux/device.h>
+ #include <linux/workqueue.h>
+ #include <linux/atomic.h>
+@@ -114,14 +115,21 @@ static int play_start(struct ps5_buzzer_step *steps, u32 nsteps)
+ 	return 0;
+ }
+ 
++/* play_fn() takes play_lock to exit, so stop it without holding the lock. */
+ static int play_stop(void)
+ {
++	struct task_struct *t;
++
+ 	mutex_lock(&play_lock);
+-	if (play_thread) {
+-		kthread_stop(play_thread);
+-		play_thread = NULL;
+-	}
++	t = play_thread;
++	if (t)
++		get_task_struct(t);
+ 	mutex_unlock(&play_lock);
++
++	if (t) {
++		kthread_stop(t);
++		put_task_struct(t);
++	}
+ 	return 0;
+ }
+ 

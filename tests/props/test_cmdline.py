@@ -5,7 +5,7 @@ from hypothesis import given, strategies as st
 sys.path.insert(0, os.path.dirname(__file__))
 from common import PROFILE, load_script
 
-sync = load_script("ps5_bootc_sync", os.environ.get("MUTANT", "image/system_files/usr/bin/ps5-bootc-sync"))
+sync = load_script("ps5_bootc_sync", os.environ.get("MUTANT", "image/features/updates/files/usr/bin/ps5-bootc-sync"))
 
 word = st.text("abcdefghij_.=0123456789", min_size=1, max_size=10)
 option = word | st.sampled_from(["root=UUID=r", "rw", "quiet", "ostree=/ostree/boot.0/default/a/0",

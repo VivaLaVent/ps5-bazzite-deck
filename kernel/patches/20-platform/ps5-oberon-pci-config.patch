@@ -1,0 +1,185 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:21:12 +1100
+Subject: [PATCH] PS5: serialize and validate SFC PCI configuration access,
+ constrain Salina ARI scans
+
+From the commit "PS5: harden PCI configuration and ICC platform validation":
+
+Serialize and validate SFC configuration accesses and constrain Salina ARI scans.
+Bound ICC requests and replies, validate consumer responses and notifications,
+and check SATA generation applicability before activating the device.
+
+Consolidated P4-R08 locally boot-qualified on original Salina C0;
+new upstream base source replay verified, hardware requalification pending.
+
+diff --git a/arch/x86/pci/common.c b/arch/x86/pci/common.c
+index f38e26015..e6a7e585e 100644
+--- a/arch/x86/pci/common.c
++++ b/arch/x86/pci/common.c
+@@ -66,21 +66,37 @@ static int sfc_read(unsigned int domain, unsigned int bus, unsigned int rid,
+ 	int busno;
+ 	int slot;
+ 	int func;
++	int ret;
+ 
++	*val = ~0U;
+ 	busno = (rid >> 8) & 0xff;
+ 	slot = (rid & 0xff) >> 3;
+ 	func = rid & 0x07;
+ 
+ 	if (busno == 0 || busno == 32) {
+-		raw_pci_write(domain, bus, 0, 0xd90, 4, 4);
+-		raw_pci_write(domain, bus, 0, 0xd80, 4, (32 << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
+-		return raw_pci_read(domain, bus, 0, (reg & 0x7f) | 0xf80, len, val);
++		ret = raw_pci_write(domain, bus, 0, 0xd90, 4, 4);
++		if (ret)
++			return ret;
++		ret = raw_pci_write(domain, bus, 0, 0xd80, 4, (32 << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
++		if (ret)
++			return ret;
++		ret = raw_pci_read(domain, bus, 0, (reg & 0x7f) | 0xf80, len, val);
++		if (ret)
++			*val = ~0U;
++		return ret;
+ 	} else if (busno < 32) {
+-		raw_pci_write(domain, bus, 0, 0xd10, 4, busno == 1 ? 4 : 5);
+-		raw_pci_write(domain, bus, 0, 0xd00, 4, (busno << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
+-		return raw_pci_read(domain, bus, 0, (reg & 0x7f) | 0xf00, len, val);
++		ret = raw_pci_write(domain, bus, 0, 0xd10, 4, busno == 1 ? 4 : 5);
++		if (ret)
++			return ret;
++		ret = raw_pci_write(domain, bus, 0, 0xd00, 4, (busno << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
++		if (ret)
++			return ret;
++		ret = raw_pci_read(domain, bus, 0, (reg & 0x7f) | 0xf00, len, val);
++		if (ret)
++			*val = ~0U;
++		return ret;
+ 	} else {
+-		panic("wrong bus number");
++		return -EINVAL;
+ 	}
+ }
+ 
+@@ -90,41 +106,55 @@ static int sfc_write(unsigned int domain, unsigned int bus, unsigned int rid,
+ 	int busno;
+ 	int slot;
+ 	int func;
++	int ret;
+ 
+ 	busno = (rid >> 8) & 0xff;
+ 	slot = (rid & 0xff) >> 3;
+ 	func = rid & 0x07;
+ 
+ 	if (busno == 0 || busno == 32) {
+-		raw_pci_write(domain, bus, 0, 0xd90, 4, 4);
+-		raw_pci_write(domain, bus, 0, 0xd80, 4, (32 << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
++		ret = raw_pci_write(domain, bus, 0, 0xd90, 4, 4);
++		if (ret)
++			return ret;
++		ret = raw_pci_write(domain, bus, 0, 0xd80, 4, (32 << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
++		if (ret)
++			return ret;
+ 		return raw_pci_write(domain, bus, 0, (reg & 0x7f) | 0xf80, len, val);
+ 	} else if (busno < 32) {
+-		raw_pci_write(domain, bus, 0, 0xd10, 4, busno == 1 ? 4 : 5);
+-		raw_pci_write(domain, bus, 0, 0xd00, 4, (busno << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
++		ret = raw_pci_write(domain, bus, 0, 0xd10, 4, busno == 1 ? 4 : 5);
++		if (ret)
++			return ret;
++		ret = raw_pci_write(domain, bus, 0, 0xd00, 4, (busno << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
++		if (ret)
++			return ret;
+ 		return raw_pci_write(domain, bus, 0, (reg & 0x7f) | 0xf00, len, val);
+ 	} else {
+-		panic("wrong bus number");
++		return -EINVAL;
+ 	}
+ }
+ #endif
+ 
+ static int pci_read(struct pci_bus *bus, unsigned int devfn, int where, int size, u32 *value)
+ {
+-	int ret;
+-	unsigned long flags;
+-
+ #ifdef CONFIG_X86_PS5
+ 	if (pci_ari_enabled(bus)) {
++		unsigned long flags;
+ 		u32 rid = 0;
++		int ret;
++
++		/* Serialize direct accesses with the indirect selector window. */
+ 		raw_spin_lock_irqsave(&pci_lock, flags);
+-		raw_pci_read(pci_domain_nr(bus), bus->number, devfn, 0x150, 2, &rid);
+-		if (rid != 0 && rid != 0xffff) {
+-			ret = sfc_read(pci_domain_nr(bus), bus->number, rid, where, size, value);
+-			raw_spin_unlock_irqrestore(&pci_lock, flags);
+-			return ret;
++		ret = raw_pci_read(pci_domain_nr(bus), bus->number, devfn, 0x150, 2, &rid);
++		if (!ret) {
++			if (rid != 0 && rid != 0xffff)
++				ret = sfc_read(pci_domain_nr(bus), bus->number, rid, where, size, value);
++			else
++				ret = raw_pci_read(pci_domain_nr(bus), bus->number, devfn, where, size, value);
+ 		}
++		if (ret)
++			*value = ~0U;
+ 		raw_spin_unlock_irqrestore(&pci_lock, flags);
++		return ret;
+ 	}
+ #endif
+ 
+@@ -134,20 +164,22 @@ static int pci_read(struct pci_bus *bus, unsigned int devfn, int where, int size
+ 
+ static int pci_write(struct pci_bus *bus, unsigned int devfn, int where, int size, u32 value)
+ {
+-	int ret;
+-	unsigned long flags;
+-
+ #ifdef CONFIG_X86_PS5
+ 	if (pci_ari_enabled(bus)) {
++		unsigned long flags;
+ 		u32 rid = 0;
++		int ret;
++
+ 		raw_spin_lock_irqsave(&pci_lock, flags);
+-		raw_pci_read(pci_domain_nr(bus), bus->number, devfn, 0x150, 2, &rid);
+-		if (rid != 0 && rid != 0xffff) {
+-			ret = sfc_write(pci_domain_nr(bus), bus->number, rid, where, size, value);
+-			raw_spin_unlock_irqrestore(&pci_lock, flags);
+-			return ret;
++		ret = raw_pci_read(pci_domain_nr(bus), bus->number, devfn, 0x150, 2, &rid);
++		if (!ret) {
++			if (rid != 0 && rid != 0xffff)
++				ret = sfc_write(pci_domain_nr(bus), bus->number, rid, where, size, value);
++			else
++				ret = raw_pci_write(pci_domain_nr(bus), bus->number, devfn, where, size, value);
+ 		}
+ 		raw_spin_unlock_irqrestore(&pci_lock, flags);
++		return ret;
+ 	}
+ #endif
+ 
+diff --git a/drivers/pci/probe.c b/drivers/pci/probe.c
+index a4e91ca1a..1b8ce8f64 100644
+--- a/drivers/pci/probe.c
++++ b/drivers/pci/probe.c
+@@ -3106,8 +3106,16 @@ static unsigned int pci_scan_child_bus_extend(struct pci_bus *bus,
+ 	dev_dbg(&bus->dev, "scanning bus\n");
+ 
+ 	/* Go find them, Rover! */
+-	for (devnr = 0; devnr < PCI_MAX_NR_DEVS; devnr++)
++	for (devnr = 0; devnr < PCI_MAX_NR_DEVS; devnr++) {
++#ifdef CONFIG_X86_PS5
++		/* The Salina root port uses a single extended function walk. */
++		if (devnr && pci_ari_enabled(bus) &&
++		    bus->self->vendor == PCI_VENDOR_ID_AMD &&
++		    bus->self->device == 0x13df)
++			break;
++#endif
+ 		pci_scan_slot(bus, PCI_DEVFN(devnr, 0));
++	}
+ 
+ 	/* Reserve buses for SR-IOV capability */
+ 	used_buses = pci_iov_bus_range(bus);

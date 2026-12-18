@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-KEXEC=$(cd "$(dirname "$0")/.." && pwd)/image/system_files/usr/bin/ps5-kexec
+KEXEC=$(cd "$(dirname "$0")/.." && pwd)/image/features/reboot/files/usr/bin/ps5-kexec
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 B=$T/boot E=$T/esp
 mkdir -p "$B/loader/entries" "$E"

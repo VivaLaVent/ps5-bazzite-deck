@@ -28,8 +28,8 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
 
 ## What the image changes
 
-`image/build_files/build.sh` makes these changes to `ghcr.io/ublue-os/bazzite-deck:stable`, then copies
-`image/system_files/` over it.
+`image/build_files/build.sh` makes these changes to `ghcr.io/ublue-os/bazzite-deck:stable`, then lays each
+`image/features/*/files/` over it and enables the units its `units` file lists ([features](../image/features/README.md)).
 
 ### PS5 hardware
 
@@ -96,7 +96,8 @@ doesn't match its checksum.
 | Out-of-tree drivers | `image/kmods/modules.list` |
 | Pairing importer | `image/build_files/fetch-bt-sync.sh` |
 | Loader commit and payload SDK | `loader/pins.env` |
-| Kernel tag, rmux's patches, image builder, Wi-Fi driver | `kernel/build.sh` |
+| Kernel tag, image builder, Wi-Fi driver | `kernel/build.sh` |
+| rmux's patch set and config, VCN firmware source | `kernel/base/` (`PROVENANCE.md`, `SHA256SUMS`) |
 
 Promoting a release (`tools/release.sh --promote vX.Y`) runs `pin-kernel.yml`, which pins its kernel RPM. Move the
 bootc-image-builder pin on purpose, in its own commit:
@@ -109,14 +110,14 @@ sed -i "s|^BIB_IMAGE=.*|BIB_IMAGE=quay.io/centos-bootc/bootc-image-builder@$D|" 
 ## Signing
 
 CI signs every pushed image with cosign when the `SIGNING_SECRET` secret is set. With
-`image/system_files/etc/pki/containers/ps5-bazzite-bootc.pub` in place, the image carries a containers policy that
+`image/features/updates/files/etc/pki/containers/ps5-bazzite-bootc.pub` in place, the image carries a containers policy that
 only accepts signed images from this repository, and CI refuses to push unsigned. A console checks signatures once it
 switches with `sudo bootc switch --enforce-container-sigpolicy ghcr.io/vivalavent/ps5-bazzite-bootc:stable`.
 
 ```sh
 cosign generate-key-pair      # empty password; keep cosign.key private and out of git
 gh secret set SIGNING_SECRET --repo VivaLaVent/ps5-bazzite-deck < cosign.key
-install -Dm644 cosign.pub image/system_files/etc/pki/containers/ps5-bazzite-bootc.pub
+install -Dm644 cosign.pub image/features/updates/files/etc/pki/containers/ps5-bazzite-bootc.pub
 ```
 
 Push the signing secret first and the public key in a later commit, so the image that starts enforcing is already
@@ -128,6 +129,28 @@ signed.
 - Image: put that RPM in `image/rpm/`, run `bash image/build_files/fetch-bt-sync.sh`, then from the repository root
   `podman build -f image/Containerfile .`.
 - Loader: `bash loader/build.sh` (clang-18, lld-18).
+
+## Working on the kernel patches
+
+`kernel/patches/series` lists every patch in apply order; the folders group them by part of the console (`10-power`,
+`20-platform`, `30-salina`, `40-mp1`, `50-gpu`, `60-display`, `70-connectivity`; `00-base` carries rmux's part of
+files the stable kernel changed under his patch). Each patch is a `git format-patch` mail with its author, date and
+message. To change one, work in a git tree and write the result back:
+
+```sh
+bash kernel/scripts/tree.sh ~/ps5-kernel          # Linux + kernel/base + one commit per patch, base tagged ps5-base
+cd ~/ps5-kernel && git rebase -i ps5-base          # edit, fix up or reorder commits
+bash ~/ps5-bazzite-deck/kernel/scripts/refresh.sh ~/ps5-kernel   # the commits back into kernel/patches, in series order
+```
+
+A new patch is a new line in `series` (in its folder) and a new commit in the same position.
+
+## Checking kernel changes
+
+`bash kernel/scripts/check.sh [base]` assembles the kernel source as `kernel/build.sh` does, at `base` (default
+`origin/main`) and from the working tree, then runs `checkpatch --strict` on the lines the change adds and builds
+every object our patches touch with `W=1`, the amdgpu module whole: no checkpatch error or warning, and no compiler
+warning in a file we change. The **Kernel check** workflow runs it on every pull request that touches `kernel/`.
 
 ## GitHub setup
 

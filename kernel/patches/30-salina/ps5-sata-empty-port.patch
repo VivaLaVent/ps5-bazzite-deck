@@ -1,0 +1,26 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:47:38 +0000
+Subject: [PATCH] ata: ahci_salina: an empty SATA function is absent, not a
+ failure
+
+On the original console 40:00.3 has no drive behind it and its PHY
+never reports ready, so every boot logged a PHY init failure and a
+failed probe (-110). Treat a PHY ready timeout as no drive: one info
+line and -ENODEV, which the driver core does not report.
+
+diff --git a/drivers/ata/ahci_salina.c b/drivers/ata/ahci_salina.c
+index aeaff47d3..3b0694820 100644
+--- a/drivers/ata/ahci_salina.c
++++ b/drivers/ata/ahci_salina.c
+@@ -181,6 +181,11 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	}
+ 
+ 	rc = salina_sata_phy_init(&sa->phy);
++	if (rc == -ETIMEDOUT) {
++		/* Seen on the function with no drive behind it: not attached, quietly. */
++		dev_info(dev, "Salina SATA PHY not ready, no drive on this port?\n");
++		return -ENODEV;
++	}
+ 	if (rc) {
+ 		dev_err(dev, "Salina SATA PHY init failed: %d\n", rc);
+ 		return rc;

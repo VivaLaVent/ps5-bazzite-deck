@@ -1,0 +1,1139 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 07:11:17 +0000
+Subject: [PATCH] PS5: Salina: kernel coding style for the xHCI helper and the
+ SPCIE drivers
+
+xhci-ps5.c (c0w-ar's Salina xHCI helper) was indented with four spaces throughout; it is reformatted with
+the kernel's .clang-format, gets an SPDX tag and a kernel-style header comment, and its loop counter is
+spelled 'attempts'. xhci-ps5.h gets an SPDX tag and an include guard and is no longer executable. spcie.c,
+tpcie.c, buzzer.c, led/presets.c and include/linux/ps5.h get checkpatch's whitespace fixes: tabs for
+indentation, a blank line after declarations, no double blank lines, 'while (1);' split, and no zero
+initialisers on statics.
+
+No behaviour change: the disassembly of every object, relocations included, is identical before and after.
+Only the source line numbers that WARN and printk index entries record move.
+
+diff --git a/drivers/ps5/buzzer.c b/drivers/ps5/buzzer.c
+index 91d150e76..0d089f34c 100644
+--- a/drivers/ps5/buzzer.c
++++ b/drivers/ps5/buzzer.c
+@@ -149,6 +149,7 @@ static long buzz_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+ 	switch (cmd) {
+ 	case PS5_BUZZER_BEEP: {
+ 		u8 level;
++
+ 		if (get_user(level, (u8 __user *)arg))
+ 			return -EFAULT;
+ 		return ps5_buzz_raw(level);
+@@ -204,6 +205,7 @@ static void bell_work_fn(struct work_struct *w)
+ {
+ 	ps5_buzz_raw(atomic_read(&bell_state));
+ }
++
+ static DECLARE_WORK(bell_work, bell_work_fn);
+ 
+ static int snd_event(struct input_dev *dev, unsigned int type,
+diff --git a/drivers/ps5/led/presets.c b/drivers/ps5/led/presets.c
+index 218da5ecb..0ea50d892 100644
+--- a/drivers/ps5/led/presets.c
++++ b/drivers/ps5/led/presets.c
+@@ -6,7 +6,6 @@
+ #include "../led.h"
+ #include "presets.h"
+ 
+-
+ static const u8 payload_off[] = {
+ 	0x03, 0x00, 0x00, 0x00,
+ 	0x10, 0x01, 0x02, 0x00, 0x05, 0x04, 0x00,
+@@ -128,7 +127,6 @@ static const u8 payload_all_dim_purplish[] = {
+ 	0x12, 0x01, 0x02, 0x20, 0x05, 0x03, 0x00,
+ };
+ 
+-
+ #define BREATHE_SLOW \
+ 	0x00, 0x00, 0x00, 0x56, 0x00, 0x02, 0x02, 0x02, 0x04, 0x01, \
+ 	0x02, 0x0e, 0x02, 0x03, 0x06, 0x02, 0x25, 0x04, 0x03, 0x05, \
+@@ -206,7 +204,6 @@ static const u8 payload_blue_white_anim[] = {
+ 	0x05, 0x0b, 0x02, 0xff, 0x01, 0x02, 0x1d,
+ };
+ 
+-
+ static const u8 payload_zoneb_white_pulse[] = {
+ 	0x01, 0x01, 0x00, 0x00,
+ 	0x01, 0x08, 0x02, 0xd3, 0x02, 0x02, 0x16, 0x02, 0x5b, 0x05,
+@@ -239,7 +236,6 @@ static const u8 payload_zoneb_both_pulse[] = {
+ 	0x01, 0x1c,
+ };
+ 
+-
+ #define PRESET(n) { .name = #n, .data = payload_##n, .size = sizeof(payload_##n) }
+ 
+ const struct ps5_led_preset ps5_presets[] = {
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index 1db2dd80f..c029740c0 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -120,8 +120,8 @@ static void icc_query_close(void)
+ 	mutex_unlock(&icc_query_lock);
+ }
+ 
+-static bool spcie_initialized = false;
+-static u32 spcie_chip_revision_id = 0;
++static bool spcie_initialized;
++static u32 spcie_chip_revision_id;
+ 
+ static const u8 indicator_white_dim[] = {
+ 	0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x11,
+@@ -166,6 +166,7 @@ static u16 icc_checksum(struct icc_msg *msg)
+ {
+ 	u16 i;
+ 	u16 checksum = 0;
++
+ 	for (i = 0; i < msg->length; i++)
+ 		checksum += ((u8 *)msg)[i];
+ 	return checksum;
+@@ -406,7 +407,8 @@ __noreturn void icc_power_suspend(int keep)
+ 	local_irq_disable();
+ 	wbinvd();
+ 	mp1_set_sleep_entry();
+-	while (1);
++	while (1)
++		;
+ }
+ EXPORT_SYMBOL(icc_power_suspend);
+ 
+@@ -428,7 +430,8 @@ __noreturn void icc_power_shutdown(void)
+ 	*(u32 *)&msg->data[5] = 0;
+ 
+ 	icc_query(buf, sizeof(buf), buf, sizeof(buf));
+-	while (1);
++	while (1)
++		;
+ }
+ EXPORT_SYMBOL(icc_power_shutdown);
+ 
+@@ -450,7 +453,8 @@ __noreturn void icc_power_reboot(void)
+ 	*(u32 *)&msg->data[5] = 0;
+ 
+ 	icc_query(buf, sizeof(buf), buf, sizeof(buf));
+-	while (1);
++	while (1)
++		;
+ }
+ EXPORT_SYMBOL(icc_power_reboot);
+ 
+@@ -787,6 +791,7 @@ static long icc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	case ICC_FAN_CHANGE_SERVO_PATTERN:
+ 	{
+ 		u8 pattern;
++
+ 		if (copy_from_user(&pattern, (u8 __user *)arg, sizeof(u8)))
+ 			return -EFAULT;
+ 		return icc_fan_change_servo_pattern(pattern);
+@@ -907,6 +912,7 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+ 
+ 	/* Set DMI info */
+ 	static char hw_model[32] = {0}, hw_info[32] = {0};
++
+ 	if (icc_nvs_read(2, 0x30, 0x20, hw_model) == 0) {
+ 		dmi_set_system_info(DMI_PRODUCT_VERSION, hw_model);
+ 	}
+diff --git a/drivers/ps5/tpcie.c b/drivers/ps5/tpcie.c
+index 7e933c30f..5f83c04ca 100644
+--- a/drivers/ps5/tpcie.c
++++ b/drivers/ps5/tpcie.c
+@@ -47,6 +47,7 @@ static bool tpcie_uart_tx_ready(void)
+ static void tpcie_uart_putc(char c)
+ {
+ 	unsigned timeout = 0xffff;
++
+ 	while (!tpcie_uart_tx_ready() && --timeout)
+ 		cpu_relax();
+ 	writel(c, uart_dev->uart_base + 0x4);
+@@ -55,6 +56,7 @@ static void tpcie_uart_putc(char c)
+ static void tpcie_uart_write(struct console *con, const char *s, unsigned int n)
+ {
+ 	int i;
++
+ 	for (i = 0; i < n; ++i) {
+ 		if (s[i] == '\n')
+ 			tpcie_uart_putc('\r');
+@@ -65,6 +67,7 @@ static void tpcie_uart_write(struct console *con, const char *s, unsigned int n)
+ static ssize_t tpcie_uart_tty_write(struct tty_struct *tty, const u8 *buf, size_t count)
+ {
+ 	int i;
++
+ 	for (i = 0; i < count; i++) {
+ 		tpcie_uart_putc(buf[i]);
+ 	}
+@@ -119,6 +122,7 @@ static struct console tpcie_uart_console = {
+ static irqreturn_t uart_interrupt(int irq, void *dev)
+ {
+ 	u8 ch;
++
+ 	while (tpcie_uart_rx_ready()) {
+ 		ch = readl(uart_dev->uart_base + 0x0);
+ 		tty_insert_flip_char(&uart_dev->tty_port, ch, TTY_NORMAL);
+@@ -270,6 +274,7 @@ static int tpcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ static void tpcie_remove(struct pci_dev *pdev)
+ {
+ 	struct tpcie_dev *tdev = pci_get_drvdata(pdev);
++
+ 	if (tdev) {
+ 		tpcie_uart_remove(tdev);
+ 		pci_free_irq_vectors(pdev);
+@@ -279,6 +284,7 @@ static void tpcie_remove(struct pci_dev *pdev)
+ static void tpcie_shutdown(struct pci_dev *pdev)
+ {
+ 	struct tpcie_dev *tdev = pci_get_drvdata(pdev);
++
+ 	if (tdev) {
+ 		tpcie_uart_shutdown(tdev);
+ 	}
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index 914c08722..fe57f3780 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -1,7 +1,8 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+-* Playstation 5 Salina XHCI driver helper
+-* Author: https://github.com/c0w-ar
+-*/
++ * Playstation 5 Salina XHCI driver helper
++ * Author: https://github.com/c0w-ar
++ */
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+@@ -22,360 +23,397 @@
+ 
+ #include <linux/ps5.h>
+ 
+-#define SALINA_XHCI_BAR_SIZE            0x140000
+-#define SALINA_POLL_INTERVAL_MS         1
++#define SALINA_XHCI_BAR_SIZE 0x140000
++#define SALINA_POLL_INTERVAL_MS 1
+ 
+ struct salina_xhci_dev {
+ 	void __iomem *spcie_bar2;
+ 	void __iomem *spcie_pervasive0;
+-    void __iomem *xhci_bar;
+-    u32 revision;
++	void __iomem *xhci_bar;
++	u32 revision;
+ };
++
+ static struct salina_xhci_dev salina_xhci;
+ 
+ struct salina_xhci_poller {
+-    struct xhci_hcd *xhci;
+-    struct delayed_work work;
+-    bool running;
++	struct xhci_hcd *xhci;
++	struct delayed_work work;
++	bool running;
+ };
++
+ static struct salina_xhci_poller salina_poll;
+ 
+-static int dev_ioremap_bar(struct pci_dev *dev, int bar_nr, resource_size_t min_size, void __iomem **bar) {
+-    resource_size_t start = pci_resource_start(dev, bar_nr);
+-    resource_size_t len = pci_resource_len(dev, bar_nr);
++static int dev_ioremap_bar(struct pci_dev *dev, int bar_nr,
++			   resource_size_t min_size, void __iomem **bar)
++{
++	resource_size_t start = pci_resource_start(dev, bar_nr);
++	resource_size_t len = pci_resource_len(dev, bar_nr);
+ 
+-    if (start == 0) {
+-        return -EINVAL;
+-    }
++	if (start == 0)
++		return -EINVAL;
+ 
+-    if (len < min_size) {
+-        return -ENODEV;
+-    }
++	if (len < min_size)
++		return -ENODEV;
+ 
+-    *bar = ioremap(start, min_size);
+-    if (!*bar) {
+-        pr_err("Could not ioremap memory\n");
+-        return -ENOMEM;
+-    }
++	*bar = ioremap(start, min_size);
++	if (!*bar) {
++		pr_err("Could not ioremap memory\n");
++		return -ENOMEM;
++	}
+ 
+-    return 0;
++	return 0;
+ }
+ 
+-static void unmap_bar(void *data) {
+-    if(salina_xhci.xhci_bar) {
+-        iounmap(salina_xhci.xhci_bar);
+-        salina_xhci.xhci_bar = NULL;
+-    }
++static void unmap_bar(void *data)
++{
++	if (salina_xhci.xhci_bar) {
++		iounmap(salina_xhci.xhci_bar);
++		salina_xhci.xhci_bar = NULL;
++	}
+ }
+ 
+-static int init_bar(struct pci_dev *own_pdev) {
+-    int ret = dev_ioremap_bar(own_pdev, 0, SALINA_XHCI_BAR_SIZE, &salina_xhci.xhci_bar);
+-    if (ret)
+-        return ret;
++static int init_bar(struct pci_dev *own_pdev)
++{
++	int ret = dev_ioremap_bar(own_pdev, 0, SALINA_XHCI_BAR_SIZE,
++				  &salina_xhci.xhci_bar);
++	if (ret)
++		return ret;
+ 
+-    /* Keep the private mapping until HCD teardown (including reset) ends. */
+-    return devm_add_action_or_reset(&own_pdev->dev, unmap_bar, NULL);
++	/* Keep the private mapping until HCD teardown (including reset) ends. */
++	return devm_add_action_or_reset(&own_pdev->dev, unmap_bar, NULL);
+ }
+ 
+-static u32 phys_readl(u64 addr) {
+-    void __iomem *ptr = ioremap(addr, 4);
+-    if (!ptr) {
+-        pr_err("Could not ioremap memory\n");
+-        return 0;
+-    }
+-    u32 val = readl(ptr);
+-    iounmap(ptr);
+-    return val;
++static u32 phys_readl(u64 addr)
++{
++	void __iomem *ptr = ioremap(addr, 4);
++
++	if (!ptr) {
++		pr_err("Could not ioremap memory\n");
++		return 0;
++	}
++	u32 val = readl(ptr);
++
++	iounmap(ptr);
++	return val;
+ }
+ 
+-static u8 usb_get_length(u8 usb_n) {
+-    return (u8)((phys_readl(0x9bf44) >> (usb_n*8))&0x1f);
++static u8 usb_get_length(u8 usb_n)
++{
++	return (u8)((phys_readl(0x9bf44) >> (usb_n * 8)) & 0x1f);
+ }
+ 
+ static int spcie_phy_bit_set(u32 reg, u32 bit)
+ {
+-    return spcie_bar2_180000_update_bits(reg, BIT(bit), BIT(bit));
++	return spcie_bar2_180000_update_bits(reg, BIT(bit), BIT(bit));
+ }
+ 
+ static int spcie_phy_bit_unset(u32 reg, u32 bit)
+ {
+-    return spcie_bar2_180000_update_bits(reg, BIT(bit), 0);
++	return spcie_bar2_180000_update_bits(reg, BIT(bit), 0);
+ }
+ 
+-inline u32 xhci_read(u64 offset, u32 reg) {
+-    if (salina_xhci.xhci_bar)
+-        return readl(salina_xhci.xhci_bar + offset + reg);
+-    else
+-        return -1;
++inline u32 xhci_read(u64 offset, u32 reg)
++{
++	if (salina_xhci.xhci_bar)
++		return readl(salina_xhci.xhci_bar + offset + reg);
++	else
++		return -1;
+ }
+ 
+-inline void xhci_write(u64 offset, u32 reg, u32 val) {
+-    if (salina_xhci.xhci_bar)
+-        writel(val, salina_xhci.xhci_bar + offset + reg);
++inline void xhci_write(u64 offset, u32 reg, u32 val)
++{
++	if (salina_xhci.xhci_bar)
++		writel(val, salina_xhci.xhci_bar + offset + reg);
+ }
+ 
+-inline void xhci_or(u64 offset, u32 reg, u32 val) {
+-    if (salina_xhci.xhci_bar) {
+-        u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+-        writel(val_old | val, salina_xhci.xhci_bar + offset + reg);
+-    }
++inline void xhci_or(u64 offset, u32 reg, u32 val)
++{
++	if (salina_xhci.xhci_bar) {
++		u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
++
++		writel(val_old | val, salina_xhci.xhci_bar + offset + reg);
++	}
+ }
+ 
+-inline void xhci_and(u64 offset, u32 reg, u32 val) {
+-    if (salina_xhci.xhci_bar) {
+-        u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+-        writel(val_old & val, salina_xhci.xhci_bar + offset + reg);
+-    }
++inline void xhci_and(u64 offset, u32 reg, u32 val)
++{
++	if (salina_xhci.xhci_bar) {
++		u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
++
++		writel(val_old & val, salina_xhci.xhci_bar + offset + reg);
++	}
+ }
+ 
+-inline void xhci_bit_set(u64 offset, u32 reg, u32 bit) {
+-    if (salina_xhci.xhci_bar) {
+-        u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+-        writel(val_old | BIT(bit), salina_xhci.xhci_bar + offset + reg);
+-    }
++inline void xhci_bit_set(u64 offset, u32 reg, u32 bit)
++{
++	if (salina_xhci.xhci_bar) {
++		u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
++
++		writel(val_old | BIT(bit), salina_xhci.xhci_bar + offset + reg);
++	}
+ }
+ 
+-inline void xhci_bit_unset(u64 offset, u32 reg, u32 bit) {
+-    if (salina_xhci.xhci_bar) {
+-        u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+-        writel(val_old & ~BIT(bit), salina_xhci.xhci_bar + offset + reg);
+-    }
++inline void xhci_bit_unset(u64 offset, u32 reg, u32 bit)
++{
++	if (salina_xhci.xhci_bar) {
++		u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
++
++		writel(val_old & ~BIT(bit),
++		       salina_xhci.xhci_bar + offset + reg);
++	}
+ }
+ 
+-inline void xhci_bit_toggle(u64 offset, u32 reg, u32 bit) {
+-    xhci_bit_set(offset, reg, bit);
+-    xhci_bit_unset(offset, reg, bit);
++inline void xhci_bit_toggle(u64 offset, u32 reg, u32 bit)
++{
++	xhci_bit_set(offset, reg, bit);
++	xhci_bit_unset(offset, reg, bit);
+ }
+ 
+-static inline u64 usb_phy_offset (u8 usb_n) {
+-    switch (usb_n) {
+-        case 0: return 0x120000;
+-        case 1: return 0x124000;
+-        case 2: return 0x128000;
+-        default: return 0x120000;
+-    }
++static inline u64 usb_phy_offset(u8 usb_n)
++{
++	switch (usb_n) {
++	case 0:
++		return 0x120000;
++	case 1:
++		return 0x124000;
++	case 2:
++		return 0x128000;
++	default:
++		return 0x120000;
++	}
+ }
+ 
+-static inline u32 usb_trace_trim(u8 usb_n, u32 usb_length) {
+-    if (usb_length < 3)
+-        return 8;
+-    else if (usb_length < 6)
+-        return 7;
+-    else if (usb_length < 8)
+-        return 6;
+-    else if (usb_length < 10)
+-        return 5;
+-    else if (usb_length < 13)
+-        return 4;
+-    else {
+-        switch (usb_n) {
+-            case 0: return 4;
+-            case 1: return 6;
+-            case 2: return 7;
+-            default: return 4;
+-        }
+-    }
++static inline u32 usb_trace_trim(u8 usb_n, u32 usb_length)
++{
++	if (usb_length < 3)
++		return 8;
++	else if (usb_length < 6)
++		return 7;
++	else if (usb_length < 8)
++		return 6;
++	else if (usb_length < 10)
++		return 5;
++	else if (usb_length < 13)
++		return 4;
++	else {
++		switch (usb_n) {
++		case 0:
++			return 4;
++		case 1:
++			return 6;
++		case 2:
++			return 7;
++		default:
++			return 4;
++		}
++	}
+ }
+ 
+ static int salina_usb_phy_config_step_1(u8 usb_n)
+ {
+-    u64 offset = usb_phy_offset(usb_n);
+-    u32 val32;
+-    u32 usb_efuse;
+-    u32 usb_length;
+-    int ret;
+-
+-    ret = spcie_pervasive0_4000_read(0x6c, &val32);
+-    if (ret)
+-        return ret;
+-    if ((val32 >> 0x19 & val32 >> 0x11 & 1) == 0) {
+-        printk("[USB%d] eFuse not blown for usb\n", usb_n);
+-        usb_efuse = 0x98;
+-    } else {
+-        ret = spcie_pervasive0_4000_read(0x44, &val32);
+-        if (ret)
+-            return ret;
+-        usb_efuse = (val32 >> (usb_n * 5 + 0x10)) & 0x1f;
+-    }
++	u64 offset = usb_phy_offset(usb_n);
++	u32 val32;
++	u32 usb_efuse;
++	u32 usb_length;
++	int ret;
++
++	ret = spcie_pervasive0_4000_read(0x6c, &val32);
++	if (ret)
++		return ret;
++	if (((val32 >> 0x19) & (val32 >> 0x11) & 1) == 0) {
++		printk("[USB%d] eFuse not blown for usb\n", usb_n);
++		usb_efuse = 0x98;
++	} else {
++		ret = spcie_pervasive0_4000_read(0x44, &val32);
++		if (ret)
++			return ret;
++		usb_efuse = (val32 >> (usb_n * 5 + 0x10)) & 0x1f;
++	}
+ 
+ 	xhci_write(offset, 0x800, 0x480a);
+ 
+-    xhci_write(offset, 0x814, 0x10a01000);
++	xhci_write(offset, 0x814, 0x10a01000);
+ 
+-    xhci_bit_unset(offset, 0x818, 23);
++	xhci_bit_unset(offset, 0x818, 23);
+ 
+-    xhci_bit_set(offset, 0x800, 5);
++	xhci_bit_set(offset, 0x800, 5);
+ 
+-    xhci_bit_unset(offset, 0x868, 18);
++	xhci_bit_unset(offset, 0x868, 18);
+ 
+-    xhci_and(offset, 0x804, 0xff07ffff);
+-    xhci_or(offset, 0x804, usb_efuse << 0x13);
++	xhci_and(offset, 0x804, 0xff07ffff);
++	xhci_or(offset, 0x804, usb_efuse << 0x13);
+ 
+-    usb_length = usb_trace_trim(usb_n, usb_get_length(usb_n));
++	usb_length = usb_trace_trim(usb_n, usb_get_length(usb_n));
+ 
+-    xhci_and(offset, 0x818, 0xffffff0f);
+-    xhci_or(offset, 0x818, 0xa0);
++	xhci_and(offset, 0x818, 0xffffff0f);
++	xhci_or(offset, 0x818, 0xa0);
+ 
+-    xhci_and(offset, 0x818, 0xfffffff0);
+-    xhci_or(offset, 0x818, usb_length);
+-    return 0;
++	xhci_and(offset, 0x818, 0xfffffff0);
++	xhci_or(offset, 0x818, usb_length);
++	return 0;
+ }
+ 
+-static int salina_usb_phy_config_step_2(u8 usb_n) {
++static int salina_usb_phy_config_step_2(u8 usb_n)
++{
++	u64 offset = usb_phy_offset(usb_n);
+ 
+-    u64 offset = usb_phy_offset(usb_n);
++	xhci_bit_set(offset, 0x814, 15);
+ 
+-    xhci_bit_set(offset, 0x814, 15);
++	udelay(2);
+ 
+-    udelay(2);
++	xhci_bit_set(offset, 0x110, 8);
+ 
+-    xhci_bit_set(offset, 0x110, 8);
++	xhci_and(offset, 0x100, 0xff000000);
++	xhci_or(offset, 0x100, 0x400);
+ 
+-    xhci_and(offset, 0x100, 0xff000000);
+-    xhci_or(offset, 0x100, 0x400);
++	xhci_bit_set(offset, 0x100, 24);
+ 
+-    xhci_bit_set(offset, 0x100, 24);
++	int attempts = 100;
++	u32 measure;
+ 
+-    int attemps = 100;
+-    u32 measure;
+-    do {
+-        measure = xhci_read(offset, 0x10c);
+-        udelay(2);
+-        if (measure!=0) break;
+-        attemps--;
+-    } while(attemps!=0);
++	do {
++		measure = xhci_read(offset, 0x10c);
++		udelay(2);
++		if (measure != 0)
++			break;
++		attempts--;
++	} while (attempts != 0);
+ 
+-    xhci_bit_unset(offset, 0x100, 24);
++	xhci_bit_unset(offset, 0x100, 24);
+ 
+-    xhci_bit_unset(offset, 0x110, 8);
++	xhci_bit_unset(offset, 0x110, 8);
+ 
+-    if (!measure) {
+-        printk("Something went wrong while waiting for USB init\n");
+-        return -ETIMEDOUT;
+-    }
++	if (!measure) {
++		printk("Something went wrong while waiting for USB init\n");
++		return -ETIMEDOUT;
++	}
+ 
+-    u32 calibration = (u32)((0xb9000 / (u64)measure) / 1000);
++	u32 calibration = (u32)((0xb9000 / (u64)measure) / 1000);
+ 
+-    xhci_and(offset, 0x814, 0xffff8fff);
+-    xhci_or(offset, 0x814, calibration<<12);
++	xhci_and(offset, 0x814, 0xffff8fff);
++	xhci_or(offset, 0x814, calibration << 12);
+ 
+-    xhci_bit_unset(offset, 0x814, 15);
++	xhci_bit_unset(offset, 0x814, 15);
+ 
+-    return 0;
++	return 0;
+ }
+ 
+-static void salina_usb_phy_config_step_3(u8 usb_n) {
+-    u32 offset = usb_phy_offset(usb_n);
+-    xhci_bit_set(offset, 0x800, 0);
+-    xhci_bit_unset(offset, 0x808, 17);
+-    xhci_bit_set(offset, 0x880, 0);
++static void salina_usb_phy_config_step_3(u8 usb_n)
++{
++	u32 offset = usb_phy_offset(usb_n);
++
++	xhci_bit_set(offset, 0x800, 0);
++	xhci_bit_unset(offset, 0x808, 17);
++	xhci_bit_set(offset, 0x880, 0);
+ }
+ 
+-static void salina_usb_phy_config_step_4(void) {
+-    xhci_and(0, 0xc100, 0xfffffff0);
+-    xhci_or(0, 0xc100, 0xe);
+-    xhci_write(0, 0xc12c, 0x7fc0c010);
+-    xhci_write(0, 0xc200, 0x1548);
+-    if (salina_xhci.revision == 0x110000) {
+-        xhci_write(0, 0xc204, 0x1548);
+-        xhci_write(0, 0xc208, 0x1548);
+-    }
++static void salina_usb_phy_config_step_4(void)
++{
++	xhci_and(0, 0xc100, 0xfffffff0);
++	xhci_or(0, 0xc100, 0xe);
++	xhci_write(0, 0xc12c, 0x7fc0c010);
++	xhci_write(0, 0xc200, 0x1548);
++	if (salina_xhci.revision == 0x110000) {
++		xhci_write(0, 0xc204, 0x1548);
++		xhci_write(0, 0xc208, 0x1548);
++	}
+ }
+ 
+ static int xhci_salina_phy_init(void)
+ {
+-    int ret;
+-
+-    ret = spcie_phy_bit_set(0x24, 1);
+-    if (ret)
+-        return ret;
+-    ret = spcie_phy_bit_set(0x24, 0);
+-    if (ret)
+-        return ret;
+-    ret = spcie_phy_bit_unset(0x24, 1);
+-    if (ret)
+-        return ret;
+-
+-    ret = salina_usb_phy_config_step_1(0);
+-    if (ret)
+-        return ret;
+-    if (salina_xhci.revision == 0x110000) {
+-        ret = salina_usb_phy_config_step_1(1);
+-        if (ret)
+-            return ret;
+-        ret = salina_usb_phy_config_step_1(2);
+-        if (ret)
+-            return ret;
+-    }
+-
+-    ret = spcie_phy_bit_unset(0x24, 0);
+-    if (ret)
+-        return ret;
+-
+-    udelay(2000);
+-
+-    ret = salina_usb_phy_config_step_2(0);
+-    if (ret)
+-        return ret;
+-    if (salina_xhci.revision == 0x110000) {
+-        ret = salina_usb_phy_config_step_2(1);
+-        if (ret)
+-            return ret;
+-        ret = salina_usb_phy_config_step_2(2);
+-        if (ret)
+-            return ret;
+-    }
+-
+-    salina_usb_phy_config_step_3(0);
+-    if (salina_xhci.revision == 0x110000) {
+-        salina_usb_phy_config_step_3(1);
+-        salina_usb_phy_config_step_3(2);
+-    }
+-
+-    xhci_bit_unset(0x100000, 0x4, 0);
+-
+-    salina_usb_phy_config_step_4();
+-
+-    return 0;
++	int ret;
++
++	ret = spcie_phy_bit_set(0x24, 1);
++	if (ret)
++		return ret;
++	ret = spcie_phy_bit_set(0x24, 0);
++	if (ret)
++		return ret;
++	ret = spcie_phy_bit_unset(0x24, 1);
++	if (ret)
++		return ret;
++
++	ret = salina_usb_phy_config_step_1(0);
++	if (ret)
++		return ret;
++	if (salina_xhci.revision == 0x110000) {
++		ret = salina_usb_phy_config_step_1(1);
++		if (ret)
++			return ret;
++		ret = salina_usb_phy_config_step_1(2);
++		if (ret)
++			return ret;
++	}
++
++	ret = spcie_phy_bit_unset(0x24, 0);
++	if (ret)
++		return ret;
++
++	udelay(2000);
++
++	ret = salina_usb_phy_config_step_2(0);
++	if (ret)
++		return ret;
++	if (salina_xhci.revision == 0x110000) {
++		ret = salina_usb_phy_config_step_2(1);
++		if (ret)
++			return ret;
++		ret = salina_usb_phy_config_step_2(2);
++		if (ret)
++			return ret;
++	}
++
++	salina_usb_phy_config_step_3(0);
++	if (salina_xhci.revision == 0x110000) {
++		salina_usb_phy_config_step_3(1);
++		salina_usb_phy_config_step_3(2);
++	}
++
++	xhci_bit_unset(0x100000, 0x4, 0);
++
++	salina_usb_phy_config_step_4();
++
++	return 0;
+ }
+ 
+ int xhci_salina_init(struct pci_dev *pdev)
+ {
+-    int ret;
+-
+-    ret = spcie_link_consumer(&pdev->dev, &salina_xhci.revision);
+-    if (ret)
+-        return dev_err_probe(&pdev->dev, ret,
+-                             "SPCIE supplier dependency unavailable\n");
+-    if (salina_xhci.revision != 0x110000 && salina_xhci.revision != 0x120000) {
+-        dev_warn(&pdev->dev, "PS5 Salina revision unknown %08x\n", salina_xhci.revision);
+-        return -ENODEV;
+-    }
+-
+-    ret = init_bar(pdev);
+-    if (ret) {
+-        pr_err("PS5 Salina could not map BAR\n");
+-        return ret;
+-    }
+-
+-    ret = xhci_salina_phy_init();
+-    if (ret)
+-        return dev_err_probe(&pdev->dev, ret,
+-                             "PS5 Salina xHCI PHY initialization failed\n");
+-    pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
+-
+-    dev_info(&pdev->dev, "PS5 Salina xHCI PHY initialized\n");
+-    return 0;
+-}
++	int ret;
++
++	ret = spcie_link_consumer(&pdev->dev, &salina_xhci.revision);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "SPCIE supplier dependency unavailable\n");
++	if (salina_xhci.revision != 0x110000 &&
++	    salina_xhci.revision != 0x120000) {
++		dev_warn(&pdev->dev, "PS5 Salina revision unknown %08x\n",
++			 salina_xhci.revision);
++		return -ENODEV;
++	}
++
++	ret = init_bar(pdev);
++	if (ret) {
++		pr_err("PS5 Salina could not map BAR\n");
++		return ret;
++	}
++
++	ret = xhci_salina_phy_init();
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "PS5 Salina xHCI PHY initialization failed\n");
++	pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
+ 
+-int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us) {
++	dev_info(&pdev->dev, "PS5 Salina xHCI PHY initialized\n");
++	return 0;
++}
+ 
++int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us)
++{
+ 	u32 state;
+ 	int ret;
+ 
+-    if (salina_xhci.revision == 0x110000) {
+-        xhci_bit_unset(0x100000, 0x0, 2);
+-    }
++	if (salina_xhci.revision == 0x110000)
++		xhci_bit_unset(0x100000, 0x0, 2);
+ 
+ 	state = readl(&xhci->op_regs->status);
+ 
+@@ -386,53 +424,54 @@ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us) {
+ 	}
+ 
+ 	if ((state & STS_HALT) == 0) {
+-		xhci_warn(xhci, "Host controller not halted, aborting reset.\n");
++		xhci_warn(xhci,
++			  "Host controller not halted, aborting reset.\n");
+ 		return 0;
+ 	}
+ 
+ 	xhci_info(xhci, "// Reset the HC on custom Salina Reset");
+ 	writel(CMD_RESET, &xhci->op_regs->command);
+ 
+-    udelay(1000);
++	udelay(1000);
+ 
+-    ret = xhci_handshake(&xhci->op_regs->command, CMD_RESET, 0, timeout_us);
++	ret = xhci_handshake(&xhci->op_regs->command, CMD_RESET, 0, timeout_us);
+ 	if (ret)
+ 		return ret;
+ 
+-    ret = xhci_handshake(&xhci->op_regs->status, STS_CNR, 0, timeout_us);
++	ret = xhci_handshake(&xhci->op_regs->status, STS_CNR, 0, timeout_us);
+ 	if (ret)
+ 		return ret;
+ 
+-    if (salina_xhci.revision == 0x110000) {
+-        xhci_bit_toggle(0x100000, 0x0, 1);
+-        xhci_bit_toggle(0x100000, 0x0, 17);
+-        xhci_bit_toggle(0x100000, 0x0, 25);
+-        udelay(10000);
+-        udelay(10000);
+-        udelay(10000);
+-    }
+-
+-    xhci_bit_unset(0x100000, 0x0, 1);
+-    udelay(10000);
+-    udelay(10000);
+-
+-    if (salina_xhci.revision == 0x110000) {
+-        xhci_bit_set(0x100000, 0x0, 2);
+-        udelay(10000);
+-        udelay(10000);
+-    }
+-
+-    salina_usb_phy_config_step_4();
+-
+-    // Reset software state
+-    xhci->usb2_rhub.bus_state.port_c_suspend = 0;
++	if (salina_xhci.revision == 0x110000) {
++		xhci_bit_toggle(0x100000, 0x0, 1);
++		xhci_bit_toggle(0x100000, 0x0, 17);
++		xhci_bit_toggle(0x100000, 0x0, 25);
++		udelay(10000);
++		udelay(10000);
++		udelay(10000);
++	}
++
++	xhci_bit_unset(0x100000, 0x0, 1);
++	udelay(10000);
++	udelay(10000);
++
++	if (salina_xhci.revision == 0x110000) {
++		xhci_bit_set(0x100000, 0x0, 2);
++		udelay(10000);
++		udelay(10000);
++	}
++
++	salina_usb_phy_config_step_4();
++
++	// Reset software state
++	xhci->usb2_rhub.bus_state.port_c_suspend = 0;
+ 	xhci->usb2_rhub.bus_state.suspended_ports = 0;
+ 	xhci->usb2_rhub.bus_state.resuming_ports = 0;
+ 	xhci->usb3_rhub.bus_state.port_c_suspend = 0;
+ 	xhci->usb3_rhub.bus_state.suspended_ports = 0;
+ 	xhci->usb3_rhub.bus_state.resuming_ports = 0;
+ 
+-    return 0;
++	return 0;
+ }
+ 
+ static bool ring_has_event_pending(struct xhci_ring *ring)
+@@ -451,89 +490,90 @@ static bool ring_has_event_pending(struct xhci_ring *ring)
+ 	if (idx >= TRBS_PER_SEGMENT)
+ 		return false;
+ 
+-	u32 trb_cycle = le32_to_cpu(seg->trbs[idx].generic.field[3]) & TRB_CYCLE;
++	u32 trb_cycle = le32_to_cpu(seg->trbs[idx].generic.field[3]) &
++			TRB_CYCLE;
+ 	return trb_cycle == ccs;
+ }
+ 
+ static void salina_xhci_poll_fn(struct work_struct *w)
+ {
+-    struct salina_xhci_poller *p =
+-        container_of(w, struct salina_xhci_poller, work.work);
+-    struct xhci_hcd *xhci = READ_ONCE(p->xhci);
+-    struct xhci_ring *er;
++	struct salina_xhci_poller *p =
++		container_of(w, struct salina_xhci_poller, work.work);
++	struct xhci_hcd *xhci = READ_ONCE(p->xhci);
++	struct xhci_ring *er;
+ 	unsigned long flags;
+ 
+-    if (!READ_ONCE(p->running) || !xhci)
+-        return;
++	if (!READ_ONCE(p->running) || !xhci)
++		return;
+ 
+-    if (!spin_trylock_irqsave(&xhci->lock, flags)) {
+-        pr_debug("Salina poller: lock busy, rescheduling\n");
+-        goto resched;
+-    }
++	if (!spin_trylock_irqsave(&xhci->lock, flags)) {
++		pr_debug("Salina poller: lock busy, rescheduling\n");
++		goto resched;
++	}
++
++	if (!HCD_HW_ACCESSIBLE(xhci_to_hcd(xhci)) || !xhci->interrupters ||
++	    !xhci->interrupters[0])
++		goto unlock;
+ 
+-    if (!HCD_HW_ACCESSIBLE(xhci_to_hcd(xhci)) ||
+-        !xhci->interrupters || !xhci->interrupters[0])
+-        goto unlock;
++	er = xhci->interrupters[0]->event_ring;
++	if (!er)
++		goto unlock;
+ 
+-    er = xhci->interrupters[0]->event_ring;
+-    if (!er)
+-        goto unlock;
++	u32 status = readl(&xhci->op_regs->status);
+ 
+-    u32 status = readl(&xhci->op_regs->status);
+-    if (status == ~(u32)0) {
+-        xhci_hc_died(xhci);
+-        goto unlock;
+-    }
++	if (status == ~(u32)0) {
++		xhci_hc_died(xhci);
++		goto unlock;
++	}
+ 
+-    if (status & STS_HCE) {
+-        xhci_warn(xhci, "WARNING: Host Controller Error\n");
+-        xhci_halt(xhci);
+-        goto unlock;
+-    }
++	if (status & STS_HCE) {
++		xhci_warn(xhci, "WARNING: Host Controller Error\n");
++		xhci_halt(xhci);
++		goto unlock;
++	}
+ 
+-    if (status & STS_FATAL) {
+-        xhci_warn(xhci, "WARNING: Host System Error\n");
+-        xhci_halt(xhci);
+-        goto unlock;
+-    }
++	if (status & STS_FATAL) {
++		xhci_warn(xhci, "WARNING: Host System Error\n");
++		xhci_halt(xhci);
++		goto unlock;
++	}
+ 
+-    if (ring_has_event_pending(er)) {
+-        xhci_handle_events(xhci, xhci->interrupters[0], false);
+-    }
++	if (ring_has_event_pending(er))
++		xhci_handle_events(xhci, xhci->interrupters[0], false);
+ 
+ unlock:
+-    spin_unlock_irqrestore(&xhci->lock, flags);
++	spin_unlock_irqrestore(&xhci->lock, flags);
+ 
+ resched:
+-    if (READ_ONCE(p->running))
+-        schedule_delayed_work(&p->work,
+-            msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
++	if (READ_ONCE(p->running))
++		schedule_delayed_work(&p->work,
++				      msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
+ }
+ 
+ void salina_start_xhci_poller(struct xhci_hcd *xhci)
+ {
+-    if (READ_ONCE(salina_poll.running))
+-        return;
++	if (READ_ONCE(salina_poll.running))
++		return;
+ 
+-    INIT_DELAYED_WORK(&salina_poll.work, salina_xhci_poll_fn);
+-    WRITE_ONCE(salina_poll.xhci, xhci);
+-    WRITE_ONCE(salina_poll.running, true);
++	INIT_DELAYED_WORK(&salina_poll.work, salina_xhci_poll_fn);
++	WRITE_ONCE(salina_poll.xhci, xhci);
++	WRITE_ONCE(salina_poll.running, true);
+ 
+-    schedule_delayed_work(&salina_poll.work,
+-                  msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
++	schedule_delayed_work(&salina_poll.work,
++			      msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
+ 
+-    xhci_info(xhci, "Salina: software IRQ poller enabled\n");
++	xhci_info(xhci, "Salina: software IRQ poller enabled\n");
+ }
+ 
+ void salina_stop_xhci_poller(struct xhci_hcd *xhci)
+ {
+-    if (READ_ONCE(salina_poll.xhci) != xhci)
+-        return;
++	if (READ_ONCE(salina_poll.xhci) != xhci)
++		return;
+ 
+-    /* Start/stop are serialized by HCD probe, remove and device PM. */
+-    WRITE_ONCE(salina_poll.running, false);
+-    cancel_delayed_work_sync(&salina_poll.work);
+-    WRITE_ONCE(salina_poll.xhci, NULL);
++	/* Start/stop are serialized by HCD probe, remove and device PM. */
++	WRITE_ONCE(salina_poll.running, false);
++	cancel_delayed_work_sync(&salina_poll.work);
++	WRITE_ONCE(salina_poll.xhci, NULL);
+ }
+ 
+ static bool salina_kept_running;
+diff --git a/drivers/usb/host/xhci-ps5.h b/drivers/usb/host/xhci-ps5.h
+old mode 100755
+new mode 100644
+index 2b80edc66..18931aad3
+--- a/drivers/usb/host/xhci-ps5.h
++++ b/drivers/usb/host/xhci-ps5.h
+@@ -1,3 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _XHCI_PS5_H
++#define _XHCI_PS5_H
++
+ #include <linux/pci.h>
+ #include "xhci.h"
+ 
+@@ -8,3 +12,5 @@ bool xhci_salina_resume(struct xhci_hcd *xhci);
+ 
+ void salina_start_xhci_poller(struct xhci_hcd *xhci);
+ void salina_stop_xhci_poller(struct xhci_hcd *xhci);
++
++#endif /* _XHCI_PS5_H */
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index e20973ba8..21fbc3b10 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -35,7 +35,7 @@ struct pci_dev;
+ struct hdmi_drm_infoframe;
+ 
+ #define ICC_MSG_MIN_SIZE	0x20
+-#define ICC_MSG_MAX_SIZE 	0x7f0
++#define ICC_MSG_MAX_SIZE	0x7f0
+ 
+ struct icc_msg {
+ 	u8 magic;
+@@ -210,6 +210,7 @@ struct ps5_demand_snapshot {
+ 	unsigned int gpu_busy;
+ 	int pstate;
+ };
++
+ bool ps5_mp1_demand_active(void);
+ void ps5_mp1_demand_gpu_sample(unsigned int busy, bool valid);
+ void ps5_mp1_demand_snapshot(struct ps5_demand_snapshot *s);
+@@ -219,6 +220,7 @@ struct ps5_cpu_demand {
+ 	bool valid, allow;
+ 	u64 high_ms, low_ms, invalid_ms;
+ };
++
+ void ps5_mp1_cpu_demand(const struct ps5_cpu_demand *d);
+ bool ps5_mp1_power_active(void);
+ 

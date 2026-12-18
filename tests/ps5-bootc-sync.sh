@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-SYNC=$(cd "$(dirname "$0")/.." && pwd)/image/system_files/usr/bin/ps5-bootc-sync
+SYNC=$(cd "$(dirname "$0")/.." && pwd)/image/features/updates/files/usr/bin/ps5-bootc-sync
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 B=$T/boot E=$T/esp
 mkdir -p "$B/loader/entries" "$E"

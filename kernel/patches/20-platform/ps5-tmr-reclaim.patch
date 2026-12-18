@@ -1,0 +1,545 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:47:14 +1100
+Subject: [PATCH] x86/ps5: reclaim DRAM around validated boot-time TMRs
+
+Read the preserved HPSM table after importing E820 and publish a complete
+replacement map before memblock initialization. Preserve the hardware
+protected ranges, including moving TMRs below the release window, without
+programming protection registers.
+
+Match the known retail loader layouts before probing. Separate table
+validation from release eligibility, share conservative map handling, and
+stop on boot-image overlaps that could otherwise become allocator RAM.
+
+diff --git a/arch/x86/platform/ps5/Makefile b/arch/x86/platform/ps5/Makefile
+index 526318187..9f264d795 100644
+--- a/arch/x86/platform/ps5/Makefile
++++ b/arch/x86/platform/ps5/Makefile
+@@ -1 +1 @@
+-obj-$(CONFIG_X86_PS5) += ps5.o
++obj-$(CONFIG_X86_PS5) += ps5.o tmr.o
+diff --git a/arch/x86/platform/ps5/ps5.c b/arch/x86/platform/ps5/ps5.c
+index acfbaf873..bec916cbd 100644
+--- a/arch/x86/platform/ps5/ps5.c
++++ b/arch/x86/platform/ps5/ps5.c
+@@ -8,6 +8,8 @@
+ #include <asm/reboot.h>
+ #include <asm/setup.h>
+ 
++#include "tmr.h"
++
+ #define PS5_DEFAULT_TSC_FREQ 1596300000
+ 
+ static __noreturn void ps5_power_off(void) {
+@@ -39,6 +41,7 @@ static int ps5_set_wallclock(const struct timespec64 *now)
+ 
+ void __init x86_ps5_early_setup(void)
+ {
++	x86_init.resources.memory_setup = ps5_tmr_memory_setup;
+ 	x86_platform.calibrate_tsc = ps5_calibrate_tsc;
+ 	x86_platform.get_wallclock = ps5_get_wallclock;
+ 	x86_platform.set_wallclock = ps5_set_wallclock;
+diff --git a/arch/x86/platform/ps5/tmr.c b/arch/x86/platform/ps5/tmr.c
+new file mode 100644
+index 000000000..608ff00c0
+--- /dev/null
++++ b/arch/x86/platform/ps5/tmr.c
+@@ -0,0 +1,483 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PS5 early-boot TMR-aware memory map.
++ * TMRs describe DRAM that the CPU can access but devices cannot.
++ * Never change protection registers. Publish only a complete E820 map.
++ */
++#define pr_fmt(fmt) "ps5: TMR: " fmt
++
++#include <linux/build_bug.h>
++#include <linux/init.h>
++#include <linux/initrd.h>
++#include <linux/kernel.h>
++#include <linux/panic.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++#include <asm/e820/api.h>
++#include <asm/early_ioremap.h>
++#include <asm/page.h>
++#include <asm/sections.h>
++#include <asm/setup.h>
++
++#include "tmr.h"
++
++/* SceSblHvShm layout, as handed off by the PS5 loader. */
++#define HPSM_MAGIC		0x4d535048
++#define TMR_COUNT		64
++#define TMR_OFFSET		0x288
++#define TMR_STRIDE		24
++#define TMR_LIMIT		0x1000000000ULL
++#define TMR_ALIGN		SZ_64K
++
++/* Retail base/Slim GDDR6 layout and the Pro DDR5 layout. */
++#define LOW_START		0x01000000ULL
++#define MOVING_LOW_START	0x00100000ULL
++#define LOW_END			0x40000000ULL
++#define LOW_TAIL		0x3fffc000ULL
++#define BASE_HV_START		0x62800000ULL
++#define BASE_HV_END		0x64000000ULL
++#define BASE_DRAM_TAIL		0x47f300000ULL
++#define BASE_DRAM_END		0x480000000ULL
++#define PRO_START		0x880000000ULL
++#define PRO_END			0x900000000ULL
++#define PRO_HV_START		0x8e0000000ULL
++#define PRO_HV_END		0x8e2000000ULL
++
++/* Fixed TMRs observed at handoff, independent of moving slot addresses. */
++#define VCN_TMR_START		0x60800000ULL
++#define MP3_TMR_START		0x64000000ULL
++#define PRO_HV_TMR_START	0x8e0800000ULL
++#define HV_TMR_SIZE		(24ULL * SZ_1M)
++
++enum ps5_tmr_layout {
++	TMR_LAYOUT_UNKNOWN,
++	TMR_LAYOUT_BASE,
++	TMR_LAYOUT_PRO,
++};
++
++struct ps5_tmr_range {
++	u64 start;
++	u64 end;
++};
++
++static struct ps5_tmr_range tmrs[TMR_COUNT] __initdata;
++static unsigned int nr_tmrs __initdata;
++/* Mutable init-only state; the reason strings themselves are immutable. */
++static struct {
++	const char *reject_reason;
++	const char *refuse_reason;
++	unsigned int map_failures;
++} tmr_diagnostics __initdata;
++static struct e820_table candidate __initdata;
++static struct e820_table scratch __initdata;
++
++static bool __init tmr_ranges_overlap(u64 a, u64 b, u64 c, u64 d)
++{
++	return a < d && c < b;
++}
++
++/*
++ * Match the known retail loader maps before probing reserved DRAM. A
++ * reserved E820 interval on its own is not proof of a backed address.
++ * In particular, the Pro has no DRAM in the hole below its DDR5.
++ */
++static enum ps5_tmr_layout __init tmr_detect_layout(void)
++{
++	if (e820__mapped_all(BASE_HV_START, BASE_HV_END, E820_TYPE_RAM) &&
++	    e820__mapped_all(PRO_HV_START, PRO_HV_END, E820_TYPE_RESERVED))
++		return TMR_LAYOUT_PRO;
++
++	if (e820__mapped_all(BASE_HV_START, BASE_HV_END, E820_TYPE_RESERVED) &&
++	    e820__mapped_all(BASE_DRAM_TAIL, BASE_DRAM_END,
++			     E820_TYPE_RESERVED) &&
++	    !e820__mapped_any(PRO_START, PRO_END, 0))
++		return TMR_LAYOUT_BASE;
++
++	return TMR_LAYOUT_UNKNOWN;
++}
++
++static bool __init tmr_has_anchor(u64 start, u64 size)
++{
++	unsigned int i;
++
++	for (i = 0; i < nr_tmrs; i++)
++		if (tmrs[i].start == start && tmrs[i].end == start + size)
++			return true;
++	return false;
++}
++
++/*
++ * Base/Slim: GameOS's moving TMRs (kernel text, event-log page, two pools) land
++ * anywhere in [1 MiB, 1 GiB); the kernel-text TMR has been seen wholly below
++ * 16 MiB, outside the release window. Pro: anywhere in the DDR5 outside the
++ * hypervisor carve-out.
++ */
++static bool __init tmr_is_moving(u64 addr, u64 end, bool pro)
++{
++	if (pro)
++		return tmr_ranges_overlap(addr, end, PRO_START, PRO_END) &&
++		       !tmr_ranges_overlap(addr, end, PRO_HV_START, PRO_HV_END);
++	return tmr_ranges_overlap(addr, end, MOVING_LOW_START, LOW_END);
++}
++
++/* Is this a genuine HPSM table? Decodes it into tmrs[]. */
++static bool __init tmr_decode_table(const u8 *p, bool pro)
++{
++	unsigned int i;
++
++	BUILD_BUG_ON(TMR_OFFSET + TMR_COUNT * TMR_STRIDE > PAGE_SIZE);
++
++	nr_tmrs = 0;
++	if (get_unaligned_le32(p) != HPSM_MAGIC)
++		return false;
++	if (get_unaligned_le32(p + 4) != 0) {
++		tmr_diagnostics.reject_reason = "version is not 0";
++		return false;
++	}
++
++	for (i = 0; i < TMR_COUNT; i++) {
++		const u8 *s = p + TMR_OFFSET + i * TMR_STRIDE;
++		u64 addr, size;
++
++		if (!(get_unaligned_le64(s) & 1))
++			continue;
++		addr = get_unaligned_le64(s + 8);
++		size = get_unaligned_le64(s + 16);
++		if (!size || !IS_ALIGNED(addr | size, TMR_ALIGN) ||
++		    addr >= TMR_LIMIT || size > TMR_LIMIT - addr) {
++			tmr_diagnostics.reject_reason = "malformed entry";
++			return false;
++		}
++		tmrs[nr_tmrs++] = (struct ps5_tmr_range) {
++			.start = addr,
++			.end = addr + size,
++		};
++	}
++
++	if (nr_tmrs < 4) {
++		tmr_diagnostics.reject_reason = "fewer than 4 active entries";
++		return false;
++	}
++	if (!tmr_has_anchor(VCN_TMR_START, SZ_4M) ||
++	    !tmr_has_anchor(MP3_TMR_START, SZ_8M) ||
++	    !tmr_has_anchor(pro ? PRO_HV_TMR_START : BASE_HV_START, HV_TMR_SIZE)) {
++		tmr_diagnostics.reject_reason = "fixed anchor TMR missing";
++		return false;
++	}
++	return true;
++}
++
++/* May the window around the TMRs be released? Only for a genuine table. */
++static bool __init tmr_release_allowed(bool pro)
++{
++	u64 lo = pro ? PRO_START : LOW_START;
++	u64 hi = pro ? PRO_END : LOW_END;
++	u64 total = 0;
++	unsigned int i, moving = 0;
++
++	for (i = 0; i < nr_tmrs; i++) {
++		u64 a = tmrs[i].start, b = tmrs[i].end;
++
++		if (tmr_is_moving(a, b, pro))
++			moving++;
++		if (tmr_ranges_overlap(a, b, lo, hi))
++			total += min(b, hi) - max(a, lo);
++	}
++	if (moving < 4) {
++		tmr_diagnostics.refuse_reason = "fewer than 4 moving TMRs";
++		return false;
++	}
++	if (!total) {
++		tmr_diagnostics.refuse_reason = "no TMR intersects the release window";
++		return false;
++	}
++	if (total > SZ_256M) {
++		tmr_diagnostics.refuse_reason = "TMRs cover more than 256 MiB of the window";
++		return false;
++	}
++	return true;
++}
++
++static bool __init tmr_probe_page(u64 pa, bool pro)
++{
++	const u8 *p;
++	bool valid;
++
++	if (!e820__mapped_all(pa, pa + PAGE_SIZE, E820_TYPE_RESERVED))
++		return false;
++	p = early_memremap(pa, PAGE_SIZE);
++	if (!p) {
++		tmr_diagnostics.map_failures++;
++		return false;
++	}
++	valid = tmr_decode_table(p, pro);
++	early_memunmap((void *)p, PAGE_SIZE);
++	return valid;
++}
++
++static u64 __init tmr_find_table(bool pro)
++{
++	static const u64 base_known[] __initconst = {
++		0x62a21000ULL, 0x62a22000ULL, 0x62a01000ULL,
++	};
++	u64 start = pro ? PRO_HV_START : BASE_HV_START;
++	u64 end = pro ? PRO_HV_END : BASE_HV_END;
++	u64 pa;
++	unsigned int i;
++
++	/* The caller has identified the matching retail loader layout. */
++	if (pro) {
++		if (tmr_probe_page(0x8e0a21000ULL, true))
++			return 0x8e0a21000ULL;
++	} else {
++		for (i = 0; i < ARRAY_SIZE(base_known); i++)
++			if (tmr_probe_page(base_known[i], false))
++				return base_known[i];
++	}
++	for (pa = start; pa < end; pa += PAGE_SIZE)
++		if (tmr_probe_page(pa, pro))
++			return pa;
++	return 0;
++}
++
++/* Append a sorted, non-overlapping entry; coalesce equal adjacent types. */
++static bool __init tmr_append_entry(u64 start, u64 end, enum e820_type type)
++{
++	struct e820_entry *e;
++	unsigned int n = scratch.nr_entries;
++
++	if (start == end)
++		return true;
++	if (start > end)
++		return false;
++	if (n) {
++		e = &scratch.entries[n - 1];
++		if (e->addr + e->size > start)
++			return false;
++		if (e->addr + e->size == start && e->type == type) {
++			e->size = end - e->addr;
++			return true;
++		}
++	}
++	if (n == ARRAY_SIZE(scratch.entries))
++		return false;
++	scratch.entries[n] = (struct e820_entry) {
++		.addr = start,
++		.size = end - start,
++		.type = type,
++	};
++	scratch.nr_entries++;
++	return true;
++}
++
++/* Split only existing entries of the requested type; never create RAM in gaps. */
++static bool __init tmr_rewrite_range(u64 lo, u64 hi, enum e820_type from,
++				     enum e820_type to, u64 *changed)
++{
++	unsigned int i;
++	u64 bytes = 0;
++
++	scratch.nr_entries = 0;
++	for (i = 0; i < candidate.nr_entries; i++) {
++		const struct e820_entry *e = &candidate.entries[i];
++		u64 a = e->addr, b = a + e->size, x, y;
++
++		if (b < a)
++			return false;
++		if (e->type != from || !tmr_ranges_overlap(a, b, lo, hi)) {
++			if (!tmr_append_entry(a, b, e->type))
++				return false;
++			continue;
++		}
++		x = max(a, lo);
++		y = min(b, hi);
++		if (!tmr_append_entry(a, x, from) ||
++		    !tmr_append_entry(x, y, to) ||
++		    !tmr_append_entry(y, b, from))
++			return false;
++		bytes += y - x;
++	}
++	memcpy(&candidate, &scratch, sizeof(candidate));
++	if (changed)
++		*changed += bytes;
++	return true;
++}
++
++static bool __init tmr_reserve_range(u64 lo, u64 hi)
++{
++	return tmr_rewrite_range(lo, hi, E820_TYPE_RAM, E820_TYPE_RESERVED, NULL);
++}
++
++/*
++ * Only release a complete stock reservation, not arbitrary reserved holes
++ * in an already modified/kexec memory map.
++ */
++static bool __init tmr_release_range(u64 lo, u64 hi, u64 *bytes)
++{
++	if (!e820__mapped_all(lo, hi, E820_TYPE_RESERVED)) {
++		pr_info("window [%#llx-%#llx) not wholly reserved; no release\n",
++			lo, hi);
++		return true;
++	}
++	return tmr_rewrite_range(lo, hi, E820_TYPE_RESERVED, E820_TYPE_RAM, bytes);
++}
++
++/*
++ * x86 re-adds the kernel image to E820 RAM later. Freed init pages and
++ * initrd pages can also reach the allocator. A detected overlap cannot
++ * be made safe by refusing to release the surrounding window.
++ */
++static void __init tmr_check_boot_range(u64 start, u64 end)
++{
++	u64 kernel_start = __pa_symbol(_text);
++	u64 kernel_end = __pa_symbol(_end);
++
++	if (tmr_ranges_overlap(start, end, kernel_start, kernel_end))
++		panic("ps5: TMR: protected range [%#llx-%#llx) overlaps kernel",
++		      start, end);
++
++#ifdef CONFIG_BLK_DEV_INITRD
++	if (boot_params.hdr.type_of_loader) {
++		u64 rd_start = boot_params.hdr.ramdisk_image |
++			       ((u64)boot_params.ext_ramdisk_image << 32);
++		u64 rd_size = boot_params.hdr.ramdisk_size |
++			      ((u64)boot_params.ext_ramdisk_size << 32);
++
++		if (!rd_start)
++			rd_start = phys_initrd_start;
++		if (!rd_size)
++			rd_size = phys_initrd_size;
++		if (rd_size > U64_MAX - rd_start)
++			panic("ps5: TMR: invalid initrd extent");
++		if (rd_start && rd_size &&
++		    tmr_ranges_overlap(start, end, rd_start, rd_start + rd_size))
++			panic("ps5: TMR: protected range [%#llx-%#llx) overlaps initrd",
++			      start, end);
++	}
++#endif
++}
++
++static void __init tmr_check_boot_objects(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < nr_tmrs; i++)
++		tmr_check_boot_range(tmrs[i].start, tmrs[i].end);
++}
++
++static bool __init tmr_protect_ranges(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < nr_tmrs; i++)
++		if (!tmr_reserve_range(tmrs[i].start, tmrs[i].end))
++			return false;
++	return true;
++}
++
++static u64 __init tmr_ram_bytes(const struct e820_table *table)
++{
++	unsigned int i;
++	u64 total = 0;
++
++	for (i = 0; i < table->nr_entries; i++)
++		if (table->entries[i].type == E820_TYPE_RAM)
++			total += table->entries[i].size;
++	return total;
++}
++
++/* Reset the transaction and keep the window reserved. */
++static void __init tmr_conservative_map(bool pro, bool valid)
++{
++	u64 start = pro ? PRO_START : LOW_START;
++	u64 end = pro ? PRO_END : LOW_END;
++
++	/*
++	 * Without a validated table, keep the loader's own map below 16 MiB.
++	 * Reserving 1--16 MiB empties ZONE_DMA, and drivers that allocate with
++	 * GFP_DMA (the PS5 Wi-Fi driver among them) then fail to probe. Only
++	 * a validated table can say where a moving TMR sits below 16 MiB.
++	 */
++	if (!valid)
++		tmr_check_boot_range(start, end);
++
++	memcpy(&candidate, e820_table, sizeof(candidate));
++	if (!tmr_reserve_range(start, end) || (valid && !tmr_protect_ranges()))
++		panic("ps5: TMR: cannot construct conservative E820 map");
++}
++
++static void __init tmr_publish(bool valid, u64 before, u64 released)
++{
++	u64 after = tmr_ram_bytes(&candidate);
++	unsigned int i;
++
++	memcpy(e820_table, &candidate, sizeof(candidate));
++	if (valid)
++		for (i = 0; i < nr_tmrs; i++)
++			pr_info("protected [%#llx-%#llx)\n",
++				tmrs[i].start, tmrs[i].end);
++
++	pr_info("reclaim: candidate release %llu MiB, net RAM change %lld MiB\n",
++		released >> 20, ((s64)after - (s64)before) / SZ_1M);
++}
++
++char *__init ps5_tmr_memory_setup(void)
++{
++	char *who = e820__memory_setup_default();
++	enum ps5_tmr_layout layout = tmr_detect_layout();
++	u64 before = tmr_ram_bytes(e820_table);
++	u64 released = 0, pa;
++	bool pro;
++
++	if (layout == TMR_LAYOUT_UNKNOWN) {
++		pr_warn("unrecognized loader E820 layout; no reclaim or probe\n");
++		return who;
++	}
++
++	pro = layout == TMR_LAYOUT_PRO;
++	pa = tmr_find_table(pro);
++	if (!pa) {
++		if (tmr_diagnostics.reject_reason)
++			pr_warn("HPSM table rejected: %s\n",
++				tmr_diagnostics.reject_reason);
++		else
++			pr_warn("no HPSM table found (%u mapping failures)\n",
++				tmr_diagnostics.map_failures);
++		goto conservative;
++	}
++
++	pr_info("table at %#llx, %u active, %s\n",
++		pa, nr_tmrs, pro ? "Pro DDR5" : "base/Slim");
++	tmr_check_boot_objects();
++
++	if (!tmr_release_allowed(pro)) {
++		pr_warn("reclaim refused: %s\n", tmr_diagnostics.refuse_reason);
++		goto conservative;
++	}
++
++	memcpy(&candidate, e820_table, sizeof(candidate));
++	if (pro) {
++		if (!tmr_release_range(PRO_START, PRO_HV_START, &released) ||
++		    !tmr_release_range(PRO_HV_END, PRO_END, &released) ||
++		    !tmr_reserve_range(PRO_HV_START, PRO_HV_END))
++			goto capacity;
++	} else {
++		if (!tmr_release_range(LOW_START, LOW_TAIL, &released) ||
++		    !tmr_reserve_range(LOW_TAIL, LOW_END))
++			goto capacity;
++	}
++	if (!tmr_protect_ranges())
++		goto capacity;
++
++	tmr_publish(true, before, released);
++	return who;
++
++capacity:
++	pr_warn("E820 entry capacity or range error\n");
++conservative:
++	pr_warn("conservative window retained\n");
++	tmr_conservative_map(pro, pa != 0);
++	tmr_publish(pa != 0, before, 0);
++	return who;
++}
+diff --git a/arch/x86/platform/ps5/tmr.h b/arch/x86/platform/ps5/tmr.h
+new file mode 100644
+index 000000000..f429262b2
+--- /dev/null
++++ b/arch/x86/platform/ps5/tmr.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _X86_PS5_TMR_H
++#define _X86_PS5_TMR_H
++
++#include <linux/init.h>
++
++char *__init ps5_tmr_memory_setup(void);
++
++#endif

@@ -1,0 +1,230 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:11:01 +0000
+Subject: [PATCH] PS5: ICC replies at power-off and after a timeout
+
+Shutdown masks the ICC interrupt before the final power-off or reboot
+query, and emergency restart runs with IRQs off, so those queries waited
+the full 12 s for an interrupt that never came (and mutex_lock() with
+IRQs off is not allowed). Poll EMW for the reply there, and send anyway
+if the request lock stays taken for 2 s.
+
+After a timeout the late reply could be taken as the answer to the next
+query: drop one whose ID does not match.
+
+Also set suppress_bind_attrs (fan, RTC, xHCI and others use ICC and the
+BARs without a reference), keep the DMI model string terminated and
+rate-limit the unknown-message error.
+
+Ported from ps5-linux-patches #83.
+
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index e22ac1954..0dde05333 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -40,6 +40,7 @@
+ #define ICC_ACK			0x02
+ 
+ #define ICC_TIMEOUT_MSECS	12000
++#define ICC_POLL_LOCK_MSECS	2000
+ 
+ #define ICC_BUZZER_SHORT	1
+ 
+@@ -63,8 +64,11 @@ struct spcie_icc_dev {
+ 	spinlock_t reply_lock;
+ 	u8 reply[ICC_MSG_MAX_SIZE];
+ 	u16 reply_length;
++	u16 reply_id;
+ 	bool reply_ready;
+ 	bool reply_pending;
++	/* A query timed out; its reply may still arrive. */
++	bool reply_late;
+ 	bool suspended;
+ };
+ 
+@@ -98,6 +102,8 @@ static struct spcie_icc_dev *icc_dev;
+ 
+ /* Serialize requests independently of device lifetime. */
+ static DEFINE_MUTEX(icc_query_lock);
++/* Interrupt masked for shutdown: queries poll. */
++static bool icc_polled;
+ static struct spcie_icc_dev *icc_query_dev;
+ 
+ static void icc_query_publish(struct spcie_icc_dev *dev)
+@@ -192,13 +198,38 @@ static int icc_send(struct spcie_icc_dev *icc_dev, u8 *query)
+ 	return 0;
+ }
+ 
++static irqreturn_t icc_interrupt(int irq, void *dev);
++
++/* Poll for the reply in 1 ms steps; returns the milliseconds left. */
++static unsigned long icc_poll_reply(struct spcie_icc_dev *icc_dev,
++				    unsigned long left)
++{
++	unsigned long flags;
++
++	for (; left; left--) {
++		local_irq_save(flags);
++		icc_interrupt(-1, icc_dev);
++		local_irq_restore(flags);
++		if (READ_ONCE(icc_dev->reply_ready))
++			break;
++		mdelay(1);
++	}
++	return left;
++}
++
++/*
++ * Power-off and reboot run after shutdown masked the interrupt, and
++ * emergency restart runs with IRQs off: poll for the reply there, and send
++ * anyway if the request lock stays taken for ICC_POLL_LOCK_MSECS.
++ */
+ int icc_query(u8 *query, size_t query_size, u8 *reply, size_t reply_size)
+ {
+ 	struct spcie_icc_dev *icc_dev;
+ 	struct icc_msg *msg;
+ 	u16 checksum, expected, length;
+ 	unsigned long flags;
+-	int ret;
++	bool poll, locked = true;
++	int ret, i;
+ 
+ 	if (!query || !reply)
+ 		return -EINVAL;
+@@ -209,7 +240,14 @@ int icc_query(u8 *query, size_t query_size, u8 *reply, size_t reply_size)
+ 	    max_t(size_t, msg->length, ICC_MSG_MIN_SIZE) > query_size)
+ 		return -EMSGSIZE;
+ 
+-	mutex_lock(&icc_query_lock);
++	poll = irqs_disabled() || READ_ONCE(icc_polled);
++	if (!poll) {
++		mutex_lock(&icc_query_lock);
++	} else {
++		for (i = 0; i < ICC_POLL_LOCK_MSECS && !mutex_trylock(&icc_query_lock); i++)
++			mdelay(1);
++		locked = i < ICC_POLL_LOCK_MSECS;
++	}
+ 	icc_dev = icc_query_dev;
+ 	if (!icc_dev) {
+ 		ret = -ENODEV;
+@@ -223,9 +261,13 @@ int icc_query(u8 *query, size_t query_size, u8 *reply, size_t reply_size)
+ 	spin_unlock_irqrestore(&icc_dev->reply_lock, flags);
+ 
+ 	icc_send(icc_dev, query);
++	icc_dev->reply_id = ((struct icc_msg *)query)->id;
+ 
+-	ret = wait_event_timeout(icc_dev->wq, READ_ONCE(icc_dev->reply_ready),
+-		msecs_to_jiffies(ICC_TIMEOUT_MSECS));
++	if (poll)
++		ret = icc_poll_reply(icc_dev, ICC_TIMEOUT_MSECS);
++	else
++		ret = wait_event_timeout(icc_dev->wq, READ_ONCE(icc_dev->reply_ready),
++					 msecs_to_jiffies(ICC_TIMEOUT_MSECS));
+ 
+ 	/* Close the slot; icc_query_lock keeps the reply private. */
+ 	spin_lock_irqsave(&icc_dev->reply_lock, flags);
+@@ -235,6 +277,7 @@ int icc_query(u8 *query, size_t query_size, u8 *reply, size_t reply_size)
+ 
+ 	if (ret == 0) {
+ 		dev_err(&icc_dev->pdev->dev, "timeout\n");
++		icc_dev->reply_late = true;
+ 		ret = -ETIMEDOUT;
+ 		goto out_unlock;
+ 	}
+@@ -270,7 +313,8 @@ int icc_query(u8 *query, size_t query_size, u8 *reply, size_t reply_size)
+ 
+ 	ret = 0;
+ out_unlock:
+-	mutex_unlock(&icc_query_lock);
++	if (locked)
++		mutex_unlock(&icc_query_lock);
+ 	return ret;
+ }
+ EXPORT_SYMBOL(icc_query);
+@@ -666,18 +710,23 @@ static bool icc_button_wakeup(struct spcie_icc_dev *icc_dev, struct icc_msg *msg
+ }
+ 
+ /*
+- * Reply IDs are not verified across services. A late reply can still
+- * be mistaken for the next transaction.
++ * After a timeout, the next reply may answer the earlier query: drop one
++ * whose ID does not match the open query.
+  */
+ static void icc_receive_reply(struct spcie_icc_dev *icc_dev,
+ 			      const struct icc_msg *msg)
+ {
+ 	unsigned long flags;
+-	bool accepted;
++	bool accepted, stale = false;
+ 	u16 length;
+ 
+ 	spin_lock_irqsave(&icc_dev->reply_lock, flags);
+ 	accepted = icc_dev->reply_pending && !icc_dev->reply_ready;
++	if (accepted && icc_dev->reply_late) {
++		icc_dev->reply_late = false;
++		stale = msg->id != icc_dev->reply_id;
++		accepted = !stale;
++	}
+ 	if (accepted) {
+ 		length = msg->length;
+ 		icc_dev->reply_length = length;
+@@ -696,6 +745,8 @@ static void icc_receive_reply(struct spcie_icc_dev *icc_dev,
+ 
+ 	if (accepted)
+ 		wake_up(&icc_dev->wq);
++	else if (stale)
++		dev_warn_ratelimited(&icc_dev->pdev->dev, "dropped late ICC reply\n");
+ 	else
+ 		dev_warn_ratelimited(&icc_dev->pdev->dev, "ICC reply without open receive slot\n");
+ }
+@@ -708,6 +759,11 @@ static irqreturn_t icc_interrupt(int irq, void *dev)
+ 
+ 	while (1) {
+ 		intr_status = readl(icc_dev->icc_doorbell_base + ICC_REG_INTR_STATUS);
++		/* Polled with the interrupt masked: EMW still shows a message. */
++		if (!intr_status && irq < 0 && readw(icc_dev->icc_base + ICC_REG_EMW)) {
++			intr_status = ICC_SEND;
++			irq = 0;
++		}
+ 		if (!intr_status)
+ 			break;
+ 
+@@ -746,7 +802,7 @@ static irqreturn_t icc_interrupt(int irq, void *dev)
+ 			} else if (msg->msg_type & ICC_MSG_TYPE_REPLY) {
+ 				icc_receive_reply(icc_dev, msg);
+ 			} else {
+-				dev_err(&icc_dev->pdev->dev, "unknown query\n");
++				dev_err_ratelimited(&icc_dev->pdev->dev, "unknown query\n");
+ 			}
+ 		}
+ 	}
+@@ -880,7 +936,8 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+ 	icc_query_publish(icc_dev);
+ 
+ 	/* Set DMI info */
+-	static char hw_model[32] = {0}, hw_info[32] = {0};
++	/* 0x20 bytes read, one more keeps the string terminated. */
++	static char hw_model[0x21] = {0}, hw_info[32] = {0};
+ 
+ 	if (icc_nvs_read(2, 0x30, 0x20, hw_model) == 0) {
+ 		dmi_set_system_info(DMI_PRODUCT_VERSION, hw_model);
+@@ -932,7 +989,10 @@ static int spcie_icc_shutdown(struct spcie_dev *sdev)
+ {
+ 	icc_fan_change_servo_pattern(0);
+ 
+-	/* Disable IRQs */
++	/* Disable IRQs; the power-off and reboot queries poll from here. */
++	mutex_lock(&icc_query_lock);
++	WRITE_ONCE(icc_polled, true);
++	mutex_unlock(&icc_query_lock);
+ 	writel(0, icc_dev->icc_doorbell_base + ICC_REG_INTR_MASK);
+ 
+ 	return 0;
+@@ -1490,6 +1550,8 @@ static struct pci_driver spcie_driver = {
+ 	.remove		= spcie_remove,
+ 	.shutdown	= spcie_shutdown,
+ 	.driver.pm	= pm_sleep_ptr(&spcie_pm_ops),
++	/* fan, RTC, xHCI and others use ICC and the BARs without a reference */
++	.driver.suppress_bind_attrs = true,
+ };
+ 
+ module_pci_driver(spcie_driver);

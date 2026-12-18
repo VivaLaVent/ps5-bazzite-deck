@@ -2,7 +2,7 @@
 # Intent: after `rpm-ostree upgrade` drops the image's kernel options (#112) they come back,
 # and options the user removed or changed on purpose do not.
 set -uo pipefail
-S=$(cd "$(dirname "$0")/.." && pwd)/image/system_files/usr/bin/ps5-kargs-restore
+S=$(cd "$(dirname "$0")/.." && pwd)/image/features/boot/files/usr/bin/ps5-kargs-restore
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 mkdir -p "$D/kargs.d"
 # the image's real options, as shipped

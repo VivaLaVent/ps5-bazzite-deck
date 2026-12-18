@@ -1,0 +1,148 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 11:31:47 +0000
+Subject: [PATCH] PS5: Salina reset and SATA PHY polls on iopoll
+
+The Salina unit reset and the SATA PHY ready wait were hand-written
+udelay(10) loops. Use readl_poll_timeout_atomic() with the same 10 us step
+and the same limits (100 ms, 1 ms), and give the unit control and GbE
+reset-mask updates one set/clear helper each instead of open-coded
+read-modify-write.
+
+diff --git a/drivers/ata/ahci_salina_phy.c b/drivers/ata/ahci_salina_phy.c
+index faa6005ca..7eb7c5762 100644
+--- a/drivers/ata/ahci_salina_phy.c
++++ b/drivers/ata/ahci_salina_phy.c
+@@ -2,6 +2,7 @@
+ #include <linux/kernel.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
++#include <linux/iopoll.h>
+ #include "ahci_salina_phy.h"
+ 
+ static inline u32 phy_rd(struct salina_sata_phy *p, u32 off)
+@@ -53,7 +54,7 @@ int salina_sata_phy_init(struct salina_sata_phy *p)
+ 	u32 trim[6];
+ 	u32 efuse, valid, sel, lane;
+ 	u32 rx, tx;
+-	u32 a, b, c, d, e, f, rc;
++	u32 a, b, c, d, e, f, rc, rdy;
+ 	bool tx_hi;
+ 
+ 	sel = (p->devid != SALINA_DEVID_A) ? SALINA_PHY_SATA1 : SALINA_PHY_SATA0;
+@@ -162,17 +163,9 @@ int salina_sata_phy_init(struct salina_sata_phy *p)
+ 
+ 	lane_sel(p, sel, 0);
+ 
+-	{
+-		int i;
+-
+-		for (i = 0; i < 100; i++) {
+-			if (port_rd(p, SALINA_PHY_RDY_REG) & SALINA_PHY_RDY)
+-				break;
+-			udelay(10);
+-		}
+-		if (i == 100)
+-			return -ETIMEDOUT;
+-	}
++	if (readl_poll_timeout_atomic(p->ctrl + p->port_off + SALINA_PHY_RDY_REG,
++				      rdy, rdy & SALINA_PHY_RDY, 10, 1000))
++		return -ETIMEDOUT;
+ 
+ 	port_wr(p, 0, port_rd(p, 0) & 0xe7ffffff);
+ 	port_wr(p, 0xc, 1);
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index d5c4a744b..e22ac1954 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -1054,12 +1054,22 @@ int spcie_pervasive0_4000_read(u32 reg, u32 *value)
+ }
+ EXPORT_SYMBOL(spcie_pervasive0_4000_read);
+ 
++static void spcie_set_bits(void __iomem *reg, u32 bits)
++{
++	writel(readl(reg) | bits, reg);
++}
++
++static void spcie_clear_bits(void __iomem *reg, u32 bits)
++{
++	writel(readl(reg) & ~bits, reg);
++}
++
+ static int spcie_init_dev(struct spcie_dev *sdev, int dev_ip)
+ {
+ 	void __iomem *bar;
+ 	u32 offset0, offset1, offset2;
+ 	u32 val;
+-	int retries = 10000;
++	int ret;
+ 
+ 	switch (dev_ip) {
+ 	case SALINA_UNIT_GBE:
+@@ -1096,23 +1106,20 @@ static int spcie_init_dev(struct spcie_dev *sdev, int dev_ip)
+ 		return -EINVAL;
+ 	}
+ 
+-	writel(readl(bar + offset0) | SALINA_UNIT_CTRL_STOP, bar + offset0);
++	spcie_set_bits(bar + offset0, SALINA_UNIT_CTRL_STOP);
+ 
+-	while (1) {
+-		val = readl(bar + offset1);
+-		if (!(val & SALINA_UNIT_STATUS_BUSY))
+-			break;
+-		udelay(10);
+-		if (!--retries) {
+-			dev_err(&sdev->pdev->dev,
+-				"SPCIE IP %d transaction stop timed out (status %#x)\n",
+-				dev_ip, val);
+-			/* Pending transactions preclude reset. */
+-			return -ETIMEDOUT;
+-		}
++	ret = readl_poll_timeout_atomic(bar + offset1, val,
++					!(val & SALINA_UNIT_STATUS_BUSY),
++					10, 100 * USEC_PER_MSEC);
++	if (ret) {
++		dev_err(&sdev->pdev->dev,
++			"SPCIE IP %d transaction stop timed out (status %#x)\n",
++			dev_ip, val);
++		/* Pending transactions preclude reset. */
++		return ret;
+ 	}
+ 
+-	writel(readl(bar + offset0) | SALINA_UNIT_CTRL_RESET, bar + offset0);
++	spcie_set_bits(bar + offset0, SALINA_UNIT_CTRL_RESET);
+ 
+ 	if (dev_ip == SALINA_UNIT_SFLASH) {
+ 		writel(1, sdev->pervasive0 + offset2);
+@@ -1145,26 +1152,22 @@ static int spcie_init_dev(struct spcie_dev *sdev, int dev_ip)
+ 		}
+ 	}
+ 
+-	writel(readl(bar + offset0) &
+-	       ~(SALINA_UNIT_CTRL_STOP | SALINA_UNIT_CTRL_RESET), bar + offset0);
++	spcie_clear_bits(bar + offset0,
++			 SALINA_UNIT_CTRL_STOP | SALINA_UNIT_CTRL_RESET);
+ 
+ 	if (dev_ip == SALINA_UNIT_SFLASH) {
+ 		writel(0, sdev->pervasive0 + offset2);
+ 	} else if (dev_ip == SALINA_UNIT_GBE) {
+ 		writel(0, sdev->bar2 + offset2);
+ 
+-		writel(readl(sdev->pervasive0 + SALINA_GBE_RESET_MASK) & ~8,
+-		       sdev->pervasive0 + SALINA_GBE_RESET_MASK);
+-		writel(readl(sdev->pervasive0 + SALINA_GBE_RESET_MASK) & ~1,
+-		       sdev->pervasive0 + SALINA_GBE_RESET_MASK);
++		spcie_clear_bits(sdev->pervasive0 + SALINA_GBE_RESET_MASK, 8);
++		spcie_clear_bits(sdev->pervasive0 + SALINA_GBE_RESET_MASK, 1);
+ 
+ 		writel(1, sdev->bar2 + offset2);
+ 		writel(0, sdev->bar2 + offset2);
+ 
+-		writel(readl(sdev->pervasive0 + SALINA_GBE_RESET_MASK) | 8,
+-		       sdev->pervasive0 + SALINA_GBE_RESET_MASK);
+-		writel(readl(sdev->pervasive0 + SALINA_GBE_RESET_MASK) | 1,
+-		       sdev->pervasive0 + SALINA_GBE_RESET_MASK);
++		spcie_set_bits(sdev->pervasive0 + SALINA_GBE_RESET_MASK, 8);
++		spcie_set_bits(sdev->pervasive0 + SALINA_GBE_RESET_MASK, 1);
+ 
+ 		udelay(680);
+ 	}

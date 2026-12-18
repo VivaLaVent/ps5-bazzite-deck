@@ -1,0 +1,175 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:25:36 +0000
+Subject: [PATCH] PS5: identity in /sys/firmware/ps5
+
+Scripts and services each work out the console from lspci or the GPU's
+PCI ID. Give them the kernel's answer instead: model, GPU device and
+revision, CPU model and signature, whether they agree, and the Salina
+and SMU versions, one read-only file each, documented in
+Documentation/ABI/testing/sysfs-firmware-ps5.
+
+diff --git a/Documentation/ABI/testing/sysfs-firmware-ps5 b/Documentation/ABI/testing/sysfs-firmware-ps5
+new file mode 100644
+index 000000000..fe8eef7fa
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-firmware-ps5
+@@ -0,0 +1,40 @@
++What:		/sys/firmware/ps5/model
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		Which PlayStation 5 the kernel runs on, worked out once at
++		boot from the SoC GPU at 0000:20:00.0: "original" (Oberon
++		GPU 13fb), "revised" (Oberon 13fc or 13db), "pro" (Viola
++		13da or 13dc) or "unknown". The directory exists only on a
++		recognised console.
++
++What:		/sys/firmware/ps5/gpu_device
++What:		/sys/firmware/ps5/gpu_revision
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		PCI device and revision ID of the SoC GPU, in hex
++		("0x13fb", "0x00").
++
++What:		/sys/firmware/ps5/cpu_model
++What:		/sys/firmware/ps5/cpuid
++What:		/sys/firmware/ps5/cpu_matches
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		CPUID model ("0x47"), CPUID signature without the stepping
++		("0x840f60"), and 1 if the CPU model is in the range expected
++		for the GPU family, else 0.
++
++What:		/sys/firmware/ps5/salina
++What:		/sys/firmware/ps5/smu_version
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		Southbridge platform ID ("0x110300") and SMU firmware version
++		("0x00335a00"), read by the SPCIE and MP1 drivers. Zero until
++		that driver has probed.
+diff --git a/arch/x86/platform/ps5/identity.c b/arch/x86/platform/ps5/identity.c
+index 53a0b7d8e..417a81a6f 100644
+--- a/arch/x86/platform/ps5/identity.c
++++ b/arch/x86/platform/ps5/identity.c
+@@ -4,11 +4,13 @@
+  */
+ 
+ #include <linux/init.h>
++#include <linux/kobject.h>
+ #include <linux/pci_ids.h>
+ #include <linux/pci_regs.h>
+ #include <linux/printk.h>
+ #include <linux/processor.h>
+ #include <linux/ps5.h>
++#include <linux/sysfs.h>
+ 
+ #include <asm/cpuid/api.h>
+ #include <asm/pci-direct.h>
+@@ -114,3 +116,100 @@ const char *ps5_model_name(enum ps5_model model)
+ 	}
+ }
+ EXPORT_SYMBOL_GPL(ps5_model_name);
++
++/* Short names for userspace, stable: sysfs ABI. */
++static const char *const ps5_model_ids[] = {
++	[PS5_MODEL_UNKNOWN]	= "unknown",
++	[PS5_MODEL_ORIGINAL]	= "original",
++	[PS5_MODEL_REVISED]	= "revised",
++	[PS5_MODEL_PRO]		= "pro",
++};
++
++static ssize_t model_show(struct kobject *kobj, struct kobj_attribute *attr,
++			  char *buf)
++{
++	return sysfs_emit(buf, "%s\n", ps5_model_ids[ps5_ident.model]);
++}
++
++static ssize_t gpu_device_show(struct kobject *kobj, struct kobj_attribute *attr,
++			       char *buf)
++{
++	return sysfs_emit(buf, "0x%04x\n", ps5_ident.gpu_device);
++}
++
++static ssize_t gpu_revision_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "0x%02x\n", ps5_ident.gpu_revision);
++}
++
++static ssize_t cpu_model_show(struct kobject *kobj, struct kobj_attribute *attr,
++			      char *buf)
++{
++	return sysfs_emit(buf, "0x%02x\n", ps5_ident.cpu_model);
++}
++
++static ssize_t cpuid_show(struct kobject *kobj, struct kobj_attribute *attr,
++			  char *buf)
++{
++	return sysfs_emit(buf, "0x%06x\n", ps5_ident.cpuid);
++}
++
++static ssize_t cpu_matches_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", ps5_ident.cpu_matches);
++}
++
++/* Set once by SPCIE and MP1, possibly after the directory appears. */
++static ssize_t salina_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	return sysfs_emit(buf, "0x%06x\n", READ_ONCE(ps5_ident.salina));
++}
++
++static ssize_t smu_version_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "0x%08x\n", READ_ONCE(ps5_ident.smu_version));
++}
++
++static struct kobj_attribute model_attr = __ATTR_RO(model);
++static struct kobj_attribute gpu_device_attr = __ATTR_RO(gpu_device);
++static struct kobj_attribute gpu_revision_attr = __ATTR_RO(gpu_revision);
++static struct kobj_attribute cpu_model_attr = __ATTR_RO(cpu_model);
++static struct kobj_attribute cpuid_attr = __ATTR_RO(cpuid);
++static struct kobj_attribute cpu_matches_attr = __ATTR_RO(cpu_matches);
++static struct kobj_attribute salina_attr = __ATTR_RO(salina);
++static struct kobj_attribute smu_version_attr = __ATTR_RO(smu_version);
++
++static struct attribute *ps5_ident_attrs[] = {
++	&model_attr.attr,
++	&gpu_device_attr.attr,
++	&gpu_revision_attr.attr,
++	&cpu_model_attr.attr,
++	&cpuid_attr.attr,
++	&cpu_matches_attr.attr,
++	&salina_attr.attr,
++	&smu_version_attr.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(ps5_ident);
++
++/* /sys/firmware/ps5: the same identity for scripts and services. */
++static int __init ps5_identity_sysfs_init(void)
++{
++	struct kobject *kobj;
++	int ret;
++
++	if (!ps5_is_ps5())
++		return 0;
++	kobj = kobject_create_and_add("ps5", firmware_kobj);
++	if (!kobj)
++		return -ENOMEM;
++	ret = sysfs_create_groups(kobj, ps5_ident_groups);
++	if (ret)
++		kobject_put(kobj);
++	return ret;
++}
++late_initcall(ps5_identity_sysfs_init);

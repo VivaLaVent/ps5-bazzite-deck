@@ -1,0 +1,454 @@
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:58:27 +0100
+Subject: [PATCH] PS5: the console's real-time clock (ps5_rtc), read-only
+
+Since v3.4.6 the driver only reads: the code that saved a new correction to Sony's registry (ps5_rtc.write, off
+since v3.4.5) and ps5_rtc.enable are gone. Registry layouts other than the tested one are read within a month
+of zero (10.01 and 12.20, #111).
+
+From ps5-rtc.patch:
+
+PS5: the console's real-time clock (ps5_rtc), from the official ps5-linux-patches
+
+drivers/ps5/ps5_rtc.c is the official driver, unchanged (ps5-linux/ps5-linux-patches, linux.patch, added in
+b33e7c5; GPL-2.0-only). It reads the Salina seconds counter plus the correction Sony keeps in the console's
+registry, and registers rtc0. Without it the clock starts at a fixed date until network time arrives: HTTPS and
+signature checks fail for the first half minute, and fstrim.timer sees months of elapsed time and trims the whole
+drive at every boot (#91, ziernaht). Setting the time saves a new correction the way Sony's OS does, within the
+limits the driver sets itself (a week from the stored value, a few saves per boot).
+
+Ours is the wiring into rmux's Salina driver, as upstream does it in its own: registered at the end of
+spcie_probe(), removed in spcie_remove() and spcie_shutdown(), prototypes in include/linux/ps5.h. build.sh
+switches on CONFIG_RTC_HCTOSYS (rtc0), as the official configuration has it, so the kernel sets the system time
+from the clock at boot. Compiles without warnings on Linux 7.3.6; not run on a console here.
+
+From ps5-rtc-layout-log.patch:
+
+PS5: RTC: log the registry header of a layout the driver doesn't know (#111)
+
+The official ps5_rtc driver accepts one registry layout and registers no clock on any other. An original PS5
+on system software 10.01 has another (jerkiz, #111): the clock starts at the build date on every boot, with the
+full fstrim and the broken Decky temp folder that brings. To support a layout its header has to be known, so
+the refusal now logs it: the first 0x28 bytes (format bytes, generation, checksum, layout id), the used count
+of the second half, and the 8 bytes where the known layout keeps the correction. No console data beyond that,
+and no change in what the driver accepts.
+
+From ps5-rtc-read-only.patch:
+
+PS5: RTC: never write the console's registry by default; read untested layouts read-only (#111, #123)
+
+Two changes to the official ps5_rtc driver.
+
+Saving off by default (ps5_rtc.write=1 switches it back on). When Linux set the time, the driver saved a new clock
+correction into Sony's registry in NVS, and with CONFIG_RTC_SYSTOHC and chrony's rtcsync the kernel sets the time
+every 11 minutes once network time is synced. The save is careful (one tested layout, at most 4 per boot, only the
+fields Sony's own save changes, read back and compared), but Linux has no need to change the PS5 system's clock,
+which sets its own from the network. A PS5 Pro lost its system database after an update (dvelaren, #123). No link
+to this driver was found, and the driver may not even run on a Pro (it registers on Salina revision 1 only), but
+nothing Linux does should leave that question open.
+
+Untested registry layouts are read, read-only. Original PS5s on 10.01 and Slims on 12.20 have another registry
+header, so the driver registered no clock and the time started at the build date on every boot (jerkiz,
+loseheaven, #111). Their registries pass the checksum and hold a small negative number at 0x6c (-2091 s and
+-921 s), as a correction would. The driver now reads it there, only within 31 days of zero and with the existing
+check that the result is 2025 or later, and never saves to such a layout. If 0x6c is not the correction on some
+console, its clock is off by at most that until network time, where it started weeks off before.
+
+Compiles without warnings. Not run on a console.
+
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index 759960c8d..0daaef6f2 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -1,3 +1,4 @@
+ obj-y += spcie.o tpcie.o hdmi.o mp1.o buzzer.o svm.o vmenter.o fan.o ps5-cec.o usbc_dp.o
+ obj-y += gpufreq.o
+ obj-y += led/
++obj-y += ps5_rtc.o
+diff --git a/drivers/ps5/ps5_rtc.c b/drivers/ps5/ps5_rtc.c
+new file mode 100644
+index 000000000..418d48d4d
+--- /dev/null
++++ b/drivers/ps5/ps5_rtc.c
+@@ -0,0 +1,339 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PS5 real-time clock.
++ *
++ * The Salina counter (BAR4 0x80d0, valid when both 0x300 bits are set at
++ * 0x80cc) counts seconds since 2012-01-01 UTC and is never written. Sony keeps
++ * a per-console correction in registry key 0x05140000 (NVS partition 4,
++ * offset 0x6c): time = raw + epoch + correction.
++
++ */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/module.h>
++#include <linux/pci.h>
++#include <linux/ps5.h>
++#include <linux/rtc.h>
++#include <linux/delay.h>
++#include <linux/slab.h>
++#include <linux/timekeeping.h>
++#include <linux/unaligned.h>
++
++/*
++ * Read-only: Linux has no need to change the PS5 system's clock (it sets its own from the network), and a save
++ * rewrites the console's registry. A Pro's system database was lost after an update (#123); no link to this
++ * driver was found, but nothing Linux does should give that question room.
++ */
++
++#define PS5_RTC_STATUS		0x80cc
++#define PS5_RTC_COUNTER		0x80d0
++#define PS5_RTC_VALID		0x300
++#define PS5_RTC_EPOCH		1325376000LL	/* 2012-01-01 UTC */
++#define PS5_RTC_ATTEMPTS	16
++#define PS5_RTC_MIN_UTC		946684800LL	/* 2000-01-01 */
++#define PS5_RTC_MAX_UTC		4102444799LL	/* 2099-12-31 */
++#define PS5_RTC_SANE_UTC	1735689600LL	/* 2025-01-01 */
++
++#define PS5_NVS_PART		4
++#define PS5_NVS_CHUNKS		4
++#define PS5_NVS_CHUNK		0x300
++#define PS5_REG_IMAGE		(PS5_NVS_CHUNKS * PS5_NVS_CHUNK)
++#define PS5_REG_SUM1		0x10
++#define PS5_REG_LAYOUT		0x24
++#define PS5_REG_CORRECTION	0x6c
++#define PS5_REG_HALF		0x600
++#define PS5_REG_SUM2		0x620
++#define PS5_REG_USED2		0x624
++#define PS5_REG_MAGIC1		0x19680228
++#define PS5_REG_MAGIC2		0x19990816
++
++static const u16 ps5_nvs_offsets[PS5_NVS_CHUNKS] = { 0x1000, 0x1300, 0x1620, 0x1920 };
++/* Registry header of the layout with the correction at 0x6c. */
++static const u8 ps5_reg_head1[4] = { 0x01, 0x00, 0x30, 0x01 };
++static const u8 ps5_reg_head2[4] = { 0x31, 0x00, 0x70, 0x01 };
++#define PS5_REG_LAYOUT_ID	0x01320001
++
++struct ps5_rtc {
++	s64 correction;
++	u32 last;
++	struct mutex lock;	/* protects the fields above */
++};
++
++/* RTC ops get the spcie device, whose drvdata is spcie's. */
++static struct ps5_rtc *ps5_rtc;
++static void *ps5_rtc_group;
++
++static u32 ps5_rtc_reg(u32 offset)
++{
++	return spcie_pervasive0_4000_read(offset - 0x4000);
++}
++
++static int ps5_rtc_counter(u32 *counter)
++{
++	u32 before, after, first, second;
++	unsigned int i;
++
++	for (i = 0; i < PS5_RTC_ATTEMPTS; i++) {
++		before = ps5_rtc_reg(PS5_RTC_STATUS);
++		first = ps5_rtc_reg(PS5_RTC_COUNTER);
++		usleep_range(100, 200);
++		second = ps5_rtc_reg(PS5_RTC_COUNTER);
++		after = ps5_rtc_reg(PS5_RTC_STATUS);
++		if (before == ~0U || after == ~0U || first == ~0U || second == ~0U)
++			return -EIO;
++		if ((before & PS5_RTC_VALID) != PS5_RTC_VALID ||
++		    (after & PS5_RTC_VALID) != PS5_RTC_VALID)
++			return -EINVAL;
++		if (first == second) {
++			*counter = second;
++			return 0;
++		}
++	}
++	return -ETIMEDOUT;
++}
++
++static int ps5_rtc_utc(u32 counter, s64 correction, s64 *utc)
++{
++	if (check_add_overflow((s64)counter + PS5_RTC_EPOCH, correction, utc) ||
++	    *utc < PS5_RTC_MIN_UTC || *utc > PS5_RTC_MAX_UTC)
++		return -ERANGE;
++	return 0;
++}
++
++static bool ps5_rtc_sane(u32 counter, s64 correction)
++{
++	s64 utc;
++
++	return !ps5_rtc_utc(counter, correction, &utc) && utc >= PS5_RTC_SANE_UTC;
++}
++
++/* Sony's registry container checksum over 0x600 bytes, magic in @slot. */
++static u32 ps5_reg_checksum(const u8 *data, unsigned int slot, u32 magic)
++{
++	static const u8 seed[8] = { 0x72, 0x02, 0x85, 0x61, 0xe0, 0x1c, 0xbb, 0x89 };
++	u64 state = 0x89bb1ce061850272ULL;
++	unsigned int i;
++	u8 x;
++
++	for (i = 0; i < PS5_REG_HALF; i++) {
++		x = i >= slot && i < slot + 4 ? magic >> ((i - slot) * 8) : data[i];
++		state = (x ? x : 3) * (state + ((u64)(seed[i % 8] ^ x) << ((i % 8) * 8)));
++	}
++	return state >> 32;
++}
++
++static u32 ps5_reg_sum1(const u8 *image)
++{
++	return ps5_reg_checksum(image, PS5_REG_SUM1, PS5_REG_MAGIC1);
++}
++
++static u32 ps5_reg_sum2(const u8 *image)
++{
++	return ps5_reg_checksum(image + PS5_REG_HALF, PS5_REG_SUM2 - PS5_REG_HALF,
++				PS5_REG_MAGIC2);
++}
++
++static bool ps5_reg_valid(const u8 *image)
++{
++	return get_unaligned_be32(image + PS5_REG_SUM1) == ps5_reg_sum1(image) &&
++	       get_unaligned_be32(image + PS5_REG_SUM2) == ps5_reg_sum2(image);
++}
++
++/* Accept only the layout seen on the tested consoles. */
++static bool ps5_reg_known(const u8 *image)
++{
++	return !memcmp(image, ps5_reg_head1, sizeof(ps5_reg_head1)) &&
++	       !memcmp(image + 6, ps5_reg_head2, sizeof(ps5_reg_head2)) &&
++	       get_unaligned_le32(image + PS5_REG_LAYOUT) == PS5_REG_LAYOUT_ID &&
++	       get_unaligned_le16(image + PS5_REG_USED2) < 0xbc1;
++}
++
++/* One fixed NVS chunk read (type 1); @packet is scratch. */
++static int ps5_nvs_chunk(u8 *packet, unsigned int index, u8 *data)
++{
++	struct icc_msg *msg = (void *)packet;
++	int ret;
++
++	memset(packet, 0, ICC_MSG_MAX_SIZE);
++	msg->service_id = ICC_SERVICE_ID_NVS;
++	msg->msg_type = 1;
++	msg->length = ICC_MSG_MIN_SIZE;
++	msg->data[1] = PS5_NVS_PART;
++	put_unaligned_le16(ps5_nvs_offsets[index], &msg->data[2]);
++	put_unaligned_le16(PS5_NVS_CHUNK, &msg->data[4]);
++
++	ret = icc_query(packet, packet);
++	if (ret)
++		return ret;
++	if (msg->magic != 0x42 || msg->service_id != ICC_SERVICE_ID_NVS || msg->msg_type != 0x4001 ||
++	    msg->length < 14 + PS5_NVS_CHUNK || msg->length > ICC_MSG_MAX_SIZE)
++		return -EPROTO;
++	if (get_unaligned_le16(&msg->data[0]))
++		return -EIO;
++	memcpy(data, &msg->data[2], PS5_NVS_CHUNK);
++	return 0;
++}
++
++static int ps5_nvs_read_image(u8 *packet, u8 *image)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < PS5_NVS_CHUNKS; i++) {
++		ret = ps5_nvs_chunk(packet, i, image + i * PS5_NVS_CHUNK);
++		if (ret)
++			return ret;
++	}
++	if (!ps5_reg_valid(image))
++		return -EBADMSG;
++	if (ps5_reg_known(image))
++		return 0;
++	/* another firmware's layout (10.01, #111): what a report needs to tell where its correction is */
++	pr_notice("registry layout not recognised: head %*ph, used %#x, at 0x6c %*ph\n",
++		  0x28, image, get_unaligned_le16(image + PS5_REG_USED2), 8, image + PS5_REG_CORRECTION);
++	return -EOPNOTSUPP;
++}
++
++/*
++ * Registry layouts other than the tested one: consoles on 10.01 and 12.20 (#111) have a valid registry whose 0x6c
++ * holds a small negative number, as a correction would. Read there, read-only, only within a month of zero: if it
++ * is something else, the clock is off by at most that until network time, where it started weeks off before.
++ */
++#define PS5_RTC_UNTESTED_MAX	(31 * 86400LL)
++
++/* 0, or 1 for a correction read from an untested layout. */
++static int ps5_rtc_read_correction(s64 *correction)
++{
++	u8 *image, *packet;
++	int ret = -ENOMEM;
++	s64 value;
++
++	image = kzalloc(PS5_REG_IMAGE, GFP_KERNEL);
++	packet = kzalloc(ICC_MSG_MAX_SIZE, GFP_KERNEL);
++	if (image && packet)
++		ret = ps5_nvs_read_image(packet, image);
++	if (!ret || ret == -EOPNOTSUPP)
++		value = (s64)get_unaligned_le64(image + PS5_REG_CORRECTION);
++	if (!ret) {
++		*correction = value;
++	} else if (ret == -EOPNOTSUPP && value > -PS5_RTC_UNTESTED_MAX && value < PS5_RTC_UNTESTED_MAX) {
++		*correction = value;
++		ret = 1;
++	}
++	kfree_sensitive(packet);
++	kfree_sensitive(image);
++	return ret;
++}
++
++static int ps5_rtc_read_time(struct device *dev, struct rtc_time *tm)
++{
++	struct ps5_rtc *rtc = ps5_rtc;
++	u32 counter;
++	s64 utc;
++	int ret;
++
++	if (!rtc || !spcie_is_initialized())
++		return -ENODEV;
++	mutex_lock(&rtc->lock);
++	ret = ps5_rtc_counter(&counter);
++	/* The counter only moves forward; a step back means a bad read. */
++	if (!ret && counter < rtc->last)
++		ret = -EINVAL;
++	if (!ret)
++		ret = ps5_rtc_utc(counter, rtc->correction, &utc);
++	if (!ret) {
++		rtc->last = counter;
++		rtc_time64_to_tm(utc, tm);
++	}
++	mutex_unlock(&rtc->lock);
++	return ret;
++}
++
++static const struct rtc_class_ops ps5_rtc_ops = {
++	.read_time = ps5_rtc_read_time,
++};
++
++static void ps5_rtc_clear(void *data)
++{
++	ps5_rtc = NULL;
++}
++
++/* Called by spcie once BARs and ICC are up; failure only means no RTC. */
++int ps5_rtc_register(struct pci_dev *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct rtc_device *rtcdev;
++	struct ps5_rtc *rtc;
++	void *group;
++	int ret;
++
++	/* Verified on base PS5 Salina/Salina2 (PCI revision 1) only. */
++	if (pdev->revision != 1)
++		return -ENODEV;
++	group = devres_open_group(dev, NULL, GFP_KERNEL);
++	if (!group)
++		return -ENOMEM;
++	ret = -ENOMEM;
++	rtc = devm_kzalloc(dev, sizeof(*rtc), GFP_KERNEL);
++	if (!rtc)
++		goto fail;
++	mutex_init(&rtc->lock);
++	/* Runs after the RTC is unregistered, before @rtc is freed. */
++	ret = devm_add_action(dev, ps5_rtc_clear, NULL);
++	if (ret)
++		goto fail;
++	ret = ps5_rtc_read_correction(&rtc->correction);
++	if (ret == -EOPNOTSUPP)
++		dev_notice(dev, "RTC not registered: registry format not recognised\n");
++	if (ret == 1) {
++		dev_notice(dev, "RTC: untested registry layout, correction %+lld s read (read-only)\n",
++			   rtc->correction);
++		ret = 0;
++	}
++	if (ret) {
++		dev_err_probe(dev, ret, "RTC correction unavailable\n");
++		goto fail;
++	}
++	ret = ps5_rtc_counter(&rtc->last);
++	if (!ret && !ps5_rtc_sane(rtc->last, rtc->correction))
++		ret = -ERANGE;
++	if (ret) {
++		dev_err_probe(dev, ret, "RTC counter or correction unusable\n");
++		goto fail;
++	}
++	rtcdev = devm_rtc_allocate_device(dev);
++	if (IS_ERR(rtcdev)) {
++		ret = PTR_ERR(rtcdev);
++		goto fail;
++	}
++	rtcdev->ops = &ps5_rtc_ops;
++	rtcdev->range_min = PS5_RTC_MIN_UTC;
++	rtcdev->range_max = PS5_RTC_MAX_UTC;
++	clear_bit(RTC_FEATURE_ALARM, rtcdev->features);
++	clear_bit(RTC_FEATURE_UPDATE_INTERRUPT, rtcdev->features);
++	ps5_rtc = rtc;
++	ret = devm_rtc_register_device(rtcdev);
++	if (ret)
++		goto fail;
++	devres_close_group(dev, group);
++	ps5_rtc_group = group;
++	dev_info(dev, "RTC registered (read-only)\n");
++	dev_dbg(dev, "RTC correction %lld s\n", rtc->correction);
++	return 0;
++
++fail:
++	devres_release_group(dev, group);
++	return ret;
++}
++
++/* Called by spcie before it stops ICC; waits for any running read. */
++void ps5_rtc_unregister(struct pci_dev *pdev)
++{
++	void *group = ps5_rtc_group;
++
++	if (!group)
++		return;
++	ps5_rtc_group = NULL;
++	devres_release_group(&pdev->dev, group);
++}
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index dff1ce8b2..d43a91cf2 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -1040,6 +1040,8 @@ static int spcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 
+ 	pci_set_drvdata(pdev, sdev);
+ 	register_pm_notifier(&spcie_pm_nb);
++
++	ps5_rtc_register(pdev);
+ 	return 0;
+ }
+ 
+@@ -1047,6 +1049,7 @@ static void spcie_remove(struct pci_dev *pdev)
+ {
+ 	struct spcie_dev *sdev = pci_get_drvdata(pdev);
+ 	if (sdev) {
++		ps5_rtc_unregister(pdev);
+ 		WRITE_ONCE(spcie_initialized, false);
+ 		unregister_pm_notifier(&spcie_pm_nb);
+ 		spcie_icc_remove(sdev);
+@@ -1059,6 +1062,7 @@ static void spcie_shutdown(struct pci_dev *pdev)
+ {
+ 	struct spcie_dev *sdev = pci_get_drvdata(pdev);
+ 	if (sdev) {
++		ps5_rtc_unregister(pdev);
+ 		spcie_icc_shutdown(sdev);
+ 	}
+ }
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 388954d2d..313fd0088 100755
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -68,6 +68,8 @@ void spcie_bar2_180000_write(u32 reg, u32 val);
+ u32 spcie_pervasive0_4000_read(u32 reg);
+ 
+ int icc_query(u8 *query, u8 *reply);
++int ps5_rtc_register(struct pci_dev *pdev);
++void ps5_rtc_unregister(struct pci_dev *pdev);
+ 
+ void hdmiSystemResume(void);
+ void sceHdmiInitVideoConfig(void);

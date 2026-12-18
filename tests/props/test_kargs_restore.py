@@ -14,7 +14,7 @@ base_st = st.lists(st.sampled_from(OPTS), min_size=1, max_size=8, unique=True)
 def load():
     # the script ends in sys.exit(main()): loaded with main() stubbed out by argv that only prints help would exit,
     # so its functions are taken from the source instead
-    src = open(os.environ.get("MUTANT", repo_file("image/system_files/usr/bin/ps5-kargs-restore"))).read()
+    src = open(os.environ.get("MUTANT", repo_file("image/features/boot/files/usr/bin/ps5-kargs-restore"))).read()
     ns = {}
     exec(compile(src.replace("sys.exit(main())", ""), "ps5-kargs-restore", "exec"), ns)
     return ns

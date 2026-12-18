@@ -1,0 +1,73 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 06:49:43 +0000
+Subject: [PATCH] PS5: Ethernet: receive 802.1Q-tagged frames, from the
+ official ps5-linux-patches
+
+Ported from ps5-linux/ps5-linux-patches 5323246 (#84, GPL-2.0-only) onto our Salina Ethernet driver. The MAC
+strips the VLAN tag in hardware and reports it in the receive descriptor's word2 (TPID in the upper 16 bits, TCI
+in the lower), but the driver never read it: tagged frames reached the stack untagged, and short ones were
+dropped by the ETH_ZLEN length check, which now allows for the 4 stripped bytes. The tag goes to the stack with
+__vlan_hwaccel_put_tag() and the device advertises NETIF_F_HW_VLAN_CTAG_RX.
+
+Tested on an original PS5 (upt-r01): 120 pings to the gateway including minimum-size frames, 0% loss, no RX
+errors; W=1 and checkpatch --strict clean.
+
+diff --git a/drivers/net/phy/mts/mts_main.c b/drivers/net/phy/mts/mts_main.c
+index 09de0c840..07b50983b 100644
+--- a/drivers/net/phy/mts/mts_main.c
++++ b/drivers/net/phy/mts/mts_main.c
+@@ -12,6 +12,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/etherdevice.h>
++#include <linux/if_vlan.h>
+ #include <linux/ethtool.h>
+ #include <linux/interrupt.h>
+ #include <linux/delay.h>
+@@ -289,17 +290,24 @@ static int gbe_rx_poll(struct gbe_priv *p, int budget)
+ 
+ 	while (done < budget) {
+ 		u32 flags = le32_to_cpu(READ_ONCE(p->rx_ring[i].flags));
+-		u32 len;
++		u32 len, min_len, w2;
++		bool vlan;
+ 
+ 		if (!(flags & GBE_DESC_DONE))
+ 			break;
+ 		dma_rmb();
+ 		len = flags & GBE_DESC_RX_LEN_MASK;
++		w2 = le32_to_cpu(p->rx_ring[i].word2);
++		/* The chip strips an 802.1Q tag into word2, leaving the
++		 * frame 4 bytes shorter.
++		 */
++		vlan = upper_16_bits(w2) == ETH_P_8021Q;
++		min_len = vlan ? ETH_ZLEN - VLAN_HLEN : ETH_ZLEN;
+ 
+ 		netdev_dbg(dev, "rx[%u] len=%u flags=%#x w2=%#x\n", i, len,
+-			   flags, le32_to_cpu(p->rx_ring[i].word2));
++			   flags, w2);
+ 
+-		if (len >= ETH_ZLEN && len <= GBE_DESC_RX_LEN) {
++		if (len >= min_len && len <= GBE_DESC_RX_LEN) {
+ 			struct sk_buff *skb;
+ 			const u8 *src = (const u8 *)p->rx_pool +
+ 					i * GBE_DESC_RX_LEN;
+@@ -313,6 +321,9 @@ static int gbe_rx_poll(struct gbe_priv *p, int budget)
+ 			skb = netdev_alloc_skb_ip_align(dev, len);
+ 			if (skb) {
+ 				skb_put_data(skb, src, len);
++				if (vlan)
++					__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
++							       lower_16_bits(w2));
+ 				skb->protocol = eth_type_trans(skb, dev);
+ 				netif_rx(skb);
+ 				dev->stats.rx_packets++;
+@@ -952,6 +963,8 @@ static int gbe_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	netdev->netdev_ops	= &gbe_netdev_ops;
+ 	netdev->ethtool_ops	= &gbe_ethtool_ops;
+ 	netdev->watchdog_timeo	= 5 * HZ;
++	/* The chip always strips received 802.1Q tags; it cannot be turned off. */
++	netdev->features	|= NETIF_F_HW_VLAN_CTAG_RX;
+ 
+ 	/* Keep RX polling preemptible by latency-sensitive threads. */
+ 	netdev->threaded = true;

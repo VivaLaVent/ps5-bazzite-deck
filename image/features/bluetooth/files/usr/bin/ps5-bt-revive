@@ -1,0 +1,25 @@
+#!/bin/bash
+# IW620 Bluetooth can hang after a warm reboot (tx timeouts), and now and then fails its HCI Reset (0x0c03, -110) in
+# setup on a cold boot: reload btusb once if hci0 isn't up ~30 s after boot
+set -u
+# hung = no adapter, or unpowered with command timeouts or a failed command (unpowered without them: switched off
+# by the user)
+healthy() {
+    [ -e /sys/class/bluetooth/hci0 ] || return 1
+    timeout 8 btmgmt --index 0 info 2>/dev/null | grep -q "current settings:.*powered" && return 0
+    ! journalctl -k -b --no-pager 2>/dev/null | grep -qE "hci0: (command 0x[0-9a-f]+ tx timeout|Opcode 0x[0-9a-f]+ failed)"
+}
+for _ in $(seq 6); do
+    healthy && { echo "Bluetooth adapter OK"; exit 0; }
+    sleep 5
+done
+echo "Bluetooth adapter not responding, reloading btusb"
+modprobe -r btusb 2>/dev/null || { echo "btusb can't be unloaded (built in?)"; exit 0; }
+sleep 2
+modprobe btusb
+for _ in $(seq 6); do
+    sleep 5
+    healthy && { echo "Bluetooth adapter back"; exit 0; }
+done
+echo "Bluetooth adapter still not responding; a cold start (power off, run the loader again) resets it"
+exit 0

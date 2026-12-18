@@ -1,0 +1,551 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 08:25:23 +0000
+Subject: [PATCH] PS5: one header for the hardware IDs
+
+Put the Salina PCI function IDs, the SoC GPU device IDs and the Salina
+chip generation IDs in <linux/ps5/ids.h>, with the GPU ID helpers that
+were in <linux/ps5.h>. The SPCIE, Ethernet, SATA, xHCI, Bluetooth, CPU
+clock, MP1 and amdgpu code each defined or spelled these numbers on its
+own (0x9107 alone in six places); they now use the shared names.
+
+The amdgpu PCI match table keeps its literal IDs, as upstream does.
+
+No functional change: the object code is identical; only line numbers
+in the printk and WARN records differ.
+
+diff --git a/drivers/ata/ahci_salina.c b/drivers/ata/ahci_salina.c
+index 5bf61b949..aeaff47d3 100644
+--- a/drivers/ata/ahci_salina.c
++++ b/drivers/ata/ahci_salina.c
+@@ -19,7 +19,6 @@
+ #include "ahci.h"
+ #include "ahci_salina_phy.h"
+ 
+-#define PCI_DEVICE_ID_SPCIE	0x9107
+ 
+ #define SALINA_ICC_DEV_BD	0x01
+ 
+@@ -32,7 +31,7 @@ static int salina_glue_map(struct salina_ahci *sa)
+ {
+ 	struct pci_dev *glue;
+ 
+-	glue = pci_get_device(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SPCIE, NULL);
++	glue = pci_get_device(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_SPCIE, NULL);
+ 	if (!glue)
+ 		return -ENODEV;
+ 
+@@ -83,17 +82,17 @@ static void salina_glue_unmap(void *data)
+ static int salina_pick_bar(u16 devid, u32 chip_id, unsigned int *abar,
+ 			   u32 *port_off)
+ {
+-	if (chip_id != SALINA_CHIP_SALINA && chip_id != SALINA_CHIP_SALINA2)
++	if (chip_id != PS5_SALINA_CHIP_SALINA && chip_id != PS5_SALINA_CHIP_SALINA2)
+ 		return -ENODEV;
+-	if (devid != PCI_DEVICE_ID_AHCI_A && devid != PCI_DEVICE_ID_AHCI_B)
++	if (devid != PCI_DEVICE_ID_SONY_PS5_AHCI_A && devid != PCI_DEVICE_ID_SONY_PS5_AHCI_B)
+ 		return -ENODEV;
+ 
+ 	/* Salina2 SATA0 is a dummy: claim without enabling the function. */
+-	if (devid == PCI_DEVICE_ID_AHCI_A && chip_id == SALINA_CHIP_SALINA2)
++	if (devid == PCI_DEVICE_ID_SONY_PS5_AHCI_A && chip_id == PS5_SALINA_CHIP_SALINA2)
+ 		return 1;
+ 
+ 	*abar = 0;
+-	*port_off = devid == PCI_DEVICE_ID_AHCI_B ? 0x2000 : 0;
++	*port_off = devid == PCI_DEVICE_ID_SONY_PS5_AHCI_B ? 0x2000 : 0;
+ 	return 0;
+ }
+ 
+@@ -312,8 +311,8 @@ static int salina_ahci_resume(struct device *dev)
+ static SIMPLE_DEV_PM_OPS(salina_ahci_pm, salina_ahci_suspend, salina_ahci_resume);
+ 
+ static const struct pci_device_id salina_ahci_tbl[] = {
+-	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_AHCI_A) },
+-	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_AHCI_B) },
++	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_AHCI_A) },
++	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_AHCI_B) },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(pci, salina_ahci_tbl);
+diff --git a/drivers/ata/ahci_salina_phy.h b/drivers/ata/ahci_salina_phy.h
+index 39cc76f39..f09038a10 100644
+--- a/drivers/ata/ahci_salina_phy.h
++++ b/drivers/ata/ahci_salina_phy.h
+@@ -4,15 +4,10 @@
+ 
+ #include <linux/types.h>
+ #include <linux/io.h>
++#include <linux/ps5/ids.h>
+ 
+-#define PCI_DEVICE_ID_AHCI_A	0x9105
+-#define PCI_DEVICE_ID_AHCI_B	0x9106
+-
+-#define SALINA_DEVID_A		0x9105104d
+-#define SALINA_DEVID_B		0x9106104d
+-
+-#define SALINA_CHIP_SALINA	0x110000
+-#define SALINA_CHIP_SALINA2	0x120000
++#define SALINA_DEVID_A		((u32)PCI_DEVICE_ID_SONY_PS5_AHCI_A << 16 | PCI_VENDOR_ID_SONY)
++#define SALINA_DEVID_B		((u32)PCI_DEVICE_ID_SONY_PS5_AHCI_B << 16 | PCI_VENDOR_ID_SONY)
+ 
+ #define SALINA_GLUE_PHY_BASE	0x180000
+ #define SALINA_GLUE_PCS_BASE	0x4000
+diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
+index 8e96e9f45..c21b7736d 100644
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
+@@ -27,6 +27,7 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/jiffies.h>
++#include <linux/ps5/ids.h>
+ #include "btintel.h"
+ #include "btbcm.h"
+ #include "btrtl.h"
+@@ -1099,7 +1100,8 @@ static bool btusb_on_ps5_salina(struct usb_device *udev)
+ 		return false;
+ 
+ 	pdev = to_pci_dev(ctrl);
+-	return pdev->vendor == PCI_VENDOR_ID_SONY && pdev->device == 0x9108;
++	return pdev->vendor == PCI_VENDOR_ID_SONY &&
++	       pdev->device == PCI_DEVICE_ID_SONY_PS5_XHCI;
+ }
+ #else
+ static inline bool btusb_on_ps5_salina(struct usb_device *udev)
+diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
+index e71b854fc..42b827f65 100644
+--- a/drivers/cpufreq/ps5-cpufreq.c
++++ b/drivers/cpufreq/ps5-cpufreq.c
+@@ -471,7 +471,8 @@ static int __init ps5_cpufreq_init(void)
+ 			candidate = true;
+ 	}
+ 	if (candidate) {
+-		pdev = pci_get_device(0x104d, 0x9107, NULL);
++		pdev = pci_get_device(PCI_VENDOR_ID_SONY,
++				      PCI_DEVICE_ID_SONY_PS5_SPCIE, NULL);
+ 		candidate = pdev != NULL;
+ 		pci_dev_put(pdev);
+ 	}
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index 34fd18241..5abb10912 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -2411,7 +2411,8 @@ static int amdgpu_pci_probe(struct pci_dev *pdev,
+ 
+ 		if (!spcie_is_initialized())
+ 			return -EPROBE_DEFER;
+-		supplier = pci_get_device(PCI_VENDOR_ID_SONY, 0x9107, NULL);
++		supplier = pci_get_device(PCI_VENDOR_ID_SONY,
++					  PCI_DEVICE_ID_SONY_PS5_SPCIE, NULL);
+ 		if (!supplier)
+ 			return -EPROBE_DEFER;
+ 		/* Stop GPU/USB-C work before the ICC supplier can be unbound. */
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+index 1bf09196c..eabdae983 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -6073,7 +6073,7 @@ static int gfx_v10_0_oberon_prepare(struct amdgpu_device *adev)
+ 		return 0;
+ 	if (rlc->oberon_cg_blocked)
+ 		return -EIO;
+-	if (adev->pdev->device != 0x13fb || adev->pdev->revision != 0) {
++	if (adev->pdev->device != PS5_GPU_ID_OBERON_13FB || adev->pdev->revision != 0) {
+ 		r = gfx_v10_0_oberon_family_preflight(adev);
+ 		if (r)
+ 			return gfx_v10_0_ps5_cg_fallback(adev, r);
+diff --git a/drivers/gpu/drm/amd/amdgpu/nv.c b/drivers/gpu/drm/amd/amdgpu/nv.c
+index fdd68548e..ee745aced 100644
+--- a/drivers/gpu/drm/amd/amdgpu/nv.c
++++ b/drivers/gpu/drm/amd/amdgpu/nv.c
+@@ -873,7 +873,8 @@ static int nv_common_early_init(struct amdgpu_ip_block *ip_block)
+ 			adev->cg_flags |= AMD_CG_SUPPORT_SDMA_MGCG;
+ 			dev_info(adev->dev, "Oberon SDMA MGCG requested (subject to cg_mask)\n");
+ 			if (ps5_gfx_clock_gating && ps5_gfx_coarse_trial == 10 &&
+-			    ((adev->pdev->device == 0x13fb && adev->pdev->revision == 0) ||
++			    ((adev->pdev->device == PS5_GPU_ID_OBERON_13FB &&
++			      adev->pdev->revision == 0) ||
+ 			     (ps5_gfx_clock_gating_extra_revisions &&
+ 			      ps5_gfx_family_trial))) {
+ 				if ((amdgpu_cg_mask & AMDGPU_OBERON_CG_3D) == AMDGPU_OBERON_CG_3D) {
+diff --git a/drivers/net/ethernet/sony/mts_main.c b/drivers/net/ethernet/sony/mts_main.c
+index 07b50983b..fe9a757c5 100644
+--- a/drivers/net/ethernet/sony/mts_main.c
++++ b/drivers/net/ethernet/sony/mts_main.c
+@@ -23,8 +23,6 @@
+ 
+ #include "mts.h"
+ 
+-#define PCI_DEVICE_ID_GBE	0x9104
+-#define PCI_DEVICE_ID_SPCIE	0x9107
+ 
+ static void gbe_write_mac(struct gbe_priv *p, const u8 *addr)
+ {
+@@ -38,7 +36,7 @@ static int gbe_glue_map(struct gbe_priv *p)
+ {
+ 	struct pci_dev *glue;
+ 
+-	glue = pci_get_device(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SPCIE, NULL);
++	glue = pci_get_device(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_SPCIE, NULL);
+ 	if (!glue)
+ 		return -ENODEV;
+ 
+@@ -1083,7 +1081,7 @@ static void gbe_shutdown(struct pci_dev *pdev)
+ static DEFINE_SIMPLE_DEV_PM_OPS(gbe_pm_ops, gbe_suspend, gbe_resume);
+ 
+ static const struct pci_device_id gbe_pci_tbl[] = {
+-	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_GBE) },
++	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_GBE) },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(pci, gbe_pci_tbl);
+diff --git a/drivers/net/ethernet/sony/mts_phy.c b/drivers/net/ethernet/sony/mts_phy.c
+index b7e948e4a..6bebc78b0 100644
+--- a/drivers/net/ethernet/sony/mts_phy.c
++++ b/drivers/net/ethernet/sony/mts_phy.c
+@@ -392,7 +392,7 @@ static int gbe_phy_static_init(struct gbe_priv *p)
+ 	ret = gbe_cl45_write(p, 0x0238001e, 0x0120);
+ 	if (ret)
+ 		return ret;
+-	if (spcie_get_chip_id() == 0x110000) {
++	if (spcie_get_chip_id() == PS5_SALINA_CHIP_SALINA) {
+ 		ret = gbe_cl45_write(p, 0x0120001e, 0x9014);
+ 		if (ret)
+ 			return ret;
+@@ -450,7 +450,7 @@ static int gbe_phy_static_init(struct gbe_priv *p)
+ 	rev = spcie_get_revision_id();
+ 	netdev_info(p->netdev, "PHY tune: chip=%#x rev=%#x\n", chip, rev);
+ 
+-	if (chip == 0x110000) {
++	if (chip == PS5_SALINA_CHIP_SALINA) {
+ 		if (rev == 0x0100) {
+ 			netdev_info(p->netdev, "PHY tune: path A (0x110100)\n");
+ 			ret = gbe_smi_paged(p, 0x704d, 0x0000, 0x9698);
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index 009a213fa..c97d54957 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -1455,7 +1455,8 @@ static bool mp1_oberon_platform(void)
+ 	}
+ 	if (!candidate)
+ 		return false;
+-	southbridge = pci_get_device(0x104d, 0x9107, NULL);
++	southbridge = pci_get_device(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_SPCIE,
++				     NULL);
+ 	candidate = southbridge != NULL;
+ 	pci_dev_put(southbridge);
+ 	if (!candidate)
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index c31cf28ff..0b57353ee 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -15,7 +15,6 @@
+ #include <linux/pm_wakeup.h>
+ #include <linux/suspend.h>
+ 
+-#define PCI_DEVICE_ID_SPCIE	0x9107
+ #define SPCIE_SUBFUNC_ICC	12
+ #define NUM_IRQS		16
+ 
+@@ -1160,7 +1159,8 @@ static int spcie_init_dev(struct spcie_dev *sdev, int dev_ip)
+ 			writel(7, sdev->pervasive0 + 0x7c18);
+ 			break;
+ 		case 3:
+-			if ((sdev->chip_revision_id & 0xff0000) == 0x110000) {
++			if ((sdev->chip_revision_id & PS5_SALINA_CHIP_MASK) ==
++			    PS5_SALINA_CHIP_SALINA) {
+ 				writel(7, sdev->pervasive0 + 0x74cc);
+ 			} else {
+ 				writel(1, sdev->pervasive0 + 0x74cc);
+@@ -1210,7 +1210,7 @@ static int spcie_init(struct spcie_dev *sdev)
+ 	ret = spcie_init_dev(sdev, 0);
+ 	if (ret)
+ 		return ret;
+-	if ((sdev->chip_revision_id & 0xff0000) == 0x110000) {
++	if ((sdev->chip_revision_id & PS5_SALINA_CHIP_MASK) == PS5_SALINA_CHIP_SALINA) {
+ 		ret = spcie_init_dev(sdev, 1);
+ 		if (ret)
+ 			return ret;
+@@ -1308,10 +1308,10 @@ static int spcie_probe_locked(struct pci_dev *pdev)
+ 
+ 	if ((chip_revision & 0xff000000) == 0x11000000) {
+ 		chip_name = "Salina";
+-		sdev->chip_revision_id = 0x110000;
++		sdev->chip_revision_id = PS5_SALINA_CHIP_SALINA;
+ 	} else if ((chip_revision & 0xff000000) == 0x12000000) {
+ 		chip_name = "Salina2";
+-		sdev->chip_revision_id = 0x120000;
++		sdev->chip_revision_id = PS5_SALINA_CHIP_SALINA2;
+ 	} else {
+ 		return dev_err_probe(&pdev->dev, -ENODEV,
+ 				     "Unsupported SPCIE revision %08x\n", chip_revision);
+@@ -1482,7 +1482,7 @@ static const struct dev_pm_ops spcie_pm_ops = {
+ };
+ 
+ static const struct pci_device_id spcie_ids[] = {
+-	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SPCIE) },
++	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_SPCIE) },
+ 	{ 0, }
+ };
+ MODULE_DEVICE_TABLE(pci, spcie_ids);
+diff --git a/drivers/ps5/tpcie.c b/drivers/ps5/tpcie.c
+index 5f83c04ca..1c0acf162 100644
+--- a/drivers/ps5/tpcie.c
++++ b/drivers/ps5/tpcie.c
+@@ -10,7 +10,6 @@
+ #include <linux/serial_core.h>
+ #include <linux/tty_flip.h>
+ 
+-#define PCI_DEVICE_ID_TPCIE	0x90ec
+ #define TPCIE_SUBFUNC_UART	6
+ #define NUM_IRQS		8
+ 
+@@ -291,7 +290,7 @@ static void tpcie_shutdown(struct pci_dev *pdev)
+ }
+ 
+ static const struct pci_device_id tpcie_ids[] = {
+-	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_TPCIE) },
++	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_TPCIE) },
+ 	{ 0, }
+ };
+ MODULE_DEVICE_TABLE(pci, tpcie_ids);
+diff --git a/drivers/usb/core/hcd-pci.c b/drivers/usb/core/hcd-pci.c
+index 59b7f8e59..46afea7e1 100644
+--- a/drivers/usb/core/hcd-pci.c
++++ b/drivers/usb/core/hcd-pci.c
+@@ -9,6 +9,7 @@
+ #include <linux/suspend.h>
+ #include <linux/usb.h>
+ #include <linux/usb/hcd.h>
++#include <linux/ps5/ids.h>
+ 
+ #include <asm/io.h>
+ #include <asm/irq.h>
+@@ -668,6 +669,7 @@ bool usb_ps5_salina_keep_intr(struct usb_device *udev, pm_message_t msg,
+ 		return false;
+ 
+ 	pdev = to_pci_dev(ctrl);
+-	return pdev->vendor == PCI_VENDOR_ID_SONY && pdev->device == 0x9108;
++	return pdev->vendor == PCI_VENDOR_ID_SONY &&
++	       pdev->device == PCI_DEVICE_ID_SONY_PS5_XHCI;
+ }
+ #endif
+diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
+index d8b7fd5db..188713d8e 100644
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -15,6 +15,7 @@
+ #include <linux/reset.h>
+ #include <linux/suspend.h>
+ #include <linux/bitfield.h>
++#include <linux/ps5/ids.h>
+ 
+ #include "xhci.h"
+ #include "xhci-trace.h"
+@@ -96,8 +97,6 @@
+ #define PCI_DEVICE_ID_ASMEDIA_3042_XHCI			0x3042
+ #define PCI_DEVICE_ID_ASMEDIA_3242_XHCI			0x3242
+ 
+-#define PCI_VENDOR_ID_SONY						0x104d
+-#define PCI_DEVICE_ID_PS5_SALINA_XHCI			0x9108
+ 
+ static const char hcd_name[] = "xhci_hcd";
+ 
+@@ -539,7 +538,7 @@ static void xhci_pci_quirks(struct device *dev, struct xhci_hcd *xhci)
+ 		xhci->quirks |= XHCI_DEFAULT_PM_RUNTIME_ALLOW;
+ 
+ 	if (pdev->vendor == PCI_VENDOR_ID_SONY &&
+-	    pdev->device == PCI_DEVICE_ID_PS5_SALINA_XHCI) {
++	    pdev->device == PCI_DEVICE_ID_SONY_PS5_XHCI) {
+ 		xhci_dbg_trace(xhci, trace_xhci_dbg_init, "%s detected Salina USB PHY setting quirk", __func__);
+ 		xhci->quirks |= XHCI_PS5_SALINA_PHY;
+ 		xhci->quirks |= XHCI_WRITE_64_HI_LO;
+@@ -611,7 +610,7 @@ static int xhci_pci_setup(struct usb_hcd *hcd)
+ 
+ 	if (usb_hcd_is_primary_hcd(hcd) &&
+ 	    pdev->vendor == PCI_VENDOR_ID_SONY &&
+-	    pdev->device == PCI_DEVICE_ID_PS5_SALINA_XHCI) {
++	    pdev->device == PCI_DEVICE_ID_SONY_PS5_XHCI) {
+ 		retval = xhci_salina_init(pdev);
+ 		if (retval)
+ 			return retval;
+@@ -1029,7 +1028,7 @@ static const struct pci_device_id pci_ids[] = {
+ 	/* handle any USB 3.0 xHCI controller */
+ 	{ PCI_DEVICE_CLASS(PCI_CLASS_SERIAL_USB_XHCI, ~0),
+ 	},
+-	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_PS5_SALINA_XHCI) },
++	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_XHCI) },
+ 	{ /* end: all zeroes */ }
+ };
+ MODULE_DEVICE_TABLE(pci, pci_ids);
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index fe57f3780..fb3f218ba 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -313,7 +313,7 @@ static void salina_usb_phy_config_step_4(void)
+ 	xhci_or(0, 0xc100, 0xe);
+ 	xhci_write(0, 0xc12c, 0x7fc0c010);
+ 	xhci_write(0, 0xc200, 0x1548);
+-	if (salina_xhci.revision == 0x110000) {
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
+ 		xhci_write(0, 0xc204, 0x1548);
+ 		xhci_write(0, 0xc208, 0x1548);
+ 	}
+@@ -336,7 +336,7 @@ static int xhci_salina_phy_init(void)
+ 	ret = salina_usb_phy_config_step_1(0);
+ 	if (ret)
+ 		return ret;
+-	if (salina_xhci.revision == 0x110000) {
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
+ 		ret = salina_usb_phy_config_step_1(1);
+ 		if (ret)
+ 			return ret;
+@@ -354,7 +354,7 @@ static int xhci_salina_phy_init(void)
+ 	ret = salina_usb_phy_config_step_2(0);
+ 	if (ret)
+ 		return ret;
+-	if (salina_xhci.revision == 0x110000) {
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
+ 		ret = salina_usb_phy_config_step_2(1);
+ 		if (ret)
+ 			return ret;
+@@ -364,7 +364,7 @@ static int xhci_salina_phy_init(void)
+ 	}
+ 
+ 	salina_usb_phy_config_step_3(0);
+-	if (salina_xhci.revision == 0x110000) {
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
+ 		salina_usb_phy_config_step_3(1);
+ 		salina_usb_phy_config_step_3(2);
+ 	}
+@@ -384,8 +384,8 @@ int xhci_salina_init(struct pci_dev *pdev)
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret,
+ 				     "SPCIE supplier dependency unavailable\n");
+-	if (salina_xhci.revision != 0x110000 &&
+-	    salina_xhci.revision != 0x120000) {
++	if (salina_xhci.revision != PS5_SALINA_CHIP_SALINA &&
++	    salina_xhci.revision != PS5_SALINA_CHIP_SALINA2) {
+ 		dev_warn(&pdev->dev, "PS5 Salina revision unknown %08x\n",
+ 			 salina_xhci.revision);
+ 		return -ENODEV;
+@@ -412,7 +412,7 @@ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us)
+ 	u32 state;
+ 	int ret;
+ 
+-	if (salina_xhci.revision == 0x110000)
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA)
+ 		xhci_bit_unset(0x100000, 0x0, 2);
+ 
+ 	state = readl(&xhci->op_regs->status);
+@@ -442,7 +442,7 @@ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (salina_xhci.revision == 0x110000) {
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
+ 		xhci_bit_toggle(0x100000, 0x0, 1);
+ 		xhci_bit_toggle(0x100000, 0x0, 17);
+ 		xhci_bit_toggle(0x100000, 0x0, 25);
+@@ -455,7 +455,7 @@ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us)
+ 	udelay(10000);
+ 	udelay(10000);
+ 
+-	if (salina_xhci.revision == 0x110000) {
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
+ 		xhci_bit_set(0x100000, 0x0, 2);
+ 		udelay(10000);
+ 		udelay(10000);
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index e9daa48bf..d21b04fc5 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -9,29 +9,13 @@
+ #include <drm/drm_modes.h>
+ #include <linux/notifier.h>
+ #include <linux/ps5/icc.h>
++#include <linux/ps5/ids.h>
+ 
+ struct drm_connector;
+ struct drm_edid;
+ struct device;
+ struct platform_device;
+ 
+-/* PS5 Pro GPU (Viola); Sony's kernel matches both IDs (upstream #66). */
+-static inline bool ps5_is_viola(u16 device)
+-{
+-	return device == 0x13da || device == 0x13dc;
+-}
+-
+-/* Non-Pro PS5 GPU IDs; individual features still check their own IP/firmware. */
+-static inline bool ps5_oberon_gpu_id(u16 device)
+-{
+-	return device == 0x13fb || device == 0x13fc || device == 0x13db;
+-}
+-
+-static inline bool ps5_gpu_id(u16 device)
+-{
+-	return ps5_oberon_gpu_id(device) || ps5_is_viola(device);
+-}
+-
+ struct pci_dev;
+ 
+ struct hdmi_drm_infoframe;
+diff --git a/include/linux/ps5/ids.h b/include/linux/ps5/ids.h
+new file mode 100644
+index 000000000..f4630d678
+--- /dev/null
++++ b/include/linux/ps5/ids.h
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * PS5 hardware identity: the PCI functions, GPU device IDs and southbridge
++ * chip IDs that tell the consoles apart (research handbook §6). Drivers
++ * match on these names instead of repeating the numbers.
++ */
++#ifndef _LINUX_PS5_IDS_H
++#define _LINUX_PS5_IDS_H
++
++#include <linux/pci_ids.h>
++#include <linux/types.h>
++
++/* Southbridge (Salina) functions, PCI vendor Sony. */
++#define PCI_DEVICE_ID_SONY_PS5_STORAGE	0x90eb
++#define PCI_DEVICE_ID_SONY_PS5_TPCIE	0x90ec	/* Titania bridge */
++#define PCI_DEVICE_ID_SONY_PS5_GBE	0x9104
++#define PCI_DEVICE_ID_SONY_PS5_AHCI_A	0x9105
++#define PCI_DEVICE_ID_SONY_PS5_AHCI_B	0x9106
++#define PCI_DEVICE_ID_SONY_PS5_SPCIE	0x9107	/* glue: ICC, pervasive, PHYs */
++#define PCI_DEVICE_ID_SONY_PS5_XHCI	0x9108
++
++/* SoC GPU, PCI vendor AMD/ATI. */
++#define PS5_GPU_ID_OBERON_13FB		0x13fb	/* original */
++#define PS5_GPU_ID_OBERON_13FC		0x13fc	/* revised / Slim */
++#define PS5_GPU_ID_OBERON_13DB		0x13db	/* revised / Slim */
++#define PS5_GPU_ID_VIOLA_13DA		0x13da	/* Pro */
++#define PS5_GPU_ID_VIOLA_13DC		0x13dc	/* Pro */
++
++/* Southbridge chip generation, as SPCIE reports it (bits 23:16). */
++#define PS5_SALINA_CHIP_MASK		0xff0000
++#define PS5_SALINA_CHIP_SALINA		0x110000
++#define PS5_SALINA_CHIP_SALINA2		0x120000
++
++/* PS5 Pro GPU (Viola); Sony's kernel matches both IDs (upstream #66). */
++static inline bool ps5_is_viola(u16 device)
++{
++	return device == PS5_GPU_ID_VIOLA_13DA || device == PS5_GPU_ID_VIOLA_13DC;
++}
++
++/* Non-Pro PS5 GPU IDs; individual features still check their own IP/firmware. */
++static inline bool ps5_oberon_gpu_id(u16 device)
++{
++	return device == PS5_GPU_ID_OBERON_13FB ||
++	       device == PS5_GPU_ID_OBERON_13FC ||
++	       device == PS5_GPU_ID_OBERON_13DB;
++}
++
++static inline bool ps5_gpu_id(u16 device)
++{
++	return ps5_oberon_gpu_id(device) || ps5_is_viola(device);
++}
++
++#endif /* _LINUX_PS5_IDS_H */
