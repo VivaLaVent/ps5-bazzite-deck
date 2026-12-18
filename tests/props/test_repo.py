@@ -93,7 +93,7 @@ class ModuleOptions(unittest.TestCase):
     def defined(self):
         out = set()
         series = re.findall(r"^([^#\s]+\.patch)", read("kernel/patches/series"), re.M)
-        for p in ["base/linux.patch"] + [f"patches/{p}" for p in series]:
+        for p in [f"patches/{p}" for p in series]:
             for name in re.findall(r"^\+.*module_param(?:_named|_cb|_array)?\(\s*(\w+)", read(f"kernel/{p}"), re.M):
                 out.add(name)
         return out

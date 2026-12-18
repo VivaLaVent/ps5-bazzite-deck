@@ -11,32 +11,20 @@ mapfile -t old < <(rpm -qa --qf '%{NAME}\n' |
 [ ${#old[@]} -eq 0 ] || rpm -e --nodeps --noscripts "${old[@]}"
 rm -rf /usr/lib/modules/*
 
-# /usr/local links to /var/usrlocal; the RPM's %post would build an initrd into /boot/efi
+# the kernel package keeps everything in /usr/lib/modules/<kver> (its %post, depmod, runs with the initramfs below).
+# A package from v3.5.12 or older, still pinned in pins.env, put the kernel in /boot and also carried the Wi-Fi and
+# Bluetooth helpers that are in features/ now (into /usr/local, which links to /var/usrlocal): those copies go.
 mkdir -p /var/usrlocal/bin /var/usrlocal/sbin
 rpm -i --nodeps --noscripts --nosignature --replacefiles "$CTX"/kernel/linux-ps5-*.rpm
 KVER=$(ls /usr/lib/modules)
 [ "$(echo "$KVER" | wc -l)" = 1 ] || { echo "expected one kernel, got: $KVER"; exit 1; }
-
-mv "/boot/vmlinuz-$KVER" "/usr/lib/modules/$KVER/vmlinuz"
-mv "/boot/config-$KVER" "/usr/lib/modules/$KVER/config"
-mv "/boot/System.map-$KVER" "/usr/lib/modules/$KVER/System.map"
-
-for f in /var/usrlocal/sbin/ps5-*; do
-    [ -e "$f" ] && mv "$f" /usr/bin/
+for f in vmlinuz config System.map; do
+    [ ! -f "/boot/$f-$KVER" ] || mv "/boot/$f-$KVER" "/usr/lib/modules/$KVER/$f"
 done
-sed -i 's#/usr/local/sbin/#/usr/bin/#g' /etc/systemd/system/ps5-stage-firmware.service /etc/systemd/system/ps5-bt-quiet.service
-# the loader's dumps come in the initrd as /run/ps5 (ps5-dumps), laid out like the boot partition: looked at first
-sed -i 's#for d in /efi /boot/efi /boot; do#for d in /run/ps5 /efi /boot/efi /boot; do#' /usr/bin/ps5-stage-firmware
-grep -q 'for d in /run/ps5 /efi' /usr/bin/ps5-stage-firmware || { echo "ps5-stage-firmware: /run/ps5 not added"; exit 1; }
-# IW620: the driver's own regulatory defaults (ignore the AP's country, no beacon hints), not the kernel package's
-# country following, which can leave a network on a channel outside the world domain unlisted
-sed -i '/^# Follow the AP country/d; /^options moal country_ie_ignore=0 beacon_hints=0$/d' /etc/modprobe.d/moal.conf
-! grep -qE 'country_ie_ignore|beacon_hints' /etc/modprobe.d/moal.conf || { echo "moal.conf: country options still set"; exit 1; }
-# writes to /usr/lib/firmware, read-only here; the loader appends the PS5 Pro GPU firmware to the initrd
-rm -f /etc/systemd/system/ps5-stage-gpu-firmware.service /etc/systemd/system/multi-user.target.wants/ps5-stage-gpu-firmware.service \
-      /usr/bin/ps5-stage-gpu-firmware
-# an RPM built from patches that carry upstream's pairing importer enables it as is; ps5-bt-import gates it here
-rm -f /etc/systemd/system/bluetooth.service.wants/ps5-bt-sync.service
+[ -f "/usr/lib/modules/$KVER/vmlinuz" ] || { echo "the kernel package has no vmlinuz for $KVER"; exit 1; }
+rm -f /var/usrlocal/sbin/ps5-* /etc/modules-load.d/moal \
+      /etc/systemd/system/ps5-stage-gpu-firmware.service /etc/systemd/system/*.wants/ps5-stage-gpu-firmware.service \
+      /etc/systemd/system/bluetooth.service.wants/ps5-bt-sync.service
 
 # out-of-tree modules built for this kernel (kmods/modules.list): Bazzite's own went with its kernel.
 # Their udev rules, options and user-space parts come with Bazzite's packages, which are not kmod-*.

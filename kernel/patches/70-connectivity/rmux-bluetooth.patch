@@ -1,0 +1,131 @@
+From: rmux <armandas.kvietkus@proton.me>
+Date: Tue, 3 Nov 2026 15:30:28 +0100
+Subject: [PATCH] PS5: rmux's base: Bluetooth core
+
+Part of rmux's PS5 patch set (ps5-linux-patches, branch shitshow, commit 8de2aff; see
+kernel/base/PROVENANCE.md), unchanged: these files' sections of its linux.patch, byte for byte.
+btusb.c, vcn_v2_0.c, amdgpu_dm.c, amdgpu_dm_connector.c and xhci-ring.c are not in the base
+patches: 00-base/ps5-rmux.patch carries his change to them, re-anchored for Linux 7.3.9.
+
+Added lines by author in that repository's history: Maitreya25 34, rmux 11.
+
+Files:
+  include/net/bluetooth/hci.h
+  include/net/bluetooth/hci_core.h
+  net/bluetooth/hci_sync.c
+  net/bluetooth/hidp/core.c
+  net/bluetooth/l2cap_core.c
+---
+diff --git a/include/net/bluetooth/hci.h b/include/net/bluetooth/hci.h
+index 1641d879dbda..8acfe1dc3407 100644
+--- a/include/net/bluetooth/hci.h
++++ b/include/net/bluetooth/hci.h
+@@ -306,6 +306,22 @@ enum {
+ 	 */
+ 	HCI_QUIRK_BROKEN_SET_RPA_TIMEOUT,
+ 
++	/* When this quirk is set, the HCI_OP_LE_SET_DEFAULT_PHY command is
++	* skipped during initialization. This is required for controllers
++	* which advertise the command but reject the default 1M PHY request.
++	*
++	* This quirk can be set before hci_register_dev is called.
++	*/
++	HCI_QUIRK_BROKEN_SET_DEFAULT_PHY,
++
++	/* When this quirk is set, the HCI_OP_READ_LOCAL_NAME command is
++	* skipped during initialization. This is required for controllers
++	* which become unstable when queried for the local name.
++	*
++	* This quirk can be set before hci_register_dev is called.
++	*/
++	HCI_QUIRK_BROKEN_READ_LOCAL_NAME,
++
+ 	/*
+ 	 * When this quirk is set, the HCI_OP_LE_EXT_CREATE_CONN command is
+ 	 * disabled. This is required for the Actions Semiconductor ATS2851
+diff --git a/include/net/bluetooth/hci_core.h b/include/net/bluetooth/hci_core.h
+index fa2a367731b5..c6a0a52513a4 100644
+--- a/include/net/bluetooth/hci_core.h
++++ b/include/net/bluetooth/hci_core.h
+@@ -2043,7 +2043,9 @@ void hci_conn_del_sysfs(struct hci_conn *conn);
+ #define use_ext_conn(dev) (((dev)->commands[37] & 0x80) && \
+ 	!hci_test_quirk((dev), HCI_QUIRK_BROKEN_EXT_CREATE_CONN))
+ /* Extended advertising support */
+-#define ext_adv_capable(dev) (((dev)->le_features[1] & HCI_LE_EXT_ADV))
++/* Legacy LE connection commands cannot be mixed with extended advertising. */
++#define ext_adv_capable(dev) (((dev)->le_features[1] & HCI_LE_EXT_ADV) && \
++	!hci_test_quirk((dev), HCI_QUIRK_BROKEN_EXT_CREATE_CONN))
+ 
+ /* Maximum advertising length */
+ #define max_adv_len(dev) \
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+index a92a81846e9d..65725be44a9d 100644
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -3926,6 +3926,9 @@ static int hci_read_dev_class_sync(struct hci_dev *hdev)
+ /* Read Local Name */
+ static int hci_read_local_name_sync(struct hci_dev *hdev)
+ {
++	if (hci_test_quirk(hdev, HCI_QUIRK_BROKEN_READ_LOCAL_NAME))
++		return 0;
++
+ 	return __hci_cmd_sync_status(hdev, HCI_OP_READ_LOCAL_NAME,
+ 				     0, NULL, HCI_CMD_TIMEOUT);
+ }
+@@ -5115,6 +5118,12 @@ static int hci_le_set_default_phy_sync(struct hci_dev *hdev)
+ {
+ 	struct hci_cp_le_set_default_phy cp;
+ 
++	if (hci_test_quirk(hdev, HCI_QUIRK_BROKEN_SET_DEFAULT_PHY)) {
++		hdev->le_tx_def_phys = HCI_LE_SET_PHY_1M;
++		hdev->le_rx_def_phys = HCI_LE_SET_PHY_1M;
++		return 0;
++	}
++
+ 	if (!(hdev->commands[35] & 0x20)) {
+ 		/* If the command is not supported it means only 1M PHY is
+ 		 * supported.
+diff --git a/net/bluetooth/hidp/core.c b/net/bluetooth/hidp/core.c
+index f5bdf9f1ca63..f7ce9c4e74fd 100644
+--- a/net/bluetooth/hidp/core.c
++++ b/net/bluetooth/hidp/core.c
+@@ -639,6 +639,8 @@ static int hidp_send_frame(struct socket *sock, unsigned char *data, int len)
+ 		return 0;
+ 
+ 	memset(&msg, 0, sizeof(msg));
++	/* Keep receiving input when the transmit socket is full. */
++	msg.msg_flags = MSG_DONTWAIT;
+ 
+ 	return kernel_sendmsg(sock, &msg, &iv, 1, len);
+ }
+diff --git a/net/bluetooth/l2cap_core.c b/net/bluetooth/l2cap_core.c
+index d87d2dfbce68..5206a7ce4beb 100644
+--- a/net/bluetooth/l2cap_core.c
++++ b/net/bluetooth/l2cap_core.c
+@@ -4129,8 +4129,22 @@ static void l2cap_connect(struct l2cap_conn *conn, struct l2cap_cmd_hdr *cmd,
+ 
+ 	l2cap_chan_lock(pchan);
+ 
+-	/* Check if the ACL is secure enough (if not SDP) */
++	/* Check if the ACL is secure enough (if not SDP).
++	 *
++	 * Some controllers (PS5 MediaTek 0e8d:3603) deliver the remote's
++	 * L2CAP Connection Request on the bulk endpoint before the Encryption
++	 * Change event arrives on the interrupt endpoint. If a link key has
++	 * already been handed over, encryption is on its way: answer
++	 * "pending" and let l2cap_security_cfm() finish (or block) the
++	 * channel once the link is actually encrypted.
++	 */
+ 	if (psm != cpu_to_le16(L2CAP_PSM_SDP) &&
++	    !test_bit(HCI_CONN_ENCRYPT, &conn->hcon->flags) &&
++	    conn->hcon->key_type != 0xff &&
++	    (conn->info_state & L2CAP_INFO_FEAT_MASK_REQ_DONE)) {
++		BT_DBG("conn %p encryption pending, deferring psm 0x%2.2x",
++		       conn, __le16_to_cpu(psm));
++	} else if (psm != cpu_to_le16(L2CAP_PSM_SDP) &&
+ 	    (!hci_conn_check_link_mode(conn->hcon) ||
+ 	    !l2cap_check_enc_key_size(conn->hcon, pchan))) {
+ 		conn->disc_reason = HCI_ERROR_AUTH_FAILURE;
+-- 
+2.43.0
+

@@ -10,8 +10,8 @@ The kernel patches build on work from these projects, which keep their own
 copyright and credit:
 
 - the Linux kernel: https://kernel.org
-- rmux's ps5-linux-patches (withdrawn November 2026), kept unchanged in
-  [base/](base/PROVENANCE.md)
+- rmux's ps5-linux-patches (withdrawn November 2026), kept unchanged in the
+  `rmux-*.patch` files of the series ([base/PROVENANCE.md](base/PROVENANCE.md))
 - ps5-linux/ps5-linux-patches: https://github.com/ps5-linux/ps5-linux-patches
 
 Each patch's header names where its changes came from.
