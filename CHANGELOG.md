@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.12] – unreleased
+## [v3.5.12] – 2026-12-18
 Pre-release on top of v3.5.11. Reuses v3.5.10's loader; the kernel and image are v3.5.11's with #204 and #206 to #209.
 - TMR fallback (Delta, #206; `ps5-tmr-reclaim.patch`): without a validated HPSM table the conservative fallback no longer reserves 0x00100000-0x00ffffff on base/Slim. That emptied ZONE_DMA, GFP_DMA allocations failed and moal/wlan_pcie failed to probe with -14 (chokfeng, 4.50, where no table is found). A validated table still reserves any TMR below 16 MiB
 - Ariel USB power (#209, fixes #205): USB devices with a HID interface (`ID_USB_INTERFACES` class 03) skip the 2 s autosuspend from #200. A 2.4 GHz mouse receiver timed out after 2 to 3 s and a mouse behind a KVM stopped working. Delta's device-specific Emtec media polling override is gone (#204)
