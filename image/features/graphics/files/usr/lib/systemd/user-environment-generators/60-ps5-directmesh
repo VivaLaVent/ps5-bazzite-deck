@@ -7,5 +7,5 @@ ICD=/usr/share/directmesh/icd.d/radeon_icd.x86_64.json
 [ ! -e /etc/ps5-bazzite-deck/directmesh-off ] || exit 0
 [ -f "$ICD" ] || exit 0
 . "${PS5_LIB:-/usr/libexec/ps5}/model.sh"
-ps5_is_oberon || exit 0
+ps5_has directmesh || exit 0
 echo "VK_DRIVER_FILES=$ICD:/usr/share/vulkan/icd.d/radeon_icd.i686.json"

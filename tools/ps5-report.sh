@@ -552,6 +552,7 @@ if [ -d "$V" ]; then
 else
   echo "VARIANT: kernel without /sys/firmware/ps5 | gpu=${GPU:-?} cpu_model=$(grep -m1 '^model[[:space:]]*:' /proc/cpuinfo | awk '{printf "0x%02x", $3}') | $(uname -r)"
 fi
+echo "  model targets: $(systemctl list-dependencies --plain --no-pager ps5-console.target 2>/dev/null | grep -o 'ps5-[a-z]*\.target' | grep -v console | tr '\n' ' ')"
 echo "  SoC and Sony functions (bus 0x20 and 0x40):"
 lspci -n 2>/dev/null | awk '$1 ~ /^(0000:)?(20|40):/ {printf "    %s %s\n", $1, $3}'
 k | grep -E 'ps5_tmr|TMR' | grep -E 'table at|protected|reclaim:' | last 12

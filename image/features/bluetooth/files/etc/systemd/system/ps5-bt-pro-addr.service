@@ -9,4 +9,4 @@ Type=oneshot
 ExecStart=/usr/bin/ps5-bt-pro-addr
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=ps5-pro.target

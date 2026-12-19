@@ -1,3 +1,5 @@
 # Run the Bluetooth address and "connectable" services every time the adapter appears
 # (at boot and after the driver re-initialises it), not only once per boot.
-ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="ps5-bt-pro-addr.service ps5-bt-connectable.service"
+# The Linux-only address is for the Pro's MediaTek chip (0e8d:3605) only.
+ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="ps5-bt-connectable.service"
+ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci0", ATTRS{idVendor}=="0e8d", ATTRS{idProduct}=="3605", ENV{SYSTEMD_WANTS}+="ps5-bt-pro-addr.service"

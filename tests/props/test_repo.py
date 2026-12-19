@@ -59,15 +59,67 @@ class GpuIds(unittest.TestCase):
         self.assertEqual(self.model_ids("original") | self.model_ids("revised"), mesa, "Oberon in model.sh")
         for path in ("image/features/graphics/files/usr/lib/systemd/user-environment-generators/60-ps5-directmesh",
                      "image/features/graphics/files/usr/bin/ps5-directmesh"):
-            self.assertIn("ps5_is_oberon", read(path), path)
+            self.assertIn("ps5_has directmesh", read(path), path)
 
     def test_pro(self):
         self.assertEqual(self.model_ids("pro"), {"13da", "13dc"}, "the Pro is 13da and 13dc")
-        for path in ("image/features/power/files/usr/bin/ps5-perf", "image/features/install/files/usr/bin/ps5-first-boot",
-                     "image/features/bluetooth/files/usr/bin/ps5-bt-address"):
-            self.assertIn("ps5_is_pro", read(path), path)
+        self.assertIn("ps5_is_pro", read("image/features/install/files/usr/bin/ps5-first-boot"))
+        self.assertIn("ps5_has firmware_cpu_boost", read("image/features/power/files/usr/bin/ps5-perf"))
+        self.assertIn("ps5_has linux_bt_address", read("image/features/bluetooth/files/usr/bin/ps5-bt-address"))
+        self.assertIn("WantedBy=ps5-pro.target",
+                      read("image/features/bluetooth/files/etc/systemd/system/ps5-bt-pro-addr.service"))
         self.assertRegex(read("tools/ps5-report.sh"), r"13d\[ac\]", "ps5-report: the Pro is 13da and 13dc")
         self.assertIn("/sys/firmware/ps5/model", read("tools/ps5-report.sh"), "ps5-report: the kernel's answer first")
+
+    LIB = "image/features/base/files/usr/libexec/ps5"
+    GENERATOR = "image/features/base/files/usr/lib/systemd/system-generators/ps5-model-generator"
+    TARGETS = "image/features/base/files/usr/lib/systemd/system"
+
+    def generated(self, model):
+        """What ps5-model-generator makes ps5-console.target want on a console the kernel calls this model."""
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as out:
+            if model:
+                os.makedirs(root + "/sys/firmware/ps5")
+                with open(root + "/sys/firmware/ps5/model", "w", encoding="utf-8") as f:
+                    f.write(model + "\n")
+            subprocess.run(["sh", repo_file(self.GENERATOR), out, out, out], check=True, timeout=10,
+                           env={"PS5_ROOT": root, "PS5_LIB": repo_file(self.LIB), "PATH": os.environ["PATH"]})
+            self.assertEqual(os.listdir(out + "/multi-user.target.wants"), ["ps5-console.target"])
+            wants = out + "/ps5-console.target.wants"
+            return sorted(os.listdir(wants)) if os.path.isdir(wants) else []
+
+    def test_generator(self):
+        """Each console gets its own targets and no other model's: a Pro-only unit never starts on an original."""
+        self.assertEqual(self.generated("original"), ["ps5-oberon.target", "ps5-original.target"])
+        self.assertEqual(self.generated("revised"), ["ps5-oberon.target", "ps5-revised.target"])
+        self.assertEqual(self.generated("pro"), ["ps5-pro.target"])
+        self.assertEqual(self.generated("unknown"), [])
+        self.assertEqual(self.generated(None), [], "no kernel answer and no GPU: nothing model-specific")
+
+    def test_unit_targets(self):
+        """A unit wanted by a model target names one that exists."""
+        targets = set(os.listdir(repo_file(self.TARGETS)))
+        for path in glob.glob(repo_file("image/features/*/files/**/*.service"), recursive=True):
+            for t in re.findall(r"^WantedBy=.*?(ps5-[a-z]+\.target)", read(os.path.relpath(path, repo_file("."))), re.M):
+                self.assertIn(t, targets, path)
+
+    def test_model_conf(self):
+        """Every model lists the same features, an unknown console has none, and every ps5_has name exists."""
+        confs = {}
+        for m in ("original", "revised", "pro", "unknown"):
+            text = read(f"{self.LIB}/models/{m}.conf")
+            lines = [l for l in text.splitlines() if l and not l.startswith("#")]
+            for l in lines:
+                self.assertRegex(l, r"^[a-z_]+=[01]$", m)
+            confs[m] = dict(l.split("=") for l in lines)
+        self.assertEqual({frozenset(c) for c in confs.values()}.__len__(), 1, "the same names in every model")
+        self.assertEqual(set(confs["unknown"].values()), {"0"})
+        used = set()
+        for path in glob.glob(repo_file("image/features/*/files/**/*"), recursive=True):
+            if os.path.isfile(path) and "/libexec/ps5/" not in path:
+                used |= set(re.findall(r"ps5_has ([a-z_]+)", open(path, encoding="utf-8", errors="replace").read()))
+        self.assertTrue(used)
+        self.assertLessEqual(used, set(confs["original"]))
 
     def test_kernel_agrees(self):
         """One mapping of GPU IDs to models: the kernel's ps5_identity() and model.sh's fallback say the same."""

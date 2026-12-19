@@ -5,7 +5,7 @@
 OFF=/etc/ps5-bazzite-deck/bt-address-off
 ON=/etc/ps5-bazzite-deck/bt-address-on
 . "${PS5_LIB:-/usr/libexec/ps5}/model.sh"
-pro() { ps5_is_pro; }
+pro() { ps5_has linux_bt_address; }
 is_on() { pro && [ ! -e "$OFF" ]; }
 case "$1" in
     on|off) pro || { echo "the Linux-only Bluetooth address is only for the PS5 Pro; this console shares the PS5 system's pairing"; exit 1; } ;;

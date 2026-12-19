@@ -5,7 +5,7 @@
 ICD=/usr/share/directmesh/icd.d/radeon_icd.x86_64.json
 OFF=/etc/ps5-bazzite-deck/directmesh-off
 . "${PS5_LIB:-/usr/libexec/ps5}/model.sh"
-usable() { [ -f "$ICD" ] && ps5_is_oberon; }
+usable() { [ -f "$ICD" ] && ps5_has directmesh; }
 case "$1" in
     on)     sudo rm -f "$OFF" && echo "DirectMesh on for the whole session: restart to apply"; exit ;;
     off)    sudo mkdir -p "${OFF%/*}" && sudo touch "$OFF" && echo "DirectMesh off, the system driver everywhere: restart to apply"; exit ;;
