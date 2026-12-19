@@ -1,0 +1,5 @@
+[Unit]
+Description=PS5: the units for this console's model
+Documentation=file:///usr/libexec/ps5/model.sh
+# Pulled in by ps5-model-generator, which also adds the target of the model it finds:
+# ps5-original.target, ps5-revised.target or ps5-pro.target, and ps5-oberon.target for the first two.

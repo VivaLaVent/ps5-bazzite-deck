@@ -1,0 +1,15 @@
+#!/bin/sh
+# Which PS5 this is, as systemd targets: multi-user.target wants ps5-console.target, which wants the model's own
+# target (ps5-original, ps5-revised or ps5-pro) and ps5-oberon.target on an original or revised console. A unit that
+# is only for some consoles says WantedBy=ps5-pro.target (or another of them) and never starts on the others.
+# Nothing for a model the kernel doesn't know: only units for every console start.
+# Arguments: the generator output directories (systemd.generator(7)); only the first is used.
+OUT=${1:?usage: ps5-model-generator DIR}
+. "${PS5_LIB:-/usr/libexec/ps5}/model.sh"
+want() { mkdir -p "$OUT/$1.wants" && ln -sf "/usr/lib/systemd/system/$2" "$OUT/$1.wants/$2"; }
+want multi-user.target ps5-console.target
+case "$(ps5_model)" in
+    original|revised|pro) want ps5-console.target "ps5-$(ps5_model).target" ;;
+esac
+if ps5_is_oberon; then want ps5-console.target ps5-oberon.target; fi
+exit 0

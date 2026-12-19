@@ -1,13 +1,22 @@
 # Image features
 
 The PS5 files of the image, one folder per feature. `build_files/build.sh` copies each `files/` over the image's
-`/` and enables the units listed in `units`. One image serves every console: a file that only matters on some models
-checks the model when it runs, with `/usr/libexec/ps5/model.sh` (`ps5_model`, `ps5_is_oberon`, `ps5_is_pro`), which
-reads the kernel's `/sys/firmware/ps5` and falls back to the GPU's PCI ID on older kernels.
+`/` and enables the units listed in `units`. One image serves every console, and it knows which one it runs on from the
+kernel's `/sys/firmware/ps5` (the GPU's PCI ID on older kernels), through `/usr/libexec/ps5/model.sh`:
+
+- **A unit for some models only** says so in its `[Install]` section: `WantedBy=ps5-pro.target`, `ps5-original.target`,
+  `ps5-revised.target` or `ps5-oberon.target` (original and revised). At boot `ps5-model-generator` makes
+  `ps5-console.target` pull in the targets of this console only, so the unit never starts on the others
+  (`systemctl list-dependencies ps5-console.target` shows them). A unit for every console keeps its usual target.
+- **A script that behaves differently per model** asks `ps5_has <name>`, and the difference is written once, in
+  `base/files/usr/libexec/ps5/models/<model>.conf` (`original`, `revised`, `pro`, `unknown`). `ps5_is_oberon` and
+  `ps5_is_pro` stay for what is about the model itself, such as a one-time fix for the Pro.
+- **A chip that differs** (IW620 or MediaTek wireless, a Bluetooth chip) is matched on its own ID, in udev rules or the
+  script: that is a part, not a console model.
 
 | Feature | What it does | Models |
 |---|---|---|
-| `base` | the model library, rescue and emergency shells, firmware staging order, sshd and extra gettys | all |
+| `base` | the model library, the model targets and their generator, the per-model differences (`models/`), rescue and emergency shells, firmware staging order, sshd and extra gettys | all |
 | `boot` | the boot partition (`/boot/efi`, `/dev/ps5-boot`), kernel arguments and their restore, the initramfs modules (loader dumps, ostree path, rollback), boot success marker | all |
 | `updates` | bootc sync to the boot partition, Steam's OS update channel, the image signing key | all |
 | `install` | first boot settings, root partition growth, swap file, SELinux relabel | all (Pro: old GPU limit removed once) |

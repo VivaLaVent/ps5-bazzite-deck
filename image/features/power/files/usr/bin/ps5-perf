@@ -1,14 +1,14 @@
 #!/bin/sh
 # Oberon-specific runtime policy; keep existing image/Pro actions intact.
 . "${PS5_LIB:-/usr/libexec/ps5}/model.sh"
-is_pro() { ps5_is_pro; }
+is_pro() { ps5_has firmware_cpu_boost; }
 oberon_interface() {
     # Preserve checked dispatch when Oberon support is faulted.
     ! is_pro || return 1
     case "$(cat /sys/module/mp1/parameters/oberon_supported 2>/dev/null)" in
         Y) return 0 ;;
         N) grep -qw oberon /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors 2>/dev/null ||
-           ps5_is_oberon ;;
+           ps5_has oberon_power ;;
         *) return 1 ;;
     esac
 }

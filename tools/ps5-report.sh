@@ -552,6 +552,7 @@ if [ -d "$V" ]; then
 else
   echo "VARIANT: kernel without /sys/firmware/ps5 | gpu=${GPU:-?} cpu_model=$(grep -m1 '^model[[:space:]]*:' /proc/cpuinfo | awk '{printf "0x%02x", $3}') | $(uname -r)"
 fi
+echo "  model targets: $(systemctl list-dependencies --plain --no-pager ps5-console.target 2>/dev/null | grep -o 'ps5-[a-z]*\.target' | grep -v console | tr '\n' ' ')"
 echo "  SoC and Sony functions (bus 0x20 and 0x40):"
 lspci -n 2>/dev/null | awk '$1 ~ /^(0000:)?(20|40):/ {printf "    %s %s\n", $1, $3}'
 k | grep -E 'ps5_tmr|TMR' | grep -E 'table at|protected|reclaim:' | last 12
@@ -562,7 +563,11 @@ echo "  machine checks logged this boot: $MCE"
 echo; echo "=== Bluetooth"
 btmgmt info 2>/dev/null | grep -m2 -e 'addr ' -e 'current settings' | sed 's/^\s*/  /'
 for u in ps5-bt-pro-addr ps5-bt-import ps5-bt-revive; do
-  s=$(systemctl is-active "$u" 2>/dev/null); [ "$s" = inactive ] && s=$(systemctl show -p Result --value "$u" 2>/dev/null)
+  s=$(systemctl is-active "$u" 2>/dev/null)
+  if [ "$s" = inactive ]; then
+    if [ "$(systemctl show -p ExecMainStartTimestampMonotonic --value "$u" 2>/dev/null)" = 0 ]; then s="not run this boot"
+    else s=$(systemctl show -p Result --value "$u" 2>/dev/null); fi
+  fi
   echo "  $u: $s"; journalctl -b -u "$u" --no-pager -o cat 2>/dev/null | tail -3 | sed 's/^/    /'
 done
 echo "  kernel: $(k | grep -c -i 'tx timeout') command timeouts"
