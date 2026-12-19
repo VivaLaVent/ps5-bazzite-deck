@@ -1,0 +1,586 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:16:20 +0000
+Subject: [PATCH] PS5: platform: clean up rmux's core hooks
+
+Cleanup of the platform part of rmux's base. No change in what the kernel does, except freeing the Titania
+UART's tty port when its setup fails.
+
+- scripts/setlocalversion: drop the early return that switched off version suffixes; the build passes
+  LOCALVERSION= instead, the supported way to get no "+".
+- arch/x86/pci/common.c: one helper for the indirect config window instead of two copies; its lock is
+  ps5_sfc_lock, not a second "pci_lock"; registers named in <linux/ps5/ids.h>. Same accesses, same order.
+- i8253, pci/irq.c, pci/probe.c: IS_ENABLED(CONFIG_X86_PS5) instead of an #ifdef'd return in front of
+  unreachable code; the ARI walk limit and the bridge ID named in <linux/ps5/ids.h>.
+- drivers/ps5/svm.c: svm_execute_guest()/svm_run_guest() become ps5_svm_*, out of KVM's namespace, exported
+  GPL-only, with a comment on what they are for.
+- drivers/ps5/tpcie.c: UART registers named in <linux/ps5/titania.h>; tpcie_config_msi spelled right;
+  const tty operations; the tty port freed on the error paths.
+- dmi_set_system_info() exported GPL-only; mp1_boost_exit(), declared but never defined, removed; an empty
+  #ifdef in acpi/boot.c removed.
+
+diff --git a/arch/x86/kernel/acpi/boot.c b/arch/x86/kernel/acpi/boot.c
+index 177b8ef55..927810679 100644
+--- a/arch/x86/kernel/acpi/boot.c
++++ b/arch/x86/kernel/acpi/boot.c
+@@ -33,8 +33,6 @@
+ #include <asm/e820/api.h>
+ #include <asm/irqdomain.h>
+ #include <asm/pci_x86.h>
+-#ifdef CONFIG_PCI_DIRECT
+-#endif
+ #include <asm/io_apic.h>
+ #include <asm/apic.h>
+ #include <asm/io.h>
+diff --git a/arch/x86/kernel/i8253.c b/arch/x86/kernel/i8253.c
+index 5bfa788fe..72a3d1179 100644
+--- a/arch/x86/kernel/i8253.c
++++ b/arch/x86/kernel/i8253.c
+@@ -31,10 +31,9 @@ struct clock_event_device *global_clock_event;
+  */
+ static bool __init use_pit(void)
+ {
+-#ifdef CONFIG_X86_PS5
+-	/* PIT is not available. */
+-	return false;
+-#endif
++	/* The PS5 has no PIT. */
++	if (IS_ENABLED(CONFIG_X86_PS5))
++		return false;
+ 
+ 	if (!boot_cpu_has(X86_FEATURE_TSC))
+ 		return true;
+diff --git a/arch/x86/pci/common.c b/arch/x86/pci/common.c
+index e6a7e585e..4f18c6ba4 100644
+--- a/arch/x86/pci/common.c
++++ b/arch/x86/pci/common.c
+@@ -12,6 +12,7 @@
+ #include <linux/init.h>
+ #include <linux/dmi.h>
+ #include <linux/slab.h>
++#include <linux/ps5/ids.h>
+ 
+ #include <asm/acpi.h>
+ #include <asm/segment.h>
+@@ -58,79 +59,72 @@ int raw_pci_write(unsigned int domain, unsigned int bus, unsigned int devfn,
+ }
+ 
+ #ifdef CONFIG_X86_PS5
+-static DEFINE_RAW_SPINLOCK(pci_lock);
++/* Serializes the PS5 indirect config window (<linux/ps5/ids.h>). */
++static DEFINE_RAW_SPINLOCK(ps5_sfc_lock);
+ 
+-static int sfc_read(unsigned int domain, unsigned int bus, unsigned int rid,
+-						int reg, int len, u32 *val)
++/* Point the window at register reg of function rid; *window is where to access it. */
++static int ps5_sfc_select(unsigned int domain, unsigned int bus, unsigned int rid,
++			  int reg, int *window)
+ {
+-	int busno;
+-	int slot;
+-	int func;
++	unsigned int busno = (rid >> 8) & 0xff;
++	unsigned int slot = (rid & 0xff) >> 3;
++	unsigned int func = rid & 0x07;
++	unsigned int sel, addr, mode, target;
+ 	int ret;
+ 
+-	*val = ~0U;
+-	busno = (rid >> 8) & 0xff;
+-	slot = (rid & 0xff) >> 3;
+-	func = rid & 0x07;
+-
+ 	if (busno == 0 || busno == 32) {
+-		ret = raw_pci_write(domain, bus, 0, 0xd90, 4, 4);
+-		if (ret)
+-			return ret;
+-		ret = raw_pci_write(domain, bus, 0, 0xd80, 4, (32 << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
+-		if (ret)
+-			return ret;
+-		ret = raw_pci_read(domain, bus, 0, (reg & 0x7f) | 0xf80, len, val);
+-		if (ret)
+-			*val = ~0U;
+-		return ret;
++		sel = PS5_SFC_B_SELECT;
++		addr = PS5_SFC_B_ADDR;
++		*window = PS5_SFC_B_WINDOW;
++		mode = 4;
++		target = 32;
+ 	} else if (busno < 32) {
+-		ret = raw_pci_write(domain, bus, 0, 0xd10, 4, busno == 1 ? 4 : 5);
+-		if (ret)
+-			return ret;
+-		ret = raw_pci_write(domain, bus, 0, 0xd00, 4, (busno << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
+-		if (ret)
+-			return ret;
+-		ret = raw_pci_read(domain, bus, 0, (reg & 0x7f) | 0xf00, len, val);
+-		if (ret)
+-			*val = ~0U;
+-		return ret;
++		sel = PS5_SFC_A_SELECT;
++		addr = PS5_SFC_A_ADDR;
++		*window = PS5_SFC_A_WINDOW;
++		mode = busno == 1 ? 4 : 5;
++		target = busno;
+ 	} else {
+ 		return -EINVAL;
+ 	}
++
++	ret = raw_pci_write(domain, bus, 0, sel, 4, mode);
++	if (ret)
++		return ret;
++	ret = raw_pci_write(domain, bus, 0, addr, 4,
++			    (target << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
++	if (ret)
++		return ret;
++	*window |= reg & 0x7f;
++	return 0;
+ }
+ 
+-static int sfc_write(unsigned int domain, unsigned int bus, unsigned int rid,
+-						int reg, int len, u32 val)
++static int ps5_sfc_read(unsigned int domain, unsigned int bus, unsigned int rid,
++			int reg, int len, u32 *val)
+ {
+-	int busno;
+-	int slot;
+-	int func;
++	int window;
+ 	int ret;
+ 
+-	busno = (rid >> 8) & 0xff;
+-	slot = (rid & 0xff) >> 3;
+-	func = rid & 0x07;
++	*val = ~0U;
++	ret = ps5_sfc_select(domain, bus, rid, reg, &window);
++	if (ret)
++		return ret;
++	ret = raw_pci_read(domain, bus, 0, window, len, val);
++	if (ret)
++		*val = ~0U;
++	return ret;
++}
+ 
+-	if (busno == 0 || busno == 32) {
+-		ret = raw_pci_write(domain, bus, 0, 0xd90, 4, 4);
+-		if (ret)
+-			return ret;
+-		ret = raw_pci_write(domain, bus, 0, 0xd80, 4, (32 << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
+-		if (ret)
+-			return ret;
+-		return raw_pci_write(domain, bus, 0, (reg & 0x7f) | 0xf80, len, val);
+-	} else if (busno < 32) {
+-		ret = raw_pci_write(domain, bus, 0, 0xd10, 4, busno == 1 ? 4 : 5);
+-		if (ret)
+-			return ret;
+-		ret = raw_pci_write(domain, bus, 0, 0xd00, 4, (busno << 24) | (slot << 19) | (func << 16) | (reg & 0xf80));
+-		if (ret)
+-			return ret;
+-		return raw_pci_write(domain, bus, 0, (reg & 0x7f) | 0xf00, len, val);
+-	} else {
+-		return -EINVAL;
+-	}
++static int ps5_sfc_write(unsigned int domain, unsigned int bus, unsigned int rid,
++			 int reg, int len, u32 val)
++{
++	int window;
++	int ret;
++
++	ret = ps5_sfc_select(domain, bus, rid, reg, &window);
++	if (ret)
++		return ret;
++	return raw_pci_write(domain, bus, 0, window, len, val);
+ }
+ #endif
+ 
+@@ -143,17 +137,18 @@ static int pci_read(struct pci_bus *bus, unsigned int devfn, int where, int size
+ 		int ret;
+ 
+ 		/* Serialize direct accesses with the indirect selector window. */
+-		raw_spin_lock_irqsave(&pci_lock, flags);
+-		ret = raw_pci_read(pci_domain_nr(bus), bus->number, devfn, 0x150, 2, &rid);
++		raw_spin_lock_irqsave(&ps5_sfc_lock, flags);
++		ret = raw_pci_read(pci_domain_nr(bus), bus->number, devfn, PS5_SFC_ID, 2, &rid);
+ 		if (!ret) {
+ 			if (rid != 0 && rid != 0xffff)
+-				ret = sfc_read(pci_domain_nr(bus), bus->number, rid, where, size, value);
++				ret = ps5_sfc_read(pci_domain_nr(bus), bus->number, rid,
++						   where, size, value);
+ 			else
+ 				ret = raw_pci_read(pci_domain_nr(bus), bus->number, devfn, where, size, value);
+ 		}
+ 		if (ret)
+ 			*value = ~0U;
+-		raw_spin_unlock_irqrestore(&pci_lock, flags);
++		raw_spin_unlock_irqrestore(&ps5_sfc_lock, flags);
+ 		return ret;
+ 	}
+ #endif
+@@ -170,15 +165,16 @@ static int pci_write(struct pci_bus *bus, unsigned int devfn, int where, int siz
+ 		u32 rid = 0;
+ 		int ret;
+ 
+-		raw_spin_lock_irqsave(&pci_lock, flags);
+-		ret = raw_pci_read(pci_domain_nr(bus), bus->number, devfn, 0x150, 2, &rid);
++		raw_spin_lock_irqsave(&ps5_sfc_lock, flags);
++		ret = raw_pci_read(pci_domain_nr(bus), bus->number, devfn, PS5_SFC_ID, 2, &rid);
+ 		if (!ret) {
+ 			if (rid != 0 && rid != 0xffff)
+-				ret = sfc_write(pci_domain_nr(bus), bus->number, rid, where, size, value);
++				ret = ps5_sfc_write(pci_domain_nr(bus), bus->number, rid,
++						    where, size, value);
+ 			else
+ 				ret = raw_pci_write(pci_domain_nr(bus), bus->number, devfn, where, size, value);
+ 		}
+-		raw_spin_unlock_irqrestore(&pci_lock, flags);
++		raw_spin_unlock_irqrestore(&ps5_sfc_lock, flags);
+ 		return ret;
+ 	}
+ #endif
+diff --git a/arch/x86/pci/irq.c b/arch/x86/pci/irq.c
+index dde625251..ab4644068 100644
+--- a/arch/x86/pci/irq.c
++++ b/arch/x86/pci/irq.c
+@@ -1720,10 +1720,9 @@ static int pirq_enable_irq(struct pci_dev *dev)
+ {
+ 	u8 pin = 0;
+ 
+-#ifdef CONFIG_X86_PS5
+-	/* Legacy IRQ is not available. */
+-	return 0;
+-#endif
++	/* The PS5 has no legacy PCI interrupts. */
++	if (IS_ENABLED(CONFIG_X86_PS5))
++		return 0;
+ 
+ 	pci_read_config_byte(dev, PCI_INTERRUPT_PIN, &pin);
+ 	if (pin && !pcibios_lookup_irq(dev, 1)) {
+@@ -1806,10 +1805,8 @@ bool mp_should_keep_irq(struct device *dev)
+ 
+ static void pirq_disable_irq(struct pci_dev *dev)
+ {
+-#ifdef CONFIG_X86_PS5
+-	/* Legacy IRQ is not available. */
+-	return;
+-#endif
++	if (IS_ENABLED(CONFIG_X86_PS5))
++		return;
+ 
+ 	if (io_apic_assign_pci_irqs && !mp_should_keep_irq(&dev->dev) &&
+ 	    dev->irq_managed && dev->irq) {
+diff --git a/drivers/firmware/dmi_scan.c b/drivers/firmware/dmi_scan.c
+index 77f616a11..230ed472a 100644
+--- a/drivers/firmware/dmi_scan.c
++++ b/drivers/firmware/dmi_scan.c
+@@ -962,7 +962,7 @@ void dmi_set_system_info(int field, const char *str)
+ {
+ 	dmi_ident[field] = str;
+ }
+-EXPORT_SYMBOL(dmi_set_system_info);
++EXPORT_SYMBOL_GPL(dmi_set_system_info);
+ #endif
+ 
+ /**
+diff --git a/drivers/gpu/drm/amd/display/dc/bios/command_table2.c b/drivers/gpu/drm/amd/display/dc/bios/command_table2.c
+index 0944d93f0..431850d0f 100644
+--- a/drivers/gpu/drm/amd/display/dc/bios/command_table2.c
++++ b/drivers/gpu/drm/amd/display/dc/bios/command_table2.c
+@@ -232,7 +232,7 @@ static enum bp_result svm_transmitter_control_v1_6(
+ 	struct bios_parser *bp,
+ 	struct bp_transmitter_control *cntl)
+ {
+-	return svm_execute_guest((void *)transmitter_control_v1_6, (u64)bp, (u64)cntl, 0, 0);
++	return ps5_svm_execute_guest((void *)transmitter_control_v1_6, (u64)bp, (u64)cntl, 0, 0);
+ }
+ 
+ #endif
+diff --git a/drivers/pci/probe.c b/drivers/pci/probe.c
+index 1b8ce8f64..9617a8812 100644
+--- a/drivers/pci/probe.c
++++ b/drivers/pci/probe.c
+@@ -8,6 +8,7 @@
+ #include <linux/delay.h>
+ #include <linux/init.h>
+ #include <linux/pci.h>
++#include <linux/ps5/ids.h>
+ #include <linux/msi.h>
+ #include <linux/of_pci.h>
+ #include <linux/of_platform.h>
+@@ -2809,13 +2810,9 @@ static int next_ari_fn(struct pci_bus *bus, struct pci_dev *dev, int fn)
+ 	u16 cap = 0;
+ 	unsigned int next_fn;
+ 
+-#ifdef CONFIG_X86_PS5
+-	/* ARI capability is broken, so we just assume contiguous functions until 45. */
+-	if (fn < 45)
+-		return fn + 1;
+-	else
+-		return -ENODEV;
+-#endif
++	/* Bus 0x40's ARI capabilities do not chain its functions (applied to every ARI bus). */
++	if (IS_ENABLED(CONFIG_X86_PS5))
++		return fn < PS5_SALINA_ARI_LAST_FN ? fn + 1 : -ENODEV;
+ 
+ 	if (!dev)
+ 		return -ENODEV;
+@@ -3111,7 +3108,7 @@ static unsigned int pci_scan_child_bus_extend(struct pci_bus *bus,
+ 		/* The Salina root port uses a single extended function walk. */
+ 		if (devnr && pci_ari_enabled(bus) &&
+ 		    bus->self->vendor == PCI_VENDOR_ID_AMD &&
+-		    bus->self->device == 0x13df)
++		    bus->self->device == PS5_APU_ID_SALINA_BRIDGE)
+ 			break;
+ #endif
+ 		pci_scan_slot(bus, PCI_DEVFN(devnr, 0));
+diff --git a/drivers/ps5/svm.c b/drivers/ps5/svm.c
+index ff1e43f79..ec691ce32 100644
+--- a/drivers/ps5/svm.c
++++ b/drivers/ps5/svm.c
+@@ -8,7 +8,7 @@
+ #include <asm/io.h>
+ #include <asm/debugreg.h>
+ 
+-void svm_run_guest(u64 a0, u64 a1, u64 a2, u64 a3, u64 vmcb_phys);
++void ps5_svm_run_guest(u64 a0, u64 a1, u64 a2, u64 a3, u64 vmcb_phys);
+ 
+ static DEFINE_SPINLOCK(svm_execute_lock);
+ 
+@@ -112,7 +112,13 @@ static void svm_init_vmcb(struct vmcb *vmcb, void *guest_func, void *guest_stack
+ 	ctrl->tlb_ctl = TLB_CONTROL_FLUSH_ASID;
+ }
+ 
+-u64 svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3)
++/*
++ * Run guest_func(a0, a1, a2, a3) as an SVM guest that shares the host's
++ * page tables, segments and stack layout, and return its result (-1 if it
++ * exits for anything but VMMCALL). The display code runs the VBIOS
++ * TransmitterControl table this way on the PS5 (command_table2.c).
++ */
++u64 ps5_svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3)
+ {
+ 	unsigned long flags;
+ 	u64 efer, hsave_pa;
+@@ -144,7 +150,7 @@ u64 svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3)
+ 
+ 	svm_init_vmcb(vmcb, guest_func, guest_stack);
+ 
+-	svm_run_guest(a0, a1, a2, a3, virt_to_phys(vmcb));
++	ps5_svm_run_guest(a0, a1, a2, a3, virt_to_phys(vmcb));
+ 
+ 	exit_code = vmcb->control.exit_code;
+ 	if (exit_code == SVM_EXIT_VMMCALL) {
+@@ -168,4 +174,4 @@ u64 svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3)
+ 
+ 	return ret;
+ }
+-EXPORT_SYMBOL(svm_execute_guest);
++EXPORT_SYMBOL_GPL(ps5_svm_execute_guest);
+diff --git a/drivers/ps5/tpcie.c b/drivers/ps5/tpcie.c
+index 104603ede..00ef89913 100644
+--- a/drivers/ps5/tpcie.c
++++ b/drivers/ps5/tpcie.c
+@@ -34,12 +34,12 @@ static struct tpcie_uart_dev *uart_dev;
+ 
+ static bool tpcie_uart_rx_ready(void)
+ {
+-	return (readl(uart_dev->uart_base + 0xc) & 0x10) != 0;
++	return readl(uart_dev->uart_base + TITANIA_UART_STATUS) & TITANIA_UART_STATUS_RX;
+ }
+ 
+ static bool tpcie_uart_tx_ready(void)
+ {
+-	return (readl(uart_dev->uart_base + 0xc) & 0x800) == 0;
++	return !(readl(uart_dev->uart_base + TITANIA_UART_STATUS) & TITANIA_UART_STATUS_TX_FULL);
+ }
+ 
+ static void tpcie_uart_putc(char c)
+@@ -48,7 +48,7 @@ static void tpcie_uart_putc(char c)
+ 
+ 	while (!tpcie_uart_tx_ready() && --timeout)
+ 		cpu_relax();
+-	writel(c, uart_dev->uart_base + 0x4);
++	writel(c, uart_dev->uart_base + TITANIA_UART_TX);
+ }
+ 
+ static void tpcie_uart_write(struct console *con, const char *s, unsigned int n)
+@@ -93,7 +93,7 @@ static void tpcie_uart_tty_hangup(struct tty_struct *tty)
+ 	tty_port_hangup(&uart_dev->tty_port);
+ }
+ 
+-static struct tty_operations tpcie_uart_tty_ops = {
++static const struct tty_operations tpcie_uart_tty_ops = {
+ 	.open = tpcie_uart_tty_open,
+ 	.close = tpcie_uart_tty_close,
+ 	.write = tpcie_uart_tty_write,
+@@ -122,14 +122,14 @@ static irqreturn_t uart_interrupt(int irq, void *dev)
+ 	u8 ch;
+ 
+ 	while (tpcie_uart_rx_ready()) {
+-		ch = readl(uart_dev->uart_base + 0x0);
++		ch = readl(uart_dev->uart_base + TITANIA_UART_RX);
+ 		tty_insert_flip_char(&uart_dev->tty_port, ch, TTY_NORMAL);
+ 	}
+ 	tty_flip_buffer_push(&uart_dev->tty_port);
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void tcpie_config_msi(struct tpcie_dev *tdev, int subfunc, struct msi_msg *msg)
++static void tpcie_config_msi(struct tpcie_dev *tdev, int subfunc, struct msi_msg *msg)
+ {
+ 	writel(0xffffffff, tdev->bar4 + TITANIA_MSI_MASK);
+ 	writel(0, tdev->bar4 + TITANIA_MSI_UNK_0C);
+@@ -186,6 +186,7 @@ static int tpcie_uart_init(struct tpcie_dev *tdev)
+ 	ret = tty_register_driver(drv);
+ 	if (ret) {
+ 		tty_driver_kref_put(drv);
++		tty_port_destroy(&uart_dev->tty_port);
+ 		return ret;
+ 	}
+ 
+@@ -202,10 +203,10 @@ static int tpcie_uart_init(struct tpcie_dev *tdev)
+ 	if (ret)
+ 		goto err_unreg_tty;
+ 
+-	tcpie_config_msi(tdev, TPCIE_SUBFUNC_UART, &msg);
++	tpcie_config_msi(tdev, TPCIE_SUBFUNC_UART, &msg);
+ 
+ 	/* Enable IRQs */
+-	writel(0x10, uart_dev->uart_base + 0x8);
++	writel(TITANIA_UART_IRQ_RX, uart_dev->uart_base + TITANIA_UART_IRQ_ENABLE);
+ 
+ 	return 0;
+ 
+@@ -213,6 +214,7 @@ static int tpcie_uart_init(struct tpcie_dev *tdev)
+ 	unregister_console(&tpcie_uart_console);
+ 	tty_unregister_driver(drv);
+ 	tty_driver_kref_put(drv);
++	tty_port_destroy(&uart_dev->tty_port);
+ 	return ret;
+ }
+ 
+@@ -231,7 +233,7 @@ static void tpcie_uart_remove(struct tpcie_dev *tdev)
+ static void tpcie_uart_shutdown(struct tpcie_dev *tdev)
+ {
+ 	/* Disable IRQs */
+-	writel(0, uart_dev->uart_base + 0x8);
++	writel(0, uart_dev->uart_base + TITANIA_UART_IRQ_ENABLE);
+ }
+ 
+ static int tpcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+diff --git a/drivers/ps5/vmenter.S b/drivers/ps5/vmenter.S
+index e3fd6f3e5..0df7f5d5f 100644
+--- a/drivers/ps5/vmenter.S
++++ b/drivers/ps5/vmenter.S
+@@ -5,7 +5,7 @@
+ 
+ .section .noinstr.text, "ax"
+ 
+-SYM_FUNC_START(svm_run_guest)
++SYM_FUNC_START(ps5_svm_run_guest)
+ 	push %_ASM_BP
+ 	mov  %_ASM_SP, %_ASM_BP
+ 	push %r15
+@@ -29,4 +29,4 @@ SYM_FUNC_START(svm_run_guest)
+ 	pop %r15
+ 	pop %_ASM_BP
+ 	RET
+-SYM_FUNC_END(svm_run_guest)
++SYM_FUNC_END(ps5_svm_run_guest)
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 6acdd8eda..6e006f484 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -123,7 +123,6 @@ void hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *msg)
+ void mp1_set_pm1_addr(u64 addr);
+ int mp1_set_sleep_entry(void);
+ int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_mhz_max);
+-int mp1_boost_exit(void);
+ 
+ #define PS5_PSTATE_BOOST 0xff
+ bool ps5_mp1_clock_active(void);
+@@ -158,7 +157,7 @@ extern struct mutex ps5_mp1_q0_lock;
+ 
+ ktime_t amdgpu_ps5_get_gfx_busy_ns(struct pci_dev *pdev);
+ 
+-u64 svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3);
++u64 ps5_svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3);
+ 
+ /* PS5 Pro (Viola) */
+ void ps5_mp1_viola_init(void);
+diff --git a/include/linux/ps5/ids.h b/include/linux/ps5/ids.h
+index c4518a04c..e0340affd 100644
+--- a/include/linux/ps5/ids.h
++++ b/include/linux/ps5/ids.h
+@@ -34,6 +34,32 @@
+ #define PS5_APU_ID_MP4_ZCN		0x13ef	/* SSD I/O coprocessor */
+ #define PS5_APU_ID_XHCI_13DD		0x13dd	/* matched by GameOS, not seen */
+ #define PS5_APU_ID_XHCI_13DE		0x13de	/* matched by GameOS, not seen */
++#define PS5_APU_ID_SALINA_BRIDGE	0x13df	/* the bridge to bus 0x40 */
++
++/*
++ * Bus 0x40 uses ARI, but its ARI capabilities do not chain the functions:
++ * Linux walks them as contiguous functions up to this one (rmux's probe
++ * quirk; the number is his, not from GameOS).
++ */
++#define PS5_SALINA_ARI_LAST_FN		45
++
++/*
++ * Config access to the functions behind bus 0x40 that carry a nonzero ID
++ * at config offset 0x150 goes through an indirect window in function 0's
++ * config space (rmux's x86 PCI accessors). Write a mode to the select
++ * register and (target bus << 24 | slot << 19 | function << 16 | register
++ * & 0xf80) to the address register, then access the window at register &
++ * 0x7f. Window A serves IDs on buses 1-31 (mode 4 for bus 1, else 5);
++ * window B serves buses 0 and 32 (mode 4, target bus 32). The names are
++ * ours; the meaning of the modes is not known.
++ */
++#define PS5_SFC_ID			0x150	/* u16 */
++#define PS5_SFC_A_SELECT		0xd10
++#define PS5_SFC_A_ADDR			0xd00
++#define PS5_SFC_A_WINDOW		0xf00
++#define PS5_SFC_B_SELECT		0xd90
++#define PS5_SFC_B_ADDR			0xd80
++#define PS5_SFC_B_WINDOW		0xf80
+ 
+ /* Wireless module (F-002, F-014, F-075). */
+ #define PS5_WLAN_VENDOR_MARVELL		0x1b4b
+diff --git a/include/linux/ps5/titania.h b/include/linux/ps5/titania.h
+index 8d52a5de5..d050ffb51 100644
+--- a/include/linux/ps5/titania.h
++++ b/include/linux/ps5/titania.h
+@@ -8,6 +8,8 @@
+ #ifndef _LINUX_PS5_TITANIA_H
+ #define _LINUX_PS5_TITANIA_H
+ 
++#include <linux/bits.h>
++
+ #define TITANIA_MSI_CTRL		0x120200
+ #define TITANIA_MSI_ADDR_LO		0x120204
+ #define TITANIA_MSI_ADDR_HI		0x120208
+@@ -21,4 +23,13 @@
+ 
+ #define TITANIA_UART_BASE		0x1010100
+ 
++/* UART registers, from TITANIA_UART_BASE (rmux's console driver; names are ours). */
++#define TITANIA_UART_RX			0x0
++#define TITANIA_UART_TX			0x4
++#define TITANIA_UART_IRQ_ENABLE		0x8
++#define TITANIA_UART_STATUS		0xc
++#define TITANIA_UART_IRQ_RX		BIT(4)
++#define TITANIA_UART_STATUS_RX		BIT(4)		/* a byte is waiting */
++#define TITANIA_UART_STATUS_TX_FULL	BIT(11)
++
+ #endif /* _LINUX_PS5_TITANIA_H */
+diff --git a/scripts/setlocalversion b/scripts/setlocalversion
+index 44f516daa..28169d7e1 100755
+--- a/scripts/setlocalversion
++++ b/scripts/setlocalversion
+@@ -61,9 +61,6 @@ scm_version()
+ 	local no_dirty=false
+ 	local tag
+ 
+-	# Do not add any suffix for ps5-linux.
+-	return
+-
+ 	while [ $# -gt 0 ];
+ 	do
+ 		case "$1" in

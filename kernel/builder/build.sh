@@ -5,6 +5,8 @@
 set -euo pipefail
 cd /work/linux
 RELEASE=${RELEASE:-1}
+# set but empty: no "+" on the release; the suffix is CONFIG_LOCALVERSION (kernel/build.sh)
+export LOCALVERSION=
 
 echo "=== kernel ==="
 make olddefconfig

@@ -70,3 +70,10 @@
 20-platform/ps5-identity-sysfs.patch               # /sys/firmware/ps5: the identity for userspace
 30-salina/ps5-sata-empty-port.patch                # an empty SATA function probes as absent, not -110
 20-platform/ps5-kconfig-modules.patch                  # buzzer, LED and CEC can be modules (default still built in)
+20-platform/ps5-platform-cleanup.patch                 # rmux's core hooks: PCI config window, svm and tpcie names, no unreachable code
+30-salina/ps5-salina-cleanup.patch                     # rmux's xHCI PHY helper: static helpers, named registers, same programming
+30-salina/ps5-usb-efuse-mask.patch                     # USB eFuse trim masked to its 5-bit PHY field (rmux default 0x98 set bit 26)
+40-mp1/ps5-core-cleanup.patch                          # rmux's mp1, display and BT hooks: GPL exports, mp1 log prefix, BT quirks gated on X86_PS5
+60-display/ps5-hdmi-names.patch                        # HDMI chip API in kernel names (ps5_hdmi_*), comments wrapped
+20-platform/ps5-core-modules.patch                     # core drivers can be modules: SPCIE client, power and gpufreq hooks (default still built in)
+20-platform/ps5-module-names.patch                     # ps5_ module names (ps5_hdmi, ps5_mp1, ...); built-in parameter and log names unchanged

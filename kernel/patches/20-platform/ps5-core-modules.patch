@@ -1,0 +1,814 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:59:02 +0000
+Subject: [PATCH] PS5: the core drivers can be modules
+
+SPCIE, MP1, the GPU clock governor, the HDMI chip, the USB-C DP bridge,
+SVM and the fan become tristate, still default y, so the default kernel
+is built as before. Building them as modules needed the links between
+them turned around, so that nothing built in calls a module directly:
+
+- SPCIE client hooks: the HDMI chip, USB-C DP and MP1 register
+  ps5_spcie_client_ops (notify, setup, sleep_entry) with SPCIE instead
+  of SPCIE calling into them. SPCIE runs each client's setup once ICC
+  is up (at once for a client that registers later), routes ICC
+  notifications to the client that owns them and calls MP1's sleep
+  entry last in suspend, as before.
+- Power hook: the platform's power-off and restart call the ICC
+  commands that SPCIE sets with ps5_set_power_handlers() once ICC is
+  up, and halt if no transport is there.
+- GPU clock hook: the governor gives MP1 its resync function with
+  ps5_mp1_set_gpufreq_resync(), breaking the mp1/gpufreq cycle.
+- ps5_started_by_kexec() tells MP1's telemetry handover what the
+  unexported boot_params says; the kexec loader type is named in
+  <linux/ps5/bootparam.h>.
+- The Salina xHCI helper is linked into xhci-hcd, which uses it, and
+  its entry points are exported GPL-only.
+
+Kconfig says what each needs: the RTC is part of SPCIE's probe and the
+PS5 cpufreq driver calls sched_set_itmt_core_prio(), which is not
+exported, so those two stay bool and need SPCIE and MP1 built in; the
+DRM core's EDID override uses the HDMI chip only when it can reach it;
+amdgpu, AHCI Salina, MTS and xhci-hcd depend on what they call.
+
+diff --git a/arch/x86/platform/ps5/ps5.c b/arch/x86/platform/ps5/ps5.c
+index 3679a960f..9761ddb1e 100644
+--- a/arch/x86/platform/ps5/ps5.c
++++ b/arch/x86/platform/ps5/ps5.c
+@@ -2,6 +2,7 @@
+ 
+ #include <linux/module.h>
+ #include <linux/ps5.h>
++#include <linux/ps5/bootparam.h>
+ 
+ #include <asm/apic.h>
+ #include <asm/i8259.h>
+@@ -12,14 +13,42 @@
+ 
+ #define PS5_DEFAULT_TSC_FREQ 1596300000
+ 
++static void (*ps5_power_off_handler)(void);
++static void (*ps5_restart_handler)(void);
++
++/* SPCIE, which can be a module, sets the ICC power commands once it is up. */
++void ps5_set_power_handlers(void (*power_off)(void), void (*restart)(void))
++{
++	WRITE_ONCE(ps5_power_off_handler, power_off);
++	WRITE_ONCE(ps5_restart_handler, restart);
++}
++EXPORT_SYMBOL_GPL(ps5_set_power_handlers);
++
++/* boot_params is not exported; modules ask here whether kexec started us. */
++bool ps5_started_by_kexec(void)
++{
++	return boot_params.hdr.type_of_loader == PS5_LOADER_KEXEC;
++}
++EXPORT_SYMBOL_GPL(ps5_started_by_kexec);
++
++static __noreturn void ps5_power_command(void (*command)(void))
++{
++	if (command)
++		command();
++	/* No ICC transport: nothing else can turn the console off. */
++	local_irq_disable();
++	for (;;)
++		native_halt();
++}
++
+ static __noreturn void ps5_power_off(void)
+ {
+-	icc_power_shutdown();
++	ps5_power_command(READ_ONCE(ps5_power_off_handler));
+ }
+ 
+ static __noreturn void ps5_emergency_restart(void)
+ {
+-	icc_power_reboot();
++	ps5_power_command(READ_ONCE(ps5_restart_handler));
+ }
+ 
+ static __noreturn void ps5_restart(char *cmd)
+diff --git a/drivers/ata/Kconfig b/drivers/ata/Kconfig
+index 2df414017..354369e21 100644
+--- a/drivers/ata/Kconfig
++++ b/drivers/ata/Kconfig
+@@ -301,7 +301,7 @@ config AHCI_QORIQ
+ config AHCI_SALINA
+ 	tristate "Sony PlayStation 5 Salina SATA / BD-ROM AHCI support"
+ 	depends on PCI
+-	depends on X86_PS5 || COMPILE_TEST
++	depends on PS5_SPCIE
+ 	select SATA_HOST
+ 	help
+ 	  This option enables support for the PlayStation 5 "Salina" SATA
+diff --git a/drivers/cpufreq/Kconfig.x86 b/drivers/cpufreq/Kconfig.x86
+index 3271ce90a..b7a605906 100644
+--- a/drivers/cpufreq/Kconfig.x86
++++ b/drivers/cpufreq/Kconfig.x86
+@@ -171,8 +171,8 @@ config X86_AMD_FREQ_SENSITIVITY
+ 	  If in doubt, say N.
+ 
+ config X86_PS5_CPUFREQ
+-	tristate "PlayStation 5 SMU cpufreq driver"
+-	depends on X86_PS5
++	bool "PlayStation 5 SMU cpufreq driver"
++	depends on PS5_MP1=y	# sched_set_itmt_core_prio() is not exported
+ 	help
+ 	  This adds the CPUFreq driver for the PlayStation 5 (Oberon SoC,
+ 	  AMD Custom Zen 2).
+diff --git a/drivers/gpu/drm/amd/amdgpu/Kconfig b/drivers/gpu/drm/amd/amdgpu/Kconfig
+index 12e4a41bf..663aad6b5 100644
+--- a/drivers/gpu/drm/amd/amdgpu/Kconfig
++++ b/drivers/gpu/drm/amd/amdgpu/Kconfig
+@@ -3,6 +3,7 @@
+ config DRM_AMDGPU
+ 	tristate "AMD GPU"
+ 	depends on DRM && PCI
++	depends on !X86_PS5 || (PS5_SPCIE && PS5_MP1 && PS5_GPUFREQ && PS5_HDMI && PS5_USBC_DP && PS5_SVM)
+ 	select FW_LOADER
+ 	select DRM_CLIENT
+ 	select DRM_CLIENT_SELECTION
+diff --git a/drivers/gpu/drm/drm_edid.c b/drivers/gpu/drm/drm_edid.c
+index 0d44a89d8..cfcd03a59 100644
+--- a/drivers/gpu/drm/drm_edid.c
++++ b/drivers/gpu/drm/drm_edid.c
+@@ -2261,7 +2261,7 @@ static const struct drm_edid *drm_edid_override_get(struct drm_connector *connec
+ 	if (!override)
+ 		override = drm_edid_load_firmware(connector);
+ 
+-#ifdef CONFIG_X86_PS5
++#if IS_REACHABLE(CONFIG_PS5_HDMI)
+ 	if (IS_ERR(override))
+ 		override = ps5_hdmi_get_edid(connector);
+ #endif
+diff --git a/drivers/net/ethernet/sony/Kconfig b/drivers/net/ethernet/sony/Kconfig
+index f51aa56de..db2cdec05 100644
+--- a/drivers/net/ethernet/sony/Kconfig
++++ b/drivers/net/ethernet/sony/Kconfig
+@@ -15,7 +15,7 @@ if NET_VENDOR_SONY
+ 
+ config MTS
+ 	tristate "MediaTek Star Gigabit Ethernet"
+-	depends on PCI && X86_PS5
++	depends on PCI && PS5_SPCIE
+ 	help
+ 	  Driver for the MediaTek Star based Gigabit Ethernet controller
+ 	  (104d:9104) found on the PlayStation 5.
+diff --git a/drivers/ps5/Kconfig b/drivers/ps5/Kconfig
+index bdab400f6..66e2cd655 100644
+--- a/drivers/ps5/Kconfig
++++ b/drivers/ps5/Kconfig
+@@ -1,16 +1,93 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ #
+-# The PS5's own devices. The Salina SPCIE/ICC transport, MP1, the HDMI chip, the USB-C DP
+-# bridge, SVM, the fan, the GPU clock governor and the Titania glue (it composes MSI
+-# messages, which the IRQ core does not export) are always built in with X86_PS5: the
+-# platform code, the DRM core's EDID parser and amdgpu call into them, and the fan control
+-# must run from early boot. The drivers below are optional and can be modules.
++# The PS5's own devices. Each can be a module; all default to built in. The Titania glue
++# composes MSI messages, which the IRQ core does not export, so it is always built in with
++# X86_PS5. SPCIE, the ICC transport, is what most of the others talk through: a driver that
++# needs it can only be built in if SPCIE is. The RTC is part of SPCIE's probe and needs it
++# built in. amdgpu needs SPCIE, MP1, the GPU clock governor, the HDMI chip, the USB-C DP
++# bridge and SVM, at least as a module each when amdgpu is one.
+ #
+ menu "Sony PlayStation 5 devices"
+ 	depends on X86_PS5
+ 
++config PS5_SPCIE
++	tristate "PS5 Salina glue and ICC transport"
++	default y
++	help
++	  The Salina SPCIE glue (PCI 104d:9107): the ICC channel to the
++	  console's system controller (power, buttons, fan, LED, HDMI and
++	  USB-C commands), the Salina PHY windows and eFuses, power-off
++	  and restart, and the power button.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called spcie.
++
++config PS5_MP1
++	tristate "PS5 MP1 (SMU) power management"
++	default y
++	help
++	  The MP1 mailbox: CPU and GPU clock policy, power limits, BAPM,
++	  telemetry and the sleep entry.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called mp1.
++
++config PS5_GPUFREQ
++	tristate "PS5 GPU clock governor"
++	depends on PS5_MP1
++	default y
++	help
++	  Requests GPU clocks from MP1 by load, with a temperature limit.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called gpufreq.
++
++config PS5_HDMI
++	tristate "PS5 HDMI chip"
++	depends on PS5_SPCIE && DRM
++	default y
++	help
++	  The FLAVA3/VERDE DP-to-HDMI chip, through ICC: video and audio
++	  setup, HDR, VRR, HDCP, FRL, EDID. The DRM core's EDID override
++	  uses it only if it is built in, or DRM is a module too.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called hdmi.
++
++config PS5_USBC_DP
++	tristate "PS5 USB-C DisplayPort bridge"
++	depends on PS5_SPCIE
++	default y
++	help
++	  DisplayPort over the console's USB-C port, through ICC.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called usbc_dp.
++
++config PS5_SVM
++	tristate "PS5 SVM guest call"
++	default y
++	help
++	  Runs the VBIOS TransmitterControl table as an SVM guest, as the
++	  display code needs on the PS5.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_svm.
++
++config PS5_FAN
++	tristate "PS5 fan"
++	depends on PS5_SPCIE && HWMON
++	default y
++	help
++	  The fan, through ICC: the console's own fan control with its
++	  per-board tables, or a kernel curve, as a hwmon device.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called fan.
++
+ config PS5_BUZZER
+ 	tristate "PS5 buzzer"
++	depends on PS5_SPCIE
+ 	default y
+ 	help
+ 	  The console's buzzer, through the Salina ICC, as an input device
+@@ -21,6 +98,7 @@ config PS5_BUZZER
+ 
+ config PS5_LED
+ 	tristate "PS5 power indicator LED"
++	depends on PS5_SPCIE
+ 	default y
+ 	help
+ 	  The power indicator, through the Salina ICC, as LED class devices
+@@ -33,7 +111,7 @@ config PS5_LED
+ config PS5_CEC
+ 	tristate "PS5 HDMI CEC"
+ 	default y
+-	depends on CEC_CORE
++	depends on CEC_CORE && PS5_HDMI
+ 	help
+ 	  HDMI CEC through the console's HDMI chip, as the ps5-cec adapter.
+ 	  ps5-cec.one_touch_play turns the TV on and switches it to the
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index 94444e25e..80df1067f 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -1,6 +1,13 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+-obj-y += spcie.o tpcie.o hdmi.o mp1.o svm.o vmenter.o fan.o usbc_dp.o
+-obj-y += gpufreq.o
++obj-y += tpcie.o
++obj-$(CONFIG_PS5_SPCIE) += spcie.o
++obj-$(CONFIG_PS5_MP1) += mp1.o
++obj-$(CONFIG_PS5_GPUFREQ) += gpufreq.o
++obj-$(CONFIG_PS5_HDMI) += hdmi.o
++obj-$(CONFIG_PS5_USBC_DP) += usbc_dp.o
++obj-$(CONFIG_PS5_SVM) += ps5_svm.o
++ps5_svm-y := svm.o vmenter.o
++obj-$(CONFIG_PS5_FAN) += fan.o
+ obj-$(CONFIG_PS5_BUZZER) += buzzer.o
+ obj-$(CONFIG_PS5_CEC) += ps5-cec.o
+ obj-$(CONFIG_PS5_LED) += led/
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index 969bfa0f3..c3dee113f 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -459,6 +459,7 @@ static void ps5_gpufreq_forget(void *data)
+ 		ps5_mp1_clock_gpu_invalidate();
+ 		mutex_unlock(&gf->lock);
+ 	}
++	ps5_mp1_set_gpufreq_resync(NULL);
+ 	WRITE_ONCE(ps5_gpufreq_one, NULL);
+ }
+ 
+@@ -538,6 +539,7 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 	WRITE_ONCE(ps5_gpufreq_one, gf);
++	ps5_mp1_set_gpufreq_resync(ps5_gpufreq_resync);
+ 	queue_delayed_work(system_freezable_power_efficient_wq, &gf->thermal, 0);
+ 
+ 	dev_info(dev, "%u-%u MHz, now at %u MHz, limit %u C\n", PS5_GPU_MIN_MHZ,
+@@ -583,3 +585,6 @@ struct platform_device *ps5_gpufreq_register(struct device *gpu,
+ 					     sizeof(busy_ns));
+ }
+ EXPORT_SYMBOL_GPL(ps5_gpufreq_register);
++
++MODULE_DESCRIPTION("PlayStation 5 GPU clock governor");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 0054eceed..f62cb182d 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -3664,3 +3664,26 @@ void ps5_hdmi_notification_handler(struct icc_msg *msg)
+ 	mutex_unlock(&cec_lock);
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_notification_handler);
++
++/* Set up the chip once ICC is up, as the console does at boot. */
++static void ps5_hdmi_setup(void)
++{
++	ps5_hdmi_get_configuration();
++	ps5_hdmi_system_resume();
++	ps5_hdmi_init_video_config();
++}
++
++static const struct ps5_spcie_client_ops ps5_hdmi_client = {
++	.notify = ps5_hdmi_notification_handler,
++	.setup = ps5_hdmi_setup,
++};
++
++/* Built in, this runs before SPCIE probes, which then sets the chip up. */
++static int __init ps5_hdmi_init(void)
++{
++	return ps5_spcie_register_client(PS5_SPCIE_CLIENT_HDMI, &ps5_hdmi_client);
++}
++subsys_initcall(ps5_hdmi_init);
++
++MODULE_DESCRIPTION("PlayStation 5 HDMI chip (FLAVA3/VERDE) driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index 3cc7d0a26..52aa64edf 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -942,12 +942,29 @@ static int mp1_universal_mode_request(u32 *params)
+ 	return mp1_universal_mode_request_locked(params);
+ }
+ 
++static void (*mp1_gpufreq_resync)(void);
++
++void ps5_mp1_set_gpufreq_resync(void (*resync)(void))
++{
++	WRITE_ONCE(mp1_gpufreq_resync, resync);
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_set_gpufreq_resync);
++
++static void mp1_resync_gpufreq(void)
++{
++	void (*resync)(void);
++
++	resync = READ_ONCE(mp1_gpufreq_resync);
++	if (resync)
++		resync();
++}
++
+ static int mp1_universal_mode_enter(u32 *params)
+ {
+ 	int ret = mp1_universal_mode_request(params);
+ 
+ 	/* Resync outside the mailbox lock: gpufreq can send MP1 requests. */
+-	ps5_gpufreq_resync();
++	mp1_resync_gpufreq();
+ 	return ret;
+ }
+ 
+@@ -956,7 +973,7 @@ static int mp1_universal_mode_exit(void)
+ 	struct mp1_msg msg = {};
+ 	int ret = mp1fw_sendmsg(&msg, PS5_SMC_MSG_UNIVERSAL_MODE_EXIT);
+ 
+-	ps5_gpufreq_resync();
++	mp1_resync_gpufreq();
+ 	return ret;
+ }
+ 
+@@ -2381,9 +2398,6 @@ static bool telemetry_profile_supported(u32 version)
+ 	return version == PS5_SMU_FW_OBERON_REF || version == PS5_SMU_FW_SLIM;
+ }
+ 
+-/* boot_params type_of_loader written by kexec_file_load; the PS5 loader writes 0xff. */
+-#define TELEMETRY_KEXEC_LOADER	0xd0
+-
+ static bool telemetry_handover_tried;
+ 
+ /*
+@@ -2400,8 +2414,7 @@ static bool telemetry_kexec_handover_locked(void)
+ 	u32 raw[3];
+ 	int rail, ret;
+ 
+-	if (telemetry_handover_tried ||
+-	    boot_params.hdr.type_of_loader != TELEMETRY_KEXEC_LOADER)
++	if (telemetry_handover_tried || !ps5_started_by_kexec())
+ 		return false;
+ 	telemetry_handover_tried = true;
+ 
+@@ -2791,6 +2804,15 @@ static void mp1_publish_diagnostics(void)
+ 	}
+ }
+ 
++static void mp1_sleep_entry(void)
++{
++	mp1_set_sleep_entry();
++}
++
++static const struct ps5_spcie_client_ops mp1_spcie_client = {
++	.sleep_entry = mp1_sleep_entry,
++};
++
+ static int __init mp1_init(void)
+ {
+ 	int ret;
+@@ -2818,11 +2840,15 @@ static int __init mp1_init(void)
+ 
+ 	telemetry_init();
+ 	mp1_publish_diagnostics();
++	if (IS_REACHABLE(CONFIG_PS5_SPCIE))
++		ps5_spcie_register_client(PS5_SPCIE_CLIENT_MP1, &mp1_spcie_client);
+ 	return 0;
+ }
+ 
+ static void __exit mp1_exit(void)
+ {
++	if (IS_REACHABLE(CONFIG_PS5_SPCIE))
++		ps5_spcie_unregister_client(PS5_SPCIE_CLIENT_MP1);
+ 	WRITE_ONCE(mp1_stats_active, false);
+ 	WRITE_ONCE(clock_policy_active, false);
+ 	if (clock_pm_registered)
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index b8bf854b7..7b28c0f56 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -95,6 +95,11 @@ static struct work_struct icc_notification_work;
+ 
+ /* Serialize supplier probe and teardown. */
+ static DEFINE_MUTEX(spcie_lifecycle_lock);
++
++/* <linux/ps5.h> clients; the lock covers the table, the flag and the callbacks. */
++static DEFINE_MUTEX(spcie_client_lock);
++static const struct ps5_spcie_client_ops *spcie_client[PS5_SPCIE_CLIENTS];
++static bool spcie_clients_up;
+ /* Serialize BAR access and withdrawal. */
+ static DEFINE_SPINLOCK(spcie_bar_lock);
+ static struct spcie_dev *sdev;
+@@ -421,6 +426,7 @@ EXPORT_SYMBOL_GPL(icc_configuration_clear_cpu_info_bit);
+ 
+ __noreturn void icc_power_suspend(int keep)
+ {
++	const struct ps5_spcie_client_ops *mp1;
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+ 
+@@ -436,7 +442,9 @@ __noreturn void icc_power_suspend(int keep)
+ 	icc_exchange(buf);
+ 	local_irq_disable();
+ 	wbinvd();
+-	mp1_set_sleep_entry();
++	mp1 = READ_ONCE(spcie_client[PS5_SPCIE_CLIENT_MP1]);
++	if (mp1 && mp1->sleep_entry)
++		mp1->sleep_entry();
+ 	while (1)
+ 		;
+ }
+@@ -656,24 +664,89 @@ static void button_notification_handler(struct icc_msg *msg)
+ 	}
+ }
+ 
++int ps5_spcie_register_client(enum ps5_spcie_client client,
++			      const struct ps5_spcie_client_ops *ops)
++{
++	int ret = 0;
++
++	if (client >= PS5_SPCIE_CLIENTS || !ops)
++		return -EINVAL;
++	mutex_lock(&spcie_client_lock);
++	if (spcie_client[client]) {
++		ret = -EBUSY;
++	} else {
++		WRITE_ONCE(spcie_client[client], ops);
++		if (spcie_clients_up && ops->setup)
++			ops->setup();
++	}
++	mutex_unlock(&spcie_client_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ps5_spcie_register_client);
++
++void ps5_spcie_unregister_client(enum ps5_spcie_client client)
++{
++	if (client >= PS5_SPCIE_CLIENTS)
++		return;
++	mutex_lock(&spcie_client_lock);
++	WRITE_ONCE(spcie_client[client], NULL);
++	mutex_unlock(&spcie_client_lock);
++}
++EXPORT_SYMBOL_GPL(ps5_spcie_unregister_client);
++
++static void spcie_clients_set_up(bool up)
++{
++	int i;
++
++	mutex_lock(&spcie_client_lock);
++	spcie_clients_up = up;
++	for (i = 0; up && i < PS5_SPCIE_CLIENTS; i++)
++		if (spcie_client[i] && spcie_client[i]->setup)
++			spcie_client[i]->setup();
++	mutex_unlock(&spcie_client_lock);
++}
++
++/* Returns false if no client takes the notification. */
++static bool spcie_client_notify(enum ps5_spcie_client client, struct icc_msg *msg)
++{
++	const struct ps5_spcie_client_ops *ops;
++	bool handled = false;
++
++	mutex_lock(&spcie_client_lock);
++	ops = spcie_client[client];
++	if (ops && ops->notify) {
++		ops->notify(msg);
++		handled = true;
++	}
++	mutex_unlock(&spcie_client_lock);
++	return handled;
++}
++
+ static void icc_notification_work_func(struct work_struct *work)
+ {
+ 	struct icc_msg *msg;
+ 	struct icc_notification entry;
++	bool handled;
+ 
+ 	while (kfifo_out_spinlocked(&icc_notification_fifo, &entry, 1, &icc_notification_lock)) {
+ 		msg = (struct icc_msg *)entry.notification;
+-		if (msg->service_id == ICC_SERVICE_ID_HDMI) {
+-			ps5_hdmi_notification_handler(msg);
+-		} else if (msg->service_id == ICC_SERVICE_ID_USBC) {
+-			ps5_usbc_notification_handler(msg);
+-		} else if (msg->service_id == ICC_SERVICE_ID_BUTTON) {
++		switch (msg->service_id) {
++		case ICC_SERVICE_ID_HDMI:
++			handled = spcie_client_notify(PS5_SPCIE_CLIENT_HDMI, msg);
++			break;
++		case ICC_SERVICE_ID_USBC:
++			handled = spcie_client_notify(PS5_SPCIE_CLIENT_USBC, msg);
++			break;
++		case ICC_SERVICE_ID_BUTTON:
+ 			button_notification_handler(msg);
+-		} else {
++			handled = true;
++			break;
++		default:
++			handled = false;
++		}
++		if (!handled)
+ 			pr_info_ratelimited("unhandled ICC notification: service %#x type %#x length %u\n",
+ 					    msg->service_id, msg->msg_type, msg->length);
+-		}
+-
+ 	}
+ }
+ 
+@@ -956,18 +1029,17 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+ 	/* Enable SuperSpeed-USB-C port */
+ 	icc_usbc_set_pdcon_op_mode(0, 5);
+ 
+-	/* Initialize HDMI */
+-	ps5_hdmi_get_configuration();
+-	ps5_hdmi_system_resume();
+-	ps5_hdmi_init_video_config();
++	/* Set up the clients (HDMI) */
++	spcie_clients_set_up(true);
+ 
+ 	ret = misc_register(&icc_misc_device);
+ 	if (ret)
+-		goto err_irq;
++		goto err_clients;
+ 
+ 	return 0;
+ 
+-err_irq:
++err_clients:
++	spcie_clients_set_up(false);
+ 	spcie_icc_quiesce(sdev, vector);
+ err_input:
+ 	spcie_power_button_remove(icc_dev);
+@@ -979,6 +1051,7 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+ 
+ static int spcie_icc_remove(struct spcie_dev *sdev)
+ {
++	spcie_clients_set_up(false);
+ 	misc_deregister(&icc_misc_device);
+ 	spcie_icc_quiesce(sdev, pci_irq_vector(sdev->pdev, SPCIE_SUBFUNC_ICC));
+ 	spcie_power_button_remove(sdev->icc_dev);
+@@ -1416,6 +1489,7 @@ static int spcie_probe_locked(struct pci_dev *pdev)
+ 	pci_set_drvdata(pdev, sdev);
+ 	WRITE_ONCE(spcie_chip_revision_id, sdev->chip_revision_id);
+ 	spcie_publish(sdev);
++	ps5_set_power_handlers(icc_power_shutdown, icc_power_reboot);
+ 
+ 	/* Optional RTC registration requires a published supplier. */
+ 	ret = ps5_rtc_register(pdev);
+@@ -1440,6 +1514,7 @@ static void spcie_remove(struct pci_dev *pdev)
+ 
+ 	mutex_lock(&spcie_lifecycle_lock);
+ 	if (dev) {
++		ps5_set_power_handlers(NULL, NULL);
+ 		spcie_unpublish();
+ 		spcie_pm_unregister(dev);
+ 		ps5_rtc_unregister(pdev);
+diff --git a/drivers/ps5/svm.c b/drivers/ps5/svm.c
+index ec691ce32..fd2195e8b 100644
+--- a/drivers/ps5/svm.c
++++ b/drivers/ps5/svm.c
+@@ -175,3 +175,6 @@ u64 ps5_svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3)
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(ps5_svm_execute_guest);
++
++MODULE_DESCRIPTION("PlayStation 5 SVM guest call for the VBIOS");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/ps5/usbc_dp.c b/drivers/ps5/usbc_dp.c
+index c43908730..f4085861a 100644
+--- a/drivers/ps5/usbc_dp.c
++++ b/drivers/ps5/usbc_dp.c
+@@ -300,5 +300,15 @@ void ps5_usbc_notification_handler(struct icc_msg *msg)
+ 	blocking_notifier_call_chain(&ps5_usbc_notifiers, 0, NULL);
+ }
+ 
++static const struct ps5_spcie_client_ops ps5_usbc_client = {
++	.notify = ps5_usbc_notification_handler,
++};
++
++static int __init ps5_usbc_dp_init(void)
++{
++	return ps5_spcie_register_client(PS5_SPCIE_CLIENT_USBC, &ps5_usbc_client);
++}
++subsys_initcall(ps5_usbc_dp_init);
++
+ MODULE_DESCRIPTION("PlayStation 5 USB-C DisplayPort policy");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index a089ec504..d9c80584a 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -1354,7 +1354,7 @@ config RTC_DRV_GAMECUBE
+ 
+ config RTC_DRV_PS5
+ 	bool "Sony PlayStation 5 RTC"
+-	depends on X86_PS5
++	depends on PS5_SPCIE=y
+ 	default y
+ 	help
+ 	  The PS5's real-time clock: the Salina seconds counter plus the
+diff --git a/drivers/usb/host/Kconfig b/drivers/usb/host/Kconfig
+index 10cff12a3..3e00cbced 100644
+--- a/drivers/usb/host/Kconfig
++++ b/drivers/usb/host/Kconfig
+@@ -20,6 +20,7 @@ config USB_C67X00_HCD
+ config USB_XHCI_HCD
+ 	tristate "xHCI HCD (USB 3.0) support"
+ 	depends on HAS_DMA && HAS_IOMEM
++	depends on PS5_SPCIE || !X86_PS5	# the Salina xHCI helper
+ 	help
+ 	  The eXtensible Host Controller Interface (xHCI) is standard for USB 3.0
+ 	  "SuperSpeed" host controller hardware.
+diff --git a/drivers/usb/host/Makefile b/drivers/usb/host/Makefile
+index 87d0ec62b..7c93ee018 100644
+--- a/drivers/usb/host/Makefile
++++ b/drivers/usb/host/Makefile
+@@ -14,6 +14,7 @@ fhci-$(CONFIG_FHCI_DEBUG) += fhci-dbg.o
+ xhci-hcd-y := xhci.o xhci-mem.o xhci-ext-caps.o
+ xhci-hcd-y += xhci-ring.o xhci-hub.o xhci-dbg.o
+ xhci-hcd-y += xhci-trace.o
++xhci-hcd-y += xhci-ps5.o
+ 
+ ifneq ($(CONFIG_USB_XHCI_DBGCAP), )
+ 	xhci-hcd-y += xhci-dbgcap.o xhci-dbgtty.o
+@@ -71,7 +72,6 @@ obj-$(CONFIG_USB_UHCI_HCD)	+= uhci-hcd.o
+ obj-$(CONFIG_USB_FHCI_HCD)	+= fhci.o
+ obj-$(CONFIG_USB_XHCI_HCD)	+= xhci-hcd.o
+ obj-$(CONFIG_USB_XHCI_PCI)	+= xhci-pci.o
+-obj-$(CONFIG_USB_XHCI_PCI)	+= xhci-ps5.o
+ obj-$(CONFIG_USB_XHCI_PCI_PROM21)	+= xhci-pci-prom21.o
+ obj-$(CONFIG_USB_XHCI_PCI_RENESAS)	+= xhci-pci-renesas.o
+ obj-$(CONFIG_USB_XHCI_PLATFORM) += xhci-plat-hcd.o
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index 6384a97e3..8ee89e37b 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -395,6 +395,7 @@ int xhci_salina_init(struct pci_dev *pdev)
+ 	dev_info(&pdev->dev, "PS5 Salina xHCI PHY initialized\n");
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(xhci_salina_init);
+ 
+ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us)
+ {
+@@ -548,6 +549,7 @@ void salina_start_xhci_poller(struct xhci_hcd *xhci)
+ 
+ 	xhci_info(xhci, "Salina: software IRQ poller enabled\n");
+ }
++EXPORT_SYMBOL_GPL(salina_start_xhci_poller);
+ 
+ void salina_stop_xhci_poller(struct xhci_hcd *xhci)
+ {
+@@ -559,6 +561,7 @@ void salina_stop_xhci_poller(struct xhci_hcd *xhci)
+ 	cancel_delayed_work_sync(&salina_poll.work);
+ 	WRITE_ONCE(salina_poll.xhci, NULL);
+ }
++EXPORT_SYMBOL_GPL(salina_stop_xhci_poller);
+ 
+ static bool salina_kept_running;
+ static int salina_wake_irq = -1;
+@@ -622,6 +625,7 @@ int xhci_salina_suspend(struct xhci_hcd *xhci, bool do_wakeup)
+ 	salina_kept_running = true;
+ 	return 1;
+ }
++EXPORT_SYMBOL_GPL(xhci_salina_suspend);
+ 
+ bool xhci_salina_resume(struct xhci_hcd *xhci)
+ {
+@@ -640,3 +644,4 @@ bool xhci_salina_resume(struct xhci_hcd *xhci)
+ 	salina_start_xhci_poller(xhci);
+ 	return true;
+ }
++EXPORT_SYMBOL_GPL(xhci_salina_resume);
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 08920911d..8aa2b4bf2 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -23,6 +23,36 @@ struct pci_dev;
+ struct hdmi_drm_infoframe;
+ 
+ bool spcie_is_initialized(void);
++
++/*
++ * Drivers that SPCIE calls back (ICC notifications, setup once the ICC
++ * transport is up, the last step of a suspend) register their callbacks
++ * here instead of SPCIE calling them by name, so that each of them and
++ * SPCIE can be a module. A client registers once, from its init.
++ */
++enum ps5_spcie_client {
++	PS5_SPCIE_CLIENT_HDMI,
++	PS5_SPCIE_CLIENT_USBC,
++	PS5_SPCIE_CLIENT_MP1,
++	PS5_SPCIE_CLIENTS,
++};
++
++struct ps5_spcie_client_ops {
++	/* An ICC notification for the client's service, in process context. */
++	void (*notify)(struct icc_msg *msg);
++	/* Once the ICC transport is up, or at registration if it already is. */
++	void (*setup)(void);
++	/* The last step of icc_power_suspend(), with interrupts off. */
++	void (*sleep_entry)(void);
++};
++
++int ps5_spcie_register_client(enum ps5_spcie_client client,
++			      const struct ps5_spcie_client_ops *ops);
++void ps5_spcie_unregister_client(enum ps5_spcie_client client);
++
++/* The platform's power-off and restart, set by SPCIE once ICC is up. */
++void ps5_set_power_handlers(void (*power_off)(void), void (*restart)(void));
++bool ps5_started_by_kexec(void);
+ int spcie_link_consumer(struct device *consumer, u32 *chip_id);
+ 
+ u32 spcie_get_chip_id(void);
+@@ -171,6 +201,8 @@ int ps5_mp1_read_gfx_rail(long vals[3]);
+ int ps5_fan_read_pwm_cached(long *value);
+ int ps5_mp1_request_gfxclk(u32 mhz);
+ void ps5_gpufreq_resync(void);
++/* gpufreq's resync, called by MP1 when universal mode changes the GPU clock. */
++void ps5_mp1_set_gpufreq_resync(void (*resync)(void));
+ int ps5_soc_temp(int *millidegrees);
+ 
+ /* GPU busy time so far, ns. */
+diff --git a/include/linux/ps5/bootparam.h b/include/linux/ps5/bootparam.h
+index 9845dd2a5..859a25c26 100644
+--- a/include/linux/ps5/bootparam.h
++++ b/include/linux/ps5/bootparam.h
+@@ -7,6 +7,12 @@
+ #ifndef _LINUX_PS5_BOOTPARAM_H
+ #define _LINUX_PS5_BOOTPARAM_H
+ 
++/*
++ * boot_params.hdr.type_of_loader: kexec_file_load writes 0xd0, the PS5
++ * loader writes 0xff.
++ */
++#define PS5_LOADER_KEXEC		0xd0
++
+ #define PS5_BOOTPARAM_BASE		0x9b000
+ #define PS5_BOOTPARAM_SIZE		0x2000
+ #define PS5_BOOTPARAM_BOARD_ID		0x328	/* u64 */
