@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.14] – unreleased
+## [v3.5.14] – 2026-12-19
 Pre-release on top of v3.5.13. Reuses v3.5.10's loader. Delta's #216 to #219.
 - Kernel build (#216): `kernel/builder` (Debian trixie, pahole 1.31, own RPM spec) instead of sed edits to the ps5-linux-image builder; the RPM holds only `/usr/lib/modules/<kver>`, the Wi-Fi and Bluetooth helpers moved to `image/features`; rmux's base is the first six series patches, byte for byte (`kernel/scripts/rmux-verify.sh` in Kernel check); config as a fragment (`kernel/config/ps5.config`); buzzer, LED and CEC can be modules (built in by default); shellcheck in CI
 - Cleanup (#217): rmux's platform, Salina, MP1, display and Bluetooth code (one bus 0x40 PCI config window with its own lock, `ps5_svm_*`, named Titania UART registers, `IS_ENABLED()`), the Salina USB eFuse trim kept inside its PHY field, an API layer so the core PS5 drivers can be modules, `ps5_` module names
