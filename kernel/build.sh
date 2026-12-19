@@ -1,106 +1,79 @@
 #!/bin/bash
-# PS5 kernel RPM: Linux 7.3.9 + rmux's patch set (base/) + patches/series, built with ps5-linux-image's builder
+# PS5 kernel RPM: Linux KERNEL_TAG + kernel/patches/series + kernel/config/ps5.config over rmux's config, and the IW620
+# Wi-Fi driver (patches/mwifiex), compiled and packaged in kernel/builder's container.
+# Usage: bash kernel/build.sh   -> $REPO/linux-bin/linux-ps5-<version>-<release>.x86_64.rpm
+#   REPO        work directory, must not exist yet (default ~/ps5-build-7.3)
+#   CCACHE_DIR  compiler cache kept between builds (default ~/.cache/ps5-kernel-ccache)
+#   PATCHES     a patches/ directory to build instead of this one (its series and mwifiex/)
+#   LOCALVERSION, RELEASE   the kernel's version suffix and the RPM release (default -viva, 1)
+#   LEGACY_ETC=1  also package the /etc files the kernel package carried up to v3.5.12, for testing this kernel on
+#                 an image from before then with rpm-ostree override replace
+#   LINUX_URL, MWIFIEX_URL, NXP_MWIFIEX_URL  where the sources are cloned from
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PATCHES=$(cd "${PATCHES:-$SRC/patches}" && pwd)
-
 REPO="${REPO:-$HOME/ps5-build-7.3}"
-OLD="${OLD:-$HOME/ps5-linux-image}"
-BUILDER_COMMIT=8a04f65
+CCACHE_DIR="${CCACHE_DIR:-$HOME/.cache/ps5-kernel-ccache}"
+
 KERNEL_TAG=v7.3.9
 MWIFIEX_COMMIT=1ce8d66
+NXP_MWIFIEX_TAG=lf-6.18.2_1.0.0
 
-[ -d "$REPO" ] && { echo "$REPO already exists. Remove it (rm -rf $REPO) or change REPO at the top of this script."; exit 1; }
+[ -d "$REPO" ] && { echo "$REPO already exists. Remove it (rm -rf $REPO) or set REPO."; exit 1; }
 for t in git docker curl python3 sha256sum; do command -v $t >/dev/null || { echo "missing tool: $t"; exit 1; }; done
+mkdir -p "$REPO" "$CCACHE_DIR"
+REPO=$(cd "$REPO" && pwd)
 
-echo "==> 1. builder ($BUILDER_COMMIT)"
-git clone -q https://github.com/ps5-linux/ps5-linux-image "$REPO"
-cd "$REPO"
-git checkout -q "$BUILDER_COMMIT"
-[ -d "$OLD/cache" ] && cp -r "$OLD/cache" cache && echo "    reusing download cache from $OLD/cache"
-
-echo "==> 2. builder fixes"
-# 2a. Wi-Fi driver: ps5-linux-mwifiex at a fixed commit; the builder applies its patches and sets ext_scan=2
-B=docker/kernel-builder/build.sh
-sed -i 's/MWIFIEX_REF:-main/MWIFIEX_REF:-'"$MWIFIEX_COMMIT"'/; s/^git -C "$PS5_MW" checkout "$MWIFIEX_REF" 2>\/dev\/null || true$/git -C "$PS5_MW" checkout -q "$MWIFIEX_REF"/; s/^git -C "$NXP_MW" apply "$PS5_MW\/ps5-iw620-no-tdls.patch"$/&\ngit -C "$NXP_MW" apply "$PS5_MW\/ps5-iw620-rest-resume.patch"/' "$B"
-grep -q "checkout -q \"\$MWIFIEX_REF\"" "$B" && grep -q "ps5-iw620-no-tdls.patch" "$B" && [ "$(grep -c "ps5-iw620-rest-resume.patch" "$B")" = 1 ] && grep -q " ext_scan=2 " "$B" && ! grep -q "CONFIG_OBJTOOL=" "$B" || { echo "wifi driver edit failed"; exit 1; }
-# 2c. pahole 1.31 instead of Debian trixie's 1.30, whose BTF Bazzite's LAVD scheduler (sched_ext) can't load
-D=docker/kernel-builder/Dockerfile
-sed -i 's/ dwarves / cmake git libdw-dev libelf-dev zlib1g-dev /' "$D"
-cat >> "$D" << 'PAHOLE'
-RUN git clone -q --depth 1 --branch v1.31 https://github.com/acmel/dwarves /tmp/dwarves \
- && cmake -S /tmp/dwarves -B /tmp/dwarves/build -DCMAKE_INSTALL_PREFIX=/usr -D__LIB=lib -DCMAKE_BUILD_TYPE=Release \
- && cmake --build /tmp/dwarves/build -j"$(nproc)" && cmake --install /tmp/dwarves/build && ldconfig && rm -rf /tmp/dwarves \
- && pahole --version | grep -qx v1.31
-PAHOLE
-grep -q "acmel/dwarves" "$D" && ! grep -q " dwarves " "$D" || { echo "pahole edit failed"; exit 1; }
-# 2b. this repository's own driver patches (patches/mwifiex), after the builder's; they reach the container through
-#     work/ps5-linux-patches, which the builder mounts at /ps5-linux-patches (copied there in step 3)
-#     (each line lands right after the builder's last patch, so going through them in reverse keeps their order)
-DP=("$PATCHES"/mwifiex/*.patch)
-for ((i = ${#DP[@]} - 1; i >= 0; i--)); do
-  p=${DP[i]}; [ -e "$p" ] || continue
-  sed -i '/ps5-iw620-no-tdls.patch"$/a git -C "$NXP_MW" apply "/ps5-linux-patches/'"$(basename "$p")"'"' "$B"
-  grep -q "/ps5-linux-patches/$(basename "$p")" "$B" || { echo "driver patch $(basename "$p") not wired in"; exit 1; }
+echo "==> 1. kernel source: $KERNEL_TAG + patches/series"
+git clone -q --branch "$KERNEL_TAG" --depth 1 "${LINUX_URL:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}" "$REPO/linux"
+grep -o '^[^# ]*\.patch' "$PATCHES/series" | while read -r p; do
+    git -C "$REPO/linux" apply "$PATCHES/$p" || { echo "FAIL: $p does not apply"; exit 1; }
 done
-grep -q -- '-v "$PATCHES_DIR":/ps5-linux-patches' build_image.sh || { echo "builder no longer mounts work/ps5-linux-patches"; exit 1; }
-# 2c. video=DP-1:1920x1080@60 is rejected by the kernel on every connector probe ("User-defined mode not supported"); drop it
-sed -i 's/ video=DP-1:1920x1080@60//' boot/cmdline.txt
-sed -i ':again; s/\(^\|[[:space:]]\)idle=halt\([[:space:]]\|$\)/\1\2/; t again' boot/cmdline.txt
-grep -q 'video=' boot/cmdline.txt && { echo 'cmdline edit failed'; exit 1; }
-
-echo "==> 3. kernel source: $KERNEL_TAG + rmux's patch set (kernel/base) + patches/series"
-# work/ps5-linux-patches is what the builder mounts at /ps5-linux-patches: rmux's patch and config, the VCN firmware
-# the config builds in (CONFIG_EXTRA_FIRMWARE_DIR), and our driver patches for the container (step 2b)
-KBASE=$SRC/base
-(cd "$KBASE" && sha256sum -c --quiet SHA256SUMS) || { echo "kernel/base does not match kernel/base/SHA256SUMS"; exit 1; }
-mkdir -p work/ps5-linux-patches
-cp "$KBASE/linux.patch" work/ps5-linux-patches/
-cp "$KBASE/config" work/ps5-linux-patches/.config
-bash "$KBASE/vcn-firmware.sh" work/ps5-linux-patches/firmware/amdgpu/ps5_vcn.bin
-for p in "$PATCHES"/mwifiex/*.patch; do [ ! -e "$p" ] || cp "$p" work/ps5-linux-patches/; done
-# rmux's config with ours on top, every option set or added the same way (the builder's olddefconfig does the rest)
-C=work/ps5-linux-patches/.config
-cfg() { local o=${1%%=*}; o=${o#\# }; o=${o% is not set}; sed -i "/^$o=/d; /^# $o is not set$/d" "$C"; echo "$1" >> "$C"; }
-cfg '# CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT is not set'   # KHO's default scratch (~1.6 GiB of movable-only CMA) is unusable for GPU buffers; ps5-kexec needs no handover
-cfg 'CONFIG_LOCALVERSION="-viva"'
-cfg CONFIG_SUSPEND=y
-cfg CONFIG_PERF_EVENTS_AMD_UNCORE=y    # register AMD DF/L3 performance counters during boot
-cfg 'CONFIG_LSM="landlock,lockdown,yama,integrity,selinux,bpf"'   # SELinux as on Bazzite (rmux's list started AppArmor)
-cfg CONFIG_EROFS_FS=y                   # composefs, as on Bazzite: an EROFS image over overlayfs, mounted from the initrd
-cfg CONFIG_OVERLAY_FS=y
-cfg CONFIG_DEBUG_INFO_BTF=y
-cfg CONFIG_USB_AUTOSUSPEND_DELAY=-1
-cfg CONFIG_LOG_BUF_SHIFT=20
-cfg CONFIG_MODULE_ALLOW_BTF_MISMATCH=y
-cfg CONFIG_RTC_HCTOSYS=y                # the system time from the console's clock at boot (patches/ps5-rtc.patch)
-cfg 'CONFIG_RTC_HCTOSYS_DEVICE="rtc0"'
-cfg CONFIG_MT7921E=m
-cfg CONFIG_NF_CONNTRACK_NETBIOS_NS=m    # firewalld's samba-client service
-for o in LOGITECH_FF LOGIRUMBLEPAD2_FF LOGIG940_FF LOGIWHEELS_FF; do cfg "CONFIG_$o=y"; done   # wheel force feedback
-# what Bazzite's out-of-tree drivers link against (image/kmods): ACPI EC and battery hooks (System76, AYANEO), and
-# videobuf2's scatter-gather helper (Elgato's sc0710), which only drivers select: tw68 is the smallest that does
-cfg CONFIG_ACPI_EC=y
-cfg CONFIG_ACPI_BATTERY=m
-cfg CONFIG_MEDIA_PCI_SUPPORT=y
-cfg CONFIG_VIDEO_TW68=m
-git clone -q --branch "$KERNEL_TAG" --depth 1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git work/linux73
-# rmux's patch without the files Linux 7.3.6 and 7.3.8 changed under it: patches/ps5-rmux.patch carries his part of them
-AMD=drivers/gpu/drm/amd
-git -C work/linux73 apply --exclude=Makefile --exclude=drivers/bluetooth/btusb.c --exclude=$AMD/amdgpu/vcn_v2_0.c \
-    --exclude=$AMD/display/amdgpu_dm/amdgpu_dm.c --exclude=$AMD/display/amdgpu_dm/amdgpu_dm_connector.c \
-    --exclude=drivers/usb/host/xhci-ring.c ../ps5-linux-patches/linux.patch
-grep -o '^[^# ]*\.patch' "$PATCHES/series" > work/series
-while read -r p; do git -C work/linux73 apply "$PATCHES/$p"; done < work/series
 # committed and at an annotated tag, so the release is exactly <version>-viva (no "+" or "-dirty")
-git -C work/linux73 add -A
-git -C work/linux73 -c user.name=ps5-bazzite-deck -c user.email=ps5-bazzite-deck@users.noreply.github.com commit -qm "PS5 patches"
-git -C work/linux73 -c user.name=ps5-bazzite-deck -c user.email=ps5-bazzite-deck@users.noreply.github.com tag -f -a "$KERNEL_TAG" -m "$KERNEL_TAG with PS5 patches"
-cp work/ps5-linux-patches/.config work/linux73/.config
-cp -r work/ps5-linux-patches work/linux73/ps5-linux-patches
-grep -E '^CONFIG_LSM=|^CONFIG_DEBUG_INFO_BTF=|^CONFIG_MT7921E=|^CONFIG_MODULE_ALLOW_BTF_MISMATCH=|^CONFIG_NF_CONNTRACK_NETBIOS_NS=|^CONFIG_RTC_HCTOSYS=|^CONFIG_EROFS_FS=|^CONFIG_ACPI_EC=' work/linux73/.config
+git -C "$REPO/linux" add -A
+git -C "$REPO/linux" -c user.name=ps5-bazzite-deck -c user.email=ps5-bazzite-deck@users.noreply.github.com commit -qm "PS5 patches"
+git -C "$REPO/linux" -c user.name=ps5-bazzite-deck -c user.email=ps5-bazzite-deck@users.noreply.github.com tag -f -a "$KERNEL_TAG" -m "$KERNEL_TAG with PS5 patches"
 
-echo "==> 4. kernel package"
-./build_image.sh --kernel-only --distro bazzite-deck --kernel "$PWD/work/linux73"
-ls -l linux-bin/linux-ps5-*.rpm
+echo "==> 2. config and firmware"
+(cd "$SRC/base" && sha256sum -c --quiet SHA256SUMS) || { echo "kernel/base does not match kernel/base/SHA256SUMS"; exit 1; }
+# the config builds in amdgpu/ps5_vcn.bin from ../ps5-linux-patches/firmware (CONFIG_EXTRA_FIRMWARE_DIR)
+bash "$SRC/base/vcn-firmware.sh" "$REPO/ps5-linux-patches/firmware/amdgpu/ps5_vcn.bin"
+cp "$SRC/base/config" "$REPO/linux/.config"
+# rmux's config with ours on top (kernel/config/ps5.config; olddefconfig in the container does the rest)
+C=$REPO/linux/.config
+# shellcheck source=kernel/scripts/config.sh
+. "$SRC/scripts/config.sh"
+cfg_file "$SRC/config/ps5.config"
+cfg "CONFIG_LOCALVERSION=\"${LOCALVERSION:--viva}\""
+
+echo "==> 3. IW620 Wi-Fi driver source: NXP mwifiex $NXP_MWIFIEX_TAG + patches/mwifiex/series"
+git clone -q "${MWIFIEX_URL:-https://github.com/ps5-linux/ps5-linux-mwifiex}" "$REPO/ps5-linux-mwifiex"
+git -C "$REPO/ps5-linux-mwifiex" -c advice.detachedHead=false checkout -q "$MWIFIEX_COMMIT"
+git clone -q --depth 1 --branch "$NXP_MWIFIEX_TAG" "${NXP_MWIFIEX_URL:-https://github.com/nxp-imx/mwifiex.git}" "$REPO/mwifiex"
+grep -v '^#' "$PATCHES/mwifiex/series" | while read -r p; do
+    case "$p" in
+        ps5-linux-mwifiex:*) f=$REPO/ps5-linux-mwifiex/${p#ps5-linux-mwifiex:} ;;
+        *) f=$PATCHES/mwifiex/$p ;;
+    esac
+    git -C "$REPO/mwifiex" apply "$f" || { echo "FAIL: mwifiex $p does not apply"; exit 1; }
+done
+
+if [ "${LEGACY_ETC:-0}" = 1 ]; then
+    # what the image has there today, from image/features; modules-load.d/moal was never read (no .conf)
+    F=$SRC/../image/features L=$REPO/legacy-etc
+    install -Dm644 "$F/wifi/files/etc/modprobe.d/moal.conf" "$L/modprobe.d/moal.conf"
+    install -Dm644 /dev/null "$L/modules-load.d/moal" && echo moal > "$L/modules-load.d/moal"
+    install -Dm644 -t "$L/systemd/system" "$F/wifi/files/etc/systemd/system/ps5-stage-firmware.service" \
+        "$F/bluetooth/files/etc/systemd/system/ps5-bt-quiet.service"
+    mkdir -p "$L/systemd/system/sysinit.target.wants" "$L/systemd/system/multi-user.target.wants"
+    ln -s ../ps5-stage-firmware.service "$L/systemd/system/sysinit.target.wants/ps5-stage-firmware.service"
+    ln -s ../ps5-bt-quiet.service "$L/systemd/system/multi-user.target.wants/ps5-bt-quiet.service"
+fi
+
+echo "==> 4. compile and package (kernel/builder)"
+docker build -q -t ps5-kernel-builder "$SRC/builder" >/dev/null
+docker run --rm --user "$(id -u):$(id -g)" -e RELEASE="${RELEASE:-1}" \
+    -v "$REPO":/work -v "$SRC":/kernel:ro -v "$CCACHE_DIR":/ccache ps5-kernel-builder bash /kernel/builder/build.sh
+grep -E '^CONFIG_LSM=|^CONFIG_DEBUG_INFO_BTF=|^CONFIG_MT7921E=|^CONFIG_MODULE_ALLOW_BTF_MISMATCH=|^CONFIG_NF_CONNTRACK_NETBIOS_NS=|^CONFIG_RTC_HCTOSYS=|^CONFIG_EROFS_FS=|^CONFIG_ACPI_EC=' "$REPO/linux/.config"
+ls -l "$REPO"/linux-bin/linux-ps5-*.rpm

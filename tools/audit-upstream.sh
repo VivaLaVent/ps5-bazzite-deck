@@ -1,7 +1,7 @@
 #!/bin/bash
 # What is new upstream? Kernel: ps5-linux/ps5-linux-patches after the commit we last reviewed (kernel/upstream.env,
-# kernel/UPSTREAM.md); our base, rmux's patch set, is kept in kernel/base since his repository was removed in
-# November 2026.
+# kernel/UPSTREAM.md); our base, rmux's patch set, is in the series (rmux-*.patch) since his repository was removed
+# in November 2026.
 # Loader: do our patches still apply to the main branch of the loader in loader/pins.env. Read-only; Markdown report.
 set -uo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd); W=${1:-$(mktemp -d)}; mkdir -p "$W"
@@ -42,7 +42,7 @@ for line in git("diff", "-U0", c + "^", c, "--", "linux.patch").splitlines():
 print(" ".join(sorted(f for f in files if f)))
 PY
 )
-    both=$(for f in $F; do echo "$OURS" | grep -qx "$f" && echo "$f"; done | tr '\n' ' ')
+    both=$(for f in $F; do grep -qx "$f" <<< "$OURS" && echo "$f"; done | tr '\n' ' ')
     echo "| $(git -C "$W/official" log -1 --format='%h | %as | %s' "$c") | $(echo "$F" | wc -w) | ${both:--} |"
   done
 fi
@@ -62,6 +62,6 @@ done
 echo; echo "## Other pins"
 C=$(sed -n 's/^COMMIT=//p' "$SRC/image/build_files/fetch-bt-sync.sh")
 echo "- pairing importer (image/build_files/fetch-bt-sync.sh): $(git -C "$W/official" rev-list --count "$C..HEAD" -- bluetooth 2>/dev/null || echo "?") new commits to bluetooth/ upstream"
-B=$(sed -n 's/^BUILDER_COMMIT=\([0-9a-f]*\).*/\1/p' "$SRC/kernel/build.sh")
-git clone -q https://github.com/ps5-linux/ps5-linux-image "$W/builder"
-echo "- image builder (kernel/build.sh): $(git -C "$W/builder" rev-list --count "$B..HEAD" -- docker build_image.sh boot 2>/dev/null || echo "?") new commits to the kernel build"
+M=$(sed -n 's/^MWIFIEX_COMMIT=\([0-9a-f]*\).*/\1/p' "$SRC/kernel/build.sh")
+git clone -q https://github.com/ps5-linux/ps5-linux-mwifiex "$W/mwifiex"
+echo "- IW620 Wi-Fi driver patches (kernel/build.sh MWIFIEX_COMMIT): $(git -C "$W/mwifiex" rev-list --count "$M..HEAD" 2>/dev/null || echo "?") new commits upstream"

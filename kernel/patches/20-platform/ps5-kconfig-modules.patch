@@ -1,0 +1,80 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:44:06 +0000
+Subject: [PATCH] PS5: buzzer, LED and CEC can be modules
+
+PS5_BUZZER, PS5_LED and PS5_CEC become tristate, still default y, so the
+kernel builds as before. They use only exported symbols (the ICC calls
+in spcie.c, the HDMI chip calls in hdmi.c), and each already has its
+module_init/exit and licence; the LED driver's two objects form one
+module, ps5_led.
+
+The rest stay built in, as the Kconfig comment now says why: the
+platform code, the DRM core's EDID parser and amdgpu call into SPCIE,
+MP1, the HDMI chip, USB-C DP, SVM and the GPU clock governor, the fan
+control must run from early boot, and the Titania glue composes MSI
+messages with an IRQ core function that is not exported.
+
+diff --git a/drivers/ps5/Kconfig b/drivers/ps5/Kconfig
+index 95a582cb1..bdab400f6 100644
+--- a/drivers/ps5/Kconfig
++++ b/drivers/ps5/Kconfig
+@@ -1,29 +1,37 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ #
+ # The PS5's own devices. The Salina SPCIE/ICC transport, MP1, the HDMI chip, the USB-C DP
+-# bridge, SVM, the fan and the GPU clock governor are always built with X86_PS5: amdgpu and
+-# the platform code call into them. The drivers below are optional.
++# bridge, SVM, the fan, the GPU clock governor and the Titania glue (it composes MSI
++# messages, which the IRQ core does not export) are always built in with X86_PS5: the
++# platform code, the DRM core's EDID parser and amdgpu call into them, and the fan control
++# must run from early boot. The drivers below are optional and can be modules.
+ #
+ menu "Sony PlayStation 5 devices"
+ 	depends on X86_PS5
+ 
+ config PS5_BUZZER
+-	bool "PS5 buzzer"
++	tristate "PS5 buzzer"
+ 	default y
+ 	help
+ 	  The console's buzzer, through the Salina ICC, as an input device
+ 	  that plays the bell (EV_SND/SND_BELL).
+ 
++	  To compile this driver as a module, choose M here: the module
++	  will be called buzzer.
++
+ config PS5_LED
+-	bool "PS5 power indicator LED"
++	tristate "PS5 power indicator LED"
+ 	default y
+ 	help
+ 	  The power indicator, through the Salina ICC, as LED class devices
+ 	  (ps5:<colour>:indicator) with the console's own colour and
+ 	  animation presets.
+ 
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_led.
++
+ config PS5_CEC
+-	bool "PS5 HDMI CEC"
++	tristate "PS5 HDMI CEC"
+ 	default y
+ 	depends on CEC_CORE
+ 	help
+@@ -31,4 +39,7 @@ config PS5_CEC
+ 	  ps5-cec.one_touch_play turns the TV on and switches it to the
+ 	  console at boot.
+ 
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5-cec.
++
+ endmenu
+diff --git a/drivers/ps5/led/Makefile b/drivers/ps5/led/Makefile
+index 38cfacb31..5d838814e 100644
+--- a/drivers/ps5/led/Makefile
++++ b/drivers/ps5/led/Makefile
+@@ -1 +1,3 @@
+-obj-y += core.o presets.o
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_PS5_LED) += ps5_led.o
++ps5_led-y := core.o presets.o

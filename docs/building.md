@@ -96,8 +96,10 @@ doesn't match its checksum.
 | Out-of-tree drivers | `image/kmods/modules.list` |
 | Pairing importer | `image/build_files/fetch-bt-sync.sh` |
 | Loader commit and payload SDK | `loader/pins.env` |
-| Kernel tag, image builder, Wi-Fi driver | `kernel/build.sh` |
-| rmux's patch set and config, VCN firmware source | `kernel/base/` (`PROVENANCE.md`, `SHA256SUMS`) |
+| Kernel tag, Wi-Fi driver (NXP tag, ps5-linux-mwifiex commit) | `kernel/build.sh` |
+| rmux's config, VCN firmware source, where his patch set came from | `kernel/base/` (`PROVENANCE.md`, `SHA256SUMS`) |
+| Our kernel options | `kernel/config/ps5.config` |
+| The kernel's build environment (Debian trixie, pahole 1.31) | `kernel/builder/Dockerfile` |
 
 Promoting a release (`tools/release.sh --promote vX.Y`) runs `pin-kernel.yml`, which pins its kernel RPM. Move the
 bootc-image-builder pin on purpose, in its own commit:
@@ -125,7 +127,10 @@ signed.
 
 ## Building by hand
 
-- Kernel: `bash kernel/build.sh` (git and Docker) leaves the RPM in `~/ps5-build-7.3/linux-bin/`.
+- Kernel: `bash kernel/build.sh` (git and Docker) leaves the RPM in `~/ps5-build-7.3/linux-bin/`; its header lists the
+  settings (work directory, compiler cache, version suffix). It clones the sources on the host and compiles and
+  packages them in `kernel/builder`'s container (`builder/build.sh`, `builder/linux-ps5.spec`): everything in
+  `/usr/lib/modules/<version>`, nothing in `/boot`, `/etc` or `/usr/local`.
 - Image: put that RPM in `image/rpm/`, run `bash image/build_files/fetch-bt-sync.sh`, then from the repository root
   `podman build -f image/Containerfile .`.
 - Loader: `bash loader/build.sh` (clang-18, lld-18).
@@ -133,12 +138,13 @@ signed.
 ## Working on the kernel patches
 
 `kernel/patches/series` lists every patch in apply order; the folders group them by part of the console (`10-power`,
-`20-platform`, `30-salina`, `40-mp1`, `50-gpu`, `60-display`, `70-connectivity`; `00-base` carries rmux's part of
-files the stable kernel changed under his patch). Each patch is a `git format-patch` mail with its author, date and
+`20-platform`, `30-salina`, `40-mp1`, `50-gpu`, `60-display`, `70-connectivity`). The series starts with rmux's base,
+his patch split into one `rmux-*.patch` per part (`kernel/base/PROVENANCE.md`); `00-base/ps5-rmux.patch` carries his
+part of the files the stable kernel changed under it. `patches/mwifiex/series` does the same for the Wi-Fi driver. Each patch is a `git format-patch` mail with its author, date and
 message. To change one, work in a git tree and write the result back:
 
 ```sh
-bash kernel/scripts/tree.sh ~/ps5-kernel          # Linux + kernel/base + one commit per patch, base tagged ps5-base
+bash kernel/scripts/tree.sh ~/ps5-kernel          # Linux (tagged ps5-base) + one commit per patch
 cd ~/ps5-kernel && git rebase -i ps5-base          # edit, fix up or reorder commits
 bash ~/ps5-bazzite-deck/kernel/scripts/refresh.sh ~/ps5-kernel   # the commits back into kernel/patches, in series order
 ```

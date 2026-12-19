@@ -1,0 +1,17 @@
+# The IW620 Wi-Fi driver (moal/mlan) is NXP's mwifiex (NXP_MWIFIEX_TAG in kernel/build.sh) with these patches, in this
+# order. "ps5-linux-mwifiex:" ones come from ps5-linux/ps5-linux-mwifiex at MWIFIEX_COMMIT, the rest are here.
+ps5-linux-mwifiex:ps5-iw620.patch
+ps5-linux-mwifiex:ps5-iw620-cmd-timeout-recover.patch
+ps5-linux-mwifiex:ps5-iw620-kernel71-compat.patch
+ps5-linux-mwifiex:ps5-iw620-kernel72-compat.patch
+ps5-linux-mwifiex:ps5-iw620-kernel73-compat.patch
+ps5-linux-mwifiex:ps5-iw620-rtnl-bounded-wait.patch
+ps5-linux-mwifiex:ps5-iw620-he.patch
+ps5-linux-mwifiex:ps5-iw620-tx-min128.patch
+ps5-linux-mwifiex:ps5-iw620-tx-priority.patch
+ps5-linux-mwifiex:ps5-iw620-fresh-fw.patch
+ps5-linux-mwifiex:ps5-iw620-no-tdls.patch
+ps5-iw620-c1-qos.patch
+ps5-iw620-roc-bounded-wait.patch
+ps5-iw620-txpower-bounded-wait.patch
+ps5-linux-mwifiex:ps5-iw620-rest-resume.patch

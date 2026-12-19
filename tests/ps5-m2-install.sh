@@ -57,7 +57,7 @@ PY
 }
 wipe() { dd if=/dev/zero of="$IMG" bs=512 seek=65536 count=10 conv=notrunc status=none; }
 sum() { sha256sum "$IMG" | cut -d' ' -f1; }
-NVME=/dev/nvme0n1p1; export M2_SERIAL=50026B7686AABBCC
+export M2_SERIAL=50026B7686AABBCC
 truncate -s 2G "$IMG"
 # PS5 data under the table, as on the console: must come out of every step unchanged
 dd if=/dev/urandom of="$IMG" bs=512 count=65536 conv=notrunc status=none

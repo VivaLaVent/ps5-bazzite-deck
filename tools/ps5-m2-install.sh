@@ -104,7 +104,7 @@ saved_copy() {   # <dir>...: the first folder holding a table copy that still pa
     return 1
 }
 restore_table() {   # <disk> <dir>...: after every check and a typed yes, writes back what is missing or damaged
-    local disk=$1 d cur alt es n pending= before ans w src at cnt len; shift
+    local disk=$1 d cur alt es n pending='' before ans w src at cnt len; shift
     [ -b "$disk" ] || [ -f "$disk" ] || { echo "STOP: $disk not found"; return 1; }
     d=$(saved_copy "$@") || { echo "STOP: no saved copy of the partition table passes its checks in: $*"; return 1; }
     alt=$(meta_get "$d/$META" backup_header); n=$(disk_sectors "$disk")
@@ -199,7 +199,7 @@ copy_root() {   # <source> <destination>
     log=$(mktemp -p /run 2>/dev/null || mktemp)
     rsync -aHAX --numeric-ids --info=progress2 "$1/" "$2/" 2> "$log" || rc=$?
     if [ "$rc" = 23 ] && grep -qE "$nolabel" "$log" &&
-        ! grep -vE "$nolabel" "$log" | grep -qv '^rsync error: some files/attrs were not transferred'; then
+        [ -z "$(grep -vE "$nolabel" "$log" | grep -v '^rsync error: some files/attrs were not transferred')" ]; then
         echo "$(grep -cE "$nolabel" "$log") files without an SELinux label keep the one the M.2's filesystem gave them."
         rc=0
     else
@@ -237,7 +237,7 @@ ROOTDEV=$(findmnt -no SOURCE "$ROOTMP")
 BOOT_RO=0
 
 boot_rw() {   # bootc keeps /boot read-only; the boot entries live there
-    if findmnt -no OPTIONS /boot | tr ',' '\n' | grep -qx ro; then mount -o remount,rw /boot; BOOT_RO=1; fi
+    if grep -qx ro <<< "$(findmnt -no OPTIONS /boot | tr ',' '\n')"; then mount -o remount,rw /boot; BOOT_RO=1; fi
 }
 cleanup() {
     umount -q "$SRC" "$DST" 2>/dev/null || true

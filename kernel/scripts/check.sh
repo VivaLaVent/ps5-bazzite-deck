@@ -14,22 +14,25 @@ W=${2:-$(mktemp -d)}
 mkdir -p "$W"
 B=$SRC/kernel/build.sh
 
-# what build.sh pins and how it applies rmux's patch, read from build.sh itself so the two cannot drift
+# the Linux tag build.sh pins, read from build.sh itself so the two cannot drift
 TAG=$(sed -n 's/^KERNEL_TAG=//p' "$B")
-AMD=drivers/gpu/drm/amd
-EXCLUDES=$(sed -n '/apply --exclude=/,/linux.patch$/p' "$B" | grep -o -- '--exclude=[^ \\]*' | sed "s|\$AMD|$AMD|")
-[ -n "$TAG" ] && [ -n "$EXCLUDES" ] || { echo "could not read the kernel pins from $B"; exit 1; }
+[ -n "$TAG" ] || { echo "could not read KERNEL_TAG from $B"; exit 1; }
 
 echo "==> sources: Linux $TAG, base $BASE"
 [ -d "$W/linux" ] || git clone -q --depth 1 --branch "$TAG" "${LINUX_URL:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}" "$W/linux"
 
-# assemble <name> <kernel dir>: Linux + base/linux.patch + patches/series, committed so the two trees can be compared
+# assemble <name> <kernel dir>: Linux + patches/series, committed so the two trees can be compared. A kernel dir from
+# before rmux's base was split into the series applies his linux.patch first, without the files its build.sh excluded.
 assemble() {
-  local t=$W/$1 p=$2/patches
+  local t=$W/$1 p=$2/patches excludes
   rm -rf "$t"; git -C "$W/linux" worktree prune
   git -C "$W/linux" -c advice.detachedHead=false worktree add -q --detach "$t" "$TAG"
-  # shellcheck disable=SC2086
-  git -C "$t" apply $EXCLUDES "$2/base/linux.patch"
+  if [ -f "$2/base/linux.patch" ]; then
+    excludes=$(sed -n '/apply --exclude=/,/linux.patch$/p' "$2/build.sh" | grep -o -- '--exclude=[^ \\]*' |
+               sed 's|\$AMD|drivers/gpu/drm/amd|')
+    # shellcheck disable=SC2086
+    git -C "$t" apply $excludes "$2/base/linux.patch"
+  fi
   for s in $(grep -o '^[^# ]*\.patch' "$p/series"); do
     git -C "$t" apply "$p/$s" || { echo "FAIL: $s does not apply ($1)"; return 1; }
   done
@@ -38,8 +41,11 @@ assemble() {
 }
 rm -rf "$W/base-kernel"; mkdir -p "$W/base-kernel"
 git -C "$SRC" archive "$BASE" kernel | tar -x -C "$W/base-kernel" --strip-components=1
-# a BASE from before kernel/base was vendored built from the same rmux commit, byte for byte (kernel/base/SHA256SUMS)
-[ -f "$W/base-kernel/base/linux.patch" ] || cp -r "$SRC/kernel/base" "$W/base-kernel/"
+# a BASE from before kernel/base was vendored: rmux's linux.patch from the commit PROVENANCE.md names
+if [ ! -f "$W/base-kernel/base/linux.patch" ] && ! ls "$W/base-kernel"/patches/*/rmux-*.patch >/dev/null 2>&1; then
+  mkdir -p "$W/base-kernel/base"
+  bash "$SRC/kernel/scripts/rmux-base.sh" "$W/base-kernel/base/linux.patch"
+fi
 assemble base "$W/base-kernel"
 assemble head "$SRC/kernel"
 BT=$(git -C "$W/base" rev-parse HEAD); HT=$(git -C "$W/head" rev-parse HEAD)
@@ -93,8 +99,10 @@ fi
 echo "==> W=1 build of every object the PS5 patches touch"
 cp "$SRC/kernel/base/config" "$W/head/.config"
 C=$W/head/.config
-# build.sh's own config edits, then what only a compile check can do without (no BTF, no symbol versions)
-eval "$(grep -E '^(cfg\(\)|cfg |for o in .*cfg )' "$B")"
+# the build's own config (kernel/config/ps5.config), then what only a compile check can do without (no BTF, no symbol versions)
+# shellcheck source=kernel/scripts/config.sh
+. "$SRC/kernel/scripts/config.sh"
+cfg_file "$SRC/kernel/config/ps5.config"
 cfg '# CONFIG_DEBUG_INFO_BTF is not set'
 cfg '# CONFIG_MODVERSIONS is not set'
 cfg '# CONFIG_GENDWARFKSYMS is not set'

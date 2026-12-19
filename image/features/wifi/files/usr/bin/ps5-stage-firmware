@@ -1,0 +1,23 @@
+#!/bin/sh
+# The IW620 firmware is not redistributable: the PS5 loader dumps it from the console. Put it where the firmware
+# loader finds it (/etc/firmware on an ostree system, read-only /usr) and load moal once it is there.
+# The loader's dumps come in the initrd as /run/ps5 (ps5-dumps), laid out like the boot partition: looked at first.
+set -eu
+FW=nxp/pcieuartiw620_combo_v1.bin
+if [ -f /run/ostree-booted ]; then
+    DST_DIR=/etc/firmware
+    echo "$DST_DIR" > /sys/module/firmware_class/parameters/path 2>/dev/null || true
+else
+    DST_DIR=/lib/firmware
+fi
+DST=$DST_DIR/$FW
+[ -e "$DST" ] || for d in /run/ps5 /efi /boot/efi /boot; do
+    if [ -f "$d/lib/$FW" ]; then
+        install -Dm644 "$d/lib/$FW" "$DST"
+        break
+    fi
+done
+if [ -d /sys/module/moal ] && [ ! -e /sys/bus/pci/drivers/wlan_pcie/0000:40:00.7 ]; then
+    modprobe -r moal mlan 2>/dev/null || true
+fi
+modprobe moal 2>/dev/null || true
