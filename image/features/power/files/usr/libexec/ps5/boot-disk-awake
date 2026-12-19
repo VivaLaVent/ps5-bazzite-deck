@@ -1,0 +1,16 @@
+#!/bin/sh
+# 99-ps5-usb-power.rules lets usb-storage disks behind Ariel runtime-suspend after 2 s idle. When the system itself
+# runs from such a disk (the usual USB install), each wake-up stalls the root filesystem; xhci_pci.ps5_ariel_lpm=0
+# doesn't help, it only covers U1/U2. udev can't tell which disk holds the system when the device is added (the root
+# partition has no label), so this runs once it is mounted and keeps that one disk awake. Other drives keep the policy.
+src=$(findmnt -no SOURCE /sysroot 2>/dev/null | sed 's/\[.*//')
+case $src in /dev/*) ;; *) exit 0 ;; esac
+disk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -n1)
+[ -n "$disk" ] || exit 0
+dev=$(readlink -f "/sys/block/$disk/device") || exit 0
+while [ -n "$dev" ] && [ "$dev" != /sys ] && [ ! -f "$dev/idVendor" ]; do dev=${dev%/*}; done
+[ -f "$dev/idVendor" ] || exit 0      # not on USB (M.2, SATA): nothing to do
+for c in "/sys/block/$disk/device/power/control" "$dev/power/control"; do
+    [ -w "$c" ] && echo on >"$c"
+done
+echo "kept /dev/$disk ($(cat "$dev/idVendor"):$(cat "$dev/idProduct")) out of USB autosuspend"
