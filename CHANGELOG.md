@@ -2,6 +2,14 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.14] – unreleased
+Pre-release on top of v3.5.13. Reuses v3.5.10's loader. Delta's #216 to #219.
+- Kernel build (#216): `kernel/builder` (Debian trixie, pahole 1.31, own RPM spec) instead of sed edits to the ps5-linux-image builder; the RPM holds only `/usr/lib/modules/<kver>`, the Wi-Fi and Bluetooth helpers moved to `image/features`; rmux's base is the first six series patches, byte for byte (`kernel/scripts/rmux-verify.sh` in Kernel check); config as a fragment (`kernel/config/ps5.config`); buzzer, LED and CEC can be modules (built in by default); shellcheck in CI
+- Cleanup (#217): rmux's platform, Salina, MP1, display and Bluetooth code (one bus 0x40 PCI config window with its own lock, `ps5_svm_*`, named Titania UART registers, `IS_ENABLED()`), the Salina USB eFuse trim kept inside its PHY field, an API layer so the core PS5 drivers can be modules, `ps5_` module names
+- Identity (#218): fan and GPU clock drivers ask `ps5_is_pro()`; MP1 telemetry admitted by CPUID signature 0x840f40-0x840f8f instead of SMU 0x00335a00/0x004a1400 (interface, ownership and buffer checks unchanged; a new SMU version is logged once); twelve amdgpu checks use `ps5_identity()`; `ps5-report` Variant section
+- Image (#219): `ps5-model-generator` pulls in `ps5-console.target`, `ps5-original/revised/pro.target` and `ps5-oberon.target`; `/usr/libexec/ps5/models/<model>.conf` holds per-model switches (`ps5_has`); the Pro's Linux-only Bluetooth address unit runs from `ps5-pro.target`, its udev trigger only for MediaTek 0e8d:3605
+- Checked here: Kernel check on #219's head (CI): rmux's 118 files byte for byte, checkpatch clean on new lines, 54 objects and amdgpu with W=1 and no warnings; tests and shellcheck pass. Tested by the author on an original PS5 (kf-r09 to kf-r13, sysint-r01). Not run on a Slim or Pro
+
 ## [v3.5.13] – 2026-12-18
 Pre-release on top of v3.5.12. Reuses v3.5.10's loader. Kernel and image from Delta's foundation rework (#212).
 - Kernel (#212): rmux's patch and config vendored in `kernel/base` (byte-identical to `8de2aff`, sha256 in `SHA256SUMS`); `ps5_vcn.bin` regenerated from linux-firmware 20260622 by `kernel/base/vcn-firmware.sh` (checks both checksums); `kernel/` is GPL-2.0-only. Series regrouped by subsystem (`00-base` to `70-connectivity`) as mails with authors, same apply order; rmux's devfreq GPU driver removed; RTC moved to `drivers/rtc`, Ethernet to `drivers/net/ethernet/sony`; `<linux/ps5/>` headers; `ps5_identity()` (original/revised/Pro from the GPU at 20:00.0: `13fb`, `13fc`/`13db`, `13da`/`13dc`, same IDs as before) used by ACPI, MP1, cpufreq and SPCIE, published in `/sys/firmware/ps5`; one ICC request builder. Kernel check workflow: checkpatch `--strict` on added lines and a W=1 build of every touched object plus amdgpu
