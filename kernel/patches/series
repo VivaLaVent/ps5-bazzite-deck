@@ -76,3 +76,4 @@
 40-mp1/ps5-core-cleanup.patch                          # rmux's mp1, display and BT hooks: GPL exports, mp1 log prefix, BT quirks gated on X86_PS5
 60-display/ps5-hdmi-names.patch                        # HDMI chip API in kernel names (ps5_hdmi_*), comments wrapped
 20-platform/ps5-core-modules.patch                     # core drivers can be modules: SPCIE client, power and gpufreq hooks (default still built in)
+20-platform/ps5-module-names.patch                     # ps5_ module names (ps5_hdmi, ps5_mp1, ...); built-in parameter and log names unchanged

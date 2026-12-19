@@ -1,0 +1,232 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:41:57 +0000
+Subject: [PATCH] PS5: ps5_ module names, same parameter names
+
+The PS5 drivers were modules named spcie, mp1, gpufreq, hdmi, usbc_dp,
+fan and buzzer. Built as modules, fan would clash with ACPI's fan
+driver, and the rest are names any driver could take. They are now
+ps5_spcie, ps5_mp1, ps5_gpufreq, ps5_hdmi, ps5_usbc_dp, ps5_fan and
+ps5_buzzer; the source files keep their names.
+
+What users see does not change. Built in, as the PS5 config has them,
+the parameters keep their names: hdmi.flava3_hdcp=, mp1.oberon_*=,
+spcie.*=, usbc_dp.*= on the command line and /sys/module/hdmi and
+/sys/module/mp1, which scripts read. The log prefixes ("mp1: ",
+"hdmi: ", "spcie: ", "buzzer: ") stay. The fan and GPU clock
+parameters already had ps5_fan. and ps5_gpufreq. names, which now
+match the module, so their prefix overrides go.
+
+diff --git a/drivers/ps5/Kconfig b/drivers/ps5/Kconfig
+index 66e2cd655..c87e8d2c0 100644
+--- a/drivers/ps5/Kconfig
++++ b/drivers/ps5/Kconfig
+@@ -20,7 +20,7 @@ config PS5_SPCIE
+ 	  and restart, and the power button.
+ 
+ 	  To compile this driver as a module, choose M here: the module
+-	  will be called spcie.
++	  will be called ps5_spcie.
+ 
+ config PS5_MP1
+ 	tristate "PS5 MP1 (SMU) power management"
+@@ -30,7 +30,7 @@ config PS5_MP1
+ 	  telemetry and the sleep entry.
+ 
+ 	  To compile this driver as a module, choose M here: the module
+-	  will be called mp1.
++	  will be called ps5_mp1.
+ 
+ config PS5_GPUFREQ
+ 	tristate "PS5 GPU clock governor"
+@@ -40,7 +40,7 @@ config PS5_GPUFREQ
+ 	  Requests GPU clocks from MP1 by load, with a temperature limit.
+ 
+ 	  To compile this driver as a module, choose M here: the module
+-	  will be called gpufreq.
++	  will be called ps5_gpufreq.
+ 
+ config PS5_HDMI
+ 	tristate "PS5 HDMI chip"
+@@ -52,7 +52,7 @@ config PS5_HDMI
+ 	  uses it only if it is built in, or DRM is a module too.
+ 
+ 	  To compile this driver as a module, choose M here: the module
+-	  will be called hdmi.
++	  will be called ps5_hdmi.
+ 
+ config PS5_USBC_DP
+ 	tristate "PS5 USB-C DisplayPort bridge"
+@@ -62,7 +62,7 @@ config PS5_USBC_DP
+ 	  DisplayPort over the console's USB-C port, through ICC.
+ 
+ 	  To compile this driver as a module, choose M here: the module
+-	  will be called usbc_dp.
++	  will be called ps5_usbc_dp.
+ 
+ config PS5_SVM
+ 	tristate "PS5 SVM guest call"
+@@ -83,7 +83,7 @@ config PS5_FAN
+ 	  per-board tables, or a kernel curve, as a hwmon device.
+ 
+ 	  To compile this driver as a module, choose M here: the module
+-	  will be called fan.
++	  will be called ps5_fan.
+ 
+ config PS5_BUZZER
+ 	tristate "PS5 buzzer"
+@@ -94,7 +94,7 @@ config PS5_BUZZER
+ 	  that plays the bell (EV_SND/SND_BELL).
+ 
+ 	  To compile this driver as a module, choose M here: the module
+-	  will be called buzzer.
++	  will be called ps5_buzzer.
+ 
+ config PS5_LED
+ 	tristate "PS5 power indicator LED"
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index 80df1067f..bf36a2516 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -1,13 +1,21 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-y += tpcie.o
+-obj-$(CONFIG_PS5_SPCIE) += spcie.o
+-obj-$(CONFIG_PS5_MP1) += mp1.o
+-obj-$(CONFIG_PS5_GPUFREQ) += gpufreq.o
+-obj-$(CONFIG_PS5_HDMI) += hdmi.o
+-obj-$(CONFIG_PS5_USBC_DP) += usbc_dp.o
++# Module names carry ps5_ so they cannot clash with other drivers (ACPI's fan, for one).
++obj-$(CONFIG_PS5_SPCIE) += ps5_spcie.o
++ps5_spcie-y := spcie.o
++obj-$(CONFIG_PS5_MP1) += ps5_mp1.o
++ps5_mp1-y := mp1.o
++obj-$(CONFIG_PS5_GPUFREQ) += ps5_gpufreq.o
++ps5_gpufreq-y := gpufreq.o
++obj-$(CONFIG_PS5_HDMI) += ps5_hdmi.o
++ps5_hdmi-y := hdmi.o
++obj-$(CONFIG_PS5_USBC_DP) += ps5_usbc_dp.o
++ps5_usbc_dp-y := usbc_dp.o
+ obj-$(CONFIG_PS5_SVM) += ps5_svm.o
+ ps5_svm-y := svm.o vmenter.o
+-obj-$(CONFIG_PS5_FAN) += fan.o
+-obj-$(CONFIG_PS5_BUZZER) += buzzer.o
++obj-$(CONFIG_PS5_FAN) += ps5_fan.o
++ps5_fan-y := fan.o
++obj-$(CONFIG_PS5_BUZZER) += ps5_buzzer.o
++ps5_buzzer-y := buzzer.o
+ obj-$(CONFIG_PS5_CEC) += ps5-cec.o
+ obj-$(CONFIG_PS5_LED) += led/
+diff --git a/drivers/ps5/buzzer.c b/drivers/ps5/buzzer.c
+index ea4d3c040..27231e866 100644
+--- a/drivers/ps5/buzzer.c
++++ b/drivers/ps5/buzzer.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+-#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++#define pr_fmt(fmt) "buzzer: " fmt
+ 
+ #include <linux/init.h>
+ #include <linux/module.h>
+diff --git a/drivers/ps5/fan.c b/drivers/ps5/fan.c
+index 7de2e029d..7b2a0eb3f 100644
+--- a/drivers/ps5/fan.c
++++ b/drivers/ps5/fan.c
+@@ -299,8 +299,6 @@ static inline unsigned int ps5_duty_to_pwm(unsigned int duty)
+ #define PS5_PWM_AUTO 2
+ #define PS5_PWM_FIRMWARE 3
+ 
+-#undef MODULE_PARAM_PREFIX
+-#define MODULE_PARAM_PREFIX "ps5_fan."
+ static unsigned int target = 80;
+ module_param(target, uint, 0444);
+ MODULE_PARM_DESC(target, "Firmware control SoC target in C, 40 to Sony's (default 80; 0 = Sony's)");
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index c3dee113f..ec3b457c9 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -59,9 +59,6 @@ struct ps5_gpufreq {
+ 	ktime_t demand_stamp;
+ };
+ 
+-#undef MODULE_PARAM_PREFIX
+-#define MODULE_PARAM_PREFIX "ps5_gpufreq."
+-
+ static unsigned int temp_limit = 85;
+ 
+ static int temp_limit_set(const char *val, const struct kernel_param *kp)
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index f62cb182d..f368df078 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -1,6 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+-#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++#define pr_fmt(fmt) "hdmi: " fmt
++
++#include <linux/moduleparam.h>
++#ifndef MODULE
++/* Built in, the parameters keep the names they had before the ps5_ module name: hdmi.<name>= */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "hdmi."
++#endif
+ 
+ #include <linux/crc32.h>
+ #include <drm/drm_connector.h>
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index 52aa64edf..027f6ab4a 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -1,6 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+-#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++#define pr_fmt(fmt) "mp1: " fmt
++
++#include <linux/moduleparam.h>
++#ifndef MODULE
++/* Built in, the parameters keep the names they had before the ps5_ module name: mp1.<name>= */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "mp1."
++#endif
+ 
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index 7b28c0f56..61fe0e11f 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -1,6 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+-#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++#define pr_fmt(fmt) "spcie: " fmt
++
++#include <linux/moduleparam.h>
++#ifndef MODULE
++/* Built in, the parameters keep the names they had before the ps5_ module name: spcie.<name>= */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "spcie."
++#endif
+ 
+ #include <linux/module.h>
+ #include <linux/miscdevice.h>
+diff --git a/drivers/ps5/usbc_dp.c b/drivers/ps5/usbc_dp.c
+index f4085861a..ec59434fd 100644
+--- a/drivers/ps5/usbc_dp.c
++++ b/drivers/ps5/usbc_dp.c
+@@ -3,6 +3,13 @@
+ 
+ #define pr_fmt(fmt) "ps5-usbc: " fmt
+ 
++#include <linux/moduleparam.h>
++#ifndef MODULE
++/* Built in, the parameters keep the names they had before the ps5_ module name: usbc_dp.<name>= */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "usbc_dp."
++#endif
++
+ #include <linux/module.h>
+ #include <linux/delay.h>
+ #include <linux/notifier.h>
