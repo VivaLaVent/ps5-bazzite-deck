@@ -1,0 +1,265 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 07:25:58 +0000
+Subject: [PATCH] drm/amdgpu: PS5 console model from ps5_identity()
+
+amdgpu decided which PS5 it drives from its own device ID in a dozen
+places, with three helpers of its own in <linux/ps5/ids.h> and the
+reference check (13fb revision 00) written out twice. Every PS5 driver
+now gets the console model from one place, ps5_identity(), filled in
+once at boot.
+
+amdgpu_ps5_gpu() ties the device to it: this is the console's own GPU,
+the device ps5_identity() found. amdgpu_is_oberon(), amdgpu_is_viola()
+and amdgpu_ps5_reference() add the model on top. Each gives the same
+answer as the device ID check it replaces on every PS5 GPU ID, so no
+feature changes on any console.
+
+The ID helpers in <linux/ps5/ids.h> have no users left and go; the IDs
+stay.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu.h b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+index e0c328486..759b7dc79 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+@@ -1015,17 +1015,40 @@ static inline uint32_t amdgpu_ip_version_full(const struct amdgpu_device *adev,
+ 	return adev->ip_versions[ip][inst];
+ }
+ 
+-/* Viola is the Cyan Skillfish variant in the PS5 Pro, device ID 0x13DA. */
+-static inline bool amdgpu_is_viola(struct amdgpu_device *adev)
++/*
++ * This device is the console's own GPU, the one ps5_identity() found at
++ * boot. Which console it is comes from there, decided once for every
++ * driver (<linux/ps5/model.h>).
++ */
++static inline bool amdgpu_ps5_gpu(struct amdgpu_device *adev)
+ {
+ #ifdef CONFIG_X86_PS5
+-	return adev->asic_type == CHIP_CYAN_SKILLFISH &&
+-	       ps5_is_viola(adev->pdev->device);
++	return ps5_is_ps5() && adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
++	       adev->pdev->device == ps5_identity()->gpu_device;
+ #else
+ 	return false;
+ #endif
+ }
+ 
++/* Oberon: the GPU of the original and revised PS5 (13fb, 13fc, 13db). */
++static inline bool amdgpu_is_oberon(struct amdgpu_device *adev)
++{
++	return amdgpu_ps5_gpu(adev) && ps5_is_oberon();
++}
++
++/* Viola is the Cyan Skillfish variant in the PS5 Pro (13da, 13dc). */
++static inline bool amdgpu_is_viola(struct amdgpu_device *adev)
++{
++	return adev->asic_type == CHIP_CYAN_SKILLFISH &&
++	       amdgpu_ps5_gpu(adev) && ps5_is_pro();
++}
++
++/* The reference console, where the GFX clock gating was qualified. */
++static inline bool amdgpu_ps5_reference(struct amdgpu_device *adev)
++{
++	return amdgpu_ps5_gpu(adev) && ps5_is_reference();
++}
++
+ /*
+  * The PS5 Pro (Viola) settings are applied only with the Viola firmware.
+  * With the Cyan Skillfish firmware a PS5 Pro is driven like a base PS5.
+@@ -1044,8 +1067,7 @@ static inline bool amdgpu_ps5_viola_cg_compatible(struct amdgpu_device *adev)
+ #ifdef CONFIG_X86_PS5
+ 	u32 ip = amdgpu_ip_version(adev, GC_HWIP, 0);
+ 
+-	return adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
+-	       amdgpu_is_viola(adev) && amdgpu_ps5_viola_fw(adev) &&
++	return amdgpu_is_viola(adev) && amdgpu_ps5_viola_fw(adev) &&
+ 	       (ip == IP_VERSION(10, 1, 3) || ip == IP_VERSION(10, 1, 4));
+ #else
+ 	return false;
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+index 62be43718..cdb68d6ed 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+@@ -3041,7 +3041,7 @@ static void amdgpu_device_delayed_init_work_handler(struct work_struct *work)
+ 	if (r)
+ 		dev_err(adev->dev, "ib ring test failed (%d).\n", r);
+ #ifdef CONFIG_X86_PS5
+-	if (adev->pdev->vendor == PCI_VENDOR_ID_ATI && ps5_oberon_gpu_id(adev->pdev->device)) {
++	if (amdgpu_is_oberon(adev)) {
+ 		WRITE_ONCE(adev->ps5_initial_ib_result, r);
+ 		dev_info(adev->dev, "Oberon clock readiness trace: stage=ib-tests ret=%d\n", r);
+ 	}
+@@ -3761,7 +3761,7 @@ static int amdgpu_device_sys_interface_init(struct amdgpu_device *adev)
+ 	/* A Pro without Viola firmware loses its SMU mailbox. */
+ 	if (adev->asic_type == CHIP_CYAN_SKILLFISH &&
+ 	    (!amdgpu_is_viola(adev) || amdgpu_ps5_viola_fw(adev))) {
+-		if (ps5_oberon_gpu_id(adev->pdev->device))
++		if (amdgpu_is_oberon(adev))
+ 			dev_info(adev->dev, "Oberon clock readiness trace: stage=gpufreq-register accel=%u ib=%d\n",
+ 				 (unsigned int)adev->accel_working, READ_ONCE(adev->ps5_initial_ib_result));
+ 		adev->ps5_gpufreq = ps5_gpufreq_register(adev->dev,
+@@ -4237,8 +4237,7 @@ int amdgpu_device_init(struct amdgpu_device *adev,
+ #ifdef CONFIG_X86_PS5
+ 	/* Require successful IB tests before registering the PS5 frequency driver. */
+ 	if (adev->asic_type == CHIP_CYAN_SKILLFISH &&
+-	    adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
+-	    ps5_oberon_gpu_id(adev->pdev->device)) {
++	    amdgpu_is_oberon(adev)) {
+ 		flush_delayed_work(&adev->delayed_init_work);
+ 		if (!adev->accel_working || READ_ONCE(adev->ps5_initial_ib_result)) {
+ 			dev_err(adev->dev, "Oberon clock readiness: registration blocked; accel=%u ib=%d\n",
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+index e8a5e5551..344597ce2 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+@@ -36,10 +36,9 @@
+ static bool oberon_rlc_transactions(struct amdgpu_device *adev)
+ {
+ #ifdef CONFIG_X86_PS5
+-	return (adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
+-	       ps5_oberon_gpu_id(adev->pdev->device) &&
+-	       !amdgpu_ps5_viola_fw(adev) &&
+-	       amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3)) ||
++	return (amdgpu_is_oberon(adev) &&
++		!amdgpu_ps5_viola_fw(adev) &&
++		amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3)) ||
+ 	       (amdgpu_ps5_viola_cg_compatible(adev) && !amdgpu_sriov_vf(adev) &&
+ 		adev->gfx.rlc.oberon_cg_enabled);
+ #else
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+index eabdae983..f7f06e8ae 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -6073,7 +6073,7 @@ static int gfx_v10_0_oberon_prepare(struct amdgpu_device *adev)
+ 		return 0;
+ 	if (rlc->oberon_cg_blocked)
+ 		return -EIO;
+-	if (adev->pdev->device != PS5_GPU_ID_OBERON_13FB || adev->pdev->revision != 0) {
++	if (!amdgpu_ps5_reference(adev)) {
+ 		r = gfx_v10_0_oberon_family_preflight(adev);
+ 		if (r)
+ 			return gfx_v10_0_ps5_cg_fallback(adev, r);
+@@ -8332,8 +8332,7 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
+ 		gfx_v10_0_tcp_harvest(adev);
+ #ifdef CONFIG_X86_PS5
+ 	else if (amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3) &&
+-		 adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
+-		 ps5_oberon_gpu_id(adev->pdev->device) &&
++		 amdgpu_is_oberon(adev) &&
+ 		 !amdgpu_ps5_viola_fw(adev) &&
+ 		 adev->gfx.rlc.oberon_cg_enabled) {
+ 		r = gfx_v10_0_oberon_prepare(adev);
+@@ -8503,8 +8502,7 @@ static int gfx_v10_0_soft_reset(struct amdgpu_ip_block *ip_block)
+ 		bool viola_gate = amdgpu_ps5_viola_cg_compatible(adev) &&
+ 			adev->gfx.rlc.oberon_cg_enabled &&
+ 			!adev->gfx.rlc.oberon_cg_fallback;
+-		bool oberon_gate = adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
+-			ps5_oberon_gpu_id(adev->pdev->device) && !amdgpu_ps5_viola_fw(adev) &&
++		bool oberon_gate = amdgpu_is_oberon(adev) && !amdgpu_ps5_viola_fw(adev) &&
+ 			amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3) &&
+ 			adev->gfx.rlc.oberon_cg_enabled &&
+ 			!adev->gfx.rlc.oberon_cg_fallback;
+@@ -9501,8 +9499,7 @@ static int gfx_v10_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
+ 	switch (amdgpu_ip_version(adev, GC_HWIP, 0)) {
+ #ifdef CONFIG_X86_PS5
+ 	case IP_VERSION(10, 1, 3):
+-		if (adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
+-		    ps5_oberon_gpu_id(adev->pdev->device) &&
++		if (amdgpu_is_oberon(adev) &&
+ 		    !amdgpu_ps5_viola_fw(adev) && !adev->no_hw_access)
+ 			return gfx_v10_0_ps5_clockgating(adev,
+ 					state == AMD_CG_STATE_GATE);
+diff --git a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
+index 7a1bf2c35..edc42c359 100644
+--- a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
+@@ -217,8 +217,7 @@ static void hdp_v5_0_ps5_host_cache(struct amdgpu_device *adev)
+ 	/* This is the HDP v5.0 backend selected by IP discovery, not a GFX
+ 	 * or MP1 policy. Viola uses the same Cyan Skillfish HDP backend.
+ 	 * Keep the PS5 ID and normal hardware-access guards. */
+-	if (adev->pdev->vendor != PCI_VENDOR_ID_ATI ||
+-	    !ps5_gpu_id(adev->pdev->device) ||
++	if (!amdgpu_ps5_gpu(adev) ||
+ 	    adev->asic_type != CHIP_CYAN_SKILLFISH || adev->no_hw_access ||
+ 	    amdgpu_sriov_vf(adev) || amdgpu_emu_mode || adev->in_s0ix)
+ 		return;
+diff --git a/drivers/gpu/drm/amd/amdgpu/nv.c b/drivers/gpu/drm/amd/amdgpu/nv.c
+index ee745aced..c6a604a01 100644
+--- a/drivers/gpu/drm/amd/amdgpu/nv.c
++++ b/drivers/gpu/drm/amd/amdgpu/nv.c
+@@ -864,8 +864,7 @@ static int nv_common_early_init(struct amdgpu_ip_block *ip_block)
+ #ifdef CONFIG_X86_PS5
+ 		/* Hardcode bc250's id. Remove when mesa's patch is widely available. */
+ 		adev->external_rev_id = 0x84;
+-		if (adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
+-		    ps5_oberon_gpu_id(adev->pdev->device) &&
++		if (amdgpu_is_oberon(adev) &&
+ 		    !amdgpu_ps5_viola_fw(adev) && !adev->no_hw_access &&
+ 		    !amdgpu_sriov_vf(adev) &&
+ 		    amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3) &&
+@@ -873,8 +872,7 @@ static int nv_common_early_init(struct amdgpu_ip_block *ip_block)
+ 			adev->cg_flags |= AMD_CG_SUPPORT_SDMA_MGCG;
+ 			dev_info(adev->dev, "Oberon SDMA MGCG requested (subject to cg_mask)\n");
+ 			if (ps5_gfx_clock_gating && ps5_gfx_coarse_trial == 10 &&
+-			    ((adev->pdev->device == PS5_GPU_ID_OBERON_13FB &&
+-			      adev->pdev->revision == 0) ||
++			    (amdgpu_ps5_reference(adev) ||
+ 			     (ps5_gfx_clock_gating_extra_revisions &&
+ 			      ps5_gfx_family_trial))) {
+ 				if ((amdgpu_cg_mask & AMDGPU_OBERON_CG_3D) == AMDGPU_OBERON_CG_3D) {
+diff --git a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
+index ceabcada0..0fe3623dd 100644
+--- a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
+@@ -1851,8 +1851,7 @@ static int sdma_v5_0_oberon_mgcg(struct amdgpu_device *adev, bool enable)
+ 	int r = 0;
+ 
+ 	if (!(adev->cg_flags & AMD_CG_SUPPORT_SDMA_MGCG) ||
+-	    adev->pdev->vendor != PCI_VENDOR_ID_ATI ||
+-	    !ps5_oberon_gpu_id(adev->pdev->device) ||
++	    !amdgpu_is_oberon(adev) ||
+ 	    amdgpu_ps5_viola_fw(adev) || adev->no_hw_access ||
+ 	    amdgpu_sriov_vf(adev) ||
+ 	    amdgpu_ip_version(adev, GC_HWIP, 0) != IP_VERSION(10, 1, 3) ||
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 9f8a9aa9d..c97233d53 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -820,8 +820,7 @@ static const struct hwmon_chip_info ps5_hwmon_chip = {
+  */
+ static bool ps5_gfx_clock_supported(struct amdgpu_device *adev)
+ {
+-	return adev && adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
+-	       ps5_oberon_gpu_id(adev->pdev->device) &&
++	return adev && amdgpu_is_oberon(adev) &&
+ 	       !amdgpu_ps5_viola_fw(adev) &&
+ 	       amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3);
+ }
+diff --git a/include/linux/ps5/ids.h b/include/linux/ps5/ids.h
+index e0340affd..de1f60937 100644
+--- a/include/linux/ps5/ids.h
++++ b/include/linux/ps5/ids.h
+@@ -116,23 +116,4 @@
+ #define PS5_SMU_FW_OBERON_REF		0x00335a00	/* CFI-1002A, driver IF 8 */
+ #define PS5_SMU_FW_SLIM			0x004a1400
+ 
+-/* PS5 Pro GPU (Viola); Sony's kernel matches both IDs (upstream #66). */
+-static inline bool ps5_is_viola(u16 device)
+-{
+-	return device == PS5_GPU_ID_VIOLA_13DA || device == PS5_GPU_ID_VIOLA_13DC;
+-}
+-
+-/* Non-Pro PS5 GPU IDs; individual features still check their own IP/firmware. */
+-static inline bool ps5_oberon_gpu_id(u16 device)
+-{
+-	return device == PS5_GPU_ID_OBERON_13FB ||
+-	       device == PS5_GPU_ID_OBERON_13FC ||
+-	       device == PS5_GPU_ID_OBERON_13DB;
+-}
+-
+-static inline bool ps5_gpu_id(u16 device)
+-{
+-	return ps5_oberon_gpu_id(device) || ps5_is_viola(device);
+-}
+-
+ #endif /* _LINUX_PS5_IDS_H */
