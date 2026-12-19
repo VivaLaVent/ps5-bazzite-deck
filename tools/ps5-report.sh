@@ -289,6 +289,8 @@ ADMISSION_PATTERNS = (
     (r'admission result=skipped stage=(platform|hwmon-config) ret=(-?\d{1,10})', ('stage','ret'), 'skipped'),
     (r'admission result=disabled stage=(pm-notifier|reboot-notifier|report-start|hwmon-register) ret=(-?\d{1,10}) uncertain=([01])', ('stage','ret','uncertain'), 'disabled'),
     (r'unsupported SMU firmware (0x[0-9a-fA-F]{8})', ('smu_version',), 'unsupported-firmware'),
+    (r'unsupported platform cpuid=(0x[0-9a-fA-F]{6})', ('cpuid',), 'unsupported-platform'),
+    (r'SMU firmware (0x[0-9a-fA-F]{8}) not seen before; admitted by CPUID', ('smu_version',), 'firmware-new'),
     (r'start stage=driver-if ret=(-?\d{1,10}) interface=(\d{1,10})', ('ret','driver_interface'), 'interface-refused'),
     (r'platform=viola profile=unqualified; rail reporting not enabled', (), 'viola-unqualified'),
     (r'start stage=(smu-version|start-command) ret=(-?\d{1,10})', ('stage','ret'), 'start-refused'),
@@ -421,7 +423,14 @@ last() { sed 's/^\[ *[0-9.]*\] //' | uniq -c | sed 's/^ *1 /  /' | tail -"$1"; }
 PCI=$(lspci -n 2>/dev/null); USB=$(lsusb 2>/dev/null)
 has() { grep -qi "$2" <<< "$1"; }
 
-if has "$PCI" '1002:13d[ac]'; then MODEL="PS5 Pro"
+# the kernel's answer first (/sys/firmware/ps5, kernels from v3.5.13 on), else a guess from the chips
+read -r KMODEL 2>/dev/null < /sys/firmware/ps5/model || KMODEL=
+case "$KMODEL" in
+  original) MODEL="PS5 (original)" ;; revised) MODEL="PS5 (revised)" ;; pro) MODEL="PS5 Pro" ;;
+  *) MODEL= ;;
+esac
+if [ -n "$MODEL" ]; then :
+elif has "$PCI" '1002:13d[ac]'; then MODEL="PS5 Pro"
 elif has "$PCI" '1002:13db' || has "$USB" '0e8d:3603' || has "$PCI" '14c3:'; then MODEL="PS5 Slim"
 elif has "$USB" '1286:2059' || has "$PCI" '1b4b:2b56'; then MODEL="PS5 (original)"
 else MODEL="PS5 (unknown model)"; fi
@@ -536,6 +545,20 @@ fi
 echo
 echo "SUMMARY: $INSTALL | $MODEL | HDMI ${HDMI:-?} | ${WIRELESS%% (*} | ${DNAME:-?} ${MODE:-} | VRAM ${VUSE:-?}M | $(uname -r) | ${ROOT:-?}"
 
+echo; echo "=== Variant (which console: paste the VARIANT line in the variant list)"
+V=/sys/firmware/ps5; vr() { cat "$V/$1" 2>/dev/null || echo '?'; }
+if [ -d "$V" ]; then
+  echo "VARIANT: model=$(vr model) gpu=$(vr gpu_device)/$(vr gpu_revision) cpuid=$(vr cpuid) cpu_model=$(vr cpu_model) cpu_matches=$(vr cpu_matches) salina=$(vr salina) smu=$(vr smu_version) | $(uname -r)"
+else
+  echo "VARIANT: kernel without /sys/firmware/ps5 | gpu=${GPU:-?} cpu_model=$(grep -m1 '^model[[:space:]]*:' /proc/cpuinfo | awk '{printf "0x%02x", $3}') | $(uname -r)"
+fi
+echo "  SoC and Sony functions (bus 0x20 and 0x40):"
+lspci -n 2>/dev/null | awk '$1 ~ /^(0000:)?(20|40):/ {printf "    %s %s\n", $1, $3}'
+k | grep -E 'ps5_tmr|TMR' | grep -E 'table at|protected|reclaim:' | last 12
+MCE=$(k | grep -c -E 'mce: \[Hardware Error\]|Machine check events logged')
+echo "  machine checks logged this boot: $MCE"
+[ "$MCE" -gt 0 ] && k | grep -o -E 'Bank [0-9]+: [0-9a-f]+' | sort | uniq -c | sed 's/^/   /'
+
 echo; echo "=== Bluetooth"
 btmgmt info 2>/dev/null | grep -m2 -e 'addr ' -e 'current settings' | sed 's/^\s*/  /'
 for u in ps5-bt-pro-addr ps5-bt-import ps5-bt-revive; do
@@ -590,7 +613,7 @@ elif command -v ps5-perf >/dev/null; then
   ps5-perf status | sed 's/^/  /'
 fi
 echo "  Telemetry admission (boot log; absent does not mean unsupported):"
-ADM=$(k | grep -E 'Oberon telemetry: (profile-candidate |reporting (start|restart) acknowledged|admission result=|unsupported SMU firmware |platform=viola |start stage=|resume start refused:|stop failed:)' | last 16)
+ADM=$(k | grep -E 'Oberon telemetry: (profile-candidate |reporting (start|restart) acknowledged|admission result=|unsupported SMU firmware |unsupported platform |SMU firmware 0x[0-9a-f]* not seen before|platform=viola |start stage=|resume start refused:|stop failed:)' | last 16)
 if [ -n "$ADM" ]; then sed 's/^/    /' <<< "$ADM"; else echo "    no matching messages"; fi
 RAILS=; RAIL_COUNT=0; for h in /sys/class/hwmon/hwmon*; do
   if [ "$(cat "$h/name" 2>/dev/null)" = oberon_rails ]; then RAILS=$h; RAIL_COUNT=$((RAIL_COUNT+1)); fi

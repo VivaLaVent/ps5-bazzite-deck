@@ -1,0 +1,175 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 07:25:07 +0000
+Subject: [PATCH] PS5: one identity for the PS5 drivers' model checks
+
+The fan and GPU clock drivers each worked out on their own whether this
+is a Pro, the fan by walking every ATI PCI device and the GPU clock
+driver from its parent's device ID. Both now ask ps5_is_pro().
+
+MP1 admitted telemetry only on two SMU firmware versions, 0x00335a00
+and 0x004a1400. GameOS has no SMU version comparison anywhere in its MP1
+code: it picks its behaviour by the CPUID signature, 0x840f40-0x840f8f
+for Oberon (F-031). Telemetry now follows that key through the new
+ps5_cpu_is_oberon(), with the driver interface version, ownership and
+buffer checks unchanged. A firmware version not seen before is logged
+once and the resume check still refuses a version that changed across
+suspend. On the original console both versions are Oberon CPUs, so
+nothing changes there.
+
+ps5_is_reference() names the one console the evidence comes from (GPU
+13fb revision 00) for the features qualified only there.
+
+diff --git a/drivers/ps5/fan.c b/drivers/ps5/fan.c
+index 7b2a0eb3f..37bcb2bd1 100644
+--- a/drivers/ps5/fan.c
++++ b/drivers/ps5/fan.c
+@@ -589,19 +589,6 @@ static void ps5_fan_restore_retail(u8 *table)
+ 	put_unaligned_le16(0x67, table + 0x583);
+ }
+ 
+-static bool ps5_fan_on_viola(void)
+-{
+-	struct pci_dev *pdev = NULL;
+-
+-	while ((pdev = pci_get_device(PCI_VENDOR_ID_ATI, PCI_ANY_ID, pdev))) {
+-		if (ps5_is_viola(pdev->device)) {
+-			pci_dev_put(pdev);
+-			return true;
+-		}
+-	}
+-	return false;
+-}
+-
+ static int ps5_fan_reclaim_mainsoc(struct ps5_fan_data *data, u8 mode)
+ {
+ 	u8 request[4] = { PS5_ZONE_MAINSOC };
+@@ -1119,7 +1106,7 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
+ 	data->wire_mode = -1;
+ 	mutex_init(&data->lock);
+ 	INIT_DELAYED_WORK(&data->work, ps5_fan_control_work);
+-	dev_info(&pdev->dev, "probe: viola %d\n", ps5_fan_on_viola());
++	dev_info(&pdev->dev, "probe: viola %d\n", ps5_is_pro());
+ 	ret = ps5_fan_read_temp(0, &data->temp[0]);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret,
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index ec3b457c9..c945dc255 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -463,7 +463,7 @@ static void ps5_gpufreq_forget(void *data)
+ static int ps5_gpufreq_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+-	u32 max_mhz = ps5_is_viola(to_pci_dev(dev->parent)->device) ?
++	u32 max_mhz = ps5_is_pro() ?
+ 		      PS5PRO_GPU_MAX_MHZ : PS5_GPU_MAX_MHZ;
+ 	struct ps5_gpufreq *gf;
+ 	struct devfreq *df;
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index 027f6ab4a..c5adc4e2d 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -2335,7 +2335,7 @@ static DEVICE_ATTR_RO(df_clock_profile_context_cached);
+  * separate from standard hwmon readings; no clear or mailbox operation.
+  * Explicit root-only snapshot, no polling; refuse busy or unknown ownership.
+  */
+-static bool telemetry_profile_supported(u32 version);
++static bool telemetry_profile_supported(void);
+ 
+ static ssize_t telemetry_peak_raw_show(struct device *dev,
+ 				      struct device_attribute *attr, char *buf)
+@@ -2349,7 +2349,7 @@ static ssize_t telemetry_peak_raw_show(struct device *dev,
+ 		return -EAGAIN;
+ 	if (!telemetry_supported || !telemetry_owned || telemetry_uncertain ||
+ 	    mp1_viola || telemetry_driver_if != MP1_DRIVER_IF_TELEMETRY ||
+-	    !telemetry_profile_supported(telemetry_smu_version)) {
++	    !telemetry_profile_supported()) {
+ 		ret = -ENODATA;
+ 		goto out;
+ 	}
+@@ -2399,8 +2399,17 @@ static const struct hwmon_chip_info telemetry_chip = {
+ 	.info = telemetry_channels,
+ };
+ 
+-/* Firmware protocol qualification is separate from clock policy admission. */
+-static bool telemetry_profile_supported(u32 version)
++/*
++ * GameOS picks its MP1 behaviour by the CPUID signature, never by the SMU
++ * firmware version (F-031); the driver interface version is checked on its
++ * own. Separate from clock policy admission.
++ */
++static bool telemetry_profile_supported(void)
++{
++	return ps5_cpu_is_oberon();
++}
++
++static bool telemetry_firmware_seen(u32 version)
+ {
+ 	return version == PS5_SMU_FW_OBERON_REF || version == PS5_SMU_FW_SLIM;
+ }
+@@ -2470,7 +2479,7 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 			(unsigned int)telemetry_owned, (unsigned int)telemetry_uncertain);
+ 		return -EBUSY;
+ 	}
+-	/* Known firmware candidates; interface and ownership checks still apply. */
++	/* Firmware version for the log and resume check; the CPUID decides. */
+ 	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_GET_SMU_VERSION);
+ 	if (ret) {
+ 		pr_warn("Oberon telemetry: start stage=smu-version ret=%d\n", ret);
+@@ -2483,11 +2492,14 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 		pr_warn("Oberon telemetry: firmware changed across suspend\n");
+ 		return -EOPNOTSUPP;
+ 	}
+-	if (!telemetry_profile_supported(version)) {
+-		pr_warn("Oberon telemetry: unsupported SMU firmware 0x%08x\n",
+-			msg.resp_val);
++	if (!telemetry_profile_supported()) {
++		pr_warn("Oberon telemetry: unsupported platform cpuid=0x%06x\n",
++			ps5_identity()->cpuid);
+ 		return -EOPNOTSUPP;
+ 	}
++	if (mode == TELEMETRY_RESTART_NONE && !telemetry_firmware_seen(version))
++		pr_info("Oberon telemetry: SMU firmware 0x%08x not seen before; admitted by CPUID\n",
++			version);
+ 	msg = (struct mp1_msg){};
+ 	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_GET_DRIVER_IF_VERSION);
+ 	if (ret || msg.resp_val != MP1_DRIVER_IF_TELEMETRY) {
+diff --git a/include/linux/ps5/model.h b/include/linux/ps5/model.h
+index d5ae6c875..0e33c5982 100644
+--- a/include/linux/ps5/model.h
++++ b/include/linux/ps5/model.h
+@@ -13,6 +13,7 @@
+ #ifndef _LINUX_PS5_MODEL_H
+ #define _LINUX_PS5_MODEL_H
+ 
++#include <linux/ps5/ids.h>
+ #include <linux/types.h>
+ 
+ enum ps5_model {
+@@ -75,4 +76,26 @@ static inline bool ps5_is_pro(void)
+ 	return ps5_model() == PS5_MODEL_PRO;
+ }
+ 
++/*
++ * The console all local evidence comes from: original Oberon GPU 13fb at
++ * revision 00 (CFI-1002A). Features qualified only there check this.
++ */
++static inline bool ps5_is_reference(void)
++{
++	return ps5_identity()->gpu_device == PS5_GPU_ID_OBERON_13FB &&
++	       ps5_identity()->gpu_revision == 0;
++}
++
++/*
++ * An Oberon CPU by the key GameOS's MP1 code uses: the CPUID signature
++ * without the stepping, 0x840f40-0x840f8f (F-031). GameOS never compares
++ * the SMU firmware version.
++ */
++static inline bool ps5_cpu_is_oberon(void)
++{
++	u32 cpuid = ps5_identity()->cpuid;
++
++	return cpuid >= PS5_CPUID_OBERON_FIRST && cpuid <= PS5_CPUID_OBERON_LAST;
++}
++
+ #endif /* _LINUX_PS5_MODEL_H */

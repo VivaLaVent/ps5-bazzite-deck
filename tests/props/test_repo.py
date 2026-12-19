@@ -63,9 +63,21 @@ class GpuIds(unittest.TestCase):
 
     def test_pro(self):
         self.assertEqual(self.model_ids("pro"), {"13da", "13dc"}, "the Pro is 13da and 13dc")
-        for path in ("image/features/power/files/usr/bin/ps5-perf", "image/features/install/files/usr/bin/ps5-first-boot"):
+        for path in ("image/features/power/files/usr/bin/ps5-perf", "image/features/install/files/usr/bin/ps5-first-boot",
+                     "image/features/bluetooth/files/usr/bin/ps5-bt-address"):
             self.assertIn("ps5_is_pro", read(path), path)
         self.assertRegex(read("tools/ps5-report.sh"), r"13d\[ac\]", "ps5-report: the Pro is 13da and 13dc")
+        self.assertIn("/sys/firmware/ps5/model", read("tools/ps5-report.sh"), "ps5-report: the kernel's answer first")
+
+    def test_kernel_agrees(self):
+        """One mapping of GPU IDs to models: the kernel's ps5_identity() and model.sh's fallback say the same."""
+        body = read("kernel/patches/20-platform/ps5-identity.patch").split("ps5_model_from_gpu(u16 device)")[1]
+        body = body.split("default:")[0]
+        kernel = {}
+        for ids, model in re.findall(r"((?:\+\s+case PS5_GPU_ID_\w+:\n)+)\+\s+return PS5_MODEL_(\w+);", body):
+            kernel[model.lower()] = set(re.findall(r"_(13[0-9A-F]{2}):", ids))
+        for name in ("original", "revised", "pro"):
+            self.assertEqual({i.upper() for i in self.model_ids(name)}, kernel[name], name)
 
 
 class Changelog(unittest.TestCase):
