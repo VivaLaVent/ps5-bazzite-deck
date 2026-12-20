@@ -556,9 +556,21 @@ echo "  model targets: $(systemctl list-dependencies --plain --no-pager ps5-cons
 echo "  SoC and Sony functions (bus 0x20 and 0x40):"
 lspci -n 2>/dev/null | awk '$1 ~ /^(0000:)?(20|40):/ {printf "    %s %s\n", $1, $3}'
 k | grep -E 'ps5_tmr|TMR' | grep -E 'table at|protected|reclaim:' | last 12
-MCE=$(k | grep -c -E 'mce: \[Hardware Error\]|Machine check events logged')
-echo "  machine checks logged this boot: $MCE"
-[ "$MCE" -gt 0 ] && k | grep -o -E 'Bank [0-9]+: [0-9a-f]+' | sort | uniq -c | sed 's/^/   /'
+# Corrected memory-controller records print as "PS5: corrected memory error ..." (kernel ps5.ras), everything else as
+# Linux's "Machine Check: ... Bank N: STATUS". A record with 0xd8... status stands for more than one error.
+MCE=$(k | grep -o -E 'Machine Check: [0-9a-f]+ Bank [0-9]+: [0-9a-f]+|corrected memory error, CPU [0-9]+ bank [0-9]+ status 0x[0-9a-f]+' |
+      sed -E 's/.*[Bb]ank ([0-9]+):? (status )?(0x)?([0-9a-f]+)$/bank \1 status \4/')
+echo "  machine-check records this boot: $(printf '%s' "$MCE" | grep -c .)"
+[ -n "$MCE" ] && printf '%s\n' "$MCE" | sort | uniq -c | sed 's/^/   /'
+UMC=$(for f in /sys/devices/system/machinecheck/machinecheck0/umc_*/misc_umc/error_count; do
+        [ -r "$f" ] && [ "$(cat "$f")" != 0 ] && echo "${f%/misc_umc/error_count}" | sed "s|.*/||; s|$|=$(cat "$f")|"
+      done | tr '\n' ' ')
+echo "  memory-controller errors counted by hardware: ${UMC:-none}"
+AER=$(for d in /sys/bus/pci/devices/*; do
+        t=$(for x in correctable nonfatal fatal; do awk '/TOTAL/{print $2}' "$d/aer_dev_$x" 2>/dev/null || echo -; done | tr '\n' /)
+        case $t in 0/0/0/|-/-/-/|//) ;; *) echo "${d##*/0000:}=${t%/}" ;; esac
+      done | tr '\n' ' ')
+echo "  PCIe AER errors (correctable/nonfatal/fatal): ${AER:-none}"
 
 echo; echo "=== Bluetooth"
 btmgmt info 2>/dev/null | grep -m2 -e 'addr ' -e 'current settings' | sed 's/^\s*/  /'
