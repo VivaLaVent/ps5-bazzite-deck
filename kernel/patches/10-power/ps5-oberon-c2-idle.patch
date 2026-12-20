@@ -1,0 +1,80 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:30:00 +0000
+Subject: [PATCH] ACPI: processor_idle: PS5 C2 idle state
+
+The Oberon ACPI compatibility path capped acpi_idle at C1, so the
+_CST C2 state (I/O port 0x414, 400 us) was never registered. GameOS
+runs the same _CST through its ACPI processor idle with C1E off. On
+the PS5 port 0x414 is C-state action 1 (CStateBaseAddr 0x413) and
+CStateConfig 0x484848 enables CC6 for it: C2 is core power-gating.
+
+Register C2 on the matched platform. Nothing deeper is declared, so
+the cap moves from C1 to C2. processor.ps5_c2=0 registers C2 with
+CPUIDLE_FLAG_OFF and without an offline (enter_dead) path, so the
+console idles in C1 only; cpuidle sysfs can still enable it.
+
+C2 needs no timer broadcast and keeps the TSC: the PS5 reports ARAT
+and nonstop_tsc. A CPU latency QoS request below 400 us keeps the
+governor out of C2.
+
+diff --git a/arch/x86/kernel/acpi/boot.c b/arch/x86/kernel/acpi/boot.c
+index 927810679..ec24a02ea 100644
+--- a/arch/x86/kernel/acpi/boot.c
++++ b/arch/x86/kernel/acpi/boot.c
+@@ -1797,7 +1797,7 @@ static void __init oberon_acpi_init(void)
+ 	/* Leave the existing non-ACPI PCI resource/IRQ path in charge. */
+ 	acpi_disable_pci();
+ 	oberon_acpi_apply();
+-	pr_info("Oberon ACPI compatibility active: namespace/C1 only; no legacy SCI or ACPI sleep setup\n");
++	pr_info("Oberon ACPI compatibility active: namespace and _CST idle; no legacy SCI or ACPI sleep setup\n");
+ }
+ #else
+ static inline void oberon_acpi_init(void) { }
+diff --git a/drivers/acpi/processor_idle.c b/drivers/acpi/processor_idle.c
+index b591f3ac6..cac84ea5a 100644
+--- a/drivers/acpi/processor_idle.c
++++ b/drivers/acpi/processor_idle.c
+@@ -50,6 +50,19 @@ module_param(bm_check_disable, bool, 0400);
+ static unsigned int latency_factor __read_mostly = 2;
+ module_param(latency_factor, uint, 0644);
+ 
++#ifdef CONFIG_X86_PS5
++/*
++ * Oberon's _CST declares C1 (MWAIT, 1 us) and C2 (I/O port read, 400 us), and
++ * nothing deeper. C2 is core power-gating (CC6). processor.ps5_c2=0 registers
++ * it disabled; cpuidle sysfs can still enable it at run time.
++ */
++static bool ps5_c2 __read_mostly = true;
++module_param(ps5_c2, bool, 0444);
++MODULE_PARM_DESC(ps5_c2, "PS5: use the _CST C2 idle state (default: on; 0 registers it disabled)");
++#else
++#define ps5_c2 false
++#endif
++
+ static DEFINE_PER_CPU(struct cpuidle_device *, acpi_cpuidle_device);
+ 
+ static struct cpuidle_driver acpi_idle_driver = {
+@@ -790,6 +803,12 @@ static void acpi_processor_setup_cstates(struct acpi_processor *pr)
+ 
+ 		state->enter_dead = acpi_idle_play_dead;
+ 
++		/* processor.ps5_c2=0: no idle, s2idle or offline entry until enabled */
++		if (oberon_acpi_active && cx->type != ACPI_STATE_C1 && !ps5_c2) {
++			state->flags |= CPUIDLE_FLAG_OFF;
++			state->enter_dead = NULL;
++		}
++
+ 		if (cx->type == ACPI_STATE_C1 || cx->type == ACPI_STATE_C2)
+ 			drv->safe_state_index = count;
+ 
+@@ -824,8 +843,8 @@ static inline void acpi_processor_update_max_cstate(void)
+ {
+ 	dmi_check_system(processor_power_dmi_table);
+ 	max_cstate = acpi_processor_cstate_check(max_cstate);
+-	if (oberon_acpi_active)
+-		max_cstate = 1;
++	if (oberon_acpi_active && max_cstate > 2)
++		max_cstate = 2;
+ 	if (max_cstate < ACPI_C_STATES_MAX)
+ 		pr_notice("processor limited to max C-state %d\n", max_cstate);
+ 
