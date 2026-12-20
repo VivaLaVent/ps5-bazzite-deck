@@ -2,8 +2,14 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.16] – unreleased
+Pre-release on top of v3.5.15. Reuses v3.5.10's loader. Delta's #225.
+- `20-platform/ps5-dma-direct.patch`: `ps5_dma_direct()` in `<linux/ps5/dma.h>` (no IOMMU domain, or an identity one) replaces the two domain checks in amdgpu's pt-gtt and HDP paths; with `amd_iommu=off` both now take the direct path. No karg in the image or wiki sets it
+- `30-salina/ps5-sata-shutdown.patch`: `ahci_salina` gets a `.shutdown` hook (`ata_pci_shutdown_one`), so the port DMA engines stop before power-off, reboot and kexec; the SALINA2 placeholder without a host is skipped
+- Checked here: Kernel check on #225's head (CI): rmux's 118 files byte for byte, no checkpatch findings on new lines, 54 objects and amdgpu with W=1 and no warnings; tests pass. Tested by the author on an original PS5 (cold boot, kexec, SATA rebind). Not run on a Slim or Pro
+
 ## [v3.5.15] – 2026-12-20
-Pre-release on top of v3.5.14. Reuses v3.5.10's loader. Delta's #222 and #223.
+Pre-release on top of v3.5.14. Reuses v3.5.10's loader. Delta's #222, and #223.
 - C2 idle (Delta, #222; `10-power/ps5-oberon-c2-idle.patch`): with the Oberon ACPI path active (non-Pro GPU IDs and a matching FADT/MADT), acpi_idle registers the `_CST` C2 state (I/O port 0x414, 400 µs; core power-gating, CC6) and caps at C2 instead of C1. `processor.ps5_c2=0` registers it with `CPUIDLE_FLAG_OFF` and without `enter_dead`; cpuidle sysfs can enable it. `ps5-report` shows a disabled state as `C2(off)`
 - IW620 (#222, #223): `options moal pmqos=0` in `modprobe.d/ps5.conf`. NXP's mwifiex is built with `CONFIG_IMX_SUPPORT=y`, so moal defaulted to `pmqos=1` and held a CPU latency request while connected. With it off, `mwifiex/ps5-iw620-c1-qos.patch` (#166) changed nothing and is removed; `moal.iw620_c1_qos` is gone
 - Checked here: Kernel check on #222's head (CI): rmux's 118 files byte for byte, no checkpatch findings on new lines, 54 objects and amdgpu with W=1 and no warnings; tests pass. moal's `pmqos` parameter and `EXT_PMQOS` gate read in NXP `lf-6.18.2_1.0.0`; the mwifiex series applies without the c1-qos patch. Tested by the author on an original PS5 (idle-r01, idle-r02). Not run on a Slim
