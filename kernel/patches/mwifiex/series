@@ -11,7 +11,6 @@ ps5-linux-mwifiex:ps5-iw620-tx-min128.patch
 ps5-linux-mwifiex:ps5-iw620-tx-priority.patch
 ps5-linux-mwifiex:ps5-iw620-fresh-fw.patch
 ps5-linux-mwifiex:ps5-iw620-no-tdls.patch
-ps5-iw620-c1-qos.patch
 ps5-iw620-roc-bounded-wait.patch
 ps5-iw620-txpower-bounded-wait.patch
 ps5-linux-mwifiex:ps5-iw620-rest-resume.patch
