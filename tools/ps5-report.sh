@@ -652,7 +652,6 @@ if [ -n "$FH" ]; then
   [ -e "$FH/fan1_input" ] && echo "  Tachometer attribute present (not sampled)" || echo "  Tachometer attribute not observed"
 fi
 IDLE=$(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null)
-# a state switched off (C2 until qualified, DEC-IDLE) is shown as name(off)
 STATES=$(for s in /sys/devices/system/cpu/cpu0/cpuidle/state*; do
   [ -r "$s/name" ] && printf '%s%s ' "$(cat "$s/name")" "$([ "$(cat "$s/disable" 2>/dev/null)" = 1 ] && echo '(off)')"; done)
 echo "  CPU idle: driver ${IDLE:-unavailable}, states ${STATES:-none}"
