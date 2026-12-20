@@ -2,6 +2,12 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.15] – unreleased
+Pre-release on top of v3.5.14. Reuses v3.5.10's loader. Delta's #222 and #223.
+- C2 idle (Delta, #222; `10-power/ps5-oberon-c2-idle.patch`): with the Oberon ACPI path active (non-Pro GPU IDs and a matching FADT/MADT), acpi_idle registers the `_CST` C2 state (I/O port 0x414, 400 µs; core power-gating, CC6) and caps at C2 instead of C1. `processor.ps5_c2=0` registers it with `CPUIDLE_FLAG_OFF` and without `enter_dead`; cpuidle sysfs can enable it. `ps5-report` shows a disabled state as `C2(off)`
+- IW620 (#222, #223): `options moal pmqos=0` in `modprobe.d/ps5.conf`. NXP's mwifiex is built with `CONFIG_IMX_SUPPORT=y`, so moal defaulted to `pmqos=1` and held a CPU latency request while connected. With it off, `mwifiex/ps5-iw620-c1-qos.patch` (#166) changed nothing and is removed; `moal.iw620_c1_qos` is gone
+- Checked here: Kernel check on #222's head (CI): rmux's 118 files byte for byte, no checkpatch findings on new lines, 54 objects and amdgpu with W=1 and no warnings; tests pass. moal's `pmqos` parameter and `EXT_PMQOS` gate read in NXP `lf-6.18.2_1.0.0`; the mwifiex series applies without the c1-qos patch. Tested by the author on an original PS5 (idle-r01, idle-r02). Not run on a Slim
+
 ## [v3.5.14] – 2026-12-19
 Pre-release on top of v3.5.13. Reuses v3.5.10's loader. Delta's #216 to #219.
 - Kernel build (#216): `kernel/builder` (Debian trixie, pahole 1.31, own RPM spec) instead of sed edits to the ps5-linux-image builder; the RPM holds only `/usr/lib/modules/<kver>`, the Wi-Fi and Bluetooth helpers moved to `image/features`; rmux's base is the first six series patches, byte for byte (`kernel/scripts/rmux-verify.sh` in Kernel check); config as a fragment (`kernel/config/ps5.config`); buzzer, LED and CEC can be modules (built in by default); shellcheck in CI
