@@ -3,10 +3,11 @@
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.5.16] – unreleased
-Pre-release on top of v3.5.15. Reuses v3.5.10's loader. Delta's #225.
+Pre-release on top of v3.5.15. Reuses v3.5.10's loader. Delta's #225 and #227.
 - `20-platform/ps5-dma-direct.patch`: `ps5_dma_direct()` in `<linux/ps5/dma.h>` (no IOMMU domain, or an identity one) replaces the two domain checks in amdgpu's pt-gtt and HDP paths; with `amd_iommu=off` both now take the direct path. No karg in the image or wiki sets it
 - `30-salina/ps5-sata-shutdown.patch`: `ahci_salina` gets a `.shutdown` hook (`ata_pci_shutdown_one`), so the port DMA engines stop before power-off, reboot and kexec; the SALINA2 placeholder without a host is skipped
-- Checked here: Kernel check on #225's head (CI): rmux's 118 files byte for byte, no checkpatch findings on new lines, 54 objects and amdgpu with W=1 and no warnings; tests pass. Tested by the author on an original PS5 (cold boot, kexec, SATA rebind). Not run on a Slim or Pro
+- `20-platform/ps5-pcie-policy.patch` (#227, new `arch/x86/pci/ps5.c`): No Snoop cleared (FIXUP_FINAL, before drivers bind) on endpoints behind the Salina window (Sony GbE to xHCI, and any non-Sony endpoint on that bus: the Wi-Fi module, an M.2 SSD); `pcie_no_aspm()` at arch_initcall; `PCI_DEV_FLAGS_NO_BUS_RESET` on AMD root ports. `ps5.pcie_policy=0` turns all three off. `ps5-wifi-repair`'s function reset of the IW620 is unaffected: bus 0x40 has several functions, so a bus reset was never one of its methods
+- Checked here: Kernel check on #225's and #227's heads (CI): rmux's 118 files byte for byte, no checkpatch findings on new lines, 54 and 55 objects and amdgpu with W=1 and no warnings; tests pass. The whole series with both applies on 7.3.9 (`d88db0afb`). Tested by the author on an original PS5 (#225: cold boot, kexec, SATA rebind; #227: disc and Wi-Fi hashes, M.2 root, s2idle, `ps5.pcie_policy=0`). Not run on a Slim or Pro
 
 ## [v3.5.15] – 2026-12-20
 Pre-release on top of v3.5.14. Reuses v3.5.10's loader. Delta's #222, and #223.
