@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.16] – unreleased
+## [v3.5.16] – 2026-12-20
 Pre-release on top of v3.5.15. Reuses v3.5.10's loader. Delta's #225 and #227.
 - `20-platform/ps5-dma-direct.patch`: `ps5_dma_direct()` in `<linux/ps5/dma.h>` (no IOMMU domain, or an identity one) replaces the two domain checks in amdgpu's pt-gtt and HDP paths; with `amd_iommu=off` both now take the direct path. No karg in the image or wiki sets it
 - `30-salina/ps5-sata-shutdown.patch`: `ahci_salina` gets a `.shutdown` hook (`ata_pci_shutdown_one`), so the port DMA engines stop before power-off, reboot and kexec; the SALINA2 placeholder without a host is skipped
