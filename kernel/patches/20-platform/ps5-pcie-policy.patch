@@ -1,0 +1,179 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 08:32:28 +0000
+Subject: [PATCH] x86/PCI: PS5 PCIe policy: No Snoop, ASPM and bus resets
+
+On bus 0x40 Linux reaches the Ethernet, SATA, glue, xHCI, Wi-Fi and M.2
+devices through Salina's indirect config window, so it configures the
+devices themselves; the bus-0x40 functions in front of them are Salina's
+proxies. A read-only capture of both views (pcie-a01) shows the proxies
+already hold what GameOS shows (Device Control 0x2130: No Snoop off,
+payload 256, read request 512), set by firmware. The devices behind them
+run with No Snoop on.
+
+Clear No Snoop on those devices before their drivers start. All PS5 DMA
+is cacheable and relies on snooping, as under GameOS, whose NVMe attach
+clears No Snoop too; under IOMMU translation a Salina device with No
+Snoop on read stale data (WP-IOH r08). Relaxed Ordering, payload and read
+request size stay as the devices report them (payload is fixed at 128).
+
+Keep ASPM where firmware left it, off on every link as under GameOS, with
+pcie_no_aspm(): the kernel and user space no longer change it, and
+pcie_aspm=force still overrides. Refuse a secondary bus reset below the
+PS5 root ports: it would reset the whole southbridge (root NVMe, ICC,
+disc drive) or the GPU, and AER fatal recovery would issue one.
+
+ps5.pcie_policy=0 leaves all of this to Linux's defaults. The proxy and
+window facts go in <linux/ps5/ids.h>.
+
+diff --git a/arch/x86/pci/Makefile b/arch/x86/pci/Makefile
+index c1efd5b0d..678607122 100644
+--- a/arch/x86/pci/Makefile
++++ b/arch/x86/pci/Makefile
+@@ -15,6 +15,7 @@ obj-$(CONFIG_X86_INTEL_CE)	+= ce4100.o
+ obj-$(CONFIG_X86_INTEL_MID)	+= intel_mid.o
+ 
+ obj-$(CONFIG_X86_NUMACHIP)	+= numachip.o
++obj-$(CONFIG_X86_PS5)		+= ps5.o
+ 
+ obj-y				+= common.o early.o
+ obj-y				+= bus_numa.o
+diff --git a/arch/x86/pci/ps5.c b/arch/x86/pci/ps5.c
+new file mode 100644
+index 000000000..6e7bca46a
+--- /dev/null
++++ b/arch/x86/pci/ps5.c
+@@ -0,0 +1,107 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PS5 PCIe policy (DEC-PCIE): settings the console needs, set on purpose
++ * instead of left to reset values.
++ *
++ * - No Snoop off on the devices behind the southbridge's config window
++ *   (Ethernet, SATA, glue, xHCI, the Wi-Fi module, an M.2 SSD), before
++ *   their drivers start. Their Salina proxies already run with No Snoop
++ *   off (<linux/ps5/ids.h>), GameOS clears it on every NVMe it attaches,
++ *   and all DMA here is cacheable: a non-snooped write can land behind a
++ *   dirty cache line. Cleared after a driver has started, it has no effect.
++ * - ASPM stays as firmware left it, off on every link as under GameOS:
++ *   neither the kernel nor user space changes it (pcie_aspm=force still
++ *   can, for experiments).
++ * - No secondary bus reset below a PS5 root port. Below the southbridge's
++ *   port are the root NVMe, ICC (power, fan, buttons) and the disc drive;
++ *   below the APU's the GPU, which must not be fully reset. AER recovery
++ *   and reset requests stop at the device instead.
++ *
++ * ps5.pcie_policy=0 leaves all three to Linux's defaults.
++ */
++
++#include <linux/init.h>
++#include <linux/kstrtox.h>
++#include <linux/pci.h>
++#include <linux/ps5/ids.h>
++#include <linux/ps5/model.h>
++
++static bool ps5_pcie_policy __ro_after_init = true;
++
++static int __init ps5_pcie_policy_setup(char *str)
++{
++	return kstrtobool(str, &ps5_pcie_policy);
++}
++early_param("ps5.pcie_policy", ps5_pcie_policy_setup);
++
++static bool ps5_pcie_policy_on(void)
++{
++	return ps5_pcie_policy && ps5_is_ps5();
++}
++
++static int __init ps5_pcie_aspm_init(void)
++{
++	if (!ps5_pcie_policy_on())
++		return 0;
++	pcie_no_aspm();
++	pr_info("PS5: PCIe ASPM kept as firmware set it\n");
++	return 0;
++}
++arch_initcall(ps5_pcie_aspm_init);
++
++static void ps5_pcie_root_port(struct pci_dev *port)
++{
++	if (!ps5_pcie_policy_on() || pci_pcie_type(port) != PCI_EXP_TYPE_ROOT_PORT)
++		return;
++	port->dev_flags |= PCI_DEV_FLAGS_NO_BUS_RESET;
++	pci_info(port, "PS5: no secondary bus reset\n");
++}
++DECLARE_PCI_FIXUP_CLASS_HEADER(PCI_VENDOR_ID_AMD, PCI_ANY_ID, PCI_CLASS_BRIDGE_PCI, 8,
++			       ps5_pcie_root_port);
++
++/*
++ * A device Linux drives behind the southbridge's window: a Salina function
++ * from Ethernet to xHCI, or any non-Sony device on that bus (the Wi-Fi
++ * module, an M.2 SSD). The storage and Titania functions and the
++ * unidentified Sony functions sit outside the window, with No Snoop
++ * already off.
++ */
++static bool ps5_salina_bus_device(struct pci_dev *dev)
++{
++	struct pci_dev *port = dev->bus->self, *fn0;
++	bool salina;
++
++	if (!port || pci_pcie_type(port) != PCI_EXP_TYPE_ROOT_PORT ||
++	    pci_pcie_type(dev) != PCI_EXP_TYPE_ENDPOINT)
++		return false;
++
++	fn0 = pci_get_slot(dev->bus, PCI_DEVFN(0, 0));
++	salina = fn0 && fn0->vendor == PCI_VENDOR_ID_SONY;
++	pci_dev_put(fn0);
++	if (!salina)
++		return false;
++
++	if (dev->vendor != PCI_VENDOR_ID_SONY)
++		return true;
++	return dev->device >= PCI_DEVICE_ID_SONY_PS5_GBE &&
++	       dev->device <= PCI_DEVICE_ID_SONY_PS5_XHCI;
++}
++
++static void ps5_pcie_device(struct pci_dev *dev)
++{
++	u16 before, after;
++
++	if (!ps5_pcie_policy_on() || !pci_is_pcie(dev) || !ps5_salina_bus_device(dev))
++		return;
++
++	pcie_capability_read_word(dev, PCI_EXP_DEVCTL, &before);
++	if (!(before & PCI_EXP_DEVCTL_NOSNOOP_EN))
++		return;
++	pcie_capability_clear_word(dev, PCI_EXP_DEVCTL, PCI_EXP_DEVCTL_NOSNOOP_EN);
++	pcie_capability_read_word(dev, PCI_EXP_DEVCTL, &after);
++	if (after & PCI_EXP_DEVCTL_NOSNOOP_EN)
++		pci_warn(dev, "PS5: No Snoop stays on (DevCtl %#06x)\n", after);
++	else
++		pci_info(dev, "PS5: No Snoop off (DevCtl %#06x -> %#06x)\n", before, after);
++}
++DECLARE_PCI_FIXUP_FINAL(PCI_ANY_ID, PCI_ANY_ID, ps5_pcie_device);
+diff --git a/include/linux/ps5/ids.h b/include/linux/ps5/ids.h
+index de1f60937..b480fa6b6 100644
+--- a/include/linux/ps5/ids.h
++++ b/include/linux/ps5/ids.h
+@@ -61,6 +61,22 @@
+ #define PS5_SFC_B_ADDR			0xd80
+ #define PS5_SFC_B_WINDOW		0xf80
+ 
++/*
++ * The function at 40:00.x is Salina's upstream-facing proxy; the device
++ * behind the window is the real one, on its own internal link (pcie-a01,
++ * CFI-1002A): GbE/SATA0/SATA1/glue/xHCI carry window IDs 0x0300-0x0304
++ * (Gen3 x1, max payload 128), the Wi-Fi module 0x0400 (Gen1 x1 of a Gen2
++ * link), the M.2 slot 0x2000 (Gen4 x4). Linux and its drivers only see the
++ * device behind the window. The proxies hold Device Control 0x2130 (No
++ * Snoop off, Relaxed Ordering on, payload 256, read request 512, error
++ * reporting off) under both GameOS (G-IOH3) and Linux: firmware sets them
++ * and Linux never writes them. The root port to bus 0x40 runs payload 256.
++ */
++#define PS5_SFC_ID_GBE			0x0300
++#define PS5_SFC_ID_WLAN			0x0400
++#define PS5_SFC_ID_M2			0x2000
++#define PS5_SALINA_PROXY_DEVCTL		0x2130
++
+ /* Wireless module (F-002, F-014, F-075). */
+ #define PS5_WLAN_VENDOR_MARVELL		0x1b4b
+ #define PS5_WLAN_DEVICE_IW620		0x2b56	/* PCIe, 40:00.7 */
