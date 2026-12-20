@@ -1,0 +1,45 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:45:08 +0000
+Subject: [PATCH] PS5: stop Salina SATA DMA at shutdown and kexec
+
+The Salina AHCI driver had no shutdown hook. At power-off and reboot
+the ports were left running, and on a kexec warm reboot the PCI core
+only cleared bus mastering, with each port's command list and FIS
+receive engines still pointing at the old kernel's memory.
+
+Shut down like the generic AHCI driver: ata_pci_shutdown_one() freezes
+each port and runs its port_stop, which stops the command and FIS
+receive engines. The SALINA2 SATA0 placeholder has no host and is
+skipped.
+
+diff --git a/drivers/ata/ahci_salina.c b/drivers/ata/ahci_salina.c
+index 3b0694820..8b568d73d 100644
+--- a/drivers/ata/ahci_salina.c
++++ b/drivers/ata/ahci_salina.c
+@@ -249,6 +249,18 @@ static void salina_ahci_remove(struct pci_dev *pdev)
+ 	ata_host_detach(host);
+ }
+ 
++/*
++ * Power-off, reboot and kexec: stop each port's command list and FIS
++ * receive DMA before the PCI core clears bus mastering, so the next
++ * kernel never inherits an engine still pointing at this kernel's memory.
++ */
++static void salina_ahci_shutdown(struct pci_dev *pdev)
++{
++	/* The SALINA2 SATA0 placeholder has no host and does no DMA. */
++	if (pci_get_drvdata(pdev))
++		ata_pci_shutdown_one(pdev);
++}
++
+ #ifdef CONFIG_PM_SLEEP
+ static int salina_ahci_suspend(struct device *dev)
+ {
+@@ -327,6 +339,7 @@ static struct pci_driver salina_ahci_driver = {
+ 	.id_table	= salina_ahci_tbl,
+ 	.probe		= salina_ahci_probe,
+ 	.remove		= salina_ahci_remove,
++	.shutdown	= salina_ahci_shutdown,
+ 	.driver		= {
+ 		.pm = &salina_ahci_pm,
+ 	},

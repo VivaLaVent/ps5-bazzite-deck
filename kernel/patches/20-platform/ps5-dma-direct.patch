@@ -1,0 +1,116 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:44:58 +0000
+Subject: [PATCH] PS5: one check for direct DMA addresses
+
+Two GPU paths depend on device DMA addresses being CPU physical
+addresses: GPU page tables in system memory (ps5-pt-gtt) and the HDP
+host path policy (gfx-ip-lifecycle). Each asked the IOMMU directly
+whether the GPU's domain is identity.
+
+Both now ask ps5_dma_direct() in the new <linux/ps5/dma.h>, which states
+the DEC-DMA contract in one place: identity domains, so DMA addresses
+are physical. A later protected identity mode (translated 1:1 tables
+with holes, WP-IOH) changes that helper, not its users.
+
+No IOMMU domain at all (amd_iommu=off) also means direct addresses, and
+the helper says so; both users now treat it as the identity case. The
+supported configuration (passthrough default domains) is unchanged.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
+index 6f3376659..6d9cf7be1 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
+@@ -22,7 +22,7 @@
+  */
+ 
+ #include <drm/drm_drv.h>
+-#include <linux/iommu.h>
++#include <linux/ps5/dma.h>
+ 
+ #include "amdgpu.h"
+ #include "amdgpu_trace.h"
+@@ -32,14 +32,11 @@
+ #ifdef CONFIG_X86_PS5
+ static bool ps5_pt_gtt_allowed(struct amdgpu_device *adev)
+ {
+-	struct iommu_domain *domain;
+-
+ 	if (adev->no_hw_access || amdgpu_sriov_vf(adev) ||
+ 	    adev->asic_type != CHIP_CYAN_SKILLFISH)
+ 		return false;
+ 
+-	domain = iommu_get_domain_for_dev(adev->dev);
+-	return domain && domain->type == IOMMU_DOMAIN_IDENTITY;
++	return ps5_dma_direct(adev->dev);
+ }
+ #endif
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
+index edc42c359..6f5846ddc 100644
+--- a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
+@@ -22,9 +22,9 @@
+  */
+ #include <linux/moduleparam.h>
+ #include <linux/pci.h>
+-#include <linux/iommu.h>
+ #ifdef CONFIG_X86_PS5
+ #include <linux/ps5.h>
++#include <linux/ps5/dma.h>
+ #endif
+ #include "amdgpu.h"
+ #include "hdp_v5_0.h"
+@@ -211,7 +211,6 @@ static void hdp_v5_0_ps5_host_cache(struct amdgpu_device *adev)
+ {
+ 	const u32 mask = HDP_HOST_PATH_CNTL__WRITE_THROUGH_CACHE_DIS_MASK |
+ 			 HDP_HOST_PATH_CNTL__LIN_RD_CACHE_DIS_MASK;
+-	struct iommu_domain *domain;
+ 	u32 before, target, after;
+ 
+ 	/* This is the HDP v5.0 backend selected by IP discovery, not a GFX
+@@ -227,8 +226,7 @@ static void hdp_v5_0_ps5_host_cache(struct amdgpu_device *adev)
+ 		dev_warn(adev->dev, "PS5 HDP host cache inaccessible\n");
+ 		return;
+ 	}
+-	domain = iommu_get_domain_for_dev(adev->dev);
+-	if (!domain || domain->type != IOMMU_DOMAIN_IDENTITY ||
++	if (!ps5_dma_direct(adev->dev) ||
+ 	    !adev->gart.bo || !adev->gart.bo->tbo.resource ||
+ 	    adev->gart.bo->tbo.resource->mem_type != TTM_PL_VRAM) {
+ 		dev_warn(adev->dev, "PS5 HDP policy skipped: baseline GART/DMA required\n");
+diff --git a/include/linux/ps5/dma.h b/include/linux/ps5/dma.h
+new file mode 100644
+index 000000000..a3f304293
+--- /dev/null
++++ b/include/linux/ps5/dma.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The PS5 DMA address contract (DEC-DMA): AMD-Vi on with interrupt
++ * remapping, and identity default domains, so a device's DMA address is
++ * the CPU physical address. Code that depends on that asks here, so a
++ * later protected identity mode (translated 1:1 tables with holes) changes
++ * this one place.
++ */
++#ifndef _LINUX_PS5_DMA_H
++#define _LINUX_PS5_DMA_H
++
++#include <linux/device.h>
++#include <linux/iommu.h>
++
++/*
++ * ps5_dma_direct() - @dev's DMA addresses are CPU physical addresses
++ *
++ * True when no IOMMU translates for @dev or its domain is identity. False
++ * for a translating (DMA API or unmanaged) domain, where addresses are
++ * IOVAs. Buffers that bounce through SWIOTLB are still mapped at their
++ * bounce slot's physical address; this says nothing about the DMA mask.
++ */
++static inline bool ps5_dma_direct(struct device *dev)
++{
++	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
++
++	return !domain || domain->type == IOMMU_DOMAIN_IDENTITY;
++}
++
++#endif /* _LINUX_PS5_DMA_H */

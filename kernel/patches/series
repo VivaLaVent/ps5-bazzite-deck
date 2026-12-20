@@ -80,3 +80,5 @@
 20-platform/ps5-identity-gates.patch                   # PS5 drivers ask ps5_identity(); telemetry admitted by CPUID as GameOS does (F-031)
 50-gpu/ps5-amdgpu-identity.patch                       # amdgpu takes the console model from ps5_identity()
 10-power/ps5-oberon-c2-idle.patch                      # _CST C2 (core power-gating) on; processor.ps5_c2=0 keeps the CPU in C1 (DEC-IDLE)
+20-platform/ps5-dma-direct.patch                       # ps5_dma_direct(): one check that device DMA addresses are physical (DEC-DMA contract)
+30-salina/ps5-sata-shutdown.patch                      # Salina SATA DMA engines stopped at power-off, reboot and kexec
