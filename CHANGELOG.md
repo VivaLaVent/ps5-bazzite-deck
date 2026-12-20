@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.15] – unreleased
+## [v3.5.15] – 2026-12-20
 Pre-release on top of v3.5.14. Reuses v3.5.10's loader. Delta's #222 and #223.
 - C2 idle (Delta, #222; `10-power/ps5-oberon-c2-idle.patch`): with the Oberon ACPI path active (non-Pro GPU IDs and a matching FADT/MADT), acpi_idle registers the `_CST` C2 state (I/O port 0x414, 400 µs; core power-gating, CC6) and caps at C2 instead of C1. `processor.ps5_c2=0` registers it with `CPUIDLE_FLAG_OFF` and without `enter_dead`; cpuidle sysfs can enable it. `ps5-report` shows a disabled state as `C2(off)`
 - IW620 (#222, #223): `options moal pmqos=0` in `modprobe.d/ps5.conf`. NXP's mwifiex is built with `CONFIG_IMX_SUPPORT=y`, so moal defaulted to `pmqos=1` and held a CPU latency request while connected. With it off, `mwifiex/ps5-iw620-c1-qos.patch` (#166) changed nothing and is removed; `moal.iw620_c1_qos` is gone
