@@ -1,0 +1,126 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:00:00 +0000
+Subject: [PATCH] ps5: mp1: per-core P-state readout
+
+Linux requests one P-state for all eight cores (RequestCorePstate 0x0B,
+core mask 0xff). GameOS runs its cores one at a time below Universal
+Mode: at a game launch it raises single cores to P0 about 2 s before
+Universal Mode entry, after the exit it returns core 7 to P7, and at the
+home screen it polls QueryCorePstate (0x0C) every ~10 s, never inside
+Universal Mode (G-DF1, system software 13.60).
+
+Add /sys/kernel/debug/ps5_mp1/core_pstate: the SMU's answer to 0x0C for
+each core, raw, next to the P-state Linux last requested. It queries only
+while Linux holds HOST ownership and stops at the first failed answer.
+Name the 0x0B argument fields in <linux/ps5/mp1.h> and use them for the
+existing all-core request (same value).
+
+No clock request changes.
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index c5adc4e..f2eef6b 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -9,6 +9,7 @@
+ #define MODULE_PARAM_PREFIX "mp1."
+ #endif
+ 
++#include <linux/bitfield.h>
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+ #include <linux/debugfs.h>
+@@ -1027,7 +1028,9 @@ static int clock_exit_locked(void)
+ 
+ static int clock_host_locked(unsigned int pstate)
+ {
+-	struct mp1_msg msg = { .arg = (pstate << 16) | 0xff };
++	struct mp1_msg msg = {
++		.arg = FIELD_PREP(MP1_CORE_PSTATE_STATE, pstate) | MP1_CORE_PSTATE_MASK,
++	};
+ 	int ret;
+ 
+ 	lockdep_assert_held(&mp1_mbox_mutex);
+@@ -1037,7 +1040,7 @@ static int clock_host_locked(unsigned int pstate)
+ 		return ret;
+ 	if (clock_pstate == (int)pstate)
+ 		return 0;
+-	ret = mp1fw_sendmsg_locked(&msg, 0x0b);
++	ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_REQUEST_CORE_PSTATE);
+ 	clock_pstate = ret ? -1 : (int)pstate;
+ 	if (ret)
+ 		clock_faulted = true;
+@@ -1403,6 +1406,38 @@ static int clock_pm_event(struct notifier_block *nb, unsigned long action,
+ 
+ static struct notifier_block clock_pm_nb = { .notifier_call = clock_pm_event };
+ 
++/*
++ * What the SMU reports per core, for reporting and the per-core governor
++ * work: our requests cover all cores, GameOS's do not. Queried only while
++ * Linux holds HOST ownership, as GameOS queries only outside Universal Mode.
++ */
++static int core_pstate_show(struct seq_file *m, void *unused)
++{
++	struct mp1_msg msg;
++	unsigned int core;
++	int ret;
++
++	guard(mutex)(&mp1_mbox_mutex);
++	if (clock_suspended || clock_owner != CLOCK_OWNER_HOST) {
++		seq_printf(m, "owner %s: not queried\n",
++			   clock_owner == CLOCK_OWNER_BOOST ? "boost" : "unknown");
++		return 0;
++	}
++	seq_printf(m, "requested %d\n", clock_pstate);
++	for (core = 0; core < MP1_CORE_COUNT; core++) {
++		msg = (struct mp1_msg) { .arg = core };
++		ret = mp1fw_sendmsg_locked(&msg, PS5_SMC_MSG_QUERY_CORE_PSTATE);
++		if (ret) {
++			seq_printf(m, "core %u error %d response 0x%08x\n",
++				   core, ret, msg.resp);
++			break;
++		}
++		seq_printf(m, "core %u 0x%08x\n", core, msg.resp_val);
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(core_pstate);
++
+ static void telemetry_diag_show(struct seq_file *m);
+ 
+ static int clock_policy_show(struct seq_file *m, void *unused)
+@@ -2812,9 +2847,12 @@ static void mp1_publish_diagnostics(void)
+ 		WRITE_ONCE(mp1_stats_active, false);
+ 		return;
+ 	}
+-	if (ps5_mp1_clock_active())
++	if (ps5_mp1_clock_active()) {
+ 		debugfs_create_file("clock_policy", 0400, mp1_stats_dir, NULL,
+ 				    &clock_policy_fops);
++		debugfs_create_file("core_pstate", 0400, mp1_stats_dir, NULL,
++				    &core_pstate_fops);
++	}
+ 	if (READ_ONCE(mp1_stats_active)) {
+ 		file = debugfs_create_file("stats", 0400, mp1_stats_dir, NULL,
+ 					   &mp1_stats_fops);
+diff --git a/include/linux/ps5/mp1.h b/include/linux/ps5/mp1.h
+index e1f74e4..1046fc9 100644
+--- a/include/linux/ps5/mp1.h
++++ b/include/linux/ps5/mp1.h
+@@ -206,4 +206,18 @@ enum mp1_umode {
+ /* CPU P-state definitions GameOS reads: MHz = FID * 200 / DID (F-060). */
+ #define MP1_PSTATE_DEF_COUNT		8
+ 
++/*
++ * Core P-states. RequestCorePstate (0x0B) takes a mask of physical cores in
++ * bits 7:0 and the P-state in bits 19:16; QueryCorePstate (0x0C) takes one
++ * core number. GameOS runs its own cores per core below Universal Mode: at
++ * a game launch it raises single cores to P0 (0x20, 0x80) about 2 s before
++ * UM entry, after UM exit it returns core 7 to P7 (0x00070080), and at the
++ * home screen it polls 0x0C every ~10 s, never inside UM (G-DF1, 13.60;
++ * run 25: 0x20 and 0x00070010).
++ */
++#define MP1_CORE_COUNT			8
++#define MP1_CORE_PSTATE_MASK		GENMASK(7, 0)
++#define MP1_CORE_PSTATE_STATE		GENMASK(19, 16)
++#define MP1_CORE_PSTATE_LOWEST		7	/* 800 MHz */
++
+ #endif /* _LINUX_PS5_MP1_H */

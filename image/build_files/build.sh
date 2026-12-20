@@ -12,8 +12,8 @@ mapfile -t old < <(rpm -qa --qf '%{NAME}\n' |
 rm -rf /usr/lib/modules/*
 
 # the kernel package keeps everything in /usr/lib/modules/<kver> (its %post, depmod, runs with the initramfs below).
-# A package from v3.5.12 or older, still pinned in pins.env, put the kernel in /boot and also carried the Wi-Fi and
-# Bluetooth helpers that are in features/ now (into /usr/local, which links to /var/usrlocal): those copies go.
+# A package from v3.5.13 or older (v3.5.12 is still pinned in pins.env) put the kernel in /boot and also carried the
+# Wi-Fi and Bluetooth helpers that are in features/ now (into /usr/local, which links to /var/usrlocal): those copies go.
 mkdir -p /var/usrlocal/bin /var/usrlocal/sbin
 rpm -i --nodeps --noscripts --nosignature --replacefiles "$CTX"/kernel/linux-ps5-*.rpm
 KVER=$(ls /usr/lib/modules)

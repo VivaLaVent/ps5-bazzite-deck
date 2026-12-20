@@ -83,3 +83,4 @@
 20-platform/ps5-dma-direct.patch                       # ps5_dma_direct(): one check that device DMA addresses are physical (DEC-DMA contract)
 30-salina/ps5-sata-shutdown.patch                      # Salina SATA DMA engines stopped at power-off, reboot and kexec
 20-platform/ps5-pcie-policy.patch                      # No Snoop off behind the Salina window, ASPM kept off, no bus reset of PS5 root ports; ps5.pcie_policy=0 off (DEC-PCIE)
+40-mp1/ps5-core-pstate-query.patch                     # /sys/kernel/debug/ps5_mp1/core_pstate: the SMU's P-state per core (DEC-CPUFREQ)
