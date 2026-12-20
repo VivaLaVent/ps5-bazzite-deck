@@ -80,3 +80,4 @@
 20-platform/ps5-identity-gates.patch                   # PS5 drivers ask ps5_identity(); telemetry admitted by CPUID as GameOS does (F-031)
 50-gpu/ps5-amdgpu-identity.patch                       # amdgpu takes the console model from ps5_identity()
 10-power/ps5-oberon-c2-idle.patch                      # _CST C2 (core power-gating) on; processor.ps5_c2=0 keeps the CPU in C1 (DEC-IDLE)
+20-platform/ps5-pcie-policy.patch                      # No Snoop off behind the Salina window, ASPM kept off, no bus reset of PS5 root ports; ps5.pcie_policy=0 off (DEC-PCIE)
