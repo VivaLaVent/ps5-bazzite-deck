@@ -19,12 +19,13 @@ kernel/
                           40-mp1  SMU, telemetry, fan, clocks   50-gpu  amdgpu, amdkfd
                           60-display  DCN, HDMI chip, CEC, USB-C DP   70-connectivity  Bluetooth, Wi-Fi
   patches/mwifiex/      the IW620 Wi-Fi driver's patches and their order (series)
-  scripts/              tree.sh / refresh.sh (series <-> git tree), check.sh (the CI gate),
+  scripts/              tree.sh / refresh.sh (series <-> git tree), check.sh (the CI gate), kunit.sh (unit tests),
                         config.sh (config edits), rmux-base.sh / rmux-verify.sh (rmux's original, checked)
 ```
 
 - **A kernel change** is a commit in the tree `scripts/tree.sh` makes, written back with `scripts/refresh.sh`, plus a
-  `series` line in the folder of the part it changes. `scripts/check.sh` must pass (checkpatch on new lines, W=1).
+  `series` line in the folder of the part it changes. `scripts/check.sh` (checkpatch on new lines, W=1) and
+  `scripts/kunit.sh` (KUnit) must pass.
 - **A hardware fact** (register, command ID, PCI ID, firmware value) goes in `include/linux/ps5/` (`icc.h`, `ids.h`,
   `salina.h`, `mp1.h`, `soc.h`, `titania.h`, `bootparam.h`, `model.h`), with its uncertainty labelled, even if
   nothing uses it yet. Code names it from there.
@@ -56,5 +57,5 @@ image/
   files, since they are also run straight from GitHub), the release scripts, `audit-upstream.sh` and `shellcheck.sh`.
 - `tests/*.sh`: script tests, each runs on its own (`bash tests/<name>.sh`). `tests/props/`: property tests
   (`bash tests/props/run.sh`). The Tests workflow runs both and `tools/shellcheck.sh`; the Kernel check workflow
-  runs `kernel/scripts/rmux-verify.sh` and `kernel/scripts/check.sh`.
+  runs `kernel/scripts/rmux-verify.sh`, `kernel/scripts/check.sh` and `kernel/scripts/kunit.sh` (KUnit, in QEMU).
 - **A bug fix** comes with the test that would have caught it, named in the test's docstring or comment.

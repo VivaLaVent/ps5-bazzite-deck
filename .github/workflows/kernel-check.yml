@@ -28,3 +28,17 @@ jobs:
         run: |
           base=${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}
           bash kernel/scripts/check.sh "$base" "$RUNNER_TEMP/kcheck" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  kunit:
+    # The PS5 KUnit tests (drivers/ps5/.kunitconfig) in an x86_64 QEMU guest: kernel/scripts/kunit.sh runs the same.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q flex bison bc libelf-dev libssl-dev qemu-system-x86
+      - name: KUnit
+        shell: bash
+        run: |
+          set -o pipefail
+          bash kernel/scripts/kunit.sh "$RUNNER_TEMP/kunit" | tail -60 | tee -a "$GITHUB_STEP_SUMMARY"

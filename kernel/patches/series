@@ -86,3 +86,4 @@
 40-mp1/ps5-core-pstate-query.patch                     # /sys/kernel/debug/ps5_mp1/core_pstate: the SMU's P-state per core (DEC-CPUFREQ)
 40-mp1/ps5-mp1-split.patch                             # mp1.c split into transport, clock owner, telemetry, BAPM; mailbox classes and budget (WP-PM-SPLIT)
 40-mp1/ps5-mp1-transport.patch                         # MP1 hang latch after a 2 s timeout, transport lock apart from clock state, firmware time vs stalls, idle mailbox at kexec (WP-MP1)
+20-platform/ps5-kunit.patch                            # KUnit tests for TMR, identity, ICC, MP1 classes and budget, telemetry, BAPM (WP-KTEST)
