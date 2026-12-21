@@ -2,6 +2,21 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.17] – unreleased
+Pre-release on top of v3.5.16. Reuses v3.5.10's loader. Delta's #229 to #237 and #239.
+- #230 `40-mp1/ps5-core-pstate-query.patch`: `/sys/kernel/debug/ps5_mp1/core_pstate`, the SMU's P-state per core. `LEGACY_ETC` dropped from the kernel build
+- #231 `40-mp1/ps5-mp1-split.patch`: `mp1.c` split into transport, clock owner, telemetry, BAPM and core; mailbox classes, statistics and a clock budget (`mp1.mbox_budget`, 200 a second)
+- #232 `40-mp1/ps5-mp1-transport.patch`: hang latch after a 2 s timeout (`mp1.hang_latch`), a transport lock apart from the clock state, firmware time apart from stalls, idle mailbox at kexec
+- #233 `20-platform/ps5-kunit.patch`, `kernel/scripts/kunit.sh`: KUnit tests in QEMU, a second job in the Kernel check workflow. Not enabled in the shipped kernel
+- #234 `20-platform/ps5-settings-cleanup.patch`: parameters, devices and sysfs files kept and documented, merged or retired (`retired-kargs.json`); `/dev/icc` gone; `amdgpu.ps5_cu_unlock` accepts 2 and 3 only; `servo_pattern` on the fan's hwmon device
+- #235 `20-platform/ps5-host-bridge-windows.patch` (`ps5.host_windows=0` off) and `30-salina/ps5-salina-poll-switch.patch`: the 1 ms poller of the Salina xHCI off by default (`xhci_hcd.salina_poll=1` on)
+- #236 `30-salina/ps5-device-model.patch`, `40-mp1/ps5-mp1-device.patch`: SPCIE is the parent of every ICC client; MP1 on a platform device; ioctls in uapi `<linux/ps5.h>`. Paths under `/sys/devices` move
+- #237 `20-platform/ps5-pro-platform.patch`: the ACPI path on every model whose FADT and MADT match, BAPM table by CPU; `ps5-harvest`; `ps5-stage-firmware` and `ps5-wifi-repair` only with an IW620
+- #239 `30-salina/ps5-icc-transport.patch`, `ps5-icc-result.patch`: replies matched on service, command and ID; lost interrupts found while waiting; mailbox reset and resend (`spcie.icc_recovery`); non-zero results are errors
+- #229 `20-platform/ps5-ras-umc.patch`: corrected UMC records as one info line (`ps5.ras`); `ps5-report` lists machine checks, UMC counters and PCIe AER totals
+- ps5-linux-patches `770c0a6` #99 (S3 wake path) reviewed, held with the other S3 work
+- Checked here: Kernel check on every PR's head with a run (CI): no checkpatch findings on new lines, no W=1 warnings, rmux's 118 files byte for byte, KUnit 42 of 42 on #239. #229 conflicted with the others in `series`: resolved here, all 94 patches apply on 7.3.9 (`d88db0afb`), property and script tests pass, Kernel check on the merged main. Tested by the author on an original PS5. Not run on a Slim or Pro
+
 ## [v3.5.16] – 2026-12-20
 Pre-release on top of v3.5.15. Reuses v3.5.10's loader. Delta's #225 and #227.
 - `20-platform/ps5-dma-direct.patch`: `ps5_dma_direct()` in `<linux/ps5/dma.h>` (no IOMMU domain, or an identity one) replaces the two domain checks in amdgpu's pt-gtt and HDP paths; with `amd_iommu=off` both now take the direct path. No karg in the image or wiki sets it
