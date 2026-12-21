@@ -1,0 +1,210 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:19:19 +0000
+Subject: [PATCH] ps5: name the HDMI bridge's programs and registers
+
+Add include/linux/ps5/hdmi.h with the values decoded from GameOS 13.60:
+the program operations, the sequences the EMC keeps, the bridge
+revision, and the FLAVA3 and VERDE registers for mode, colour depth and
+format, InfoFrames, VRR and audio. Each group says if it was captured,
+decoded or inferred.
+
+The bridge types move there from hdmi.c. The note on ICC service 0x10
+now says that GameOS's named operations are programs sent with one
+command. No functional change.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 174c0b76f..9b3b3b028 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -19,6 +19,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/ps5.h>
++#include <linux/ps5/hdmi.h>
+ #include <drm/drm_edid.h>
+ #include <linux/unaligned.h>
+ #include <linux/console.h>
+@@ -39,9 +40,6 @@ static struct ps5_icc_client *hdmi_icc;
+ static DEFINE_MUTEX(hdmi_dev_lock);
+ static struct device *hdmi_dev;
+ 
+-#define HDMI_IC_TYPE_FLAVA3	2
+-#define HDMI_IC_TYPE_VERDE	3
+-
+ struct icc_i2c_msg {
+ 	u8 code;
+ 	u16 length;
+diff --git a/include/linux/ps5/hdmi.h b/include/linux/ps5/hdmi.h
+new file mode 100644
+index 000000000..cab1c8259
+--- /dev/null
++++ b/include/linux/ps5/hdmi.h
+@@ -0,0 +1,150 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The PS5's DP to HDMI bridge, driven by the EMC (ICC service 0x10). The host
++ * never touches the bridge itself: it sends register programs with
++ * ICC_CMD_HDMI_I2C_EXEC, and the EMC runs them. The operations GameOS names
++ * on this service (research F-083) are such programs, not ICC commands.
++ *
++ * Where a value comes from:
++ *   captured  seen in GameOS's own requests (CFI-1002A, FLAVA3, 13.60)
++ *   decoded   read from the GameOS 13.60 kernel, not seen running
++ *   inferred  the value is captured or decoded, its meaning is a conclusion
++ * The names are ours. Not every value has a user in Linux yet.
++ */
++#ifndef _LINUX_PS5_HDMI_H
++#define _LINUX_PS5_HDMI_H
++
++#include <linux/bits.h>
++
++/*
++ * Bridge types. The configuration reply names VERDE with 1; GameOS takes every
++ * other value for FLAVA3 (decoded).
++ */
++#define HDMI_IC_TYPE_FLAVA3		2
++#define HDMI_IC_TYPE_VERDE		3
++
++/*
++ * FLAVA3 device revision, the first of the four bytes read at 0x1000. Revisions
++ * 4 and 5 take other transmitter values and a shorter power-on wait (decoded).
++ */
++#define FLAVA3_REG_REVISION		0x1000
++#define FLAVA3_REVISION_IS_4_5(rev)	(((rev) & 0xfe) == 0x04)
++
++/*
++ * A program is a class, a little-endian length and a command count, then the
++ * commands: group, length, operation, item count, items (captured).
++ */
++#define HDMI_OP(group, op)		((group) << 8 | (op))
++#define HDMI_OP_READ			HDMI_OP(1, 1)
++#define HDMI_OP_WRITE_BLOCK		HDMI_OP(2, 1)
++#define HDMI_OP_WRITE			HDMI_OP(2, 2)
++#define HDMI_OP_MASK			HDMI_OP(2, 3)
++#define HDMI_OP_DELAY_MS		HDMI_OP(3, 1)
++#define HDMI_OP_WAIT_SET		HDMI_OP(3, 2)
++#define HDMI_OP_WAIT_CLEAR		HDMI_OP(3, 3)
++#define HDMI_OP_UNKNOWN_3_5		HDMI_OP(3, 5)	/* VERDE only */
++#define HDMI_OP_DDC_TABLE		HDMI_OP(4, 2)
++#define HDMI_OP_STORE_SEQUENCE		HDMI_OP(4, 0x10)
++#define HDMI_OP_HDCP_MODE		HDMI_OP(5, 1)
++#define HDMI_OP_OUTPUT			HDMI_OP(5, 3)
++#define HDMI_OP_EVENTS			HDMI_OP(5, 4)
++#define HDMI_OP_AUDIO_MUTE		HDMI_OP(5, 5)	/* VERDE only */
++
++/* HDMI_OP_OUTPUT */
++#define HDMI_OUTPUT_STOP		0
++#define HDMI_OUTPUT_TMDS		1
++#define HDMI_OUTPUT_FRL			2
++
++/* HDMI_OP_STORE_SEQUENCE: programs the EMC keeps and runs by itself (decoded) */
++#define HDMI_SEQ_EDID_FIRST		0x04	/* to 0x07, one per EDID part */
++#define HDMI_SEQ_WAIT_POWER_ON		0x08
++#define HDMI_SEQ_WAIT_PLL		0x0a
++#define HDMI_SEQ_UNPLUGGED_1		0x11	/* FLAVA3 back to unplugged */
++#define HDMI_SEQ_UNPLUGGED_2		0x12
++#define HDMI_SEQ_FRL_LINK_UP		0x30
++
++/* EDID notification, byte 0: the FRL rate the link was trained to (decoded) */
++#define HDMI_EDID_NOTIFY_FRL_RATE	GENMASK(3, 1)
++
++/*
++ * GameOS drops a sink's HDMI VRR range when its minimum is above 48 Hz, and
++ * ignores a maximum below 100 Hz (decoded).
++ */
++#define HDMI_SINK_VRR_MIN_LIMIT_HZ	48
++#define HDMI_SINK_VRR_MAX_FLOOR_HZ	100
++
++/* FLAVA3: output and mode */
++#define FLAVA3_REG_HOTPLUG_ACK		0x7005	/* 0x80 before a hotplug's mode set (inferred) */
++#define FLAVA3_REG_DEEP_COLOUR		0x7009	/* 0x80 | depth; 0 at 8 bpc (inferred) */
++#define FLAVA3_REG_TMDS_HIGH_RATE	0x7019	/* bit 0; GameOS only writes it, bit 6 is unknown */
++#define FLAVA3_REG_OUTPUT		0x7021
++#define FLAVA3_REG_VIDEO_MUTE		0x705f	/* 0x80 muted, 0 not */
++#define FLAVA3_REG_DEPTH		0x70c3
++#define FLAVA3_REG_COLOUR_FORMAT	0x70c4	/* two equal bytes */
++#define FLAVA3_REG_VIDEO_CODE		0x7227	/* a VIC or a FLAVA3 mode index */
++
++/* FLAVA3_REG_DEPTH (captured, meaning inferred) */
++#define FLAVA3_DEPTH_8BPC		0x00
++#define FLAVA3_DEPTH_10BPC		0x01
++#define FLAVA3_DEPTH_12BPC		0x02
++#define FLAVA3_DEPTH_LIMITED		BIT(4)
++
++/* FLAVA3_REG_COLOUR_FORMAT (inferred; 4:2:2 without BT.2020 as Linux sends it) */
++#define FLAVA3_FORMAT_YUV422		0x04
++#define FLAVA3_FORMAT_RGB_FULL		0x08
++#define FLAVA3_FORMAT_RGB_LIMITED	0x0a
++#define FLAVA3_FORMAT_YUV422_BT2020	0x0e
++
++/* FLAVA3_REG_VIDEO_CODE: indexes that are not VICs (captured 1440p60 and 2160p60) */
++#define FLAVA3_MODE_1440P60		0x04
++#define FLAVA3_MODE_2160P60		0x06
++#define FLAVA3_MODE_2160P100		0x0a
++#define FLAVA3_MODE_2160P120		0x0b
++
++/*
++ * FLAVA3 InfoFrames: enable in 0x7203, send with 0x7204 and wait for the same
++ * bit to clear. SPD and DRM share this pattern (captured), the HDMI Forum
++ * packet too (decoded).
++ */
++#define FLAVA3_REG_PACKET_ENABLE	0x7203
++#define FLAVA3_REG_PACKET_SEND		0x7204
++#define FLAVA3_PACKET_DRM		BIT(0)
++#define FLAVA3_PACKET_AUDIO		BIT(4)
++#define FLAVA3_PACKET_SPD		BIT(5)
++#define FLAVA3_PACKET_AVI		BIT(6)
++#define FLAVA3_PACKET_HF_VSIF		BIT(7)
++#define FLAVA3_REG_AVI_FLAGS		0x7226	/* bit 7: IT content */
++#define FLAVA3_REG_AVI_CONTENT_TYPE	0x7228	/* bits 4-5: graphics, photo, cinema, game */
++#define FLAVA3_REG_SPD			0x7240
++#define FLAVA3_REG_HF_VSIF		0x72c0	/* ALLM: 81 01 05; 0x72c4: d8 5d c4 01 02 */
++#define FLAVA3_REG_DRM			0x7e40
++
++/*
++ * FLAVA3 VRR (decoded). GameOS sends one program before the output starts:
++ * 0x1047 = 30, 0x6064 = 03, 0x600c = 01 00, 0x6c07 = 80, 0x7214 = 80 02, with
++ * 0x6224 by resolution (inferred). 0x6224 is two bytes, low byte first.
++ */
++#define FLAVA3_REG_VRR_VSYNC		0x6224
++#define FLAVA3_VRR_VSYNC_OFF		0x0100
++#define FLAVA3_VRR_VSYNC_1080P		0x07bc
++#define FLAVA3_VRR_VSYNC_1440P		0x0990
++#define FLAVA3_VRR_VSYNC_2160P		0x0f40
++#define FLAVA3_REG_VRR_PACKET		0x7214
++
++/* FLAVA3 DDC engine: an SCDC transfer at 0x7a80, its data at 0x7c00 (captured) */
++#define FLAVA3_REG_DDC_TRANSFER		0x7a80
++#define FLAVA3_REG_DDC_DATA		0x7c00
++
++/* FLAVA3 audio */
++#define FLAVA3_REG_AUDIO_MUTE		0x70a8	/* bit 2 */
++#define FLAVA3_REG_AUDIO_FORMAT		0x70ae	/* channels - 1; bit 7 at 48 kHz (inferred) */
++#define FLAVA3_REG_AUDIO_ALLOCATION	0x7267	/* channel allocation of the audio InfoFrame */
++#define FLAVA3_REG_AUDIO_RATE_1		0x62ac	/* 0x82 at 48 kHz */
++#define FLAVA3_REG_AUDIO_RATE_2		0x70b3	/* 0x02 at 48 kHz */
++
++/* VERDE InfoFrames (decoded): select in 0x3001 and 0x3006, then trigger */
++#define VERDE_REG_AVI			0x3058
++#define VERDE_REG_HF_VSIF		0x30e0
++#define VERDE_REG_PACKET_TRIGGER	0x300a
++
++#endif /* _LINUX_PS5_HDMI_H */
+diff --git a/include/linux/ps5/icc.h b/include/linux/ps5/icc.h
+index e35b46705..7e1dac8cb 100644
+--- a/include/linux/ps5/icc.h
++++ b/include/linux/ps5/icc.h
+@@ -157,9 +157,10 @@ enum icc_service_id {
+ #define ICC_CMD_THERMAL_NOTIFY_ENABLE		0x02
+ 
+ /*
+- * HDMI (0x10). GameOS names 51 operations on this service (F-083); their
+- * command IDs are not decoded. The hotplug status reply has bit 0 of byte
+- * 0x14 set while a sink is present (F-069).
++ * HDMI (0x10). The 51 operations GameOS names on this service (F-083) are
++ * register programs sent with this one command: see <linux/ps5/hdmi.h>. The
++ * hotplug status reply has bit 0 of byte 0x14 set while a sink is present
++ * (F-069).
+  */
+ #define ICC_CMD_HDMI_I2C_EXEC			0x00
+ #define ICC_HDMI_HOTPLUG_OFFSET			0x14
