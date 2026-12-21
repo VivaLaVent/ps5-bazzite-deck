@@ -1,0 +1,177 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 10:00:16 +0000
+Subject: [PATCH] PS5: corrected memory-controller errors at info level
+
+The GDDR6 memory controllers report corrected machine checks: a few
+per boot at idle, about six per 10 minutes in a game (ras-a01,
+DEC-RAS). They come in UMC banks 15-30 with extended error code 5
+(write data CRC) or 8 (not in AMD's public UMC table, same read-class
+code), never with an address and never uncorrected. No decoder claims
+them (EDAC is off: amd64_edac expects DDR DIMM controllers), so each
+one printed three emergency-level "[Hardware Error]" lines.
+
+An MCE decoder now prints those records as one info line with the raw
+status and IPID, and marks them handled so the default print skips
+them. Nothing is masked: the record still reaches the mce_record
+tracepoint, the hardware counts stay in the UMC threshold blocks'
+error_count, and every other record (uncorrected, deferred, poisoned,
+another error code or bank type) keeps Linux's default path.
+
+ps5.ras=0 leaves all records to the default print. The UMC bank map
+and the values seen go in <linux/ps5/soc.h>.
+---
+ arch/x86/include/asm/mce.h     |  3 ++
+ arch/x86/platform/ps5/Makefile |  3 ++
+ arch/x86/platform/ps5/ras.c    | 84 ++++++++++++++++++++++++++++++++++
+ include/linux/ps5/soc.h        | 24 ++++++++++
+ 4 files changed, 114 insertions(+)
+ create mode 100644 arch/x86/platform/ps5/ras.c
+
+diff --git a/arch/x86/include/asm/mce.h b/arch/x86/include/asm/mce.h
+index e575b7020..0ef7ab00c 100644
+--- a/arch/x86/include/asm/mce.h
++++ b/arch/x86/include/asm/mce.h
+@@ -173,6 +173,9 @@
+  */
+ #define MCE_CHECK_DFR_REGS	BIT_ULL(8)
+ 
++/* A PS5 memory-controller record the platform code printed (arch/x86/platform/ps5/ras.c). */
++#define MCE_HANDLED_PS5		BIT_ULL(9)
++
+ /*
+  * This structure contains all data related to the MCE log.  Also
+  * carries a signature to make it easier to find from external
+diff --git a/arch/x86/platform/ps5/Makefile b/arch/x86/platform/ps5/Makefile
+index 98c3e420c..8d22b6984 100644
+--- a/arch/x86/platform/ps5/Makefile
++++ b/arch/x86/platform/ps5/Makefile
+@@ -1 +1,4 @@
+ obj-$(CONFIG_X86_PS5) += identity.o ps5.o tmr.o
++ifdef CONFIG_X86_MCE_AMD
++obj-$(CONFIG_X86_PS5) += ras.o
++endif
+diff --git a/arch/x86/platform/ps5/ras.c b/arch/x86/platform/ps5/ras.c
+new file mode 100644
+index 000000000..53ca87b80
+--- /dev/null
++++ b/arch/x86/platform/ps5/ras.c
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PS5 machine-check reporting (DEC-RAS).
++ *
++ * The GDDR6 memory controllers (UMC banks, <linux/ps5/soc.h>) report a few
++ * corrected errors per boot at idle and about six per 10 minutes in a game:
++ * XEC 5 (write data CRC) and XEC 8 (not in AMD's public UMC table; same
++ * read-class code), never with an address and never uncorrected. Linux has no decoder
++ * claiming them here (EDAC is off: amd64_edac expects DDR DIMM controllers),
++ * so each one printed three emergency-level "[Hardware Error]" lines.
++ *
++ * Print those known, corrected UMC records as one info line instead, with
++ * the raw status and IPID. The record itself is unchanged for the
++ * mce_record tracepoint (rasdaemon), and the hardware's own counts stay in
++ * /sys/devices/system/machinecheck/machinecheck0/umc_*\/misc_umc/error_count.
++ * Nothing is masked. Any other record (uncorrected, deferred, poisoned, a
++ * new XEC, another bank type such as the Data Fabric's TMR violations)
++ * keeps Linux's default path.
++ *
++ * ps5.ras=0 leaves every record to Linux's default print.
++ */
++
++#include <linux/cpufeature.h>
++#include <linux/init.h>
++#include <linux/kstrtox.h>
++#include <linux/notifier.h>
++#include <linux/printk.h>
++#include <linux/ratelimit.h>
++#include <linux/ps5/model.h>
++#include <linux/ps5/soc.h>
++
++#include <asm/mce.h>
++
++static bool ps5_ras __initdata = true;
++
++static int __init ps5_ras_setup(char *str)
++{
++	return kstrtobool(str, &ps5_ras);
++}
++early_param("ps5.ras", ps5_ras_setup);
++
++static bool ps5_umc_known(const struct mce *m)
++{
++	u8 xec = XEC(m->status, 0x3f);
++
++	if (smca_get_bank_type(m->extcpu, m->bank) != SMCA_UMC)
++		return false;
++	if (m->status & (MCI_STATUS_UC | MCI_STATUS_PCC | MCI_STATUS_DEFERRED | MCI_STATUS_POISON))
++		return false;
++	return xec == PS5_UMC_XEC_WRITE_CRC || xec == PS5_UMC_XEC_READ_CLASS;
++}
++
++static DEFINE_RATELIMIT_STATE(ps5_ras_rs, DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
++
++static int ps5_ras_notify(struct notifier_block *nb, unsigned long val, void *data)
++{
++	struct mce *m = (struct mce *)data;
++
++	if (!m || !ps5_umc_known(m))
++		return NOTIFY_DONE;
++
++	if (__ratelimit(&ps5_ras_rs))
++		pr_info("PS5: corrected memory error, CPU %u bank %u status %#llx ipid %#llx\n",
++			m->extcpu, m->bank, m->status, m->ipid);
++	m->kflags |= MCE_HANDLED_PS5;
++	return NOTIFY_OK;
++}
++
++static struct notifier_block ps5_ras_nb = {
++	.notifier_call	= ps5_ras_notify,
++	.priority	= MCE_PRIO_EDAC,
++};
++
++static int __init ps5_ras_init(void)
++{
++	if (!ps5_ras || !ps5_is_ps5() || !cpu_feature_enabled(X86_FEATURE_SMCA))
++		return 0;
++	mce_register_decode_chain(&ps5_ras_nb);
++	pr_info("PS5: corrected memory-controller errors reported at info level\n");
++	return 0;
++}
++
++/* Before mcheck_late_init() processes the records found at boot. */
++device_initcall(ps5_ras_init);
+diff --git a/include/linux/ps5/soc.h b/include/linux/ps5/soc.h
+index a9f7d8977..e025d78c3 100644
+--- a/include/linux/ps5/soc.h
++++ b/include/linux/ps5/soc.h
+@@ -52,6 +52,30 @@
+ #define PS5_UMC_MCLK_LOW_MHZ		1750
+ #define PS5_UMC_MCLK_HIGH_MHZ		2250
+ 
++/*
++ * UMC machine-check banks as Linux sees them on the original console
++ * (ras-a01, DEC-RAS): banks 15-30 on CPU 0, SMCA HWID 0x096 (UMC), McaType 0,
++ * in pairs: odd banks IPID[47:44] = 0, even banks 2. Linux leaves MCA_CTL at
++ * 0x7ff (all 11 error types on) and MCA_CONFIG 0x27000001fd. Errors so far
++ * only on the odd banks (15, 17, 19, 23, 25, 27): corrected, no address,
++ * MCACOD 0x082b (bus error, data read, memory), MISC 0xd01a000001000000,
++ * SYND 0x5a000000. About 0 per 10 minutes at idle, 6 per 10 minutes in a
++ * game. GameOS's view is not yet known (G-RAS1).
++ */
++#define PS5_UMC_MCA_BANK_FIRST		15
++#define PS5_UMC_MCA_BANK_LAST		30
++#define PS5_UMC_MCA_HWID		0x096
++#define PS5_UMC_MCA_CTL_LINUX		0x7ff
++#define PS5_UMC_MCA_CONFIG_LINUX	0x27000001fdull
++#define PS5_UMC_MCA_MCACOD		0x082b
++/* MCA_STATUS extended error codes seen: write data CRC (AMD's UMC table) */
++#define PS5_UMC_XEC_WRITE_CRC		5
++/*
++ * and 8: not in AMD's table for this UMC, same read-class MCACOD. Likely a GDDR6
++ * link CRC retry (unproven).
++ */
++#define PS5_UMC_XEC_READ_CLASS		8
++
+ /*
+  * NVMe on 90eb and the M.2 slot: GameOS clears PCIe Relaxed Ordering and
+  * No Snoop in Device Control at attach (F-106). Not applied to Salina.
