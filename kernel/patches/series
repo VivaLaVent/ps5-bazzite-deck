@@ -84,3 +84,4 @@
 30-salina/ps5-sata-shutdown.patch                      # Salina SATA DMA engines stopped at power-off, reboot and kexec
 20-platform/ps5-pcie-policy.patch                      # No Snoop off behind the Salina window, ASPM kept off, no bus reset of PS5 root ports; ps5.pcie_policy=0 off (DEC-PCIE)
 40-mp1/ps5-core-pstate-query.patch                     # /sys/kernel/debug/ps5_mp1/core_pstate: the SMU's P-state per core (DEC-CPUFREQ)
+40-mp1/ps5-mp1-split.patch                             # mp1.c split into transport, clock owner, telemetry, BAPM; mailbox classes and budget (WP-PM-SPLIT)

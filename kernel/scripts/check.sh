@@ -62,8 +62,9 @@ else
   # it keeps that list in a cache file in the current directory, so run it from $W.
   (cd "$W" && "$W/head/scripts/checkpatch.pl" --strict --root="$W/head" --no-signoff --terse --show-types \
     --ignore FILE_PATH_CHANGES,COMMIT_MESSAGE,MISSING_SIGN_OFF "$W/change.diff") > "$W/checkpatch.txt" || true
-  # a line that only moved or was re-indented (the same text, ignoring whitespace, is removed in the same file)
-  # is old code: it is not this change's to fix, so only findings on new lines count
+  # a line that only moved or was re-indented (the same text, ignoring whitespace, is removed in the same file, or
+  # in a file the change deletes, as when a file is split) is old code: not this change's to fix, so only findings
+  # on new lines count
   python3 - "$W/change.diff" "$W/checkpatch.txt" > "$W/findings.txt" << 'EOF'
 import re, sys
 diff = open(sys.argv[1], errors="replace").read().split("\n")
@@ -72,6 +73,8 @@ removed, where, f = {}, {}, None
 for n, l in enumerate(diff, 1):
     if l.startswith("+++ b/"):
         f = l[6:]
+    elif l.startswith("+++ /dev/null"):
+        f = "*"  # a deleted file: its lines may reappear in any file
     elif l.startswith("-") and not l.startswith("---") and f:
         removed.setdefault(f, set()).add(norm(l[1:]))
     elif l.startswith("+") and f:
@@ -82,7 +85,7 @@ for l in open(sys.argv[2], errors="replace"):
     if not m:
         continue
     f, text = where.get(int(m.group(1)), (None, None))
-    if f and text and text in removed.get(f, ()):
+    if f and text and (text in removed.get(f, ()) or text in removed.get("*", ())):
         moved += 1
     else:
         print(l, end="")
