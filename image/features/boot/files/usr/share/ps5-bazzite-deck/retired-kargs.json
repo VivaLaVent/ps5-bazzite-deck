@@ -2,7 +2,9 @@
   "tokens": [
     "idle=halt",
     "cpufreq.default_governor=oberon",
-    "amdgpu.ps5_gfx_coarse_trial=10"
+    "amdgpu.ps5_gfx_coarse_trial=10",
+    "amdgpu.ps5_cu_unlock=1",
+    "amdgpu.ps5_cu_unlock=4"
   ],
   "keys": [
     "mp1.oberon_telemetry",
@@ -16,6 +18,7 @@
     "mp1.oberon_c17_auto_policy",
     "mp1.oberon_c19_power_policy",
     "mp1.oberon_adaptive_power",
-    "mp1.oberon_boost_target_c"
+    "mp1.oberon_boost_target_c",
+    "usbc_dp.pdcon_mode"
   ]
 }

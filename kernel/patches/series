@@ -87,3 +87,4 @@
 40-mp1/ps5-mp1-split.patch                             # mp1.c split into transport, clock owner, telemetry, BAPM; mailbox classes and budget (WP-PM-SPLIT)
 40-mp1/ps5-mp1-transport.patch                         # MP1 hang latch after a 2 s timeout, transport lock apart from clock state, firmware time vs stalls, idle mailbox at kexec (WP-MP1)
 20-platform/ps5-kunit.patch                            # KUnit tests for TMR, identity, ICC, MP1 classes and budget, telemetry, BAPM (WP-KTEST)
+20-platform/ps5-settings-cleanup.patch                 # every PS5 parameter, device and sysfs file kept and documented or retired; MP1 client header; fan servo layout and table choice (WP-KNOBS)
