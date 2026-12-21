@@ -1,0 +1,3180 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:27:37 +0000
+Subject: [PATCH] ps5: device model: SPCIE parent with auxiliary ICC children
+
+SPCIE, the Salina glue, is now the parent of every ICC client: once ICC
+is up it adds one auxiliary device each for the power button, RTC, fan,
+LED, buzzer, HDMI chip, CEC and USB-C (ps5_spcie.<name>.0), and removes
+them in reverse before it stops ICC. Each client driver binds to its
+child and talks to the EMC through a handle (devm_ps5_icc_client), and
+notifications reach the handle registered for their service. AHCI, beside
+SPCIE on the bus, gets a handle after its device link to SPCIE.
+
+This replaces the client table, the platform devices fan, LED and CEC
+registered for themselves, the RTC call from SPCIE's probe and the
+singletons of the ICC transport, which now lives in SPCIE's device.
+amdgpu and CEC link to the HDMI child, so they wait for the chip setup
+and suspend before it. MP1 no longer registers with SPCIE: the sleep
+request (no caller yet) takes its last step as an argument.
+
+Module names, parameters, the hwmon, LED, CEC, input and misc devices
+and debugfs stay as they were; only their place under /sys/devices
+changes. The dead exports ps5_led_set_raw and ps5_led_set_preset go.
+KUnit covers the child table and the notification dispatch.
+
+diff --git a/drivers/ata/ahci_salina.c b/drivers/ata/ahci_salina.c
+index 8b568d73d..42128c8a2 100644
+--- a/drivers/ata/ahci_salina.c
++++ b/drivers/ata/ahci_salina.c
+@@ -119,6 +119,7 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	struct ata_host *host;
+ 	struct salina_ahci *sa;
+ 	unsigned int abar, n_ports;
++	struct ps5_icc_client *icc;
+ 	u32 chip_id, port_off;
+ 	u8 state;
+ 	int rc;
+@@ -171,11 +172,14 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	sa->phy.rx_tracelen	= 0xff;
+ 	sa->phy.tx_tracelen	= 0xff;
+ 
+-	rc = icc_device_power_get(SALINA_ICC_DEV_BD, &state);
++	icc = devm_ps5_icc_consumer(dev);
++	if (IS_ERR(icc))
++		return PTR_ERR(icc);
++	rc = ps5_icc_device_power_get(icc, SALINA_ICC_DEV_BD, &state);
+ 	if (rc)
+ 		return dev_err_probe(dev, rc, "ICC BD power query failed\n");
+ 	if (state != 1) {
+-		rc = icc_device_power_control(SALINA_ICC_DEV_BD, 1);
++		rc = ps5_icc_device_power_control(icc, SALINA_ICC_DEV_BD, 1);
+ 		if (rc)
+ 			return dev_err_probe(dev, rc, "ICC BD power-on failed\n");
+ 	}
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index 5abb10912..15f8baa3e 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -2421,6 +2421,10 @@ static int amdgpu_pci_probe(struct pci_dev *pdev,
+ 		pci_dev_put(supplier);
+ 		if (!link)
+ 			return -ENOMEM;
++		/* Display setup needs the HDMI chip set up; suspend before it. */
++		ret = ps5_hdmi_link_consumer(&pdev->dev);
++		if (ret)
++			return ret;
+ 	}
+ #endif
+ 
+diff --git a/drivers/ps5/Kconfig b/drivers/ps5/Kconfig
+index 4ff90fcae..e4c1da78d 100644
+--- a/drivers/ps5/Kconfig
++++ b/drivers/ps5/Kconfig
+@@ -2,16 +2,18 @@
+ #
+ # The PS5's own devices. Each can be a module; all default to built in. The Titania glue
+ # composes MSI messages, which the IRQ core does not export, so it is always built in with
+-# X86_PS5. SPCIE, the ICC transport, is what most of the others talk through: a driver that
+-# needs it can only be built in if SPCIE is. The RTC is part of SPCIE's probe and needs it
+-# built in. amdgpu needs SPCIE, MP1, the GPU clock governor, the HDMI chip, the USB-C DP
+-# bridge and SVM, at least as a module each when amdgpu is one.
++# X86_PS5. SPCIE, the ICC transport, is what most of the others talk through: it is their
++# parent, and each ICC client is an auxiliary device that SPCIE adds once ICC is up, so a
++# driver that needs it can only be built in if SPCIE is. The RTC driver is built in only.
++# amdgpu needs SPCIE, MP1, the GPU clock governor, the HDMI chip, the USB-C DP bridge and
++# SVM, at least as a module each when amdgpu is one.
+ #
+ menu "Sony PlayStation 5 devices"
+ 	depends on X86_PS5
+ 
+ config PS5_SPCIE
+ 	tristate "PS5 Salina glue and ICC transport"
++	select AUXILIARY_BUS
+ 	default y
+ 	help
+ 	  The Salina SPCIE glue (PCI 104d:9107): the ICC channel to the
+diff --git a/drivers/ps5/buzzer.c b/drivers/ps5/buzzer.c
+index 27231e866..a85ee4370 100644
+--- a/drivers/ps5/buzzer.c
++++ b/drivers/ps5/buzzer.c
+@@ -2,7 +2,7 @@
+ 
+ #define pr_fmt(fmt) "buzzer: " fmt
+ 
+-#include <linux/init.h>
++#include <linux/auxiliary_bus.h>
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+ #include <linux/miscdevice.h>
+@@ -42,6 +42,8 @@ struct ps5_buzzer_pattern {
+ 
+ #define MAX_PATTERN_STEPS	1024
+ 
++/* The buzzer child's ICC handle while the driver is bound. */
++static struct ps5_icc_client *buzz_icc;
+ static struct input_dev *snd_idev;
+ static struct task_struct *play_thread;
+ static DEFINE_MUTEX(play_lock);
+@@ -57,7 +59,7 @@ static int ps5_buzz_raw(u8 level)
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_INDICATOR, ICC_CMD_INDICATOR_BUZZER, 1);
+ 	msg->data[0] = level;
+ 
+-	return icc_exchange(buf);
++	return ps5_icc_exchange(READ_ONCE(buzz_icc), buf);
+ }
+ 
+ struct play_ctx {
+@@ -217,10 +219,17 @@ static DECLARE_WORK(bell_work, bell_work_fn);
+ static int snd_event(struct input_dev *dev, unsigned int type,
+ 		     unsigned int code, int value)
+ {
+-	if (type == EV_SND && code == SND_BELL) {
+-		atomic_set(&bell_state, value ? PS5_BUZZ_SHORT : PS5_BUZZ_SILENT);
+-		schedule_work(&bell_work);
+-	}
++	int level = value ? PS5_BUZZ_SHORT : PS5_BUZZ_SILENT;
++
++	if (type != EV_SND || code != SND_BELL)
++		return 0;
++	/*
++	 * The input core replays SND_BELL 0 on resume. A stop sent to a silent
++	 * buzzer makes the EMC refuse the wake beep that follows (0x0910).
++	 */
++	if (atomic_xchg(&bell_state, level) == level && level == PS5_BUZZ_SILENT)
++		return 0;
++	schedule_work(&bell_work);
+ 	return 0;
+ }
+ 
+@@ -255,10 +264,17 @@ static const struct attribute_group buzz_attr_group = {
+ 	.attrs = buzz_attrs,
+ };
+ 
+-static int __init ps5_buzzer_init(void)
++static int ps5_buzzer_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
+ {
++	struct ps5_icc_client *icc;
+ 	int ret;
+ 
++	icc = devm_ps5_icc_client(adev, NULL, NULL);
++	if (IS_ERR(icc))
++		return PTR_ERR(icc);
++	WRITE_ONCE(buzz_icc, icc);
++
++	buzz_misc.parent = &adev->dev;
+ 	ret = misc_register(&buzz_misc);
+ 	if (ret)
+ 		return ret;
+@@ -276,6 +292,7 @@ static int __init ps5_buzzer_init(void)
+ 	snd_idev->phys  = "ps5_buzzer/input0";
+ 	snd_idev->id.bustype = BUS_VIRTUAL;
+ 	snd_idev->event = snd_event;
++	snd_idev->dev.parent = &adev->dev;
+ 	input_set_capability(snd_idev, EV_SND, SND_BELL);
+ 
+ 	ret = input_register_device(snd_idev);
+@@ -291,10 +308,11 @@ static int __init ps5_buzzer_init(void)
+ 	sysfs_remove_group(&buzz_misc.this_device->kobj, &buzz_attr_group);
+ err_misc:
+ 	misc_deregister(&buzz_misc);
++	WRITE_ONCE(buzz_icc, NULL);
+ 	return ret;
+ }
+ 
+-static void __exit ps5_buzzer_exit(void)
++static void ps5_buzzer_remove(struct auxiliary_device *adev)
+ {
+ 	play_stop();
+ 	if (snd_idev)
+@@ -302,10 +320,23 @@ static void __exit ps5_buzzer_exit(void)
+ 	cancel_work_sync(&bell_work);
+ 	sysfs_remove_group(&buzz_misc.this_device->kobj, &buzz_attr_group);
+ 	misc_deregister(&buzz_misc);
++	snd_idev = NULL;
++	WRITE_ONCE(buzz_icc, NULL);
+ }
+ 
+-module_init(ps5_buzzer_init);
+-module_exit(ps5_buzzer_exit);
++static const struct auxiliary_device_id ps5_buzzer_ids[] = {
++	{ .name = "ps5_spcie.buzzer" },
++	{ }
++};
++MODULE_DEVICE_TABLE(auxiliary, ps5_buzzer_ids);
++
++static struct auxiliary_driver ps5_buzzer_driver = {
++	.name = "buzzer",
++	.probe = ps5_buzzer_probe,
++	.remove = ps5_buzzer_remove,
++	.id_table = ps5_buzzer_ids,
++};
++module_auxiliary_driver(ps5_buzzer_driver);
+ 
+ MODULE_AUTHOR("Armandas Kvietkus");
+ MODULE_DESCRIPTION("PlayStation 5 chassis piezo buzzer");
+diff --git a/drivers/ps5/fan.c b/drivers/ps5/fan.c
+index 03cc0422d..defd634bd 100644
+--- a/drivers/ps5/fan.c
++++ b/drivers/ps5/fan.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+ #include <linux/module.h>
+-#include <linux/platform_device.h>
++#include <linux/auxiliary_bus.h>
+ #include <linux/slab.h>
+ #include <linux/err.h>
+ #include <linux/pci.h>
+@@ -19,6 +19,9 @@
+ #include <linux/workqueue.h>
+ #include <linux/ps5/bootparam.h>
+ 
++/* The fan child's ICC handle while bound; exported calls send requests too. */
++static struct ps5_icc_client *ps5_fan_icc;
++
+ #define PS5_FAN_PARAM_OFF		4
+ 
+ /* Linux's quiet fan curve, on the MainSoC temperature in millidegrees */
+@@ -88,7 +91,7 @@ static int ps5_fan_upload_table(const u8 *table)
+ 			   PS5_FAN_PARAM_OFF + PS5_SERVO_SIZE);
+ 	memcpy(msg->data + PS5_FAN_PARAM_OFF, table, PS5_SERVO_SIZE);
+ 
+-	ret = icc_exchange(buf);
++	ret = ps5_icc_exchange(READ_ONCE(ps5_fan_icc), buf);
+ 	if (!ret)
+ 		ret = icc_reply_check(msg, sizeof(u16));
+ 	if (ret)
+@@ -300,7 +303,7 @@ static int ps5_fan_message(u8 service, u16 type, u16 length,
+ 	msg->length = length;
+ 	if (request_size)
+ 		memcpy(msg->data, request, request_size);
+-	ret = icc_exchange(buf);
++	ret = ps5_icc_exchange(READ_ONCE(ps5_fan_icc), buf);
+ 	if (ret)
+ 		pr_warn_ratelimited("ps5_fan: icc svc 0x%x type 0x%x query failed: %d\n",
+ 				    service, type, ret);
+@@ -949,7 +952,7 @@ static ssize_t servo_pattern_store(struct device *dev,
+ 	if (ret)
+ 		return ret;
+ 	mutex_lock(&data->lock);
+-	ret = icc_fan_change_servo_pattern(pattern);
++	ret = ps5_icc_fan_servo_pattern(READ_ONCE(ps5_fan_icc), pattern);
+ 	/* the control loop sets the target again, on the new pattern */
+ 	if (!ret)
+ 		data->target_set = false;
+@@ -1033,33 +1036,33 @@ static void ps5_fan_hwmon_cleanup(void *arg)
+ 			"original fan state could not be fully restored\n");
+ }
+ 
+-static int ps5_fan_hwmon_probe(struct platform_device *pdev)
++static int ps5_fan_hwmon_probe(struct auxiliary_device *adev)
+ {
+ 	struct ps5_fan_data *data;
+ 	struct device *hwmon;
+ 	unsigned int duty;
+ 	int ret;
+ 
+-	data = devm_kzalloc(&pdev->dev, sizeof(*data), GFP_KERNEL);
++	data = devm_kzalloc(&adev->dev, sizeof(*data), GFP_KERNEL);
+ 	if (!data)
+ 		return -ENOMEM;
+-	data->dev = &pdev->dev;
++	data->dev = &adev->dev;
+ 	data->curve = ps5_fan_default_curve();
+ 	data->enable = PS5_PWM_FIRMWARE;
+ 	data->wire_mode = -1;
+ 	mutex_init(&data->lock);
+ 	INIT_DELAYED_WORK(&data->work, ps5_fan_control_work);
+-	dev_info(&pdev->dev, "probe: viola %d\n", ps5_is_pro());
++	dev_info(&adev->dev, "probe: viola %d\n", ps5_is_pro());
+ 	ret = ps5_fan_read_temp(0, &data->temp[0]);
+ 	if (ret)
+-		return dev_err_probe(&pdev->dev, ret,
++		return dev_err_probe(&adev->dev, ret,
+ 				     "MainSoC temperature unavailable\n");
+-	dev_info(&pdev->dev, "MainSoC temp %d mC\n", data->temp[0]);
++	dev_info(&adev->dev, "MainSoC temp %d mC\n", data->temp[0]);
+ 	ret = ps5_fan_snapshot(data);
+ 	if (ret)
+ 		return ret;
+ 	if (ps5_fan_quiet_left(data->original)) {
+-		dev_warn(&pdev->dev, "quiet servo table from an older kernel, retail values restored\n");
++		dev_warn(&adev->dev, "quiet servo table from an older kernel, retail values restored\n");
+ 		ps5_fan_restore_retail(data->original);
+ 	}
+ 	data->sony_target = ps5_servo_word(data->original, 0, 0, PS5_SERVO_TARGET_TEMP) >>
+@@ -1067,29 +1070,29 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
+ 	duty = get_unaligned_le16(data->original + PS5_SERVO_DUTY_MIN(0));
+ 	data->default_curve = ps5_fan_board_curve(ps5_duty_to_pwm(duty));
+ 	data->curve = data->default_curve;
+-	dev_info(&pdev->dev, "servo duty 0x%04x pwm %u\n", duty,
++	dev_info(&adev->dev, "servo duty 0x%04x pwm %u\n", duty,
+ 		 ps5_duty_to_pwm(duty));
+ 	ps5_fan_prepare_backup(data);
+ 	/* also resets a target an older kernel left */
+ 	ret = ps5_fan_upload_table(data->original);
+-	dev_info(&pdev->dev, "servo table upload: %d\n", ret);
++	dev_info(&adev->dev, "servo table upload: %d\n", ret);
+ 	if (ret)
+ 		return ret;
+-	ret = devm_add_action_or_reset(&pdev->dev, ps5_fan_hwmon_cleanup, data);
++	ret = devm_add_action_or_reset(&adev->dev, ps5_fan_hwmon_cleanup, data);
+ 	if (ret)
+ 		return ret;
+-	platform_set_drvdata(pdev, data);
++	auxiliary_set_drvdata(adev, data);
+ 	ret = ps5_fan_read_duty(&duty);
+-	dev_info(&pdev->dev, "current duty 0x%04x ret %d\n", duty, ret);
++	dev_info(&adev->dev, "current duty 0x%04x ret %d\n", duty, ret);
+ 	if (ret)
+ 		return ret;
+ 	data->requested_pwm = ps5_duty_to_pwm(duty);
+ 	ret = ps5_fan_update_locked(data);
+ 	if (ret) {
+-		dev_err(&pdev->dev, "first fan update failed: %d\n", ret);
++		dev_err(&adev->dev, "first fan update failed: %d\n", ret);
+ 		return ret;
+ 	}
+-	hwmon = devm_hwmon_device_register_with_info(&pdev->dev, "ps5_fan",
++	hwmon = devm_hwmon_device_register_with_info(&adev->dev, "ps5_fan",
+ 						     data, &ps5_fan_chip_info,
+ 						     ps5_curve_groups);
+ 	if (IS_ERR(hwmon))
+@@ -1098,7 +1101,8 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
+ 	ps5_fan_monitor = data;
+ 	mutex_unlock(&ps5_fan_monitor_lock);
+ 	schedule_delayed_work(&data->work, PS5_CONTROL_INTERVAL);
+-	dev_info(&pdev->dev, "firmware fan control, target %u C (Sony's %u C); pwm1_enable 3 firmware, 2 curve: %s\n",
++	dev_info(&adev->dev,
++		 "firmware fan control, target %u C (Sony's %u C); pwm1_enable 3 firmware, 2 curve: %s\n",
+ 		 ps5_fan_target(data),
+ 		 data->sony_target, dev_name(hwmon));
+ 	return 0;
+@@ -1151,9 +1155,9 @@ static const struct dev_pm_ops ps5_fan_hwmon_pm_ops = {
+ 	.restore = ps5_fan_hwmon_resume,
+ };
+ 
+-static void ps5_fan_hwmon_shutdown(struct platform_device *pdev)
++static void ps5_fan_hwmon_shutdown(struct auxiliary_device *adev)
+ {
+-	struct ps5_fan_data *data = platform_get_drvdata(pdev);
++	struct ps5_fan_data *data = auxiliary_get_drvdata(adev);
+ 
+ 	mutex_lock(&data->lock);
+ 	data->suspended = true;
+@@ -1167,58 +1171,53 @@ static void ps5_fan_hwmon_shutdown(struct platform_device *pdev)
+ 	mutex_unlock(&data->lock);
+ }
+ 
+-static int ps5_fan_probe(struct platform_device *pdev)
++static void ps5_fan_icc_clear(void *data)
++{
++	WRITE_ONCE(ps5_fan_icc, NULL);
++}
++
++static int ps5_fan_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
+ {
+-	int ret = ps5_fan_load_stock_table();
++	struct ps5_icc_client *icc;
++	int ret;
+ 
+-	dev_info(&pdev->dev, "autoservo param load: %d\n", ret);
++	icc = devm_ps5_icc_client(adev, NULL, NULL);
++	if (IS_ERR(icc))
++		return PTR_ERR(icc);
++	WRITE_ONCE(ps5_fan_icc, icc);
++	/* Registered first, so the handle goes last when the driver unbinds. */
++	ret = devm_add_action_or_reset(&adev->dev, ps5_fan_icc_clear, NULL);
++	if (ret)
++		return ret;
++	ret = ps5_fan_load_stock_table();
++	dev_info(&adev->dev, "autoservo param load: %d\n", ret);
+ 	if (ret)
+-		return dev_err_probe(&pdev->dev, ret,
++		return dev_err_probe(&adev->dev, ret,
+ 				     "autoservo param load failed\n");
+-	return ps5_fan_hwmon_probe(pdev);
++	return ps5_fan_hwmon_probe(adev);
+ }
+ 
+-static struct platform_driver ps5_fan_driver = {
+-	.probe  = ps5_fan_probe,
++static const struct auxiliary_device_id ps5_fan_ids[] = {
++	{ .name = "ps5_spcie.fan" },
++	{ }
++};
++MODULE_DEVICE_TABLE(auxiliary, ps5_fan_ids);
++
++static struct auxiliary_driver ps5_fan_driver = {
++	.name = "fan",
++	.probe = ps5_fan_probe,
+ 	.shutdown = ps5_fan_hwmon_shutdown,
++	.id_table = ps5_fan_ids,
+ 	.driver = {
+-		.name = "ps5-fan",
+ 		.pm = &ps5_fan_hwmon_pm_ops,
++		/* gpufreq and others read the fan through exported calls */
++		.suppress_bind_attrs = true,
+ 	},
+ };
+-
+-static struct platform_device *ps5_fan_pdev;
+-
+-static int __init ps5_fan_init(void)
+-{
+-	int ret = platform_driver_register(&ps5_fan_driver);
+-
+-	if (ret)
+-		return ret;
+-
+-	ps5_fan_pdev = platform_device_register_simple("ps5-fan", -1, NULL, 0);
+-	if (IS_ERR(ps5_fan_pdev)) {
+-		ret = PTR_ERR(ps5_fan_pdev);
+-		platform_driver_unregister(&ps5_fan_driver);
+-		ps5_fan_pdev = NULL;
+-		return ret;
+-	}
+-	return 0;
+-}
+-
+-static void __exit ps5_fan_exit(void)
+-{
+-	if (ps5_fan_pdev)
+-		platform_device_unregister(ps5_fan_pdev);
+-	platform_driver_unregister(&ps5_fan_driver);
+-}
+-
+-module_init(ps5_fan_init);
+-module_exit(ps5_fan_exit);
++module_auxiliary_driver(ps5_fan_driver);
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("PS5 fan hwmon driver");
+-MODULE_ALIAS("platform:ps5-fan");
+ 
+ #if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
+ #include "fan_test.c"
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index f368df078..174c0b76f 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -14,6 +14,8 @@
+ #include <drm/drm_edid.h>
+ #include <drm/drm_modes.h>
+ #include <linux/hdmi.h>
++#include <linux/auxiliary_bus.h>
++#include <linux/device.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/ps5.h>
+@@ -32,6 +34,11 @@
+ #include <drm/drm_fb_helper.h>
+ #include <drm/drm_modeset_lock.h>
+ 
++/* The HDMI child: its ICC handle, and the device consumers link to once the chip is set up. */
++static struct ps5_icc_client *hdmi_icc;
++static DEFINE_MUTEX(hdmi_dev_lock);
++static struct device *hdmi_dev;
++
+ #define HDMI_IC_TYPE_FLAVA3	2
+ #define HDMI_IC_TYPE_VERDE	3
+ 
+@@ -291,7 +298,7 @@ static int i2c_exec(void)
+ 			   i2c_ctx.msg_hdr->length);
+ 	memcpy(msg->data, i2c_ctx.msg_hdr, i2c_ctx.msg_hdr->length);
+ 
+-	return icc_exchange(buf);
++	return ps5_icc_exchange(READ_ONCE(hdmi_icc), buf);
+ }
+ 
+ static void i2c_write_block(struct i2c_block *block, size_t count)
+@@ -634,7 +641,7 @@ static int stopHdcpHw(void)
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 
+ 	icc_msg_init(buf, ICC_SERVICE_ID_GENERAL, ICC_CMD_GENERAL_HDCP_STOP, 0);
+-	return icc_exchange(buf);
++	return ps5_icc_exchange(READ_ONCE(hdmi_icc), buf);
+ }
+ 
+ static void i2c_cmd_4_2(void)
+@@ -1152,7 +1159,7 @@ static int hdmi_reg_read(u16 reg, u8 *val)
+ 	mutex_lock(&lock);
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_HDMI, ICC_CMD_HDMI_I2C_EXEC, sizeof(body));
+ 	memcpy(msg->data, body, sizeof(body));
+-	ret = icc_exchange(buf);
++	ret = ps5_icc_exchange(READ_ONCE(hdmi_icc), buf);
+ 	if (!ret && (msg->service_id != ICC_SERVICE_ID_HDMI || msg->length < sizeof(*msg) + 9 ||
+ 		     msg->data[0] || msg->data[1]))
+ 		ret = -EIO;
+@@ -1190,7 +1197,7 @@ static DECLARE_DELAYED_WORK(frl_check_work, frl_check_fn);
+ 
+ /*
+  * VERDE has no 0x7019: its FRL link counts as up when the bridge reports "link / picture up"
+- * (notification 0x03, ps5_hdmi_notification_handler()) after the setup started. Same window as
++ * (notification 0x03, ps5_hdmi_notify()) after the setup started. Same window as
+  * frl_check_fn: 1.5 s, then 20 polls of 250 ms; without the notification the mode is withheld for
+  * this display and amdgpu falls back.
+  */
+@@ -1826,7 +1833,7 @@ static int vrr_icc(const u8 *body, int n)
+ 	mutex_lock(&lock);
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_HDMI, ICC_CMD_HDMI_I2C_EXEC, n);
+ 	memcpy(msg->data, body, n);
+-	ret = icc_exchange(buf);
++	ret = ps5_icc_exchange(READ_ONCE(hdmi_icc), buf);
+ 	if (!ret)
+ 		ret = icc_reply_check(msg, 1);
+ 	if (!ret && msg->data[0])
+@@ -2805,7 +2812,7 @@ int ps5_hdmi_get_configuration(void)
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_GENERAL, ICC_CMD_GENERAL_HDMI_CONFIG_GET, 1);
+ 	msg->data[0] = 0x10;
+ 
+-	ret = icc_exchange(buf);
++	ret = ps5_icc_exchange(READ_ONCE(hdmi_icc), buf);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -3549,7 +3556,7 @@ static const struct drm_edid *verde_edid_without_hdr(const u8 *raw, size_t size)
+ 	return edid;
+ }
+ 
+-void ps5_hdmi_notification_handler(struct icc_msg *msg)
++static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+ {
+ 	u32 crc;
+ 	bool other, first, same_tv;
+@@ -3670,25 +3677,67 @@ void ps5_hdmi_notification_handler(struct icc_msg *msg)
+ 		cec_handler(cec_data, msg);
+ 	mutex_unlock(&cec_lock);
+ }
+-EXPORT_SYMBOL_GPL(ps5_hdmi_notification_handler);
+ 
+-/* Set up the chip once ICC is up, as the console does at boot. */
+-static void ps5_hdmi_setup(void)
++/**
++ * ps5_hdmi_link_consumer() - order a consumer after the HDMI chip
++ * @consumer: a device whose driver is probing (amdgpu, CEC)
++ *
++ * -EPROBE_DEFER until the chip is set up; then a device link, so the consumer
++ * suspends before the chip and resumes after it.
++ */
++int ps5_hdmi_link_consumer(struct device *consumer)
++{
++	int ret = 0;
++
++	mutex_lock(&hdmi_dev_lock);
++	if (!hdmi_dev)
++		ret = -EPROBE_DEFER;
++	else if (!device_link_add(consumer, hdmi_dev, DL_FLAG_AUTOREMOVE_CONSUMER))
++		ret = -EINVAL;
++	mutex_unlock(&hdmi_dev_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ps5_hdmi_link_consumer);
++
++/* SPCIE adds the child once ICC is up: set the chip up, as the console does at boot. */
++static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
+ {
++	struct ps5_icc_client *icc;
++
++	/* Notifications during the setup count, as they did when SPCIE ran it. */
++	icc = devm_ps5_icc_client(adev, ps5_hdmi_notify, NULL);
++	if (IS_ERR(icc))
++		return PTR_ERR(icc);
++	WRITE_ONCE(hdmi_icc, icc);
++
+ 	ps5_hdmi_get_configuration();
+ 	ps5_hdmi_system_resume();
+ 	ps5_hdmi_init_video_config();
++
++	mutex_lock(&hdmi_dev_lock);
++	hdmi_dev = &adev->dev;
++	mutex_unlock(&hdmi_dev_lock);
++	return 0;
+ }
+ 
+-static const struct ps5_spcie_client_ops ps5_hdmi_client = {
+-	.notify = ps5_hdmi_notification_handler,
+-	.setup = ps5_hdmi_setup,
++static const struct auxiliary_device_id ps5_hdmi_ids[] = {
++	{ .name = "ps5_spcie.hdmi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(auxiliary, ps5_hdmi_ids);
++
++/* No remove: amdgpu calls into the chip state through exported functions. */
++static struct auxiliary_driver ps5_hdmi_driver = {
++	.name = "hdmi",
++	.probe = ps5_hdmi_probe,
++	.id_table = ps5_hdmi_ids,
++	.driver.suppress_bind_attrs = true,
+ };
+ 
+-/* Built in, this runs before SPCIE probes, which then sets the chip up. */
++/* Built in, registered before SPCIE probes, so the chip is set up as SPCIE adds the child. */
+ static int __init ps5_hdmi_init(void)
+ {
+-	return ps5_spcie_register_client(PS5_SPCIE_CLIENT_HDMI, &ps5_hdmi_client);
++	return auxiliary_driver_register(&ps5_hdmi_driver);
+ }
+ subsys_initcall(ps5_hdmi_init);
+ 
+diff --git a/drivers/ps5/led.h b/drivers/ps5/led.h
+deleted file mode 100644
+index a1a205147..000000000
+--- a/drivers/ps5/led.h
++++ /dev/null
+@@ -1,10 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-#ifndef _PS5_LED_H
+-#define _PS5_LED_H
+-
+-#include <linux/types.h>
+-
+-int ps5_led_set_raw(u8 blue, u8 white, u8 orange);
+-int ps5_led_set_preset(const char *name);
+-
+-#endif
+diff --git a/drivers/ps5/led/core.c b/drivers/ps5/led/core.c
+index c079da0da..252ad9884 100644
+--- a/drivers/ps5/led/core.c
++++ b/drivers/ps5/led/core.c
+@@ -3,10 +3,9 @@
+ #include <linux/module.h>
+ #include <linux/leds.h>
+ #include <linux/mutex.h>
+-#include <linux/platform_device.h>
++#include <linux/auxiliary_bus.h>
+ #include <linux/slab.h>
+ #include <linux/ps5.h>
+-#include "../led.h"
+ #include "presets.h"
+ 
+ static const u8 ps5_led_off_payload[] = {
+@@ -16,95 +15,89 @@ static const u8 ps5_led_off_payload[] = {
+ 	0x12, 0x01, 0x02, 0x00, 0x05, 0x04, 0x00,
+ };
+ 
++/* One per indicator; the class devices share it. */
++struct ps5_led {
++	struct ps5_icc_client *icc;
++	struct mutex lock;	/* serializes settings and @shown */
++	const u8 *shown;
++};
++
+ struct ps5_led_node {
+ 	struct led_classdev cdev;
++	struct ps5_led     *led;
+ 	const u8           *payload;
+ 	size_t              size;
+ };
+ 
+-static DEFINE_MUTEX(ps5_led_lock);
+-static const u8 *ps5_led_current;
+-
+ static int ps5_led_brightness_set(struct led_classdev *cdev,
+ 				   enum led_brightness value)
+ {
+ 	struct ps5_led_node *node =
+ 		container_of(cdev, struct ps5_led_node, cdev);
++	struct ps5_led *led = node->led;
+ 	const u8 *data = (value == LED_OFF) ? ps5_led_off_payload : node->payload;
+ 	size_t    size = (value == LED_OFF) ? sizeof(ps5_led_off_payload) : node->size;
+ 	int ret;
+ 
+-	if (!spcie_is_initialized())
+-		return -ENODEV;
+-
+-	mutex_lock(&ps5_led_lock);
++	mutex_lock(&led->lock);
+ 
+-	if (ps5_led_current == data) {
+-		mutex_unlock(&ps5_led_lock);
++	if (led->shown == data) {
++		mutex_unlock(&led->lock);
+ 		return 0;
+ 	}
+ 
+ 	if (value != LED_OFF)
+-		icc_indicator_set_led(ps5_led_off_payload,
+-				      sizeof(ps5_led_off_payload));
++		ps5_icc_indicator_set_led(led->icc, ps5_led_off_payload,
++					  sizeof(ps5_led_off_payload));
+ 
+-	ret = icc_indicator_set_led(data, size);
++	ret = ps5_icc_indicator_set_led(led->icc, data, size);
+ 	if (!ret)
+-		ps5_led_current = data;
++		led->shown = data;
+ 
+-	mutex_unlock(&ps5_led_lock);
++	mutex_unlock(&led->lock);
+ 	return ret;
+ }
+ 
+-int ps5_led_set_raw(u8 blue, u8 white, u8 orange)
+-{
+-	u8 buf[25];
+-
+-	if (!spcie_is_initialized())
+-		return -ENODEV;
+-
+-	if (!blue && !white && !orange)
+-		return icc_indicator_set_led(ps5_led_off_payload,
+-					     sizeof(ps5_led_off_payload));
+-
+-	buf[0]  = 0x03; buf[1]  = 0x00; buf[2]  = 0x00; buf[3]  = 0x00;
+-	buf[4]  = 0x10; buf[5]  = 0x01; buf[6]  = 0x02; buf[7]  = blue;
+-	buf[8]  = 0x05; buf[9]  = 0x03; buf[10] = 0x00;
+-	buf[11] = 0x11; buf[12] = 0x01; buf[13] = 0x02; buf[14] = white;
+-	buf[15] = 0x05; buf[16] = 0x03; buf[17] = 0x00;
+-	buf[18] = 0x12; buf[19] = 0x01; buf[20] = 0x02; buf[21] = orange;
+-	buf[22] = 0x05; buf[23] = 0x03; buf[24] = 0x00;
+-
+-	return icc_indicator_set_led(buf, sizeof(buf));
+-}
+-EXPORT_SYMBOL_GPL(ps5_led_set_raw);
+-
+-static int ps5_led_probe(struct platform_device *pdev)
++static int ps5_led_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
+ {
++	struct ps5_led *led;
+ 	size_t i;
+ 	int ret;
+ 
++	led = devm_kzalloc(&adev->dev, sizeof(*led), GFP_KERNEL);
++	if (!led)
++		return -ENOMEM;
++	ret = devm_mutex_init(&adev->dev, &led->lock);
++	if (ret)
++		return ret;
++	led->icc = devm_ps5_icc_client(adev, NULL, NULL);
++	if (IS_ERR(led->icc))
++		return PTR_ERR(led->icc);
++
+ 	for (i = 0; i < ps5_num_presets; i++) {
+ 		struct ps5_led_node *node;
+ 		char *name;
+ 
+-		node = devm_kzalloc(&pdev->dev, sizeof(*node), GFP_KERNEL);
++		node = devm_kzalloc(&adev->dev, sizeof(*node), GFP_KERNEL);
+ 		if (!node)
+ 			return -ENOMEM;
+ 
+-		name = devm_kasprintf(&pdev->dev, GFP_KERNEL,
++		name = devm_kasprintf(&adev->dev, GFP_KERNEL,
+ 				      "ps5:%s:indicator",
+ 				      ps5_presets[i].name);
+ 		if (!name)
+ 			return -ENOMEM;
+ 
++		node->led                  = led;
+ 		node->payload              = ps5_presets[i].data;
+ 		node->size                 = ps5_presets[i].size;
+ 		node->cdev.name            = name;
+ 		node->cdev.max_brightness  = 255;
+ 		node->cdev.brightness_set_blocking = ps5_led_brightness_set;
++		/* One indicator behind all the classes: unbinding leaves it as it is, not off. */
++		node->cdev.flags           = LED_RETAIN_AT_SHUTDOWN;
+ 
+-		ret = devm_led_classdev_register(&pdev->dev, &node->cdev);
++		ret = devm_led_classdev_register(&adev->dev, &node->cdev);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -112,46 +105,19 @@ static int ps5_led_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
+-static struct platform_driver ps5_led_driver = {
+-	.probe  = ps5_led_probe,
+-	.driver = {
+-		.name = "ps5-led",
+-	},
++static const struct auxiliary_device_id ps5_led_ids[] = {
++	{ .name = "ps5_spcie.led" },
++	{ }
+ };
++MODULE_DEVICE_TABLE(auxiliary, ps5_led_ids);
+ 
+-static struct platform_device *ps5_led_pdev;
+-
+-static int __init ps5_led_init(void)
+-{
+-	int ret;
+-
+-	ret = platform_driver_register(&ps5_led_driver);
+-	if (ret)
+-		return ret;
+-
+-	ps5_led_pdev = platform_device_register_simple("ps5-led", -1,
+-						       NULL, 0);
+-	if (IS_ERR(ps5_led_pdev)) {
+-		ret = PTR_ERR(ps5_led_pdev);
+-		platform_driver_unregister(&ps5_led_driver);
+-		ps5_led_pdev = NULL;
+-		return ret;
+-	}
+-
+-	return 0;
+-}
+-
+-static void __exit ps5_led_exit(void)
+-{
+-	if (ps5_led_pdev)
+-		platform_device_unregister(ps5_led_pdev);
+-	platform_driver_unregister(&ps5_led_driver);
+-}
+-
+-module_init(ps5_led_init);
+-module_exit(ps5_led_exit);
++static struct auxiliary_driver ps5_led_driver = {
++	.name = "led",
++	.probe = ps5_led_probe,
++	.id_table = ps5_led_ids,
++};
++module_auxiliary_driver(ps5_led_driver);
+ 
+ MODULE_AUTHOR("Armandas Kvietkus <armandas.kvietkus@proton.me>");
+ MODULE_DESCRIPTION("PlayStation 5 indicator LED driver");
+ MODULE_LICENSE("GPL");
+-MODULE_ALIAS("platform:ps5-led");
+diff --git a/drivers/ps5/led/presets.c b/drivers/ps5/led/presets.c
+index 5e6bf69ea..594bf7d73 100644
+--- a/drivers/ps5/led/presets.c
++++ b/drivers/ps5/led/presets.c
+@@ -3,7 +3,6 @@
+ #include <linux/module.h>
+ #include <linux/string.h>
+ #include <linux/ps5.h>
+-#include "../led.h"
+ #include "presets.h"
+ 
+ static const u8 payload_off[] = {
+@@ -274,23 +273,3 @@ const struct ps5_led_preset ps5_presets[] = {
+ };
+ 
+ const size_t ps5_num_presets = ARRAY_SIZE(ps5_presets);
+-
+-int ps5_led_set_preset(const char *name)
+-{
+-	size_t i;
+-
+-	if (!spcie_is_initialized())
+-		return -ENODEV;
+-
+-	for (i = 0; i < ps5_num_presets; i++) {
+-		if (!strcmp(ps5_presets[i].name, name)) {
+-			if (i != 0)
+-				icc_indicator_set_led(payload_off,
+-						      sizeof(payload_off));
+-			return icc_indicator_set_led(ps5_presets[i].data,
+-						     ps5_presets[i].size);
+-		}
+-	}
+-	return -EINVAL;
+-}
+-EXPORT_SYMBOL_GPL(ps5_led_set_preset);
+diff --git a/drivers/ps5/mp1/core.c b/drivers/ps5/mp1/core.c
+index 6250630d5..a5a2a5fdf 100644
+--- a/drivers/ps5/mp1/core.c
++++ b/drivers/ps5/mp1/core.c
+@@ -201,15 +201,6 @@ static void mp1_publish_diagnostics(void)
+ 	mp1_transport_debugfs(mp1_debugfs_dir);
+ }
+ 
+-static void mp1_sleep_entry(void)
+-{
+-	ps5_mp1_set_sleep_entry();
+-}
+-
+-static const struct ps5_spcie_client_ops mp1_spcie_client = {
+-	.sleep_entry = mp1_sleep_entry,
+-};
+-
+ static int __init mp1_init(void)
+ {
+ 	int ret;
+@@ -233,15 +224,11 @@ static int __init mp1_init(void)
+ 
+ 	mp1_telemetry_init(mp1_misc_device.this_device);
+ 	mp1_publish_diagnostics();
+-	if (IS_REACHABLE(CONFIG_PS5_SPCIE))
+-		ps5_spcie_register_client(PS5_SPCIE_CLIENT_MP1, &mp1_spcie_client);
+ 	return 0;
+ }
+ 
+ static void __exit mp1_exit(void)
+ {
+-	if (IS_REACHABLE(CONFIG_PS5_SPCIE))
+-		ps5_spcie_unregister_client(PS5_SPCIE_CLIENT_MP1);
+ 	mp1_transport_exit();
+ 	mp1_clock_exit();
+ 	debugfs_remove_recursive(mp1_debugfs_dir);
+diff --git a/drivers/ps5/mp1/transport.c b/drivers/ps5/mp1/transport.c
+index 5361414c7..262799adc 100644
+--- a/drivers/ps5/mp1/transport.c
++++ b/drivers/ps5/mp1/transport.c
+@@ -73,7 +73,7 @@ DEFINE_MUTEX(mp1_state_mutex);
+ static DEFINE_MUTEX(mp1_xfer_mutex);
+ #define MP1_LOCK_POLLS	200000	/* 2 s at 10 us */
+ 
+-/* Sleep entry runs with IRQs off (icc_power_suspend): poll, never sleep. */
++/* Sleep entry runs with IRQs off (ps5_icc_power_suspend): poll, never sleep. */
+ static bool mp1_trylock_polled(struct mutex *lock)
+ {
+ 	int i;
+diff --git a/drivers/ps5/ps5-cec.c b/drivers/ps5/ps5-cec.c
+index 07f0a9f1d..ef7def231 100755
+--- a/drivers/ps5/ps5-cec.c
++++ b/drivers/ps5/ps5-cec.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+ #include <linux/module.h>
+-#include <linux/platform_device.h>
++#include <linux/auxiliary_bus.h>
+ #include <linux/input.h>
+ #include <linux/mutex.h>
+ #include <linux/spinlock.h>
+@@ -40,6 +40,7 @@ struct ps5_cec_frame {
+ 
+ struct ps5_cec {
+ 	struct device *dev;
++	struct ps5_icc_client *icc;
+ 	struct cec_adapter *adap;
+ 	struct input_dev *input;
+ 
+@@ -133,7 +134,7 @@ static const unsigned short ps5_cec_keymap[] = {
+ 	[CEC_OP_UI_CMD_F4_YELLOW]		= KEY_YELLOW,
+ };
+ 
+-static int ps5_cec_command(u8 code, u8 major, u8 minor,
++static int ps5_cec_command(struct ps5_cec *cec, u8 code, u8 major, u8 minor,
+ 			   const u8 *data, unsigned int len)
+ {
+ 	struct icc_msg *msg;
+@@ -163,7 +164,7 @@ static int ps5_cec_command(u8 code, u8 major, u8 minor,
+ 	if (len)
+ 		memcpy(&msg->data[8], data, len);
+ 
+-	ret = icc_exchange(msg);
++	ret = ps5_icc_exchange(cec->icc, msg);
+ 	if (!ret && (msg->service_id != ICC_SERVICE_ID_HDMI ||
+ 		     msg->length < sizeof(*msg) + 2 ||
+ 		     msg->data[0] || msg->data[1]))
+@@ -173,30 +174,30 @@ static int ps5_cec_command(u8 code, u8 major, u8 minor,
+ 	return ret;
+ }
+ 
+-static int ps5_cec_set_enable(bool enable)
++static int ps5_cec_set_enable(struct ps5_cec *cec, bool enable)
+ {
+ 	u8 data = enable;
+ 
+-	return ps5_cec_command(0x04, 0x05, 0x02, &data, 1);
++	return ps5_cec_command(cec, 0x04, 0x05, 0x02, &data, 1);
+ }
+ 
+ /* Forward every opcode to the host. Without a table the bridge forwards nothing. */
+-static int ps5_cec_set_opcode_table(void)
++static int ps5_cec_set_opcode_table(struct ps5_cec *cec)
+ {
+ 	u8 table[256];
+ 
+ 	memset(table, 0x01, sizeof(table));
+-	return ps5_cec_command(0x00, 0x04, 0x06, table, sizeof(table));
++	return ps5_cec_command(cec, 0x00, 0x04, 0x06, table, sizeof(table));
+ }
+ 
+-static int ps5_cec_send_frame(const u8 *frame, unsigned int len)
++static int ps5_cec_send_frame(struct ps5_cec *cec, const u8 *frame, unsigned int len)
+ {
+ 	u8 data[4 + CEC_MAX_MSG_SIZE] = {};
+ 
+ 	data[0] = 1;
+ 	data[1] = len;
+ 	memcpy(&data[2], frame, len);
+-	return ps5_cec_command(0x04, 0x06, 0x01, data, 4 + len);
++	return ps5_cec_command(cec, 0x04, 0x06, 0x01, data, 4 + len);
+ }
+ 
+ static bool ps5_cec_is_power_off(const u8 *msg, unsigned int len)
+@@ -465,7 +466,7 @@ static void ps5_cec_query_work(struct work_struct *work)
+ 	if (!busy) {
+ 		unsigned long timeout = msecs_to_jiffies(PS5_CEC_TX_TIMEOUT_MS);
+ 
+-		if (!ps5_cec_send_frame(query, sizeof(query)))
++		if (!ps5_cec_send_frame(cec, query, sizeof(query)))
+ 			wait_for_completion_timeout(&cec->query_done, timeout);
+ 
+ 		spin_lock_irqsave(&cec->tx_lock, flags);
+@@ -686,11 +687,11 @@ static int ps5_cec_adap_enable(struct cec_adapter *adap, bool enable)
+ 	int ret;
+ 
+ 	mutex_lock(&cec->lock);
+-	ret = ps5_cec_set_enable(enable);
++	ret = ps5_cec_set_enable(cec, enable);
+ 	if (!ret && enable) {
+-		ret = ps5_cec_set_opcode_table();
++		ret = ps5_cec_set_opcode_table(cec);
+ 		if (ret)
+-			ps5_cec_set_enable(false);
++			ps5_cec_set_enable(cec, false);
+ 	}
+ 	if (!ret)
+ 		cec->enabled = enable;
+@@ -759,7 +760,7 @@ static int ps5_cec_adap_transmit(struct cec_adapter *adap, u8 attempts,
+ 
+ 	schedule_delayed_work(&cec->tx_timeout,
+ 			      msecs_to_jiffies(PS5_CEC_TX_TIMEOUT_MS));
+-	ret = ps5_cec_send_frame(frame, msg->len);
++	ret = ps5_cec_send_frame(cec, frame, msg->len);
+ 	if (ret) {
+ 		spin_lock_irqsave(&cec->tx_lock, flags);
+ 		cec->tx_pending = false;
+@@ -810,20 +811,25 @@ static void ps5_cec_setup_work(struct work_struct *work)
+ 		dev_warn(cec->dev, "failed to set logical addresses: %d\n", ret);
+ }
+ 
+-static int ps5_cec_probe(struct platform_device *pdev)
++static int ps5_cec_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
+ {
+-	struct device *dev = &pdev->dev;
++	struct device *dev = &adev->dev;
+ 	struct ps5_cec *cec;
+ 	int ret, i;
+ 
+-	if (!spcie_is_initialized())
+-		return -ENODEV;
++	/* CEC speaks through the HDMI chip: suspend before it, resume after it. */
++	ret = ps5_hdmi_link_consumer(dev);
++	if (ret)
++		return ret;
+ 
+ 	cec = devm_kzalloc(dev, sizeof(*cec), GFP_KERNEL);
+ 	if (!cec)
+ 		return -ENOMEM;
+ 
+ 	cec->dev = dev;
++	cec->icc = devm_ps5_icc_client(adev, NULL, NULL);
++	if (IS_ERR(cec->icc))
++		return PTR_ERR(cec->icc);
+ 	mutex_init(&cec->lock);
+ 	spin_lock_init(&cec->tx_lock);
+ 	spin_lock_init(&cec->rx_lock);
+@@ -872,7 +878,7 @@ static int ps5_cec_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
+-	platform_set_drvdata(pdev, cec);
++	auxiliary_set_drvdata(adev, cec);
+ 	ps5_hdmi_set_cec_handler(ps5_cec_notify, cec);
+ 	schedule_delayed_work(&cec->setup_work,
+ 			      msecs_to_jiffies(PS5_CEC_SETUP_DELAY_MS));
+@@ -881,50 +887,40 @@ static int ps5_cec_probe(struct platform_device *pdev)
+ }
+ 
+ /* Stop forwarding frames to a host that is going away */
+-static void ps5_cec_shutdown(struct platform_device *pdev)
++static void ps5_cec_shutdown(struct auxiliary_device *adev)
+ {
+-	struct ps5_cec *cec = platform_get_drvdata(pdev);
++	struct ps5_cec *cec = auxiliary_get_drvdata(adev);
+ 
+ 	WRITE_ONCE(cec->setup_done, true);
+ 	cancel_delayed_work_sync(&cec->setup_work);
+ 
+ 	mutex_lock(&cec->lock);
+ 	if (cec->enabled)
+-		ps5_cec_set_enable(false);
++		ps5_cec_set_enable(cec, false);
+ 	cec->enabled = false;
+ 	mutex_unlock(&cec->lock);
+ }
+ 
+-static struct platform_driver ps5_cec_driver = {
+-	.probe  = ps5_cec_probe,
+-	.shutdown = ps5_cec_shutdown,
+-	.driver = {
+-		.name = "ps5-cec",
+-		.suppress_bind_attrs = true,
+-	},
++static const struct auxiliary_device_id ps5_cec_ids[] = {
++	{ .name = "ps5_spcie.cec" },
++	{ }
+ };
++MODULE_DEVICE_TABLE(auxiliary, ps5_cec_ids);
+ 
+-static struct platform_device *ps5_cec_pdev;
++/* No remove: the adapter and its work stay until power-off. */
++static struct auxiliary_driver ps5_cec_driver = {
++	.name = "cec",
++	.probe = ps5_cec_probe,
++	.shutdown = ps5_cec_shutdown,
++	.id_table = ps5_cec_ids,
++	.driver.suppress_bind_attrs = true,
++};
+ 
+ static int __init ps5_cec_init(void)
+ {
+-	int ret = platform_driver_register(&ps5_cec_driver);
+-
+-	if (ret)
+-		return ret;
+-
+-	ps5_cec_pdev = platform_device_register_simple("ps5-cec", -1, NULL, 0);
+-	if (IS_ERR(ps5_cec_pdev)) {
+-		ret = PTR_ERR(ps5_cec_pdev);
+-		platform_driver_unregister(&ps5_cec_driver);
+-		ps5_cec_pdev = NULL;
+-		return ret;
+-	}
+-	return 0;
++	return auxiliary_driver_register(&ps5_cec_driver);
+ }
+-
+ module_init(ps5_cec_init);
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("PS5 HDMI CEC driver");
+-MODULE_ALIAS("platform:ps5-cec");
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index f3684cbfe..4d047ca52 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -10,6 +10,7 @@
+ #endif
+ 
+ #include <linux/module.h>
++#include <linux/auxiliary_bus.h>
+ #include <linux/input.h>
+ #include <linux/pci.h>
+ #include <linux/ps5.h>
+@@ -18,9 +19,11 @@
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
+ #include <linux/kfifo.h>
++#include <linux/list.h>
+ #include <linux/spinlock.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/suspend.h>
++#include <linux/unaligned.h>
+ 
+ #define SPCIE_SUBFUNC_ICC	12
+ #define NUM_IRQS		16
+@@ -49,13 +52,20 @@
+ #define ICC_POLL_LOCK_MSECS	2000
+ 
+ #define ICC_BUZZER_SHORT	1
++#define ICC_BEEP_RETRY_MSECS	50
++
++#define ICC_NOTIFICATION_FIFO_SIZE 32
++
++struct icc_notification {
++	u8 notification[ICC_MSG_MAX_SIZE];
++};
+ 
+ struct spcie_dev;
+ 
++/* The ICC transport: one per SPCIE device, reached through a client handle. */
+ struct spcie_icc_dev {
+ 	struct pci_dev *pdev;
+ 	struct spcie_dev *sdev;
+-	struct input_dev *idev;
+ 	wait_queue_head_t wq;
+ 	void __iomem *icc_doorbell_base;
+ 	void __iomem *icc_base;
+@@ -72,12 +82,79 @@ struct spcie_icc_dev {
+ 	/* A query timed out; its reply may still arrive. */
+ 	bool reply_late;
+ 	bool suspended;
++
++	/* Serialize requests; @open admits them, @polled makes them poll (shutdown). */
++	struct mutex query_lock;
++	bool open;
++	bool polled;
++
++	/* Notifications go to the client registered for their service. */
++	/* @fifo_lock serializes the IRQ producer and the work consumer. */
++	DECLARE_KFIFO_PTR(fifo, struct icc_notification);
++	/* The entry the work is handling: too large for its stack. */
++	struct icc_notification work_entry;
++	spinlock_t fifo_lock;	/* see @fifo */
++	struct work_struct notification_work;
++	/* Protects @clients and SPCIE's button pointer; held while a client is notified. */
++	struct mutex client_lock;
++	struct list_head clients;
++
++	/* The last indicator setting, restored after sleep. */
++	struct mutex led_lock;
++	u8 led_last[ICC_MSG_MAX_SIZE];
++	size_t led_last_size;
++};
++
++struct ps5_icc_client {
++	struct spcie_icc_dev *icc;
++	u8 service;
++	ps5_icc_notify_t notify;
++	void *priv;
++	struct list_head node;
++};
++
++/* The ICC clients SPCIE adds as auxiliary devices, and the service each is notified for. */
++enum spcie_child_id {
++	SPCIE_CHILD_BUTTON,
++	SPCIE_CHILD_RTC,
++	SPCIE_CHILD_FAN,
++	SPCIE_CHILD_LED,
++	SPCIE_CHILD_BUZZER,
++	SPCIE_CHILD_HDMI,
++	SPCIE_CHILD_CEC,
++	SPCIE_CHILD_USBC,
++	SPCIE_CHILDREN,
++};
++
++static const struct {
++	const char *name;
++	u8 service;
++} spcie_children[SPCIE_CHILDREN] = {
++	[SPCIE_CHILD_BUTTON]	= { "button", ICC_SERVICE_ID_BUTTON },
++	[SPCIE_CHILD_RTC]	= { "rtc" },
++	[SPCIE_CHILD_FAN]	= { "fan" },
++	[SPCIE_CHILD_LED]	= { "led" },
++	[SPCIE_CHILD_BUZZER]	= { "buzzer" },
++	[SPCIE_CHILD_HDMI]	= { "hdmi", ICC_SERVICE_ID_HDMI },
++	[SPCIE_CHILD_CEC]	= { "cec" },
++	[SPCIE_CHILD_USBC]	= { "usbc", ICC_SERVICE_ID_USBC },
++};
++
++struct spcie_child {
++	struct auxiliary_device adev;
++	struct spcie_dev *sdev;
++	u8 service;
+ };
+ 
+ struct spcie_dev {
+ 	struct pci_dev *pdev;
+ 	u32 chip_revision_id;
+ 	struct spcie_icc_dev *icc_dev;
++	/* SPCIE's own requests (bootstrap, power commands) */
++	struct ps5_icc_client self;
++	struct spcie_child *child[SPCIE_CHILDREN];
++	/* The power button's input device while its child is bound. */
++	struct input_dev *button;
+ 	void __iomem *bar2;
+ 	void __iomem *pervasive0;
+ 	struct notifier_block pm_nb;
+@@ -86,48 +163,16 @@ struct spcie_dev {
+ 	bool shutdown_started;
+ };
+ 
+-struct icc_notification {
+-	u8 notification[ICC_MSG_MAX_SIZE];
+-};
+-
+-#define ICC_NOTIFICATION_FIFO_SIZE 32
+-static DEFINE_KFIFO(icc_notification_fifo, struct icc_notification, ICC_NOTIFICATION_FIFO_SIZE);
+-static DEFINE_SPINLOCK(icc_notification_lock);
+-static struct work_struct icc_notification_work;
+-
+ /* Serialize supplier probe and teardown. */
+ static DEFINE_MUTEX(spcie_lifecycle_lock);
+ 
+-/* <linux/ps5.h> clients; the lock covers the table, the flag and the callbacks. */
+-static DEFINE_MUTEX(spcie_client_lock);
+-static const struct ps5_spcie_client_ops *spcie_client[PS5_SPCIE_CLIENTS];
+-static bool spcie_clients_up;
+-/* Serialize BAR access and withdrawal. */
++/*
++ * The published supplier, for the PCI functions beside SPCIE (AHCI, xHCI, Ethernet)
++ * that link to it, the BAR helpers and the platform power commands. ICC clients
++ * reach their transport through their handle instead.
++ */
+ static DEFINE_SPINLOCK(spcie_bar_lock);
+-static struct spcie_dev *sdev;
+-static struct spcie_icc_dev *icc_dev;
+-
+-/* Serialize requests independently of device lifetime. */
+-static DEFINE_MUTEX(icc_query_lock);
+-/* Interrupt masked for shutdown: queries poll. */
+-static bool icc_polled;
+-static struct spcie_icc_dev *icc_query_dev;
+-
+-static void icc_query_publish(struct spcie_icc_dev *dev)
+-{
+-	mutex_lock(&icc_query_lock);
+-	icc_query_dev = dev;
+-	mutex_unlock(&icc_query_lock);
+-}
+-
+-static void icc_query_close(void)
+-{
+-	/* Drain requests before disabling IRQs. */
+-	mutex_lock(&icc_query_lock);
+-	icc_query_dev = NULL;
+-	mutex_unlock(&icc_query_lock);
+-}
+-
++static struct spcie_dev *spcie_supplier;
+ static bool spcie_initialized;
+ static u32 spcie_chip_revision_id;
+ 
+@@ -155,10 +200,6 @@ static const u8 indicator_orange[] = {
+ 	0x00
+ };
+ 
+-static DEFINE_MUTEX(icc_led_lock);
+-static u8 icc_led_last[ICC_MSG_MAX_SIZE];
+-static size_t icc_led_last_size;
+-
+ static int spcie_pm_notify(struct notifier_block *nb, unsigned long action,
+ 			   void *data);
+ 
+@@ -224,39 +265,42 @@ static unsigned long icc_poll_reply(struct spcie_icc_dev *icc_dev,
+ 	return left;
+ }
+ 
++static int icc_query_check(const u8 *query, size_t query_size, const u8 *reply, size_t reply_size)
++{
++	const struct icc_msg *msg = (const struct icc_msg *)query;
++
++	if (!query || !reply)
++		return -EINVAL;
++	if (query_size < sizeof(*msg) || reply_size < sizeof(*msg))
++		return -EMSGSIZE;
++	if (msg->length > ICC_MSG_MAX_SIZE ||
++	    max_t(size_t, msg->length, ICC_MSG_MIN_SIZE) > query_size)
++		return -EMSGSIZE;
++	return 0;
++}
++
+ /*
+  * Power-off and reboot run after shutdown masked the interrupt, and
+  * emergency restart runs with IRQs off: poll for the reply there, and send
+  * anyway if the request lock stays taken for ICC_POLL_LOCK_MSECS.
+  */
+-int icc_query(u8 *query, size_t query_size, u8 *reply, size_t reply_size)
++static int spcie_icc_query(struct spcie_icc_dev *icc_dev, u8 *query, u8 *reply, size_t reply_size)
+ {
+-	struct spcie_icc_dev *icc_dev;
+ 	struct icc_msg *msg;
+ 	u16 checksum, expected, length;
+ 	unsigned long flags;
+ 	bool poll, locked = true;
+ 	int ret, i;
+ 
+-	if (!query || !reply)
+-		return -EINVAL;
+-	if (query_size < sizeof(*msg) || reply_size < sizeof(*msg))
+-		return -EMSGSIZE;
+-	msg = (struct icc_msg *)query;
+-	if (msg->length > ICC_MSG_MAX_SIZE ||
+-	    max_t(size_t, msg->length, ICC_MSG_MIN_SIZE) > query_size)
+-		return -EMSGSIZE;
+-
+-	poll = irqs_disabled() || READ_ONCE(icc_polled);
++	poll = irqs_disabled() || READ_ONCE(icc_dev->polled);
+ 	if (!poll) {
+-		mutex_lock(&icc_query_lock);
++		mutex_lock(&icc_dev->query_lock);
+ 	} else {
+-		for (i = 0; i < ICC_POLL_LOCK_MSECS && !mutex_trylock(&icc_query_lock); i++)
++		for (i = 0; i < ICC_POLL_LOCK_MSECS && !mutex_trylock(&icc_dev->query_lock); i++)
+ 			mdelay(1);
+ 		locked = i < ICC_POLL_LOCK_MSECS;
+ 	}
+-	icc_dev = icc_query_dev;
+-	if (!icc_dev) {
++	if (!icc_dev->open) {
+ 		ret = -ENODEV;
+ 		goto out_unlock;
+ 	}
+@@ -276,7 +320,7 @@ int icc_query(u8 *query, size_t query_size, u8 *reply, size_t reply_size)
+ 		ret = wait_event_timeout(icc_dev->wq, READ_ONCE(icc_dev->reply_ready),
+ 					 msecs_to_jiffies(ICC_TIMEOUT_MSECS));
+ 
+-	/* Close the slot; icc_query_lock keeps the reply private. */
++	/* Close the slot; the query lock keeps the reply private. */
+ 	spin_lock_irqsave(&icc_dev->reply_lock, flags);
+ 	icc_dev->reply_pending = false;
+ 	length = icc_dev->reply_length;
+@@ -321,34 +365,26 @@ int icc_query(u8 *query, size_t query_size, u8 *reply, size_t reply_size)
+ 	ret = 0;
+ out_unlock:
+ 	if (locked)
+-		mutex_unlock(&icc_query_lock);
++		mutex_unlock(&icc_dev->query_lock);
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(icc_query);
+ 
+-int icc_nvs_write(u32 partition, u16 offset, u16 length, const void *data)
++int ps5_icc_query(struct ps5_icc_client *cl, u8 *query, size_t query_size,
++		  u8 *reply, size_t reply_size)
+ {
+-	u8 buf[ICC_MSG_MAX_SIZE];
+-	struct icc_msg *msg;
+-
+-	if (length > sizeof(buf) - sizeof(*msg) - 6)
+-		return -EMSGSIZE;
+-	if (length && !data)
+-		return -EINVAL;
+-
+-	msg = icc_msg_init(buf, ICC_SERVICE_ID_NVS, ICC_CMD_NVS_WRITE, 6 + length);
+-	msg->data[0] = 0;
+-	msg->data[1] = partition;
+-	*(u16 *)&msg->data[2] = offset;
+-	*(u16 *)&msg->data[4] = length;
+-	if (length)
+-		memcpy(&msg->data[6], data, length);
++	int ret;
+ 
+-	return icc_exchange(buf);
++	ret = icc_query_check(query, query_size, reply, reply_size);
++	if (ret)
++		return ret;
++	if (!cl)
++		return -ENODEV;
++	return spcie_icc_query(cl->icc, query, reply, reply_size);
+ }
+-EXPORT_SYMBOL_GPL(icc_nvs_write);
++EXPORT_SYMBOL_GPL(ps5_icc_query);
+ 
+-int icc_nvs_read(u32 partition, u16 offset, u16 length, void *data)
++static int icc_nvs_read(struct ps5_icc_client *cl, u32 partition, u16 offset, u16 length,
++			void *data)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+@@ -365,7 +401,7 @@ int icc_nvs_read(u32 partition, u16 offset, u16 length, void *data)
+ 	*(u16 *)&msg->data[2] = offset;
+ 	*(u16 *)&msg->data[4] = length;
+ 
+-	ret = icc_exchange(buf);
++	ret = ps5_icc_exchange(cl, buf);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -377,9 +413,8 @@ int icc_nvs_read(u32 partition, u16 offset, u16 length, void *data)
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(icc_nvs_read);
+ 
+-int icc_usbc_set_pdcon_op_mode(u8 port, u8 mode)
++static int icc_usbc_set_pdcon_op_mode(struct ps5_icc_client *cl, u8 port, u8 mode)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+@@ -388,11 +423,10 @@ int icc_usbc_set_pdcon_op_mode(u8 port, u8 mode)
+ 	msg->data[0] = port;
+ 	msg->data[1] = mode;
+ 
+-	return icc_exchange(buf);
++	return ps5_icc_exchange(cl, buf);
+ }
+-EXPORT_SYMBOL_GPL(icc_usbc_set_pdcon_op_mode);
+ 
+-int icc_configuration_set_cpu_info_bit(u8 *bit)
++static int icc_configuration_set_cpu_info_bit(struct ps5_icc_client *cl, const u8 *bit)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+@@ -401,34 +435,28 @@ int icc_configuration_set_cpu_info_bit(u8 *bit)
+ 	msg->data[0] = bit[1];
+ 	msg->data[1] = bit[0];
+ 
+-	return icc_exchange(buf);
++	return ps5_icc_exchange(cl, buf);
+ }
+-EXPORT_SYMBOL_GPL(icc_configuration_set_cpu_info_bit);
+ 
+-int icc_configuration_clear_cpu_info_bit(void)
++static int icc_configuration_clear_cpu_info_bit(struct ps5_icc_client *cl)
+ {
+-	u8 bit[2];
++	static const u8 bit0[2] = { 0, 0 }, bit1[2] = { 0, 1 };
+ 	int ret;
+ 
+-	bit[0] = 0;
+-	bit[1] = 0;
+-	ret = icc_configuration_set_cpu_info_bit(bit);
++	ret = icc_configuration_set_cpu_info_bit(cl, bit0);
+ 	if (ret)
+ 		return ret;
+-
+-	bit[0] = 0;
+-	bit[1] = 1;
+-	ret = icc_configuration_set_cpu_info_bit(bit);
+-	if (ret)
+-		return ret;
+-
+-	return 0;
++	return icc_configuration_set_cpu_info_bit(cl, bit1);
+ }
+-EXPORT_SYMBOL_GPL(icc_configuration_clear_cpu_info_bit);
+ 
+-__noreturn void icc_power_suspend(int keep)
++/*
++ * Enter sleep: the request itself is the last step of the console's suspend, so
++ * nothing runs after it but @sleep_entry (MP1's), with interrupts off. No caller
++ * until the S3 work (DEC-S3).
++ */
++__noreturn void ps5_icc_power_suspend(struct ps5_icc_client *cl, int keep,
++				      void (*sleep_entry)(void))
+ {
+-	const struct ps5_spcie_client_ops *mp1;
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+ 
+@@ -441,60 +469,51 @@ __noreturn void icc_power_suspend(int keep)
+ 	*(u16 *)&msg->data[5] = (2 * (keep != 0)) | 0x30;
+ 	*(u16 *)&msg->data[7] = 0;
+ 
+-	icc_exchange(buf);
++	ps5_icc_exchange(cl, buf);
+ 	local_irq_disable();
+ 	wbinvd();
+-	mp1 = READ_ONCE(spcie_client[PS5_SPCIE_CLIENT_MP1]);
+-	if (mp1 && mp1->sleep_entry)
+-		mp1->sleep_entry();
++	if (sleep_entry)
++		sleep_entry();
+ 	while (1)
+ 		;
+ }
+-EXPORT_SYMBOL_GPL(icc_power_suspend);
++EXPORT_SYMBOL_GPL(ps5_icc_power_suspend);
+ 
+-__noreturn void icc_power_shutdown(void)
++/* Power-off (0) or reboot (1), with SPCIE's own client: it outlives every child. */
++static __noreturn void spcie_power_command(u8 action)
+ {
++	struct spcie_dev *dev = READ_ONCE(spcie_supplier);
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+ 
+-	icc_configuration_clear_cpu_info_bit();
++	if (dev) {
++		icc_configuration_clear_cpu_info_bit(&dev->self);
+ 
+-	msg = icc_msg_init(buf, ICC_SERVICE_ID_POWER, ICC_CMD_POWER_CONTROL, 9);
+-	msg->data[0] = 0;
+-	msg->data[1] = 0; // shutdown
+-	msg->data[2] = 2; // depth
+-	msg->data[3] = 0; // cause
+-	msg->data[4] = 1; // hand
+-	*(u32 *)&msg->data[5] = 0;
++		msg = icc_msg_init(buf, ICC_SERVICE_ID_POWER, ICC_CMD_POWER_CONTROL, 9);
++		msg->data[0] = 0;
++		msg->data[1] = action;
++		msg->data[2] = 2; // depth
++		msg->data[3] = 0; // cause
++		msg->data[4] = 1; // hand
++		*(u32 *)&msg->data[5] = 0;
+ 
+-	icc_exchange(buf);
++		ps5_icc_exchange(&dev->self, buf);
++	}
+ 	while (1)
+ 		;
+ }
+-EXPORT_SYMBOL_GPL(icc_power_shutdown);
+ 
+-__noreturn void icc_power_reboot(void)
++static void spcie_power_off(void)
+ {
+-	u8 buf[ICC_MSG_MAX_SIZE];
+-	struct icc_msg *msg;
+-
+-	icc_configuration_clear_cpu_info_bit();
+-
+-	msg = icc_msg_init(buf, ICC_SERVICE_ID_POWER, ICC_CMD_POWER_CONTROL, 9);
+-	msg->data[0] = 0;
+-	msg->data[1] = 1; // reboot
+-	msg->data[2] = 2; // depth
+-	msg->data[3] = 0; // cause
+-	msg->data[4] = 1; // hand
+-	*(u32 *)&msg->data[5] = 0;
++	spcie_power_command(0);
++}
+ 
+-	icc_exchange(buf);
+-	while (1)
+-		;
++static void spcie_restart(void)
++{
++	spcie_power_command(1);
+ }
+-EXPORT_SYMBOL_GPL(icc_power_reboot);
+ 
+-int icc_button_enable_notification(u8 type, u8 enable)
++static int icc_button_enable_notification(struct ps5_icc_client *cl, u8 type, u8 enable)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+@@ -503,34 +522,24 @@ int icc_button_enable_notification(u8 type, u8 enable)
+ 	msg->data[0] = type;
+ 	msg->data[1] = enable;
+ 
+-	return icc_exchange(buf);
++	return ps5_icc_exchange(cl, buf);
+ }
+-EXPORT_SYMBOL_GPL(icc_button_enable_notification);
+ 
+-int icc_button_enable_all_notifications(u8 enable)
++/* Power, eject and reset buttons. */
++static int icc_button_enable_all_notifications(struct ps5_icc_client *cl, u8 enable)
+ {
+ 	int ret;
++	u8 type;
+ 
+-	/* power button */
+-	ret = icc_button_enable_notification(0, enable);
+-	if (ret)
+-		return ret;
+-
+-	/* eject button */
+-	ret = icc_button_enable_notification(1, enable);
+-	if (ret)
+-		return ret;
+-
+-	/* reset button */
+-	ret = icc_button_enable_notification(2, enable);
+-	if (ret)
+-		return ret;
+-
++	for (type = 0; type < 3; type++) {
++		ret = icc_button_enable_notification(cl, type, enable);
++		if (ret)
++			return ret;
++	}
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(icc_button_enable_all_notifications);
+ 
+-int icc_thermal_enable_notification(u8 enable)
++static int icc_thermal_enable_notification(struct ps5_icc_client *cl, u8 enable)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+@@ -538,11 +547,10 @@ int icc_thermal_enable_notification(u8 enable)
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_THERMAL, ICC_CMD_THERMAL_NOTIFY_ENABLE, 1);
+ 	msg->data[0] = enable;
+ 
+-	return icc_exchange(buf);
++	return ps5_icc_exchange(cl, buf);
+ }
+-EXPORT_SYMBOL_GPL(icc_thermal_enable_notification);
+ 
+-int icc_device_power_control(u8 device, u8 state)
++int ps5_icc_device_power_control(struct ps5_icc_client *cl, u8 device, u8 state)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+@@ -551,11 +559,11 @@ int icc_device_power_control(u8 device, u8 state)
+ 	msg->data[0] = device;
+ 	msg->data[1] = state;
+ 
+-	return icc_exchange(buf);
++	return ps5_icc_exchange(cl, buf);
+ }
+-EXPORT_SYMBOL_GPL(icc_device_power_control);
++EXPORT_SYMBOL_GPL(ps5_icc_device_power_control);
+ 
+-int icc_device_power_get(u8 device, u8 *state)
++int ps5_icc_device_power_get(struct ps5_icc_client *cl, u8 device, u8 *state)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+@@ -567,7 +575,7 @@ int icc_device_power_get(u8 device, u8 *state)
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_DEVICE, ICC_CMD_DEVICE_POWER_GET, 1);
+ 	msg->data[0] = device;
+ 
+-	ret = icc_exchange(buf);
++	ret = ps5_icc_exchange(cl, buf);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -578,9 +586,10 @@ int icc_device_power_get(u8 device, u8 *state)
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(icc_device_power_get);
++EXPORT_SYMBOL_GPL(ps5_icc_device_power_get);
+ 
+-static int __icc_indicator_set_led(const u8 setting[], size_t setting_size)
++static int __icc_indicator_set_led(struct spcie_icc_dev *icc_dev, const u8 setting[],
++				   size_t setting_size)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+@@ -594,53 +603,73 @@ static int __icc_indicator_set_led(const u8 setting[], size_t setting_size)
+ 	if (setting_size)
+ 		memcpy(msg->data, setting, setting_size);
+ 
+-	return icc_exchange(buf);
++	return spcie_icc_query(icc_dev, buf, buf, sizeof(buf));
+ }
+ 
+-int icc_indicator_set_led(const u8 setting[], size_t setting_size)
++/* Set the indicator, and keep the setting to restore after sleep. */
++int ps5_icc_indicator_set_led(struct ps5_icc_client *cl, const u8 setting[], size_t setting_size)
+ {
++	struct spcie_icc_dev *icc_dev;
+ 	int ret;
+ 
+-	mutex_lock(&icc_led_lock);
+-	ret = __icc_indicator_set_led(setting, setting_size);
+-	if (!ret && setting_size <= sizeof(icc_led_last)) {
++	if (!cl)
++		return -ENODEV;
++	icc_dev = cl->icc;
++	mutex_lock(&icc_dev->led_lock);
++	ret = __icc_indicator_set_led(icc_dev, setting, setting_size);
++	if (!ret && setting_size <= sizeof(icc_dev->led_last)) {
+ 		if (setting_size)
+-			memcpy(icc_led_last, setting, setting_size);
+-		icc_led_last_size = setting_size;
++			memcpy(icc_dev->led_last, setting, setting_size);
++		icc_dev->led_last_size = setting_size;
+ 	}
+-	mutex_unlock(&icc_led_lock);
++	mutex_unlock(&icc_dev->led_lock);
+ 
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(icc_indicator_set_led);
++EXPORT_SYMBOL_GPL(ps5_icc_indicator_set_led);
+ 
+-static void icc_beep(void)
++/* A refused beep is tried once more, as GameOS retries a busy ICC send (F-041). */
++static void icc_beep(struct spcie_icc_dev *icc_dev)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
++	u16 result = 0;
++	int ret, try;
+ 
+-	msg = icc_msg_init(buf, ICC_SERVICE_ID_INDICATOR, ICC_CMD_INDICATOR_BUZZER, 1);
+-	msg->data[0] = ICC_BUZZER_SHORT;
++	for (try = 0; try < 2; try++) {
++		if (try)
++			msleep(ICC_BEEP_RETRY_MSECS);
++		msg = icc_msg_init(buf, ICC_SERVICE_ID_INDICATOR, ICC_CMD_INDICATOR_BUZZER, 1);
++		msg->data[0] = ICC_BUZZER_SHORT;
+ 
+-	icc_exchange(buf);
++		ret = spcie_icc_query(icc_dev, buf, buf, sizeof(buf));
++		if (ret)
++			continue;
++		result = msg->length >= sizeof(*msg) + 2 ? get_unaligned_le16(msg->data) : 0;
++		if (!result)
++			return;
++	}
++	dev_info(&icc_dev->pdev->dev, "wake beep refused: %d, result %#06x\n", ret, result);
+ }
+ 
+-int icc_indicator_set_led_white(u8 level)
++static int icc_indicator_set_led_white(struct ps5_icc_client *cl, u8 level)
+ {
+ 	switch (level) {
+ 	case 0:
+-		return icc_indicator_set_led(indicator_white_dim, sizeof(indicator_white_dim));
++		return ps5_icc_indicator_set_led(cl, indicator_white_dim,
++						 sizeof(indicator_white_dim));
+ 	case 1:
+-		return icc_indicator_set_led(indicator_white_medium, sizeof(indicator_white_medium));
++		return ps5_icc_indicator_set_led(cl, indicator_white_medium,
++						 sizeof(indicator_white_medium));
+ 	case 2:
+-		return icc_indicator_set_led(indicator_white_bright, sizeof(indicator_white_bright));
++		return ps5_icc_indicator_set_led(cl, indicator_white_bright,
++						 sizeof(indicator_white_bright));
+ 	default:
+ 		return -EINVAL;
+ 	}
+ }
+-EXPORT_SYMBOL_GPL(icc_indicator_set_led_white);
+ 
+-int icc_fan_change_servo_pattern(u8 pattern)
++int ps5_icc_fan_servo_pattern(struct ps5_icc_client *cl, u8 pattern)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+@@ -653,101 +682,28 @@ int icc_fan_change_servo_pattern(u8 pattern)
+ 	msg->data[2] = pattern;
+ 	msg->data[3] = pattern;
+ 
+-	return icc_exchange(buf);
+-}
+-EXPORT_SYMBOL_GPL(icc_fan_change_servo_pattern);
+-
+-static void button_notification_handler(struct icc_msg *msg)
+-{
+-	if (msg->msg_type == ICC_NOTIF_BUTTON_POWER_DOWN) {
+-		input_report_key(icc_dev->idev, KEY_POWER, 1);
+-		input_sync(icc_dev->idev);
+-	} else if (msg->msg_type == ICC_NOTIF_BUTTON_POWER_UP) {
+-		input_report_key(icc_dev->idev, KEY_POWER, 0);
+-		input_sync(icc_dev->idev);
+-	}
+-}
+-
+-int ps5_spcie_register_client(enum ps5_spcie_client client,
+-			      const struct ps5_spcie_client_ops *ops)
+-{
+-	int ret = 0;
+-
+-	if (client >= PS5_SPCIE_CLIENTS || !ops)
+-		return -EINVAL;
+-	mutex_lock(&spcie_client_lock);
+-	if (spcie_client[client]) {
+-		ret = -EBUSY;
+-	} else {
+-		WRITE_ONCE(spcie_client[client], ops);
+-		if (spcie_clients_up && ops->setup)
+-			ops->setup();
+-	}
+-	mutex_unlock(&spcie_client_lock);
+-	return ret;
+-}
+-EXPORT_SYMBOL_GPL(ps5_spcie_register_client);
+-
+-void ps5_spcie_unregister_client(enum ps5_spcie_client client)
+-{
+-	if (client >= PS5_SPCIE_CLIENTS)
+-		return;
+-	mutex_lock(&spcie_client_lock);
+-	WRITE_ONCE(spcie_client[client], NULL);
+-	mutex_unlock(&spcie_client_lock);
+-}
+-EXPORT_SYMBOL_GPL(ps5_spcie_unregister_client);
+-
+-static void spcie_clients_set_up(bool up)
+-{
+-	int i;
+-
+-	mutex_lock(&spcie_client_lock);
+-	spcie_clients_up = up;
+-	for (i = 0; up && i < PS5_SPCIE_CLIENTS; i++)
+-		if (spcie_client[i] && spcie_client[i]->setup)
+-			spcie_client[i]->setup();
+-	mutex_unlock(&spcie_client_lock);
+-}
+-
+-/* Returns false if no client takes the notification. */
+-static bool spcie_client_notify(enum ps5_spcie_client client, struct icc_msg *msg)
+-{
+-	const struct ps5_spcie_client_ops *ops;
+-	bool handled = false;
+-
+-	mutex_lock(&spcie_client_lock);
+-	ops = spcie_client[client];
+-	if (ops && ops->notify) {
+-		ops->notify(msg);
+-		handled = true;
+-	}
+-	mutex_unlock(&spcie_client_lock);
+-	return handled;
++	return ps5_icc_exchange(cl, buf);
+ }
++EXPORT_SYMBOL_GPL(ps5_icc_fan_servo_pattern);
+ 
+ static void icc_notification_work_func(struct work_struct *work)
+ {
+-	struct icc_msg *msg;
+-	struct icc_notification entry;
++	struct spcie_icc_dev *icc_dev = container_of(work, struct spcie_icc_dev, notification_work);
++	struct icc_msg *msg = (struct icc_msg *)icc_dev->work_entry.notification;
++	struct ps5_icc_client *cl;
+ 	bool handled;
+ 
+-	while (kfifo_out_spinlocked(&icc_notification_fifo, &entry, 1, &icc_notification_lock)) {
+-		msg = (struct icc_msg *)entry.notification;
+-		switch (msg->service_id) {
+-		case ICC_SERVICE_ID_HDMI:
+-			handled = spcie_client_notify(PS5_SPCIE_CLIENT_HDMI, msg);
+-			break;
+-		case ICC_SERVICE_ID_USBC:
+-			handled = spcie_client_notify(PS5_SPCIE_CLIENT_USBC, msg);
+-			break;
+-		case ICC_SERVICE_ID_BUTTON:
+-			button_notification_handler(msg);
+-			handled = true;
+-			break;
+-		default:
+-			handled = false;
++	while (kfifo_out_spinlocked(&icc_dev->fifo, &icc_dev->work_entry, 1, &icc_dev->fifo_lock)) {
++		handled = false;
++		mutex_lock(&icc_dev->client_lock);
++		list_for_each_entry(cl, &icc_dev->clients, node) {
++			if (cl->service == msg->service_id) {
++				cl->notify(cl->priv, msg);
++				handled = true;
++				break;
++			}
+ 		}
++		mutex_unlock(&icc_dev->client_lock);
+ 		if (!handled)
+ 			pr_info_ratelimited("unhandled ICC notification: service %#x type %#x length %u\n",
+ 					    msg->service_id, msg->msg_type, msg->length);
+@@ -764,9 +720,9 @@ static int icc_notification_handler(struct spcie_icc_dev *dev, u8 *notification)
+ 
+ 	memcpy(entry.notification, msg, msg->length);
+ 
+-	if (kfifo_in_spinlocked(&icc_notification_fifo, &entry, 1, &icc_notification_lock)) {
++	if (kfifo_in_spinlocked(&dev->fifo, &entry, 1, &dev->fifo_lock)) {
+ 		if (!READ_ONCE(dev->suspended))
+-			schedule_work(&icc_notification_work);
++			schedule_work(&dev->notification_work);
+ 	} else {
+ 		pr_warn_ratelimited("icc notification buffer full\n");
+ 		return -ENOSPC;
+@@ -887,49 +843,97 @@ static irqreturn_t icc_interrupt(int irq, void *dev)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static int spcie_power_button_init(struct spcie_icc_dev *icc_dev)
++static void ps5_icc_client_release(void *data)
+ {
+-	int ret;
++	struct ps5_icc_client *cl = data;
+ 
+-	icc_dev->idev = input_allocate_device();
+-	if (!icc_dev->idev)
+-		return -ENOMEM;
++	mutex_lock(&cl->icc->client_lock);
++	list_del(&cl->node);
++	mutex_unlock(&cl->icc->client_lock);
++}
+ 
+-	icc_dev->idev->name = "Power Button";
+-	icc_dev->idev->phys = "pm/button/input0";
+-	icc_dev->idev->id.bustype = BUS_HOST;
+-	icc_dev->idev->dev.parent = NULL;
+-	input_set_capability(icc_dev->idev, EV_KEY, KEY_POWER);
+-	input_set_capability(icc_dev->idev, EV_KEY, KEY_WAKEUP);
++/**
++ * devm_ps5_icc_client() - the ICC handle of an SPCIE child
++ * @adev: the child, while its driver probes
++ * @notify: called in process context with each notification for the child's service, or NULL
++ * @priv: passed to @notify
++ *
++ * The handle lives until the child's driver unbinds; SPCIE removes its children
++ * before it stops ICC.
++ */
++struct ps5_icc_client *devm_ps5_icc_client(struct auxiliary_device *adev, ps5_icc_notify_t notify,
++					   void *priv)
++{
++	struct spcie_child *child = container_of(adev, struct spcie_child, adev);
++	struct ps5_icc_client *cl;
++	int ret;
+ 
+-	ret = input_register_device(icc_dev->idev);
+-	if (ret) {
+-		input_free_device(icc_dev->idev);
+-		icc_dev->idev = NULL;
+-	}
+-	return ret;
++	if (notify && !child->service)
++		return ERR_PTR(-EINVAL);
++	cl = devm_kzalloc(&adev->dev, sizeof(*cl), GFP_KERNEL);
++	if (!cl)
++		return ERR_PTR(-ENOMEM);
++	cl->icc = child->sdev->icc_dev;
++	cl->service = child->service;
++	cl->notify = notify;
++	cl->priv = priv;
++	INIT_LIST_HEAD(&cl->node);
++	if (!notify)
++		return cl;
++
++	mutex_lock(&cl->icc->client_lock);
++	list_add_tail(&cl->node, &cl->icc->clients);
++	mutex_unlock(&cl->icc->client_lock);
++	ret = devm_add_action_or_reset(&adev->dev, ps5_icc_client_release, cl);
++	return ret ? ERR_PTR(ret) : cl;
+ }
++EXPORT_SYMBOL_GPL(devm_ps5_icc_client);
+ 
+-static void spcie_power_button_remove(struct spcie_icc_dev *icc_dev)
++/**
++ * devm_ps5_icc_consumer() - an ICC handle for a PCI function beside SPCIE
++ * @consumer: a device that spcie_link_consumer() linked to SPCIE, while it probes
++ *
++ * The device link unbinds @consumer before SPCIE, so the handle never outlives ICC.
++ */
++struct ps5_icc_client *devm_ps5_icc_consumer(struct device *consumer)
+ {
+-	input_unregister_device(icc_dev->idev);
+-	icc_dev->idev = NULL;
++	struct ps5_icc_client *cl;
++	struct spcie_dev *dev;
++	unsigned long flags;
++
++	cl = devm_kzalloc(consumer, sizeof(*cl), GFP_KERNEL);
++	if (!cl)
++		return ERR_PTR(-ENOMEM);
++	INIT_LIST_HEAD(&cl->node);
++	spin_lock_irqsave(&spcie_bar_lock, flags);
++	dev = spcie_supplier;
++	if (dev)
++		cl->icc = dev->icc_dev;
++	spin_unlock_irqrestore(&spcie_bar_lock, flags);
++	return cl->icc ? cl : ERR_PTR(-EPROBE_DEFER);
+ }
++EXPORT_SYMBOL_GPL(devm_ps5_icc_consumer);
+ 
+-/* Stop the producer before draining work and releasing its input device. */
++/* Stop the producer before draining work. */
+ static void spcie_icc_quiesce(struct spcie_dev *sdev, int vector)
+ {
++	struct spcie_icc_dev *icc_dev = sdev->icc_dev;
++
+ 	/* Close admission before draining IRQs and work. */
+-	icc_query_close();
++	mutex_lock(&icc_dev->query_lock);
++	icc_dev->open = false;
++	mutex_unlock(&icc_dev->query_lock);
+ 	writel(0, icc_dev->icc_doorbell_base + ICC_REG_INTR_MASK);
+ 	devm_free_irq(&sdev->pdev->dev, vector, icc_dev);
+-	cancel_work_sync(&icc_notification_work);
+-	kfifo_reset(&icc_notification_fifo);
++	cancel_work_sync(&icc_dev->notification_work);
++	kfifo_free(&icc_dev->fifo);
+ 	device_init_wakeup(&sdev->pdev->dev, false);
+ }
+ 
+ static int spcie_icc_init(struct spcie_dev *sdev)
+ {
++	struct spcie_icc_dev *icc_dev;
++	struct ps5_icc_client *self = &sdev->self;
+ 	int vector, ret;
+ 
+ 	icc_dev = devm_kzalloc(&sdev->pdev->dev, sizeof(*icc_dev), GFP_KERNEL);
+@@ -939,19 +943,23 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+ 	icc_dev->pdev = sdev->pdev;
+ 	icc_dev->sdev = sdev;
+ 
+-	sdev->icc_dev = icc_dev;
+-
+-	INIT_WORK(&icc_notification_work, icc_notification_work_func);
+-
+ 	init_waitqueue_head(&icc_dev->wq);
+ 	spin_lock_init(&icc_dev->reply_lock);
++	mutex_init(&icc_dev->query_lock);
++	spin_lock_init(&icc_dev->fifo_lock);
++	INIT_WORK(&icc_dev->notification_work, icc_notification_work_func);
++	mutex_init(&icc_dev->client_lock);
++	INIT_LIST_HEAD(&icc_dev->clients);
++	mutex_init(&icc_dev->led_lock);
++	ret = kfifo_alloc(&icc_dev->fifo, ICC_NOTIFICATION_FIFO_SIZE, GFP_KERNEL);
++	if (ret)
++		return ret;
+ 
+ 	icc_dev->icc_doorbell_base = sdev->bar2 + ICC_DOORBELL_OFFSET;
+ 	icc_dev->icc_base = sdev->pervasive0;
+ 
+-	ret = spcie_power_button_init(icc_dev);
+-	if (ret)
+-		goto err_clear;
++	self->icc = icc_dev;
++	INIT_LIST_HEAD(&self->node);
+ 
+ 	/* Clear status */
+ 	writel(ICC_SEND | ICC_ACK, icc_dev->icc_doorbell_base + ICC_REG_INTR_STATUS);
+@@ -960,12 +968,12 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+ 	vector = pci_irq_vector(sdev->pdev, SPCIE_SUBFUNC_ICC);
+ 	if (vector < 0) {
+ 		ret = vector;
+-		goto err_input;
++		goto err_fifo;
+ 	}
+ 	ret = devm_request_irq(&sdev->pdev->dev, vector, icc_interrupt,
+ 			       IRQF_NO_SUSPEND, "icc", icc_dev);
+ 	if (ret)
+-		goto err_input;
++		goto err_fifo;
+ 	device_init_wakeup(&sdev->pdev->dev, true);
+ 
+ 	/* Enable IRQs */
+@@ -981,64 +989,176 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+ 	}
+ 	enable_irq(vector);
+ 
++	sdev->icc_dev = icc_dev;
+ 	/* Bootstrap requests precede supplier publication. */
+-	icc_query_publish(icc_dev);
++	mutex_lock(&icc_dev->query_lock);
++	icc_dev->open = true;
++	mutex_unlock(&icc_dev->query_lock);
+ 
+ 	/* Set DMI info */
+ 	/* 0x20 bytes read, one more keeps the string terminated. */
+ 	static char hw_model[0x21] = {0}, hw_info[32] = {0};
+ 
+-	if (icc_nvs_read(2, 0x30, 0x20, hw_model) == 0) {
++	if (icc_nvs_read(self, 2, 0x30, 0x20, hw_model) == 0)
+ 		dmi_set_system_info(DMI_PRODUCT_VERSION, hw_model);
+-	}
+-	if (icc_nvs_read(2, 0x10, 0x11, hw_info) == 0) {
++	if (icc_nvs_read(self, 2, 0x10, 0x11, hw_info) == 0)
+ 		dmi_set_system_info(DMI_PRODUCT_SERIAL, hw_info);
+-	}
+ 
+ 	/* Enable notifications */
+-	icc_button_enable_all_notifications(1);
+-	icc_thermal_enable_notification(1);
++	icc_button_enable_all_notifications(self, 1);
++	icc_thermal_enable_notification(self, 1);
+ 
+ 	/* Set LED to white dim */
+-	icc_indicator_set_led_white(0);
++	icc_indicator_set_led_white(self, 0);
+ 
+ 	/* Enable SuperSpeed-USB-C port */
+-	icc_usbc_set_pdcon_op_mode(0, 5);
+-
+-	/* Set up the clients (HDMI) */
+-	spcie_clients_set_up(true);
++	icc_usbc_set_pdcon_op_mode(self, 0, 5);
+ 
+ 	return 0;
+ 
+-err_input:
+-	spcie_power_button_remove(icc_dev);
+-err_clear:
+-	sdev->icc_dev = NULL;
+-	icc_dev = NULL;
++err_fifo:
++	kfifo_free(&icc_dev->fifo);
+ 	return ret;
+ }
+ 
+-static int spcie_icc_remove(struct spcie_dev *sdev)
++static void spcie_icc_remove(struct spcie_dev *sdev)
+ {
+-	spcie_clients_set_up(false);
+ 	spcie_icc_quiesce(sdev, pci_irq_vector(sdev->pdev, SPCIE_SUBFUNC_ICC));
+-	spcie_power_button_remove(sdev->icc_dev);
+-	return 0;
++	sdev->icc_dev = NULL;
+ }
+ 
+-static int spcie_icc_shutdown(struct spcie_dev *sdev)
++static void spcie_icc_shutdown(struct spcie_dev *sdev)
+ {
+-	icc_fan_change_servo_pattern(0);
++	struct spcie_icc_dev *icc_dev = sdev->icc_dev;
++
++	ps5_icc_fan_servo_pattern(&sdev->self, 0);
+ 
+ 	/* Disable IRQs; the power-off and reboot queries poll from here. */
+-	mutex_lock(&icc_query_lock);
+-	WRITE_ONCE(icc_polled, true);
+-	mutex_unlock(&icc_query_lock);
++	mutex_lock(&icc_dev->query_lock);
++	WRITE_ONCE(icc_dev->polled, true);
++	mutex_unlock(&icc_dev->query_lock);
+ 	writel(0, icc_dev->icc_doorbell_base + ICC_REG_INTR_MASK);
++}
+ 
+-	return 0;
++/* The children: one auxiliary device per ICC client, removed in reverse before ICC stops. */
++static void spcie_child_release(struct device *dev)
++{
++	kfree(container_of(dev, struct spcie_child, adev.dev));
++}
++
++static void spcie_remove_children(struct spcie_dev *sdev)
++{
++	int i;
++
++	for (i = SPCIE_CHILDREN - 1; i >= 0; i--) {
++		if (!sdev->child[i])
++			continue;
++		auxiliary_device_delete(&sdev->child[i]->adev);
++		auxiliary_device_uninit(&sdev->child[i]->adev);
++		sdev->child[i] = NULL;
++	}
++}
++
++/* A child that cannot be added only loses its function, as a failed probe did before. */
++static void spcie_add_children(struct spcie_dev *sdev)
++{
++	struct spcie_child *child;
++	int i, ret;
++
++	for (i = 0; i < SPCIE_CHILDREN; i++) {
++		child = kzalloc_obj(*child);
++		if (!child) {
++			ret = -ENOMEM;
++			goto warn;
++		}
++		child->sdev = sdev;
++		child->service = spcie_children[i].service;
++		child->adev.name = spcie_children[i].name;
++		child->adev.dev.parent = &sdev->pdev->dev;
++		child->adev.dev.release = spcie_child_release;
++		ret = auxiliary_device_init(&child->adev);
++		if (ret) {
++			kfree(child);
++			goto warn;
++		}
++		ret = auxiliary_device_add(&child->adev);
++		if (ret) {
++			auxiliary_device_uninit(&child->adev);
++			goto warn;
++		}
++		sdev->child[i] = child;
++		continue;
++warn:
++		dev_warn(&sdev->pdev->dev, "%s not added: %d\n", spcie_children[i].name, ret);
++	}
+ }
+ 
++/* The power button, SPCIE's own child: KEY_POWER from its service, KEY_WAKEUP after sleep. */
++static void spcie_button_notify(void *priv, struct icc_msg *msg)
++{
++	struct input_dev *idev = priv;
++
++	if (msg->msg_type == ICC_NOTIF_BUTTON_POWER_DOWN) {
++		input_report_key(idev, KEY_POWER, 1);
++		input_sync(idev);
++	} else if (msg->msg_type == ICC_NOTIF_BUTTON_POWER_UP) {
++		input_report_key(idev, KEY_POWER, 0);
++		input_sync(idev);
++	}
++}
++
++static void spcie_button_clear(void *data)
++{
++	struct spcie_dev *sdev = data;
++
++	mutex_lock(&sdev->icc_dev->client_lock);
++	sdev->button = NULL;
++	mutex_unlock(&sdev->icc_dev->client_lock);
++}
++
++static int spcie_button_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
++{
++	struct spcie_dev *sdev = container_of(adev, struct spcie_child, adev)->sdev;
++	struct ps5_icc_client *cl;
++	struct input_dev *idev;
++	int ret;
++
++	idev = devm_input_allocate_device(&adev->dev);
++	if (!idev)
++		return -ENOMEM;
++	idev->name = "Power Button";
++	idev->phys = "pm/button/input0";
++	idev->id.bustype = BUS_HOST;
++	input_set_capability(idev, EV_KEY, KEY_POWER);
++	input_set_capability(idev, EV_KEY, KEY_WAKEUP);
++	ret = input_register_device(idev);
++	if (ret)
++		return ret;
++
++	cl = devm_ps5_icc_client(adev, spcie_button_notify, idev);
++	if (IS_ERR(cl))
++		return PTR_ERR(cl);
++
++	mutex_lock(&sdev->icc_dev->client_lock);
++	sdev->button = idev;
++	mutex_unlock(&sdev->icc_dev->client_lock);
++	return devm_add_action_or_reset(&adev->dev, spcie_button_clear, sdev);
++}
++
++static const struct auxiliary_device_id spcie_button_ids[] = {
++	{ .name = KBUILD_MODNAME ".button" },
++	{ }
++};
++MODULE_DEVICE_TABLE(auxiliary, spcie_button_ids);
++
++/* No unbind: power-key daemons open the device once and do not come back to a new one. */
++static struct auxiliary_driver spcie_button_driver = {
++	.name = "button",
++	.probe = spcie_button_probe,
++	.id_table = spcie_button_ids,
++	.driver.suppress_bind_attrs = true,
++};
++
+ bool spcie_is_initialized(void)
+ {
+ 	return smp_load_acquire(&spcie_initialized);
+@@ -1073,8 +1193,8 @@ int spcie_link_consumer(struct device *consumer, u32 *chip_id)
+ 		return -EINVAL;
+ 
+ 	spin_lock_irqsave(&spcie_bar_lock, flags);
+-	if (sdev)
+-		supplier = get_device(&sdev->pdev->dev);
++	if (spcie_supplier)
++		supplier = get_device(&spcie_supplier->pdev->dev);
+ 	spin_unlock_irqrestore(&spcie_bar_lock, flags);
+ 	if (!supplier)
+ 		return ret;
+@@ -1089,8 +1209,8 @@ int spcie_link_consumer(struct device *consumer, u32 *chip_id)
+ 		goto out;
+ 
+ 	spin_lock_irqsave(&spcie_bar_lock, flags);
+-	if (sdev && &sdev->pdev->dev == supplier) {
+-		*chip_id = sdev->chip_revision_id & PS5_SALINA_CHIP_MASK;
++	if (spcie_supplier && &spcie_supplier->pdev->dev == supplier) {
++		*chip_id = spcie_supplier->chip_revision_id & PS5_SALINA_CHIP_MASK;
+ 		ret = 0;
+ 	}
+ 	spin_unlock_irqrestore(&spcie_bar_lock, flags);
+@@ -1117,15 +1237,15 @@ int spcie_bar2_180000_update_bits(u32 reg, u32 mask, u32 value)
+ 	u32 old;
+ 
+ 	spin_lock_irqsave(&spcie_bar_lock, flags);
+-	if (!sdev)
++	if (!spcie_supplier)
+ 		goto out;
+-	if (!spcie_bar_reg_valid(sdev, 2, SALINA_PHY_BASE, reg)) {
++	if (!spcie_bar_reg_valid(spcie_supplier, 2, SALINA_PHY_BASE, reg)) {
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
+-	old = readl(sdev->bar2 + SALINA_PHY_BASE + reg);
++	old = readl(spcie_supplier->bar2 + SALINA_PHY_BASE + reg);
+ 	/* Preserve writes even when the value is unchanged. */
+-	writel((old & ~mask) | (value & mask), sdev->bar2 + SALINA_PHY_BASE + reg);
++	writel((old & ~mask) | (value & mask), spcie_supplier->bar2 + SALINA_PHY_BASE + reg);
+ 	ret = 0;
+ out:
+ 	spin_unlock_irqrestore(&spcie_bar_lock, flags);
+@@ -1141,13 +1261,13 @@ int spcie_pervasive0_4000_read(u32 reg, u32 *value)
+ 	if (!value)
+ 		return -EINVAL;
+ 	spin_lock_irqsave(&spcie_bar_lock, flags);
+-	if (!sdev)
++	if (!spcie_supplier)
+ 		goto out;
+-	if (!spcie_bar_reg_valid(sdev, 4, SALINA_SYS_BASE, reg)) {
++	if (!spcie_bar_reg_valid(spcie_supplier, 4, SALINA_SYS_BASE, reg)) {
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
+-	*value = readl(sdev->pervasive0 + SALINA_SYS_BASE + reg);
++	*value = readl(spcie_supplier->pervasive0 + SALINA_SYS_BASE + reg);
+ 	ret = 0;
+ out:
+ 	spin_unlock_irqrestore(&spcie_bar_lock, flags);
+@@ -1329,7 +1449,7 @@ static void spcie_publish(struct spcie_dev *dev)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&spcie_bar_lock, flags);
+-	WRITE_ONCE(sdev, dev);
++	WRITE_ONCE(spcie_supplier, dev);
+ 	smp_store_release(&spcie_initialized, true);
+ 	spin_unlock_irqrestore(&spcie_bar_lock, flags);
+ }
+@@ -1341,7 +1461,7 @@ static void spcie_unpublish(void)
+ 	/* Drain MMIO before devres releases the BARs. */
+ 	spin_lock_irqsave(&spcie_bar_lock, flags);
+ 	smp_store_release(&spcie_initialized, false);
+-	WRITE_ONCE(sdev, NULL);
++	WRITE_ONCE(spcie_supplier, NULL);
+ 	spin_unlock_irqrestore(&spcie_bar_lock, flags);
+ }
+ 
+@@ -1447,8 +1567,6 @@ static int spcie_probe_locked(struct pci_dev *pdev)
+ 	ret = register_pm_notifier(&sdev->pm_nb);
+ 	if (ret) {
+ 		spcie_icc_remove(sdev);
+-		sdev->icc_dev = NULL;
+-		icc_dev = NULL;
+ 		pci_free_irq_vectors(pdev);
+ 		return ret;
+ 	}
+@@ -1457,12 +1575,10 @@ static int spcie_probe_locked(struct pci_dev *pdev)
+ 	pci_set_drvdata(pdev, sdev);
+ 	WRITE_ONCE(spcie_chip_revision_id, sdev->chip_revision_id);
+ 	spcie_publish(sdev);
+-	ps5_set_power_handlers(icc_power_shutdown, icc_power_reboot);
++	ps5_set_power_handlers(spcie_power_off, spcie_restart);
+ 
+-	/* Optional RTC registration requires a published supplier. */
+-	ret = ps5_rtc_register(pdev);
+-	if (ret && ret != -ENODEV)
+-		dev_warn(&pdev->dev, "Optional RTC registration failed: %d\n", ret);
++	/* The ICC clients bind to their children now that ICC and the BAR helpers are up. */
++	spcie_add_children(sdev);
+ 	return 0;
+ }
+ 
+@@ -1471,7 +1587,7 @@ static int spcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	int ret;
+ 
+ 	mutex_lock(&spcie_lifecycle_lock);
+-	ret = sdev ? -EBUSY : spcie_probe_locked(pdev);
++	ret = spcie_supplier ? -EBUSY : spcie_probe_locked(pdev);
+ 	mutex_unlock(&spcie_lifecycle_lock);
+ 	return ret;
+ }
+@@ -1482,13 +1598,12 @@ static void spcie_remove(struct pci_dev *pdev)
+ 
+ 	mutex_lock(&spcie_lifecycle_lock);
+ 	if (dev) {
++		/* Children first: their drivers use ICC and the BAR helpers as they unbind. */
++		spcie_remove_children(dev);
+ 		ps5_set_power_handlers(NULL, NULL);
+ 		spcie_unpublish();
+ 		spcie_pm_unregister(dev);
+-		ps5_rtc_unregister(pdev);
+ 		spcie_icc_remove(dev);
+-		dev->icc_dev = NULL;
+-		icc_dev = NULL;
+ 		pci_free_irq_vectors(pdev);
+ 		pci_set_drvdata(pdev, NULL);
+ 		WRITE_ONCE(spcie_chip_revision_id, 0);
+@@ -1496,6 +1611,7 @@ static void spcie_remove(struct pci_dev *pdev)
+ 	mutex_unlock(&spcie_lifecycle_lock);
+ }
+ 
++/* The children were shut down before their parent. */
+ static void spcie_shutdown(struct pci_dev *pdev)
+ {
+ 	struct spcie_dev *dev;
+@@ -1505,7 +1621,6 @@ static void spcie_shutdown(struct pci_dev *pdev)
+ 	if (dev && !dev->shutdown_started) {
+ 		dev->shutdown_started = true;
+ 		spcie_pm_unregister(dev);
+-		ps5_rtc_unregister(pdev);
+ 		/* Keep ICC available for the final power command. */
+ 		spcie_icc_shutdown(dev);
+ 	}
+@@ -1517,33 +1632,37 @@ static void spcie_sleep_enter(struct spcie_icc_dev *icc_dev)
+ 	WRITE_ONCE(icc_dev->suspended, true);
+ 
+ 	if (sleep_led) {
+-		mutex_lock(&icc_led_lock);
+-		__icc_indicator_set_led(indicator_orange, sizeof(indicator_orange));
+-		mutex_unlock(&icc_led_lock);
++		mutex_lock(&icc_dev->led_lock);
++		__icc_indicator_set_led(icc_dev, indicator_orange, sizeof(indicator_orange));
++		mutex_unlock(&icc_dev->led_lock);
+ 	}
+ }
+ 
+-static void spcie_sleep_exit(struct spcie_icc_dev *icc_dev)
++static void spcie_sleep_exit(struct spcie_dev *sdev)
+ {
+-	struct input_dev *idev = icc_dev->idev;
++	struct spcie_icc_dev *icc_dev = sdev->icc_dev;
+ 
+ 	if (sleep_led) {
+-		mutex_lock(&icc_led_lock);
+-		if (icc_led_last_size)
+-			__icc_indicator_set_led(icc_led_last, icc_led_last_size);
+-		mutex_unlock(&icc_led_lock);
++		mutex_lock(&icc_dev->led_lock);
++		if (icc_dev->led_last_size)
++			__icc_indicator_set_led(icc_dev, icc_dev->led_last, icc_dev->led_last_size);
++		mutex_unlock(&icc_dev->led_lock);
+ 	}
+ 
+ 	if (wake_beep)
+-		icc_beep();
++		icc_beep(icc_dev);
+ 
+ 	WRITE_ONCE(icc_dev->suspended, false);
+-	schedule_work(&icc_notification_work);
+-
+-	input_report_key(idev, KEY_WAKEUP, 1);
+-	input_sync(idev);
+-	input_report_key(idev, KEY_WAKEUP, 0);
+-	input_sync(idev);
++	schedule_work(&icc_dev->notification_work);
++
++	mutex_lock(&icc_dev->client_lock);
++	if (sdev->button) {
++		input_report_key(sdev->button, KEY_WAKEUP, 1);
++		input_sync(sdev->button);
++		input_report_key(sdev->button, KEY_WAKEUP, 0);
++		input_sync(sdev->button);
++	}
++	mutex_unlock(&icc_dev->client_lock);
+ }
+ 
+ static int spcie_pm_notify(struct notifier_block *nb, unsigned long action,
+@@ -1563,7 +1682,7 @@ static int spcie_pm_notify(struct notifier_block *nb, unsigned long action,
+ 		if (!dev->pm_prepared)
+ 			break;
+ 		dev->pm_prepared = false;
+-		spcie_sleep_exit(dev->icc_dev);
++		spcie_sleep_exit(dev);
+ 		break;
+ 	}
+ 
+@@ -1593,11 +1712,31 @@ static struct pci_driver spcie_driver = {
+ 	.remove		= spcie_remove,
+ 	.shutdown	= spcie_shutdown,
+ 	.driver.pm	= pm_sleep_ptr(&spcie_pm_ops),
+-	/* fan, RTC, xHCI and others use ICC and the BARs without a reference */
++	/* xHCI, AHCI and Ethernet use the BARs through device links: unbound only at removal */
+ 	.driver.suppress_bind_attrs = true,
+ };
+ 
+-module_pci_driver(spcie_driver);
++/* The button driver first, so that the button binds as SPCIE adds it. */
++static int __init spcie_module_init(void)
++{
++	int ret;
++
++	ret = auxiliary_driver_register(&spcie_button_driver);
++	if (ret)
++		return ret;
++	ret = pci_register_driver(&spcie_driver);
++	if (ret)
++		auxiliary_driver_unregister(&spcie_button_driver);
++	return ret;
++}
++module_init(spcie_module_init);
++
++static void __exit spcie_module_exit(void)
++{
++	pci_unregister_driver(&spcie_driver);
++	auxiliary_driver_unregister(&spcie_button_driver);
++}
++module_exit(spcie_module_exit);
+ 
+ MODULE_AUTHOR("Andy Nguyen");
+ MODULE_DESCRIPTION("PlayStation 5 Salina PCI Express glue driver");
+diff --git a/drivers/ps5/spcie_test.c b/drivers/ps5/spcie_test.c
+index cc4b95d38..1c90f7dc9 100644
+--- a/drivers/ps5/spcie_test.c
++++ b/drivers/ps5/spcie_test.c
+@@ -2,8 +2,9 @@
+ /*
+  * KUnit tests for the ICC message codec: the header and padding a request
+  * starts with, the reply length check, the 16-bit byte-sum checksum, and the
+- * request checks icc_query() makes before it touches the transport. Built
+- * into spcie.c for the static checksum.
++ * request checks ps5_icc_query() makes before it touches the transport, the
++ * SPCIE child table and the notification dispatch to client handles. Built
++ * into spcie.c for the static helpers.
+  */
+ 
+ #include <kunit/test.h>
+@@ -104,24 +105,110 @@ static void icc_test_query_args(struct kunit *test)
+ 
+ 	KUNIT_ASSERT_NOT_NULL(test, buf);
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_GENERAL, 0, 2);
+-	KUNIT_EXPECT_EQ(test, icc_query(NULL, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE), -EINVAL);
+-	KUNIT_EXPECT_EQ(test, icc_query(buf, ICC_MSG_MAX_SIZE, NULL, ICC_MSG_MAX_SIZE), -EINVAL);
+-	KUNIT_EXPECT_EQ(test, icc_query(buf, sizeof(*msg) - 1, buf, ICC_MSG_MAX_SIZE),
++	KUNIT_EXPECT_EQ(test, ps5_icc_query(NULL, NULL, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, ps5_icc_query(NULL, buf, ICC_MSG_MAX_SIZE, NULL, ICC_MSG_MAX_SIZE),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, ps5_icc_query(NULL, buf, sizeof(*msg) - 1, buf, ICC_MSG_MAX_SIZE),
+ 			-EMSGSIZE);
+-	KUNIT_EXPECT_EQ(test, icc_query(buf, ICC_MSG_MAX_SIZE, buf, sizeof(*msg) - 1),
++	KUNIT_EXPECT_EQ(test, ps5_icc_query(NULL, buf, ICC_MSG_MAX_SIZE, buf, sizeof(*msg) - 1),
+ 			-EMSGSIZE);
+ 	/* a short request is padded to 32 bytes, so its buffer must hold 32 */
+-	KUNIT_EXPECT_EQ(test, icc_query(buf, ICC_MSG_MIN_SIZE - 1, buf, ICC_MSG_MAX_SIZE),
++	KUNIT_EXPECT_EQ(test, ps5_icc_query(NULL, buf, ICC_MSG_MIN_SIZE - 1, buf, ICC_MSG_MAX_SIZE),
+ 			-EMSGSIZE);
+ 	msg->length = ICC_MSG_MAX_SIZE + 1;
+-	KUNIT_EXPECT_EQ(test, icc_query(buf, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE),
++	KUNIT_EXPECT_EQ(test, ps5_icc_query(NULL, buf, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE),
+ 			-EMSGSIZE);
+ 
+-	/* a valid request with no transport: only where none is bound */
+-	if (READ_ONCE(icc_query_dev))
+-		kunit_skip(test, "ICC transport present; not sending a request");
++	/* a valid request without a handle */
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_GENERAL, 0, 2);
+-	KUNIT_EXPECT_EQ(test, icc_query(buf, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE), -ENODEV);
++	KUNIT_EXPECT_EQ(test, ps5_icc_query(NULL, buf, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE),
++			-ENODEV);
++}
++
++/* Every child has its own name, and no two children take the same service's notifications. */
++static void icc_test_children(struct kunit *test)
++{
++	int i, j;
++
++	for (i = 0; i < SPCIE_CHILDREN; i++) {
++		KUNIT_ASSERT_NOT_NULL(test, spcie_children[i].name);
++		for (j = i + 1; j < SPCIE_CHILDREN; j++) {
++			KUNIT_EXPECT_STRNEQ(test, spcie_children[i].name, spcie_children[j].name);
++			if (spcie_children[i].service)
++				KUNIT_EXPECT_NE(test, spcie_children[i].service,
++						spcie_children[j].service);
++		}
++	}
++	KUNIT_EXPECT_EQ(test, spcie_children[SPCIE_CHILD_BUTTON].service, ICC_SERVICE_ID_BUTTON);
++	KUNIT_EXPECT_EQ(test, spcie_children[SPCIE_CHILD_HDMI].service, ICC_SERVICE_ID_HDMI);
++	KUNIT_EXPECT_EQ(test, spcie_children[SPCIE_CHILD_USBC].service, ICC_SERVICE_ID_USBC);
++}
++
++struct icc_test_sink {
++	int calls;
++	u16 last_type;
++};
++
++static void icc_test_notify(void *priv, struct icc_msg *msg)
++{
++	struct icc_test_sink *sink = priv;
++
++	sink->calls++;
++	sink->last_type = msg->msg_type;
++}
++
++static void icc_test_queue(struct spcie_icc_dev *icc_dev, u8 service, u16 type)
++{
++	struct icc_notification entry = {};
++
++	icc_msg_init(entry.notification, service, type, 0);
++	kfifo_in(&icc_dev->fifo, &entry, 1);
++}
++
++/* Each notification reaches the one client of its service, in order; others are dropped. */
++static void icc_test_dispatch(struct kunit *test)
++{
++	struct spcie_icc_dev *icc_dev = kunit_kzalloc(test, sizeof(*icc_dev), GFP_KERNEL);
++	struct icc_test_sink hdmi = {}, usbc = {};
++	struct ps5_icc_client cl_hdmi = {
++		.service = ICC_SERVICE_ID_HDMI, .notify = icc_test_notify, .priv = &hdmi,
++	};
++	struct ps5_icc_client cl_usbc = {
++		.service = ICC_SERVICE_ID_USBC, .notify = icc_test_notify, .priv = &usbc,
++	};
++
++	KUNIT_ASSERT_NOT_NULL(test, icc_dev);
++	spin_lock_init(&icc_dev->fifo_lock);
++	mutex_init(&icc_dev->client_lock);
++	INIT_LIST_HEAD(&icc_dev->clients);
++	INIT_WORK(&icc_dev->notification_work, icc_notification_work_func);
++	KUNIT_ASSERT_EQ(test, kfifo_alloc(&icc_dev->fifo, ICC_NOTIFICATION_FIFO_SIZE, GFP_KERNEL),
++			0);
++	cl_hdmi.icc = icc_dev;
++	cl_usbc.icc = icc_dev;
++	list_add_tail(&cl_hdmi.node, &icc_dev->clients);
++	list_add_tail(&cl_usbc.node, &icc_dev->clients);
++
++	icc_test_queue(icc_dev, ICC_SERVICE_ID_HDMI, ICC_MSG_TYPE_NOTIF | 1);
++	icc_test_queue(icc_dev, ICC_SERVICE_ID_USBC, ICC_MSG_TYPE_NOTIF | 2);
++	icc_test_queue(icc_dev, ICC_SERVICE_ID_THERMAL, ICC_MSG_TYPE_NOTIF | 3);
++	icc_test_queue(icc_dev, ICC_SERVICE_ID_HDMI, ICC_MSG_TYPE_NOTIF | 4);
++	icc_notification_work_func(&icc_dev->notification_work);
++
++	KUNIT_EXPECT_EQ(test, hdmi.calls, 2);
++	KUNIT_EXPECT_EQ(test, hdmi.last_type, ICC_MSG_TYPE_NOTIF | 4);
++	KUNIT_EXPECT_EQ(test, usbc.calls, 1);
++	KUNIT_EXPECT_EQ(test, usbc.last_type, ICC_MSG_TYPE_NOTIF | 2);
++	KUNIT_EXPECT_TRUE(test, kfifo_is_empty(&icc_dev->fifo));
++
++	/* an unregistered client gets nothing more */
++	ps5_icc_client_release(&cl_hdmi);
++	icc_test_queue(icc_dev, ICC_SERVICE_ID_HDMI, ICC_MSG_TYPE_NOTIF | 5);
++	icc_notification_work_func(&icc_dev->notification_work);
++	KUNIT_EXPECT_EQ(test, hdmi.calls, 2);
++
++	kfifo_free(&icc_dev->fifo);
+ }
+ 
+ static struct kunit_case icc_test_cases[] = {
+@@ -130,6 +217,8 @@ static struct kunit_case icc_test_cases[] = {
+ 	KUNIT_CASE(icc_test_reply_check),
+ 	KUNIT_CASE(icc_test_checksum),
+ 	KUNIT_CASE(icc_test_query_args),
++	KUNIT_CASE(icc_test_children),
++	KUNIT_CASE(icc_test_dispatch),
+ 	{}
+ };
+ 
+diff --git a/drivers/ps5/usbc_dp.c b/drivers/ps5/usbc_dp.c
+index 0e554b4a7..aad80396c 100644
+--- a/drivers/ps5/usbc_dp.c
++++ b/drivers/ps5/usbc_dp.c
+@@ -10,6 +10,7 @@
+ #define MODULE_PARAM_PREFIX "usbc_dp."
+ #endif
+ 
++#include <linux/auxiliary_bus.h>
+ #include <linux/module.h>
+ #include <linux/delay.h>
+ #include <linux/notifier.h>
+@@ -18,6 +19,9 @@
+ #include <linux/unaligned.h>
+ #include <drm/display/drm_dp.h>
+ 
++/* The USB-C child's ICC handle once bound; display code calls in through exported functions. */
++static struct ps5_icc_client *usbc_icc;
++
+ #define PS5_USBC_PORT 0
+ #define USBC_MODE_NORMAL 5
+ 
+@@ -108,7 +112,7 @@ static int checked_query_data(u8 service, u16 command, const u8 *data,
+ 		memcpy(request->data, data, data_size);
+ 
+ 	/* Separate storage preserves the transaction ID assigned by icc_send(). */
+-	ret = icc_query(query, sizeof(query), buffer, ICC_MSG_MAX_SIZE);
++	ret = ps5_icc_query(READ_ONCE(usbc_icc), query, sizeof(query), buffer, ICC_MSG_MAX_SIZE);
+ 	if (!ret)
+ 		ret = check_reply(msg, request, reply_size);
+ 	if (!ret && reply_size)
+@@ -210,7 +214,7 @@ int ps5_usbc_dp_enable(void)
+ 
+ 	if (!enable)
+ 		return 0;
+-	if (!spcie_is_initialized())
++	if (!READ_ONCE(usbc_icc))
+ 		return -EPROBE_DEFER;
+ 	if (dp_lanes != 2 && dp_lanes != 4)
+ 		return -EINVAL;
+@@ -261,7 +265,7 @@ void ps5_usbc_dp_disable(void)
+ {
+ 	int ret;
+ 
+-	if (!enable || !saved_mode_valid || !spcie_is_initialized())
++	if (!enable || !saved_mode_valid || !READ_ONCE(usbc_icc))
+ 		return;
+ 	ret = usbc_query(ICC_CMD_USBC_SET_PDCON_OP_MODE, saved_mode, 0, NULL);
+ 	if (ret)
+@@ -297,19 +301,41 @@ void ps5_usbc_unregister_notifier(struct notifier_block *nb)
+ }
+ EXPORT_SYMBOL_GPL(ps5_usbc_unregister_notifier);
+ 
+-void ps5_usbc_notification_handler(struct icc_msg *msg)
++static void ps5_usbc_notify(void *priv, struct icc_msg *msg)
+ {
+ 	/* The notification layout is firmware-specific: re-query authoritative state. */
+ 	blocking_notifier_call_chain(&ps5_usbc_notifiers, 0, NULL);
+ }
+ 
+-static const struct ps5_spcie_client_ops ps5_usbc_client = {
+-	.notify = ps5_usbc_notification_handler,
++static int ps5_usbc_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
++{
++	struct ps5_icc_client *icc;
++
++	icc = devm_ps5_icc_client(adev, ps5_usbc_notify, NULL);
++	if (IS_ERR(icc))
++		return PTR_ERR(icc);
++	WRITE_ONCE(usbc_icc, icc);
++	return 0;
++}
++
++static const struct auxiliary_device_id ps5_usbc_ids[] = {
++	{ .name = "ps5_spcie.usbc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(auxiliary, ps5_usbc_ids);
++
++/* No remove: the display code holds no reference. */
++static struct auxiliary_driver ps5_usbc_driver = {
++	.name = "usbc",
++	.probe = ps5_usbc_probe,
++	.id_table = ps5_usbc_ids,
++	.driver.suppress_bind_attrs = true,
+ };
+ 
++/* Built in, registered before SPCIE probes, so the child binds as SPCIE adds it. */
+ static int __init ps5_usbc_dp_init(void)
+ {
+-	return ps5_spcie_register_client(PS5_SPCIE_CLIENT_USBC, &ps5_usbc_client);
++	return auxiliary_driver_register(&ps5_usbc_driver);
+ }
+ subsys_initcall(ps5_usbc_dp_init);
+ 
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index d9c80584a..e31764041 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -1359,7 +1359,7 @@ config RTC_DRV_PS5
+ 	help
+ 	  The PS5's real-time clock: the Salina seconds counter plus the
+ 	  correction Sony's system keeps in the console's registry, read
+-	  only. Registered as the Salina SPCIE device probes.
++	  only. Binds to the RTC child the Salina SPCIE device adds.
+ 
+ config RTC_DRV_WM831X
+ 	tristate "Wolfson Microelectronics WM831x RTC"
+diff --git a/drivers/rtc/ps5_rtc.c b/drivers/rtc/ps5_rtc.c
+index beade7312..679703e17 100644
+--- a/drivers/rtc/ps5_rtc.c
++++ b/drivers/rtc/ps5_rtc.c
+@@ -11,6 +11,7 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <linux/auxiliary_bus.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
+ #include <linux/ps5.h>
+@@ -52,15 +53,14 @@ static const u8 ps5_reg_head2[4] = { 0x31, 0x00, 0x70, 0x01 };
+ #define PS5_REG_LAYOUT_ID	0x01320001
+ 
+ struct ps5_rtc {
++	struct ps5_icc_client *icc;
+ 	s64 correction;
+ 	u32 last;
++	/* Set at shutdown: no more reads. */
++	bool stopped;
+ 	struct mutex lock;	/* protects the fields above */
+ };
+ 
+-/* RTC ops get the spcie device, whose drvdata is spcie's. */
+-static struct ps5_rtc *ps5_rtc;
+-static void *ps5_rtc_group;
+-
+ static int ps5_rtc_reg(u32 offset, u32 *value)
+ {
+ 	return spcie_pervasive0_4000_read(offset - SALINA_SYS_BASE, value);
+@@ -156,7 +156,7 @@ static bool ps5_reg_known(const u8 *image)
+ }
+ 
+ /* One fixed NVS chunk read; @packet is scratch. */
+-static int ps5_nvs_chunk(u8 *packet, unsigned int index, u8 *data)
++static int ps5_nvs_chunk(struct ps5_icc_client *icc, u8 *packet, unsigned int index, u8 *data)
+ {
+ 	struct icc_msg *msg;
+ 	int ret;
+@@ -166,7 +166,7 @@ static int ps5_nvs_chunk(u8 *packet, unsigned int index, u8 *data)
+ 	put_unaligned_le16(ps5_nvs_offsets[index], &msg->data[2]);
+ 	put_unaligned_le16(PS5_NVS_CHUNK, &msg->data[4]);
+ 
+-	ret = icc_exchange(packet);
++	ret = ps5_icc_exchange(icc, packet);
+ 	if (ret)
+ 		return ret;
+ 	if (msg->magic != ICC_MSG_MAGIC || msg->service_id != ICC_SERVICE_ID_NVS ||
+@@ -179,13 +179,13 @@ static int ps5_nvs_chunk(u8 *packet, unsigned int index, u8 *data)
+ 	return 0;
+ }
+ 
+-static int ps5_nvs_read_image(u8 *packet, u8 *image)
++static int ps5_nvs_read_image(struct ps5_icc_client *icc, u8 *packet, u8 *image)
+ {
+ 	unsigned int i;
+ 	int ret;
+ 
+ 	for (i = 0; i < PS5_NVS_CHUNKS; i++) {
+-		ret = ps5_nvs_chunk(packet, i, image + i * PS5_NVS_CHUNK);
++		ret = ps5_nvs_chunk(icc, packet, i, image + i * PS5_NVS_CHUNK);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -207,7 +207,7 @@ static int ps5_nvs_read_image(u8 *packet, u8 *image)
+ #define PS5_RTC_UNTESTED_MAX	(31 * 86400LL)
+ 
+ /* 0, or 1 for a correction read from an untested layout. */
+-static int ps5_rtc_read_correction(s64 *correction)
++static int ps5_rtc_read_correction(struct ps5_icc_client *icc, s64 *correction)
+ {
+ 	u8 *image, *packet;
+ 	int ret = -ENOMEM;
+@@ -216,7 +216,7 @@ static int ps5_rtc_read_correction(s64 *correction)
+ 	image = kzalloc(PS5_REG_IMAGE, GFP_KERNEL);
+ 	packet = kzalloc(ICC_MSG_MAX_SIZE, GFP_KERNEL);
+ 	if (image && packet)
+-		ret = ps5_nvs_read_image(packet, image);
++		ret = ps5_nvs_read_image(icc, packet, image);
+ 	if (!ret || ret == -EOPNOTSUPP)
+ 		value = (s64)get_unaligned_le64(image + PS5_REG_CORRECTION);
+ 	if (!ret) {
+@@ -232,15 +232,13 @@ static int ps5_rtc_read_correction(s64 *correction)
+ 
+ static int ps5_rtc_read_time(struct device *dev, struct rtc_time *tm)
+ {
+-	struct ps5_rtc *rtc = ps5_rtc;
++	struct ps5_rtc *rtc = dev_get_drvdata(dev);
+ 	u32 counter;
+ 	s64 utc;
+ 	int ret;
+ 
+-	if (!rtc || !spcie_is_initialized())
+-		return -ENODEV;
+ 	mutex_lock(&rtc->lock);
+-	ret = ps5_rtc_counter(&counter);
++	ret = rtc->stopped ? -ENODEV : ps5_rtc_counter(&counter);
+ 	/* The counter only moves forward; a step back means a bad read. */
+ 	if (!ret && counter < rtc->last)
+ 		ret = -EINVAL;
+@@ -258,36 +256,25 @@ static const struct rtc_class_ops ps5_rtc_ops = {
+ 	.read_time = ps5_rtc_read_time,
+ };
+ 
+-static void ps5_rtc_clear(void *data)
+-{
+-	ps5_rtc = NULL;
+-}
+-
+-/* Called by spcie once BARs and ICC are up; failure only means no RTC. */
+-int ps5_rtc_register(struct pci_dev *pdev)
++/* SPCIE adds the child once BARs and ICC are up; failure only means no RTC. */
++static int ps5_rtc_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
+ {
+-	struct device *dev = &pdev->dev;
++	struct device *dev = &adev->dev;
+ 	struct rtc_device *rtcdev;
+ 	struct ps5_rtc *rtc;
+-	void *group;
+ 	int ret;
+ 
+ 	/* Verified on base PS5 Salina/Salina2 (PCI revision 1) only. */
+-	if (pdev->revision != 1)
++	if (to_pci_dev(dev->parent)->revision != 1)
+ 		return -ENODEV;
+-	group = devres_open_group(dev, NULL, GFP_KERNEL);
+-	if (!group)
+-		return -ENOMEM;
+-	ret = -ENOMEM;
+ 	rtc = devm_kzalloc(dev, sizeof(*rtc), GFP_KERNEL);
+ 	if (!rtc)
+-		goto fail;
++		return -ENOMEM;
+ 	mutex_init(&rtc->lock);
+-	/* Runs after the RTC is unregistered, before @rtc is freed. */
+-	ret = devm_add_action(dev, ps5_rtc_clear, NULL);
+-	if (ret)
+-		goto fail;
+-	ret = ps5_rtc_read_correction(&rtc->correction);
++	rtc->icc = devm_ps5_icc_client(adev, NULL, NULL);
++	if (IS_ERR(rtc->icc))
++		return PTR_ERR(rtc->icc);
++	ret = ps5_rtc_read_correction(rtc->icc, &rtc->correction);
+ 	if (ret == -EOPNOTSUPP)
+ 		dev_notice(dev, "RTC not registered: registry format not recognised\n");
+ 	if (ret == 1) {
+@@ -295,49 +282,55 @@ int ps5_rtc_register(struct pci_dev *pdev)
+ 			   rtc->correction);
+ 		ret = 0;
+ 	}
+-	if (ret) {
+-		dev_err_probe(dev, ret, "RTC correction unavailable\n");
+-		goto fail;
+-	}
++	if (ret)
++		return dev_err_probe(dev, ret, "RTC correction unavailable\n");
+ 	ret = ps5_rtc_counter(&rtc->last);
+ 	if (!ret && !ps5_rtc_sane(rtc->last, rtc->correction))
+ 		ret = -ERANGE;
+-	if (ret) {
+-		dev_err_probe(dev, ret, "RTC counter or correction unusable\n");
+-		goto fail;
+-	}
++	if (ret)
++		return dev_err_probe(dev, ret, "RTC counter or correction unusable\n");
+ 	rtcdev = devm_rtc_allocate_device(dev);
+-	if (IS_ERR(rtcdev)) {
+-		ret = PTR_ERR(rtcdev);
+-		goto fail;
+-	}
++	if (IS_ERR(rtcdev))
++		return PTR_ERR(rtcdev);
+ 	rtcdev->ops = &ps5_rtc_ops;
+ 	rtcdev->range_min = PS5_RTC_MIN_UTC;
+ 	rtcdev->range_max = PS5_RTC_MAX_UTC;
+ 	clear_bit(RTC_FEATURE_ALARM, rtcdev->features);
+ 	clear_bit(RTC_FEATURE_UPDATE_INTERRUPT, rtcdev->features);
+-	ps5_rtc = rtc;
++	auxiliary_set_drvdata(adev, rtc);
+ 	ret = devm_rtc_register_device(rtcdev);
+ 	if (ret)
+-		goto fail;
+-	devres_close_group(dev, group);
+-	ps5_rtc_group = group;
++		return ret;
+ 	dev_info(dev, "RTC registered (read-only)\n");
+ 	dev_dbg(dev, "RTC correction %lld s\n", rtc->correction);
+ 	return 0;
+-
+-fail:
+-	devres_release_group(dev, group);
+-	return ret;
+ }
+ 
+-/* Called by spcie before it stops ICC; waits for any running read. */
+-void ps5_rtc_unregister(struct pci_dev *pdev)
++/* No reads once SPCIE heads for the final power command; waits for a running one. */
++static void ps5_rtc_shutdown(struct auxiliary_device *adev)
+ {
+-	void *group = ps5_rtc_group;
++	struct ps5_rtc *rtc = auxiliary_get_drvdata(adev);
+ 
+-	if (!group)
++	if (!rtc)
+ 		return;
+-	ps5_rtc_group = NULL;
+-	devres_release_group(&pdev->dev, group);
++	mutex_lock(&rtc->lock);
++	rtc->stopped = true;
++	mutex_unlock(&rtc->lock);
+ }
++
++static const struct auxiliary_device_id ps5_rtc_ids[] = {
++	{ .name = "ps5_spcie.rtc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(auxiliary, ps5_rtc_ids);
++
++static struct auxiliary_driver ps5_rtc_driver = {
++	.name = "rtc",
++	.probe = ps5_rtc_probe,
++	.shutdown = ps5_rtc_shutdown,
++	.id_table = ps5_rtc_ids,
++};
++module_auxiliary_driver(ps5_rtc_driver);
++
++MODULE_DESCRIPTION("PlayStation 5 real-time clock");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 32e4ab7f1..123240eb8 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -24,32 +24,6 @@ struct hdmi_drm_infoframe;
+ 
+ bool spcie_is_initialized(void);
+ 
+-/*
+- * Drivers that SPCIE calls back (ICC notifications, setup once the ICC
+- * transport is up, the last step of a suspend) register their callbacks
+- * here instead of SPCIE calling them by name, so that each of them and
+- * SPCIE can be a module. A client registers once, from its init.
+- */
+-enum ps5_spcie_client {
+-	PS5_SPCIE_CLIENT_HDMI,
+-	PS5_SPCIE_CLIENT_USBC,
+-	PS5_SPCIE_CLIENT_MP1,
+-	PS5_SPCIE_CLIENTS,
+-};
+-
+-struct ps5_spcie_client_ops {
+-	/* An ICC notification for the client's service, in process context. */
+-	void (*notify)(struct icc_msg *msg);
+-	/* Once the ICC transport is up, or at registration if it already is. */
+-	void (*setup)(void);
+-	/* The last step of icc_power_suspend(), with interrupts off. */
+-	void (*sleep_entry)(void);
+-};
+-
+-int ps5_spcie_register_client(enum ps5_spcie_client client,
+-			      const struct ps5_spcie_client_ops *ops);
+-void ps5_spcie_unregister_client(enum ps5_spcie_client client);
+-
+ /* The platform's power-off and restart, set by SPCIE once ICC is up. */
+ void ps5_set_power_handlers(void (*power_off)(void), void (*restart)(void));
+ bool ps5_started_by_kexec(void);
+@@ -60,13 +34,6 @@ u32 spcie_get_revision_id(void);
+ int spcie_bar2_180000_update_bits(u32 reg, u32 mask, u32 value);
+ int spcie_pervasive0_4000_read(u32 reg, u32 *value);
+ 
+-#if IS_ENABLED(CONFIG_RTC_DRV_PS5)
+-int ps5_rtc_register(struct pci_dev *pdev);
+-void ps5_rtc_unregister(struct pci_dev *pdev);
+-#else
+-static inline int ps5_rtc_register(struct pci_dev *pdev) { return -ENODEV; }
+-static inline void ps5_rtc_unregister(struct pci_dev *pdev) { }
+-#endif
+ 
+ void ps5_hdmi_system_resume(void);
+ void ps5_hdmi_init_video_config(void);
+@@ -141,11 +108,10 @@ int ps5_usbc_dp_get_state(struct ps5_usbc_state *state);
+ unsigned int ps5_usbc_dp_lane_count(void);
+ int ps5_usbc_register_notifier(struct notifier_block *nb);
+ void ps5_usbc_unregister_notifier(struct notifier_block *nb);
+-void ps5_usbc_notification_handler(struct icc_msg *msg);
+ void ps5_hdmi_set_connector(struct drm_connector *connector);
+ void ps5_hdmi_clear_connector(struct drm_connector *connector);
+ const struct drm_edid *ps5_hdmi_get_edid(struct drm_connector *connector);
+-void ps5_hdmi_notification_handler(struct icc_msg *msg);
++int ps5_hdmi_link_consumer(struct device *consumer);
+ void ps5_hdmi_set_hotplug_handler(void (*handler)(void *data), void *data);
+ void ps5_hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *msg),
+ 			      void *data);
+diff --git a/include/linux/ps5/icc.h b/include/linux/ps5/icc.h
+index 1cc1bd5f0..aa00c01b2 100644
+--- a/include/linux/ps5/icc.h
++++ b/include/linux/ps5/icc.h
+@@ -122,6 +122,11 @@ enum icc_service_id {
+ /* INDICATOR (9) */
+ #define ICC_CMD_INDICATOR_BUZZER		0x00
+ #define ICC_CMD_INDICATOR_LED_SET		0x20
++/*
++ * Reply result word (data[0..1]) seen when a beep follows a buzzer stop
++ * within about a millisecond (kdev-r03). Meaning inferred: indicator busy.
++ */
++#define ICC_INDICATOR_RESULT_BUSY		0x0910
+ 
+ /* FAN (0xa): the EMC runs the fan servo; there is no tachometer (CD-12) */
+ #define ICC_CMD_FAN_DUTY_GET			0x01
+@@ -175,7 +180,23 @@ enum icc_service_id {
+ #define ICC_USBC_RESULT_BUSY_0B			0x120b
+ #define ICC_USBC_RETRIES			10
+ 
+-int icc_query(u8 *query, size_t query_size, u8 *reply, size_t reply_size);
++struct auxiliary_device;
++struct device;
++
++/*
++ * A handle on the ICC transport. An SPCIE child gets one in its probe; a PCI
++ * function beside SPCIE gets one after spcie_link_consumer(). A NULL handle
++ * answers -ENODEV.
++ */
++struct ps5_icc_client;
++typedef void (*ps5_icc_notify_t)(void *priv, struct icc_msg *msg);
++
++struct ps5_icc_client *devm_ps5_icc_client(struct auxiliary_device *adev, ps5_icc_notify_t notify,
++					   void *priv);
++struct ps5_icc_client *devm_ps5_icc_consumer(struct device *consumer);
++
++int ps5_icc_query(struct ps5_icc_client *cl, u8 *query, size_t query_size,
++		  u8 *reply, size_t reply_size);
+ 
+ /**
+  * icc_msg_init() - start a request in an ICC_MSG_MAX_SIZE buffer
+@@ -200,9 +221,9 @@ static inline struct icc_msg *icc_msg_init(void *buf, u8 service, u16 cmd,
+ }
+ 
+ /* Send the request in @buf and receive the reply into the same buffer. */
+-static inline int icc_exchange(void *buf)
++static inline int ps5_icc_exchange(struct ps5_icc_client *cl, void *buf)
+ {
+-	return icc_query(buf, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE);
++	return ps5_icc_query(cl, buf, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE);
+ }
+ 
+ /* -EPROTO unless the reply carries at least @payload data bytes. */
+@@ -211,28 +232,14 @@ static inline int icc_reply_check(const struct icc_msg *msg, size_t payload)
+ 	return msg->length < sizeof(*msg) + payload ? -EPROTO : 0;
+ }
+ 
+-int icc_nvs_write(u32 partition, u16 offset, u16 length, const void *data);
+-int icc_nvs_read(u32 partition, u16 offset, u16 length, void *data);
+-
+-int icc_usbc_set_pdcon_op_mode(u8 port, u8 mode);
+-
+-int icc_configuration_set_cpu_info_bit(u8 *bit);
+-int icc_configuration_clear_cpu_info_bit(void);
+-
+-__noreturn void icc_power_suspend(int keep);
+-void __noreturn icc_power_shutdown(void);
+-void __noreturn icc_power_reboot(void);
+-
+-int icc_button_enable_notification(u8 type, u8 enable);
+-int icc_button_enable_all_notifications(u8 enable);
+-int icc_thermal_enable_notification(u8 enable);
++__noreturn void ps5_icc_power_suspend(struct ps5_icc_client *cl, int keep,
++				      void (*sleep_entry)(void));
+ 
+-int icc_device_power_control(u8 device, u8 state);
+-int icc_device_power_get(u8 device, u8 *state);
++int ps5_icc_device_power_control(struct ps5_icc_client *cl, u8 device, u8 state);
++int ps5_icc_device_power_get(struct ps5_icc_client *cl, u8 device, u8 *state);
+ 
+-int icc_indicator_set_led(const u8 setting[], size_t setting_size);
+-int icc_indicator_set_led_white(u8 level);
++int ps5_icc_indicator_set_led(struct ps5_icc_client *cl, const u8 setting[], size_t setting_size);
+ 
+-int icc_fan_change_servo_pattern(u8 pattern);
++int ps5_icc_fan_servo_pattern(struct ps5_icc_client *cl, u8 pattern);
+ 
+ #endif /* _LINUX_PS5_ICC_H */

@@ -90,3 +90,5 @@
 20-platform/ps5-settings-cleanup.patch                 # every PS5 parameter, device and sysfs file kept and documented or retired; MP1 client header; fan servo layout and table choice (WP-KNOBS)
 20-platform/ps5-host-bridge-windows.patch              # root bus gets the root ports' firmware windows instead of all address space; ps5.host_windows=0 off (WP-P4A, ROAD-070)
 30-salina/ps5-salina-poll-switch.patch                 # Salina xHCI on its MSI alone as under GameOS; xhci_hcd.salina_poll=1 brings the 1 ms poller back (WP-P4A, F-064/F-065)
+30-salina/ps5-device-model.patch                       # SPCIE parent with an auxiliary child per ICC client, ICC handles instead of singletons, HDMI device links (WP-KDEV)
+40-mp1/ps5-mp1-device.patch                            # MP1 binds to a ps5-mp1 platform device the platform code adds; /dev/mp1 and buzzer ioctls in uapi <linux/ps5.h> (WP-KDEV)
