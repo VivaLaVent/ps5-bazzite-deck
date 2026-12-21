@@ -24,7 +24,7 @@ mkdir -p "$REPO" "$CCACHE_DIR"
 REPO=$(cd "$REPO" && pwd)
 
 echo "==> 1. kernel source: $KERNEL_TAG + patches/series"
-git clone -q --branch "$KERNEL_TAG" --depth 1 "${LINUX_URL:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}" "$REPO/linux"
+git clone -q --branch "$KERNEL_TAG" --depth 1 "${LINUX_URL:-https://github.com/gregkh/linux.git}" "$REPO/linux"
 grep -o '^[^# ]*\.patch' "$PATCHES/series" | while read -r p; do
     git -C "$REPO/linux" apply "$PATCHES/$p" || { echo "FAIL: $p does not apply"; exit 1; }
 done

@@ -14,7 +14,7 @@ TAG=$(sed -n 's/^KERNEL_TAG=//p' "$K/build.sh")
 
 echo "==> sources: Linux $TAG and patches/series"
 [ -d "$W/linux" ] || git -c advice.detachedHead=false clone -q --depth 1 --branch "$TAG" \
-  "${LINUX_URL:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}" "$W/linux"
+  "${LINUX_URL:-https://github.com/gregkh/linux.git}" "$W/linux"
 git -C "$W/linux" checkout -q -f "$TAG"
 git -C "$W/linux" clean -qfdx
 for p in $(grep -o '^[^# ]*\.patch' "$K/patches/series"); do
