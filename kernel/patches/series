@@ -92,3 +92,4 @@
 30-salina/ps5-salina-poll-switch.patch                 # Salina xHCI on its MSI alone as under GameOS; xhci_hcd.salina_poll=1 brings the 1 ms poller back (WP-P4A, F-064/F-065)
 30-salina/ps5-device-model.patch                       # SPCIE parent with an auxiliary child per ICC client, ICC handles instead of singletons, HDMI device links (WP-KDEV)
 40-mp1/ps5-mp1-device.patch                            # MP1 binds to a ps5-mp1 platform device the platform code adds; /dev/mp1 and buzzer ioctls in uapi <linux/ps5.h> (WP-KDEV)
+20-platform/ps5-pro-platform.patch                     # ACPI compatibility on every PS5 model (Pro gets acpi_idle C1/C2); BAPM table by CPU as GameOS; Viola CG failure reason (WP-PROGPU)

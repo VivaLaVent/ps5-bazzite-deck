@@ -53,7 +53,7 @@ image/
 ## Loader, tools, tests
 
 - `loader/`: the official ps5-linux-loader with `loader/patches` (`pins.env` pins it).
-- `tools/`: what people run themselves (`ps5-report.sh`, `ps5-m2-install.sh`, `gpt-first-lba.py`; these stay single
+- `tools/`: what people run themselves (`ps5-report.sh`, `ps5-harvest.sh`, `ps5-m2-install.sh`, `gpt-first-lba.py`; these stay single
   files, since they are also run straight from GitHub), the release scripts, `audit-upstream.sh` and `shellcheck.sh`.
 - `tests/*.sh`: script tests, each runs on its own (`bash tests/<name>.sh`). `tests/props/`: property tests
   (`bash tests/props/run.sh`). The Tests workflow runs both and `tools/shellcheck.sh`; the Kernel check workflow

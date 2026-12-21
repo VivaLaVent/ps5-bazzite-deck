@@ -2,6 +2,9 @@
 
 Every pre-release needs one tester per row of the hardware table, and each of them runs the release checks. A result is
 `ps5-report`'s SUMMARY line plus pass or fail per check, posted in the pre-release's Discord thread.
+Testers on a Slim (revised) or a Pro also post the archive `sudo ps5-harvest` saves (about 2 minutes, read-only):
+it collects what is still unknown on those models (ACPI tables and CPU idle, BAPM and GPU clock gating, PCI
+windows, Salina xHCI interrupts, the RTC against network time, Wi-Fi and Bluetooth chips).
 
 ## Hardware
 

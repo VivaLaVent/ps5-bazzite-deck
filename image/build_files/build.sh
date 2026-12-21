@@ -62,6 +62,7 @@ cd /
 # --- the two tools that are also run straight from GitHub (their URLs stay), and upstream's pairing importer,
 #     fetched at build time by build_files/fetch-bt-sync.sh; the PS5 files themselves are in features/
 install -Dm755 "$CTX/deck/tools/ps5-report.sh" /usr/bin/ps5-report
+install -Dm755 "$CTX/deck/tools/ps5-harvest.sh" /usr/bin/ps5-harvest
 install -Dm755 "$CTX/deck/tools/ps5-m2-install.sh" /usr/bin/ps5-m2-install
 install -Dm755 "$CTX/build_files/ps5-bt-sync" /usr/bin/ps5-bt-sync
 # the release's loader, which ps5-bootc-sync keeps in the boot partition's ps5_autoloader folder (#77)
