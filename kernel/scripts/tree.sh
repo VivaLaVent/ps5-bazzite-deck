@@ -8,7 +8,7 @@ K=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 DIR=${1:?usage: tree.sh DIR}
 [ -e "$DIR" ] && { echo "$DIR already exists"; exit 1; }
 TAG=$(sed -n 's/^KERNEL_TAG=//p' "$K/build.sh")
-git -c advice.detachedHead=false clone -q --depth 1 --branch "$TAG" "${LINUX_URL:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}" "$DIR"
+git -c advice.detachedHead=false clone -q --depth 1 --branch "$TAG" "${LINUX_URL:-https://github.com/gregkh/linux.git}" "$DIR"
 id=(-c user.name=ps5-bazzite-deck -c user.email=ps5-bazzite-deck@users.noreply.github.com)
 git -C "$DIR" tag ps5-base
 grep -o '^[^# ]*\.patch' "$K/patches/series" | while read -r p; do

@@ -19,7 +19,7 @@ TAG=$(sed -n 's/^KERNEL_TAG=//p' "$B")
 [ -n "$TAG" ] || { echo "could not read KERNEL_TAG from $B"; exit 1; }
 
 echo "==> sources: Linux $TAG, base $BASE"
-[ -d "$W/linux" ] || git clone -q --depth 1 --branch "$TAG" "${LINUX_URL:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}" "$W/linux"
+[ -d "$W/linux" ] || git clone -q --depth 1 --branch "$TAG" "${LINUX_URL:-https://github.com/gregkh/linux.git}" "$W/linux"
 
 # assemble <name> <kernel dir>: Linux + patches/series, committed so the two trees can be compared. A kernel dir from
 # before rmux's base was split into the series applies his linux.patch first, without the files its build.sh excluded.

@@ -14,6 +14,7 @@ Pre-release on top of v3.5.16. Reuses v3.5.10's loader. Delta's #229 to #237 and
 - #237 `20-platform/ps5-pro-platform.patch`: the ACPI path on every model whose FADT and MADT match, BAPM table by CPU; `ps5-harvest`; `ps5-stage-firmware` and `ps5-wifi-repair` only with an IW620
 - #239 `30-salina/ps5-icc-transport.patch`, `ps5-icc-result.patch`: replies matched on service, command and ID; lost interrupts found while waiting; mailbox reset and resend (`spcie.icc_recovery`); non-zero results are errors
 - #229 `20-platform/ps5-ras-umc.patch`: corrected UMC records as one info line (`ps5.ras`); `ps5-report` lists machine checks, UMC counters and PCIe AER totals
+- The kernel source is cloned from github.com/gregkh/linux (the stable maintainer's mirror, same v7.3.9 tag object `a4f8e73`): git.kernel.org failed most downloads on 21 Dec with a broken pack
 - ps5-linux-patches `770c0a6` #99 (S3 wake path) reviewed, held with the other S3 work
 - Checked here: Kernel check on every PR's head with a run (CI): no checkpatch findings on new lines, no W=1 warnings, rmux's 118 files byte for byte, KUnit 42 of 42 on #239. #229 conflicted with the others in `series`: resolved here, all 94 patches apply on 7.3.9 (`d88db0afb`), property and script tests pass, Kernel check on the merged main. Tested by the author on an original PS5. Not run on a Slim or Pro
 
