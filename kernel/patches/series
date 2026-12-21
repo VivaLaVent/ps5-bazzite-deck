@@ -88,3 +88,5 @@
 40-mp1/ps5-mp1-transport.patch                         # MP1 hang latch after a 2 s timeout, transport lock apart from clock state, firmware time vs stalls, idle mailbox at kexec (WP-MP1)
 20-platform/ps5-kunit.patch                            # KUnit tests for TMR, identity, ICC, MP1 classes and budget, telemetry, BAPM (WP-KTEST)
 20-platform/ps5-settings-cleanup.patch                 # every PS5 parameter, device and sysfs file kept and documented or retired; MP1 client header; fan servo layout and table choice (WP-KNOBS)
+20-platform/ps5-host-bridge-windows.patch              # root bus gets the root ports' firmware windows instead of all address space; ps5.host_windows=0 off (WP-P4A, ROAD-070)
+30-salina/ps5-salina-poll-switch.patch                 # Salina xHCI on its MSI alone as under GameOS; xhci_hcd.salina_poll=1 brings the 1 ms poller back (WP-P4A, F-064/F-065)
