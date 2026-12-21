@@ -158,6 +158,13 @@ A new patch is a new line in `series` (in its folder) and a new commit in the sa
 every object our patches touch with `W=1`, the amdgpu module whole: no checkpatch error or warning, and no compiler
 warning in a file we change. The **Kernel check** workflow runs it on every pull request that touches `kernel/`.
 
+`bash kernel/scripts/kunit.sh [workdir]` assembles the same source and runs the PS5 KUnit tests
+(`drivers/ps5/.kunitconfig`: the TMR map, identity, the ICC codec, MP1 message classes and mailbox budget,
+telemetry decoding, DF profiles, BAPM tables) in an x86_64 QEMU guest, built with `W=1`; it needs
+`qemu-system-x86_64` and no console. A second run in the same workdir rebuilds only what changed. The Kernel check
+workflow runs it too. Logic that can be tested without a console gets a test in the file's `*_test.c`, built in with
+`CONFIG_PS5_KUNIT_TEST`.
+
 ## GitHub setup
 
 - Settings → Actions → General → Workflow permissions: *Read and write*.

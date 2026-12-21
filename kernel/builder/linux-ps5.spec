@@ -28,16 +28,6 @@ cp -a %{stagedir}/. %{buildroot}/
 
 %files
 /usr/lib/modules/%{kver}
-%if 0%{?legacy_etc}
-# Only for testing a kernel on an image whose kernel package still owned these (up to v3.5.12): replacing that
-# package must not remove them (kernel/build.sh LEGACY_ETC=1)
-%config(noreplace) /etc/modprobe.d/moal.conf
-%config(noreplace) /etc/modules-load.d/moal
-/etc/systemd/system/ps5-stage-firmware.service
-/etc/systemd/system/ps5-bt-quiet.service
-/etc/systemd/system/sysinit.target.wants/ps5-stage-firmware.service
-/etc/systemd/system/multi-user.target.wants/ps5-bt-quiet.service
-%endif
 
 %post
 depmod -a %{kver} || true

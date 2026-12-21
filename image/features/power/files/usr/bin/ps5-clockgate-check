@@ -11,16 +11,11 @@ import tempfile
 import time
 
 FAMILY = {'0x13fb':'Oberon','0x13fc':'Oberon','0x13db':'Oberon','0x13da':'Viola','0x13dc':'Viola'}
-PARAMS = ('ps5_gfx_clock_gating', 'ps5_gfx_clock_gating_extra_revisions',
-          'ps5_gfx_coarse_trial', 'ps5_gfx_family_trial')
+# The one switch; the kernel folds the retired trial selectors into it.
+PARAMS = ('ps5_gfx_clock_gating',)
 
 def gating_mode(params):
-    if params.get('ps5_gfx_clock_gating') == 'N':
-        return '0'
-    legacy = params.get('ps5_gfx_coarse_trial')
-    if legacy is not None:
-        return legacy
-    return '10' if params.get('ps5_gfx_clock_gating') == 'Y' else None
+    return {'N': '0', 'Y': '10'}.get(params.get('ps5_gfx_clock_gating'))
 ERRORS = re.compile(r'preharvest blocked|admission failed|harvest admission blocked|pre-write state invalid|ownership invalidated|RLC release failed|configuration failed|readback failed|verification failed|topology invalid|native offsets invalid|registration blocked|WGP verification failed|rollback unverified|ring .*timeout|GPU reset|SMU rejected|retry budget exhausted',re.I)
 EVENT = re.compile(r'Oberon GFX CG trial: (enable|disable) configuration verified; mode=(\d+)\b')
 
@@ -113,16 +108,8 @@ def status(device, params, journal, journal_ok, revision=None):
     viola=family=='Viola'
     mode=gating_mode(params)
     if mode=='0': return 'disabled by GFX clock-gating parameter'
-    extra_off = (params.get('ps5_gfx_clock_gating_extra_revisions') == 'N' or
-                 params.get('ps5_gfx_family_trial') == 'N')
-    if extra_off and not viola:
-        if device != '0x13fb' or (revision is not None and revision != '0x00'):
-            return 'disabled on additional non-Pro revisions'
-        if revision is None:
-            return 'unknown: PCI revision unavailable'
     if not journal_ok: return 'unknown: current-boot journal unavailable'
     if mode is None: return 'unknown: missing selector'
-    if mode!='10': return 'disabled: retired or invalid GFX selector'
     if 'PS5 GFX CG: unsafe state; fallback refused' in journal:
         return 'review required: unsafe state; fallback refused'
     if 'PS5 GFX CG: disabled for this boot; continuing without GFX gating' in journal:

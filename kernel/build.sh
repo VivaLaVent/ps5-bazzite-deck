@@ -6,8 +6,6 @@
 #   CCACHE_DIR  compiler cache kept between builds (default ~/.cache/ps5-kernel-ccache)
 #   PATCHES     a patches/ directory to build instead of this one (its series and mwifiex/)
 #   LOCALVERSION, RELEASE   the kernel's version suffix and the RPM release (default -viva, 1)
-#   LEGACY_ETC=1  also package the /etc files the kernel package carried up to v3.5.12, for testing this kernel on
-#                 an image from before then with rpm-ostree override replace
 #   LINUX_URL, MWIFIEX_URL, NXP_MWIFIEX_URL  where the sources are cloned from
 set -euo pipefail
 
@@ -58,18 +56,6 @@ grep -v '^#' "$PATCHES/mwifiex/series" | while read -r p; do
     esac
     git -C "$REPO/mwifiex" apply "$f" || { echo "FAIL: mwifiex $p does not apply"; exit 1; }
 done
-
-if [ "${LEGACY_ETC:-0}" = 1 ]; then
-    # what the image has there today, from image/features; modules-load.d/moal was never read (no .conf)
-    F=$SRC/../image/features L=$REPO/legacy-etc
-    install -Dm644 "$F/wifi/files/etc/modprobe.d/moal.conf" "$L/modprobe.d/moal.conf"
-    install -Dm644 /dev/null "$L/modules-load.d/moal" && echo moal > "$L/modules-load.d/moal"
-    install -Dm644 -t "$L/systemd/system" "$F/wifi/files/etc/systemd/system/ps5-stage-firmware.service" \
-        "$F/bluetooth/files/etc/systemd/system/ps5-bt-quiet.service"
-    mkdir -p "$L/systemd/system/sysinit.target.wants" "$L/systemd/system/multi-user.target.wants"
-    ln -s ../ps5-stage-firmware.service "$L/systemd/system/sysinit.target.wants/ps5-stage-firmware.service"
-    ln -s ../ps5-bt-quiet.service "$L/systemd/system/multi-user.target.wants/ps5-bt-quiet.service"
-fi
 
 echo "==> 4. compile and package (kernel/builder)"
 docker build -q -t ps5-kernel-builder "$SRC/builder" >/dev/null

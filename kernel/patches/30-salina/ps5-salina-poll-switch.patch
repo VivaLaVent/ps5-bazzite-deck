@@ -1,0 +1,124 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:35:49 +0000
+Subject: [PATCH] ps5: salina xhci: MSI only by default, poller as fallback
+
+The Salina xHCI ran a 1 ms software poller beside its MSI. GameOS runs
+the same controller on its MSI alone (F-064), and on Linux the MSI
+carries everything too (p4a-r01, original console): about 45,000
+interrupts a minute with a DualSense in use, Bluetooth input, sleep and
+PS-button wake all unchanged without the poller, while at idle the
+poller woke a CPU about 470 times a second and found nothing.
+
+The poller is now off by default. xhci_hcd.salina_poll=1 brings it back
+beside the MSI as a fallback, and the controller's debugfs directory
+gains ps5_salina_poller with how many polls ran and how many found
+events the interrupt had not handled yet.
+
+diff --git a/Documentation/ABI/testing/sysfs-module-ps5 b/Documentation/ABI/testing/sysfs-module-ps5
+index 0e3188e70..05761e5fa 100644
+--- a/Documentation/ABI/testing/sysfs-module-ps5
++++ b/Documentation/ABI/testing/sysfs-module-ps5
+@@ -26,6 +26,10 @@ Description:
+ 		  N stops ranking core 0 below cores 1-7 for the scheduler.
+ 		xhci_pci.ps5_ariel_lpm
+ 		  N turns Ariel USB3 link power management off.
++		xhci_hcd.salina_poll
++		  Y also polls the Salina xHCI event ring every 1 ms beside
++		  its MSI, the old behaviour, as a fallback. Default N: the
++		  MSI alone, as under GameOS.
+ 		btusb.ps5_tx_ep (0644)
+ 		  MediaTek Bluetooth bulk OUT endpoint (default 0x02).
+ 
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index 8ee89e37b..9ec88a8a3 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -7,7 +7,10 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/interrupt.h>
++#include <linux/debugfs.h>
+ #include <linux/device.h>
++#include <linux/moduleparam.h>
++#include <linux/seq_file.h>
+ #include <linux/pci.h>
+ #include <linux/types.h>
+ #include <linux/bitfield.h>
+@@ -39,10 +42,24 @@ struct salina_xhci_dev {
+ 
+ static struct salina_xhci_dev salina_xhci;
+ 
++/*
++ * The Salina xHCI's MSI carries every event, as under GameOS (F-064;
++ * p4a-r01: Bluetooth input, sleep and wake on the MSI alone, while the
++ * 1 ms poller found nothing in 28,000 idle polls a minute). The poller is
++ * kept as a fallback: salina_poll=1 runs it beside the MSI, and the
++ * controller's debugfs directory (usb/xhci/<bdf>/ps5_salina_poller) then
++ * counts how often a poll found events the interrupt had not handled yet.
++ */
++static bool salina_poll_enabled;
++module_param_named(salina_poll, salina_poll_enabled, bool, 0444);
++MODULE_PARM_DESC(salina_poll, "Also poll the PS5 Salina xHCI event ring every 1 ms (fallback; default: MSI only)");
++
+ struct salina_xhci_poller {
+ 	struct xhci_hcd *xhci;
+ 	struct delayed_work work;
+ 	bool running;
++	atomic64_t polls;	/* polls that read the event ring */
++	atomic64_t found;	/* of those, polls that found events */
+ };
+ 
+ static struct salina_xhci_poller salina_poll;
+@@ -523,8 +540,11 @@ static void salina_xhci_poll_fn(struct work_struct *w)
+ 		goto unlock;
+ 	}
+ 
+-	if (ring_has_event_pending(er))
++	atomic64_inc(&p->polls);
++	if (ring_has_event_pending(er)) {
++		atomic64_inc(&p->found);
+ 		xhci_handle_events(xhci, xhci->interrupters[0], false);
++	}
+ 
+ unlock:
+ 	spin_unlock_irqrestore(&xhci->lock, flags);
+@@ -535,8 +555,39 @@ static void salina_xhci_poll_fn(struct work_struct *w)
+ 				      msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
+ }
+ 
++static int salina_poller_show(struct seq_file *m, void *unused)
++{
++	seq_printf(m, "enabled: %d\nrunning: %d\npolls: %lld\nfound: %lld\n",
++		   salina_poll_enabled, READ_ONCE(salina_poll.running),
++		   atomic64_read(&salina_poll.polls),
++		   atomic64_read(&salina_poll.found));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(salina_poller);
++
++/* Removed with the controller's directory. */
++static void salina_poller_debugfs_init(struct xhci_hcd *xhci)
++{
++	struct dentry *d;
++
++	if (!xhci->debugfs_root)
++		return;
++	d = debugfs_lookup("ps5_salina_poller", xhci->debugfs_root);
++	if (d) {
++		dput(d);
++		return;
++	}
++	debugfs_create_file("ps5_salina_poller", 0444, xhci->debugfs_root, NULL,
++			    &salina_poller_fops);
++}
++
+ void salina_start_xhci_poller(struct xhci_hcd *xhci)
+ {
++	salina_poller_debugfs_init(xhci);
++
++	if (!salina_poll_enabled)
++		return;
++
+ 	if (READ_ONCE(salina_poll.running))
+ 		return;
+ 

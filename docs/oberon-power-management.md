@@ -111,10 +111,11 @@ gating for the boot and continue ordinary GPU initialization when rollback and
 RLC state are safe; uncertain hardware state remains an error.
 
 - `amdgpu.ps5_gfx_clock_gating=0`: disable PS5-specific GFX clock gating.
-- `amdgpu.ps5_gfx_clock_gating_extra_revisions=0`: disable it on additional
-  non-Pro revisions, retaining 13fb revision 0 and Viola.
-- The previous `ps5_gfx_coarse_trial=0` and `ps5_gfx_family_trial=0` options
-  remain compatible; either old or new opt-out takes precedence.
+  It is the one switch; set it on the console it should be off on.
+- The retired `ps5_gfx_clock_gating_extra_revisions=0`, `ps5_gfx_family_trial=0`
+  (off on every revision but the reference original) and
+  `ps5_gfx_coarse_trial=0` are still honoured for one release, with a warning,
+  and show up as `ps5_gfx_clock_gating` N.
 - SDMA MGCG is independent of both switches.
 
 No enabling arguments are required. Pro Universal Mode is not provided by the

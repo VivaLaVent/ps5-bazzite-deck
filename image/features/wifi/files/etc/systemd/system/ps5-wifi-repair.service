@@ -5,6 +5,8 @@ Before=NetworkManager-wait-online.service
 
 [Service]
 Type=oneshot
+# IW620 only: a console with MediaTek Wi-Fi has nothing to stage or repair
+ExecCondition=/bin/sh -c '. /usr/libexec/ps5/model.sh && ps5_has_iw620'
 ExecStart=/usr/bin/ps5-wifi-repair
 
 [Install]

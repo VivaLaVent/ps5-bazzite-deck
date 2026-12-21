@@ -1,0 +1,289 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:47:00 +0000
+Subject: [PATCH] ps5: MP1 bound to a platform device, uapi header for the PS5
+ ioctls
+
+MP1 has no bus to enumerate it: the PS5 platform code now adds a
+ps5-mp1 platform device on a PS5 only, and the MP1 driver binds to it
+instead of starting from its module init behind an identity check.
+/dev/mp1 and its hwmon sit under that device. Unbinding stays off:
+gpufreq, cpufreq and amdgpu call MP1 through exported functions.
+
+The /dev/mp1 and /dev/ps5_buzzer ioctls move to <linux/ps5.h> in uapi,
+names and numbers unchanged, so tools can include them instead of
+copying them. The S3 register address halves use upper_32_bits() and
+lower_32_bits().
+
+diff --git a/Documentation/ABI/testing/dev-ps5 b/Documentation/ABI/testing/dev-ps5
+index b4d6b1e7e..ffe3edde3 100644
+--- a/Documentation/ABI/testing/dev-ps5
++++ b/Documentation/ABI/testing/dev-ps5
+@@ -13,7 +13,8 @@ Description:
+ 		  MP1_QUERY_VDDCR_SOC_CLOCK nr 8.
+ 
+ 		struct mp1_query { __u32 arg; __u32 val; }: arg goes to the
+-		SMU, val is its reply. The numbers are fixed.
++		SMU, val is its reply. The numbers are fixed. Definitions:
++		<linux/ps5.h> (include/uapi/linux/ps5.h).
+ Users:		ps5-perf
+ 
+ What:		/dev/ps5_buzzer
+@@ -26,7 +27,8 @@ Description:
+ 		PS5_BUZZER_PLAY (2, struct ps5_buzzer_pattern: __u32 nsteps,
+ 		then nsteps packed { __u8 value; __u16 hold_ms; }, at most
+ 		1024), PS5_BUZZER_STOP (3). Also takes the same steps by
+-		write().
++		write(). Definitions: <linux/ps5.h>
++		(include/uapi/linux/ps5.h).
+ 
+ What:		/sys/class/misc/ps5_buzzer/beep
+ What:		/sys/class/misc/ps5_buzzer/stop
+diff --git a/arch/x86/platform/ps5/ps5.c b/arch/x86/platform/ps5/ps5.c
+index 9761ddb1e..5b9b0aec4 100644
+--- a/arch/x86/platform/ps5/ps5.c
++++ b/arch/x86/platform/ps5/ps5.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+ #include <linux/module.h>
++#include <linux/platform_device.h>
+ #include <linux/ps5.h>
+ #include <linux/ps5/bootparam.h>
+ 
+@@ -31,6 +32,18 @@ bool ps5_started_by_kexec(void)
+ }
+ EXPORT_SYMBOL_GPL(ps5_started_by_kexec);
+ 
++/* SoC functions no bus enumerates, for their drivers to bind to: MP1, the SMU mailbox. */
++static int __init ps5_platform_devices(void)
++{
++	struct platform_device *pdev;
++
++	if (!ps5_is_ps5())
++		return 0;
++	pdev = platform_device_register_simple("ps5-mp1", PLATFORM_DEVID_NONE, NULL, 0);
++	return PTR_ERR_OR_ZERO(pdev);
++}
++arch_initcall(ps5_platform_devices);
++
+ static __noreturn void ps5_power_command(void (*command)(void))
+ {
+ 	if (command)
+diff --git a/drivers/ps5/buzzer.c b/drivers/ps5/buzzer.c
+index 32f8c7d0d..9fe841adc 100644
+--- a/drivers/ps5/buzzer.c
++++ b/drivers/ps5/buzzer.c
+@@ -19,27 +19,6 @@
+ #include <linux/atomic.h>
+ #include <linux/ps5.h>
+ 
+-#define BUZZER_IOC_MAGIC	'B'
+-
+-#define PS5_BUZZ_SILENT		0
+-#define PS5_BUZZ_SHORT		1
+-#define PS5_BUZZ_ERROR		2
+-#define PS5_BUZZ_LONG		3
+-
+-struct ps5_buzzer_step {
+-	__u8  value;
+-	__u16 hold_ms;
+-} __attribute__((packed));
+-
+-struct ps5_buzzer_pattern {
+-	__u32 nsteps;
+-	struct ps5_buzzer_step steps[];
+-};
+-
+-#define PS5_BUZZER_BEEP		_IOW(BUZZER_IOC_MAGIC, 1, __u8)
+-#define PS5_BUZZER_PLAY		_IOW(BUZZER_IOC_MAGIC, 2, struct ps5_buzzer_pattern)
+-#define PS5_BUZZER_STOP		_IO(BUZZER_IOC_MAGIC, 3)
+-
+ #define MAX_PATTERN_STEPS	1024
+ 
+ /* The buzzer child's ICC handle while the driver is bound. */
+diff --git a/drivers/ps5/mp1/core.c b/drivers/ps5/mp1/core.c
+index a5a2a5fdf..d25f12c98 100644
+--- a/drivers/ps5/mp1/core.c
++++ b/drivers/ps5/mp1/core.c
+@@ -11,6 +11,7 @@
+ #include <linux/kernel.h>
+ #include <linux/miscdevice.h>
+ #include <linux/module.h>
++#include <linux/platform_device.h>
+ #include <linux/uaccess.h>
+ #include <linux/ps5.h>
+ #include <linux/ps5/model.h>
+@@ -18,32 +19,13 @@
+ 
+ #include "internal.h"
+ 
+-#define MP1_IOC_MAGIC		'M'
+-
+-#define MP1_BOOST_ENTER		_IO(MP1_IOC_MAGIC, 1)
+-#define MP1_BOOST_EXIT		_IO(MP1_IOC_MAGIC, 2)
+-
+-/*
+- * Read-only SMU queries, PS5 Pro with the Viola GPU firmware only.  arg is
+- * passed to the SMU, val receives its reply.
+- */
+-struct mp1_query {
+-	__u32 arg;
+-	__u32 val;
+-};
+-
+-#define MP1_GET_SMU_VERSION		_IOWR(MP1_IOC_MAGIC, 3, struct mp1_query)
+-#define MP1_QUERY_CORE_PSTATE		_IOWR(MP1_IOC_MAGIC, 4, struct mp1_query)
+-#define MP1_QUERY_ACTIVE_WGP		_IOWR(MP1_IOC_MAGIC, 6, struct mp1_query)
+-#define MP1_GET_GFX_FREQ		_IOWR(MP1_IOC_MAGIC, 7, struct mp1_query)
+-#define MP1_QUERY_VDDCR_SOC_CLOCK	_IOWR(MP1_IOC_MAGIC, 8, struct mp1_query)
+ /* Read gfx clock and temperature from hwmon. */
+ 
+ static int mp1_configure_s3_pwr_off_reg_addr_high(u64 addr)
+ {
+ 	struct mp1_msg msg = {};
+ 
+-	msg.arg = addr >> 32;
++	msg.arg = upper_32_bits(addr);
+ 	return mp1_send(&msg, PS5_SMC_MSG_CONFIGURE_S3_PWR_OFF_REGISTER_ADDRESS_HIGH);
+ }
+ 
+@@ -51,7 +33,7 @@ static int mp1_configure_s3_pwr_off_reg_addr_low(u64 addr)
+ {
+ 	struct mp1_msg msg = {};
+ 
+-	msg.arg = addr & 0xffffffff;
++	msg.arg = lower_32_bits(addr);
+ 	return mp1_send(&msg, PS5_SMC_MSG_CONFIGURE_S3_PWR_OFF_REGISTER_ADDRESS_LOW);
+ }
+ 
+@@ -201,19 +183,17 @@ static void mp1_publish_diagnostics(void)
+ 	mp1_transport_debugfs(mp1_debugfs_dir);
+ }
+ 
+-static int __init mp1_init(void)
++/* Only a PS5 has the ps5-mp1 device: no mailbox requests or BAPM MSR writes elsewhere. */
++static int mp1_probe(struct platform_device *pdev)
+ {
+ 	int ret;
+ 
+-	/* No mailbox requests or BAPM MSR writes anywhere but a PS5 */
+-	if (!ps5_is_ps5())
+-		return -ENODEV;
+-
+ 	mp1_transport_init(mp1_oberon_platform());
+ 	ret = mp1_universal_mode_exit();
+ 	mp1_clock_init(ret);
+ 	mp1_bapm_init();
+ 
++	mp1_misc_device.parent = &pdev->dev;
+ 	ret = misc_register(&mp1_misc_device);
+ 	if (ret) {
+ 		mp1_transport_exit();
+@@ -227,20 +207,30 @@ static int __init mp1_init(void)
+ 	return 0;
+ }
+ 
+-static void __exit mp1_exit(void)
++static void mp1_remove(struct platform_device *pdev)
+ {
+ 	mp1_transport_exit();
+ 	mp1_clock_exit();
+ 	debugfs_remove_recursive(mp1_debugfs_dir);
++	mp1_debugfs_dir = NULL;
+ 	mp1_telemetry_exit();
+ 	misc_deregister(&mp1_misc_device);
+ 	mp1_universal_mode_exit();
+ 	mp1_transport_unregister();
+ }
+ 
+-module_init(mp1_init);
+-module_exit(mp1_exit);
++/* No unbind: gpufreq, cpufreq and amdgpu call into MP1 through exported functions. */
++static struct platform_driver mp1_driver = {
++	.probe = mp1_probe,
++	.remove = mp1_remove,
++	.driver = {
++		.name = "ps5-mp1",
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(mp1_driver);
+ 
+ MODULE_AUTHOR("Andy Nguyen");
+ MODULE_DESCRIPTION("PlayStation 5 MP1 SMU driver");
+ MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:ps5-mp1");
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 123240eb8..261780624 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -12,6 +12,7 @@
+ #include <linux/ps5/ids.h>
+ #include <linux/ps5/model.h>
+ #include <linux/ps5/soc.h>
++#include <uapi/linux/ps5.h>
+ 
+ struct drm_connector;
+ struct drm_edid;
+diff --git a/include/uapi/linux/ps5.h b/include/uapi/linux/ps5.h
+new file mode 100644
+index 000000000..05d2300f3
+--- /dev/null
++++ b/include/uapi/linux/ps5.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
++/*
++ * PS5 device ioctls: /dev/mp1 (the SMU mailbox) and /dev/ps5_buzzer (the
++ * chassis buzzer). The names and numbers are the ones the drivers always
++ * used; this header only gives them one home.
++ */
++#ifndef _UAPI_LINUX_PS5_H
++#define _UAPI_LINUX_PS5_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++/* /dev/mp1 */
++#define PS5_MP1_IOC_MAGIC		'M'
++
++#define MP1_BOOST_ENTER			_IO(PS5_MP1_IOC_MAGIC, 1)
++#define MP1_BOOST_EXIT			_IO(PS5_MP1_IOC_MAGIC, 2)
++
++/*
++ * Read-only SMU queries, PS5 Pro with the Viola GPU firmware only. @arg is
++ * passed to the SMU, @val receives its reply.
++ */
++struct mp1_query {
++	__u32 arg;
++	__u32 val;
++};
++
++#define MP1_GET_SMU_VERSION		_IOWR(PS5_MP1_IOC_MAGIC, 3, struct mp1_query)
++#define MP1_QUERY_CORE_PSTATE		_IOWR(PS5_MP1_IOC_MAGIC, 4, struct mp1_query)
++#define MP1_QUERY_ACTIVE_WGP		_IOWR(PS5_MP1_IOC_MAGIC, 6, struct mp1_query)
++#define MP1_GET_GFX_FREQ		_IOWR(PS5_MP1_IOC_MAGIC, 7, struct mp1_query)
++#define MP1_QUERY_VDDCR_SOC_CLOCK	_IOWR(PS5_MP1_IOC_MAGIC, 8, struct mp1_query)
++
++/* /dev/ps5_buzzer: a level per step, held for hold_ms */
++#define PS5_BUZZER_IOC_MAGIC		'B'
++
++#define PS5_BUZZ_SILENT			0
++#define PS5_BUZZ_SHORT			1
++#define PS5_BUZZ_ERROR			2
++#define PS5_BUZZ_LONG			3
++
++struct ps5_buzzer_step {
++	__u8  value;
++	__u16 hold_ms;
++} __attribute__((packed));
++
++struct ps5_buzzer_pattern {
++	__u32 nsteps;
++	struct ps5_buzzer_step steps[];
++};
++
++#define PS5_BUZZER_BEEP			_IOW(PS5_BUZZER_IOC_MAGIC, 1, __u8)
++#define PS5_BUZZER_PLAY			_IOW(PS5_BUZZER_IOC_MAGIC, 2, struct ps5_buzzer_pattern)
++#define PS5_BUZZER_STOP			_IO(PS5_BUZZER_IOC_MAGIC, 3)
++
++#endif /* _UAPI_LINUX_PS5_H */

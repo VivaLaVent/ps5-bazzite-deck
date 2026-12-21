@@ -1,0 +1,2049 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:00:00 +0000
+Subject: [PATCH] ps5: settings and interface clean-up
+
+Tidy what the PS5 kernel shows to users and to other kernel code before
+the device model rewrite moves it (WP-KNOBS). Every PS5 parameter, device
+and sysfs file is now kept and documented, or retired.
+
+- ps5_mp1 does nothing but on a PS5: no mailbox requests or BAPM MSR
+  writes on other machines (about 300 failed requests in a QEMU guest).
+- The MP1 client API moves out of <linux/ps5.h> into
+  <linux/ps5/mp1_client.h>; mp1_boost_enter, mp1_set_sleep_entry,
+  mp1_set_pm1_addr and mp1_viola_enable_wgps become ps5_mp1_*.
+- mp1.oberon_adaptive_power and mp1.oberon_boost_target_c, which did
+  nothing, are removed (the image already strips them from the command
+  line).
+- amdgpu.ps5_gfx_clock_gating is the one GFX clock-gating switch. The
+  trial-era ps5_gfx_coarse_trial, ps5_gfx_family_trial and
+  ps5_gfx_clock_gating_extra_revisions are read from the command line for
+  one release with a warning and folded into it.
+- amdgpu.ps5_cu_unlock stays experimental and off by default, now only on
+  the console's own GPU; the probe-only values 1 and 4 are retired and the
+  comment that called 3 the default is fixed.
+- usbc_dp.pdcon_mode is retired; the port controller is always set to
+  NORMAL.
+- /dev/icc goes: its one ioctl, the fan servo pattern, had no user and is
+  now the ps5_fan sysfs file servo_pattern (0-3, as GameOS accepts).
+- The fan's servo table gets names for its layout (four pattern blocks of
+  per-zone duty ranges and PI controllers, then a trailer), Sony's stock
+  tables are chosen from one board and memory table instead of an if
+  ladder, the boot parameter read checks its mapping, and the table upload is
+  private to the fan driver.
+- Documentation/ABI: the fan, MP1 and buzzer sysfs files, /dev/mp1 and
+  /dev/ps5_buzzer, and every PS5 module parameter.
+- KUnit suite ps5_fan: servo layout, the stock tables read through it,
+  table choice for every board and memory, the quiet table an older
+  kernel left and its exact retail restore on the A and B boards, the fan
+  curve, slew and duty scaling.
+
+diff --git a/Documentation/ABI/testing/dev-ps5 b/Documentation/ABI/testing/dev-ps5
+new file mode 100644
+index 000000000..b4d6b1e7e
+--- /dev/null
++++ b/Documentation/ABI/testing/dev-ps5
+@@ -0,0 +1,38 @@
++What:		/dev/mp1
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		The PS5 MP1 (SMU) driver. ioctls, magic 'M' (0x4d):
++
++		- MP1_BOOST_ENTER, _IO nr 1 (0x4d01), and MP1_BOOST_EXIT,
++		  _IO nr 2 (0x4d02): the console's own CPU boost (PS5 Pro).
++		- _IOWR struct mp1_query, PS5 Pro (Viola GPU firmware) only:
++		  MP1_GET_SMU_VERSION nr 3, MP1_QUERY_CORE_PSTATE nr 4,
++		  MP1_QUERY_ACTIVE_WGP nr 6, MP1_GET_GFX_FREQ nr 7,
++		  MP1_QUERY_VDDCR_SOC_CLOCK nr 8.
++
++		struct mp1_query { __u32 arg; __u32 val; }: arg goes to the
++		SMU, val is its reply. The numbers are fixed.
++Users:		ps5-perf
++
++What:		/dev/ps5_buzzer
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		The console buzzer. ioctls, magic 'B': PS5_BUZZER_BEEP (1,
++		_IOW __u8 level: 0 silent, 1 short, 2 error, 3 long),
++		PS5_BUZZER_PLAY (2, struct ps5_buzzer_pattern: __u32 nsteps,
++		then nsteps packed { __u8 value; __u16 hold_ms; }, at most
++		1024), PS5_BUZZER_STOP (3). Also takes the same steps by
++		write().
++
++What:		/sys/class/misc/ps5_buzzer/beep
++What:		/sys/class/misc/ps5_buzzer/stop
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(WO) beep: one level, 0-3, as PS5_BUZZER_BEEP. stop: any
++		write stops a pattern that is playing.
+diff --git a/Documentation/ABI/testing/sysfs-driver-ps5-fan b/Documentation/ABI/testing/sysfs-driver-ps5-fan
+new file mode 100644
+index 000000000..8f465bed0
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-driver-ps5-fan
+@@ -0,0 +1,78 @@
++What:		/sys/class/hwmon/hwmonX/pwm1_enable
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(RW) Who drives the PS5 fan (hwmon device named "ps5_fan"):
++
++		=  ==========================================================
++		3  the console's own control (EMC servo, the default), aiming
++		   at ps5_fan.target
++		2  the kernel's curve, pwm1_auto_point*
++		1  manual, the duty written to pwm1
++		0  full speed
++		=  ==========================================================
++
++		At 90 °C on the MainSoC sensor the driver goes to full speed
++		whatever the mode, and on any fault back to mode 3.
++
++What:		/sys/class/hwmon/hwmonX/pwm1
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(RW) Fan duty, 0-255; the EMC's 0-1024 scaled. This is the
++		commanded duty, not a measured speed: the PS5 has no fan
++		tachometer. Writable in mode 1.
++
++What:		/sys/class/hwmon/hwmonX/temp[1-4]_input
++What:		/sys/class/hwmon/hwmonX/temp[1-4]_label
++What:		/sys/class/hwmon/hwmonX/temp[1-4]_fault
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(RO) The EMC's four thermal zones, in millidegrees: MainSoC,
++		Local1, Local2, Local3. Reads are cached for five seconds.
++
++What:		/sys/class/hwmon/hwmonX/pwm1_auto_point[1-8]_temp
++What:		/sys/class/hwmon/hwmonX/pwm1_auto_point[1-8]_pwm
++What:		/sys/class/hwmon/hwmonX/pwm1_auto_point1_temp_hyst
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(RW) The kernel curve used in mode 2: eight points of MainSoC
++		temperature (millidegrees, rising, at most 90000) and duty
++		(0-255, not falling, the last 255). The fan stops below
++		pwm1_auto_point1_temp_hyst and starts again at point 1. A
++		write that would leave the curve invalid is refused with
++		-EINVAL.
++
++What:		/sys/class/hwmon/hwmonX/curve_reset
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(WO) Writing 1 restores the default curve for this board.
++
++What:		/sys/class/hwmon/hwmonX/servo_pattern
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(WO) Selects which of the servo table's four parameter blocks
++		(0-3) the EMC runs in mode 3, as GameOS's
++		icc_fan_change_servo_pattern() does. What each pattern is for
++		is not yet known; the stock tables differ mostly in the
++		MainSoC target and the duty floor. Values above 3 are refused
++		with -EINVAL. Replaces the ioctl on /dev/icc.
++
++What:		/sys/module/ps5_fan/parameters/target
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(RO, boot) MainSoC target in °C for the console's own fan
++		control, 40 up to Sony's table value (default 80; 0 or a
++		value at or above Sony's keeps Sony's).
+diff --git a/Documentation/ABI/testing/sysfs-driver-ps5-mp1 b/Documentation/ABI/testing/sysfs-driver-ps5-mp1
+new file mode 100644
+index 000000000..1c3a7142d
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-driver-ps5-mp1
+@@ -0,0 +1,61 @@
++What:		/sys/class/hwmon/hwmonX/df_clock_profile
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(RO, root) On the "oberon_rails" hwmon device of the PS5 MP1
++		(SMU) driver: asks the SMU for the Data Fabric P-state and
++		its FCLK and UCLK profile, "state=N fclk=MHz uclk=MHz".
++		Refused with -EAGAIN while the clock owner is busy or within
++		the rate limit, -ENODATA when telemetry or clock ownership is
++		not in a known state. States other than 2 and 3 print
++		"profile=unqualified".
++
++What:		/sys/class/hwmon/hwmonX/df_clock_profile_cached
++What:		/sys/class/hwmon/hwmonX/df_fclk_profile_cached_mhz
++What:		/sys/class/hwmon/hwmonX/df_uclk_profile_cached_mhz
++What:		/sys/class/hwmon/hwmonX/df_clock_profile_context_cached
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(RO) The last df_clock_profile answer, never a new SMU
++		request: the whole line, FCLK alone, UCLK alone, and the
++		clock-owner context it was taken in. -ENODATA when no valid
++		answer is cached; a change of clock owner invalidates it.
++
++What:		/sys/class/hwmon/hwmonX/telemetry_peak_raw
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(RO, root) Max-hold GFX rail registers of the SMU telemetry
++		report as raw IEEE-754 binary32 words in hex. Units and reset
++		epoch are not qualified; for diagnostics only. Not on the
++		PS5 Pro.
++
++What:		/sys/module/mp1/parameters/oberon_supported
++What:		/sys/module/mp1/parameters/oberon_power_tuning_supported
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(RO) Y when the checked clock owner is active (and not hung
++		or faulted), and when the rail-qualified adjustable graphics
++		allowance is available. Capabilities, not switches. Under
++		/sys/module/ps5_mp1/ when the driver is a module.
++
++What:		/sys/module/mp1/parameters/oberon_graphics_limit_mw
++What:		/sys/module/mp1/parameters/oberon_graphics_max_mw
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		The graphics power allowance. oberon_graphics_limit_mw (RO)
++		is the ceiling on this board: 173000 (Sony's stock) until
++		rail telemetry qualifies, then 225000. Above 173000 is
++		experimental and not physically qualified (ROAD-019).
++		oberon_graphics_max_mw (RW) is the allowance asked for,
++		60000 up to the ceiling, default 173000.
++
++Users:		oberon-power-settings, ps5-perf
+diff --git a/Documentation/ABI/testing/sysfs-module-ps5 b/Documentation/ABI/testing/sysfs-module-ps5
+new file mode 100644
+index 000000000..f4ee6562c
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-module-ps5
+@@ -0,0 +1,90 @@
++What:		/sys/module/*/parameters/ (PS5 parameters)
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		Every module parameter the PS5 kernel adds, by module. On the
++		kernel command line built-in parameters are written
++		module.name=value, with the module names below; ps5_ drivers
++		built in keep their older prefixes (mp1., hdmi., spcie.,
++		usbc_dp.). Unless stated, a parameter is read at boot (0444).
++		The PS5 convention: a feature is on in the kernel and its
++		parameter turns it off.
++
++		Platform:
++
++		ps5.pcie_policy (early, no sysfs file)
++		  N leaves No Snoop, ASPM and secondary bus reset on PS5
++		  devices to Linux's defaults (DEC-PCIE). Default Y.
++		processor.ps5_c2
++		  N registers the _CST C2 (core power-gating) state disabled.
++		ps5_cpufreq.core_rank
++		  N stops ranking core 0 below cores 1-7 for the scheduler.
++		xhci_pci.ps5_ariel_lpm
++		  N turns Ariel USB3 link power management off.
++		btusb.ps5_tx_ep (0644)
++		  MediaTek Bluetooth bulk OUT endpoint (default 0x02).
++
++		amdgpu:
++
++		amdgpu.ps5_gfx_clock_gating
++		  N turns GFX clock gating off. Replaces ps5_gfx_coarse_trial,
++		  ps5_gfx_family_trial and
++		  ps5_gfx_clock_gating_extra_revisions, which are still read
++		  from the command line for one release, with a warning.
++		amdgpu.ps5_cu_unlock
++		  Experimental, off by default: 2 unlocks the harvested CUs of
++		  SE0/SH0, 3 of every SE/SH. Rendering correctness and
++		  endurance are not qualified. 1 and 4 (probe) are retired.
++		amdgpu.ps5_smu, amdgpu.ps5_viola_fw
++		  PS5 Pro: 0 turns off the Viola SMU backend, or the Viola GPU
++		  firmware (back to Cyan Skillfish's).
++		amdgpu.ps5_scanout_segment
++		  MiB of VRAM that framebuffer pins may always clear for
++		  themselves (default 256; 0 off).
++		amdgpu.ps5_underflow_recovery (0644)
++		  Display off and on again after a modeset that underflows:
++		  0 off, 1 when it underflows again (default), 2 at once.
++		amdgpu.ps5_dentist_kick (0644)
++		  Completes a pending display clock divider change first,
++		  against black-screen boots (default Y).
++		amdgpu.force_1080p
++		  1 offers only 1080p60.
++
++		Drivers:
++
++		ps5_fan.target
++		  See sysfs-driver-ps5-fan.
++		ps5_gpufreq.temp_limit (0644)
++		  GPU thermal regulation target, 50-95 °C (default 85).
++		ps5_cec.one_touch_play
++		  N stops turning the TV on and to the console at boot.
++		spcie.wake_beep, spcie.sleep_led (0644)
++		  Beep on wake; orange light while asleep.
++		hdmi.* (13 parameters, 0644 unless noted)
++		  verde_hdcp, flava3_hdcp, rgb_range, verde_infoframes,
++		  verde_deep_colour (0444), verde_frl (0444), frl_4k120,
++		  verde_vrr (0444), vrr (0444), audio_channels, range_clock,
++		  verde_1440p_high, tmds_khz: see each parameter's
++		  description (modinfo ps5_hdmi). Under review in
++		  WP-HDMI-AUDIT.
++		usbc_dp.enable
++		  Y prepares the USB-C port for DisplayPort; resets any USB
++		  device on the port. Default N.
++		usbc_dp.dp_lanes, usbc_dp.aux, usbc_dp.hpd,
++		usbc_dp.probe_without_hpd
++		  USB-C DisplayPort bring-up settings, to be settled by
++		  WP-USBC. pdcon_mode is retired (always NORMAL).
++		mp1.hang_latch (0644)
++		  N retries every MP1 request after a 2 s timeout instead of
++		  stopping (default Y).
++		mp1.mbox_budget (0644)
++		  MP1 clock transactions a second before discretionary CPU
++		  clock requests wait (default 200; 0 no limit).
++		mp1.oberon_mbox_stats
++		  Y adds mailbox statistics in debugfs.
++		mp1.ps5_bapm_set
++		  PS5 Pro: BAPM parameter set, 0 auto, 1-3.
++		mp1.oberon_*
++		  See sysfs-driver-ps5-mp1. oberon_adaptive_power and
++		  oberon_boost_target_c, which did nothing, are gone.
+diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
+index ebeb9db83..8186611e0 100644
+--- a/drivers/cpufreq/ps5-cpufreq.c
++++ b/drivers/cpufreq/ps5-cpufreq.c
+@@ -6,6 +6,7 @@
+ #include <linux/module.h>
+ #include <linux/pci.h>
+ #include <linux/ps5.h>
++#include <linux/ps5/mp1_client.h>
+ #include <linux/ps5/mp1.h>
+ #include <linux/kernel_stat.h>
+ #include <linux/ktime.h>
+@@ -369,7 +370,7 @@ static int ps5_cpufreq_target_index(struct cpufreq_policy *policy,
+ 	if (ps5_mp1_clock_active())
+ 		return ps5_mp1_clock_set_cpu(pstate);
+ 	if (pstate == 0xff)
+-		return mp1_boost_enter(PS5_CPU_MHZ_FLOOR, PS5_CPU_MHZ_CEIL,
++		return ps5_mp1_boost_enter(PS5_CPU_MHZ_FLOOR, PS5_CPU_MHZ_CEIL,
+ 					PS5_GPU_MHZ_FLOOR, PS5_GPU_MHZ_CEIL);
+ 
+ 	return ps5_cpufreq_set_pstate(pstate);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.c
+index c2f08ad57..0d010db03 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.c
+@@ -26,6 +26,7 @@
+ #include <linux/module.h>
+ #ifdef CONFIG_X86_PS5
+ #include <linux/ps5.h>
++#include <linux/ps5/mp1_client.h>
+ #endif
+ 
+ #include "amdgpu.h"
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+index f7f06e8ae..52a73ab83 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -26,6 +26,7 @@
+ #include <linux/firmware.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#include <linux/ps5/mp1_client.h>
+ #include "amdgpu.h"
+ #include "amdgpu_gfx.h"
+ #include "amdgpu_psp.h"
+@@ -5908,7 +5909,7 @@ static int gfx_v10_0_viola_harvest(struct amdgpu_device *adev)
+ 
+ static int gfx_v10_0_viola_prepare(struct amdgpu_device *adev)
+ {
+-	int r = mp1_viola_enable_wgps();
++	int r = ps5_mp1_viola_enable_wgps();
+ 
+ 	if (r) {
+ 		dev_err(adev->dev, "Viola WGP verification failed %d\n", r);
+@@ -11191,20 +11192,65 @@ static u32 gfx_v10_0_get_cu_active_bitmap_per_sh(struct amdgpu_device *adev)
+ 	return cu_active_bitmap;
+ }
+ 
+-/* PS5 harvested-CU unlock.
+- *   0 = disabled
+- *   1 = probe only (write then restore, log values)
++/*
++ * PS5 harvested-CU unlock, experimental and off by default: rendering
++ * correctness and endurance with the extra CUs are not qualified.
++ *   0 = off (default)
+  *   2 = unlock SE0/SH0 only
+- *   3 = unlock all SE/SH (default)
+- *   4 = probe only, all SE/SH
+- * Override on the kernel command line, e.g.:
+- *   amdgpu.ps5_cu_unlock=0   (disable)
+- *   amdgpu.ps5_cu_unlock=1   (probe)
++ *   3 = unlock every SE/SH
++ * The probe-only values 1 and 4 are retired and leave the unlock off.
+  */
+-static int ps5_cu_unlock = 0;
++#define PS5_CU_UNLOCK_SE0_SH0	2
++#define PS5_CU_UNLOCK_ALL	3
++static int ps5_cu_unlock;
+ module_param(ps5_cu_unlock, int, 0444);
+ MODULE_PARM_DESC(ps5_cu_unlock,
+-	"PS5 harvested-CU unlock (0=off (default), 1=probe, 2=SE0/SH0, 3=all, 4=probe-all)");
++	"PS5 harvested-CU unlock, experimental (0=off (default), 2=SE0/SH0, 3=all)");
++
++/*
++ * Clear the harvest bits and enable every WGP. CC alone updates enumeration
++ * but SPI still dispatches only to enabled WGPs; both writes are required
++ * (verified empirically on BC-250). Called with grbm_idx_mutex held.
++ */
++static void gfx_v10_0_ps5_cu_unlock(struct amdgpu_device *adev)
++{
++	u32 ps5_wgp_mask = amdgpu_ps5_viola_fw(adev) ? 0xff : 0x1f;
++	u32 ps5_cc_orig, ps5_cc_after, ps5_spi_orig, ps5_spi_after;
++	int ps5_se, ps5_sh;
++
++	if (!ps5_cu_unlock || !amdgpu_ps5_gpu(adev))
++		return;
++	if (ps5_cu_unlock != PS5_CU_UNLOCK_SE0_SH0 && ps5_cu_unlock != PS5_CU_UNLOCK_ALL) {
++		dev_warn(adev->dev, "ps5_cu_unlock=%d is not 2 or 3; unlock off\n", ps5_cu_unlock);
++		return;
++	}
++
++	for (ps5_se = 0; ps5_se < adev->gfx.config.max_shader_engines; ps5_se++) {
++		for (ps5_sh = 0; ps5_sh < adev->gfx.config.max_sh_per_se; ps5_sh++) {
++			if (ps5_cu_unlock == PS5_CU_UNLOCK_SE0_SH0 && (ps5_se > 0 || ps5_sh > 0))
++				continue;
++			gfx_v10_0_select_se_sh(adev, ps5_se, ps5_sh, 0xffffffff, 0);
++			ps5_cc_orig = RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG);
++			if (amdgpu_ps5_viola_fw(adev))
++				/* Clear harvest bits for WGP0-7 only; WGP8-15 do not exist. */
++				WREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG,
++					     ps5_cc_orig & ~(ps5_wgp_mask <<
++							 CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS__SHIFT));
++			else
++				WREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG, 0);
++			ps5_cc_after = RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG);
++			ps5_spi_orig = RREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK);
++			WREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK, ps5_wgp_mask);
++			ps5_spi_after = RREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK);
++			WREG32_SOC15(GC, 0, mmRLC_PG_ALWAYS_ON_WGP_MASK, ps5_wgp_mask);
++			dev_info(adev->dev,
++				 "ps5-%dcu-enable: mode=%d se=%d sh=%d CC=0x%08x->0x%08x SPI=0x%08x->0x%08x\n",
++				 amdgpu_ps5_viola_fw(adev) ? 64 : 40, ps5_cu_unlock, ps5_se, ps5_sh,
++				 ps5_cc_orig, ps5_cc_after, ps5_spi_orig, ps5_spi_after);
++		}
++	}
++	gfx_v10_0_select_se_sh(adev, 0xffffffff, 0xffffffff, 0xffffffff, 0);
++}
+ 
+ static int gfx_v10_0_get_cu_info(struct amdgpu_device *adev,
+ 				 struct amdgpu_cu_info *cu_info)
+@@ -11219,51 +11265,7 @@ static int gfx_v10_0_get_cu_info(struct amdgpu_device *adev,
+ 	amdgpu_gfx_parse_disable_cu(adev, disable_masks, 4, 2);
+ 
+ 	mutex_lock(&adev->grbm_idx_mutex);
+-	/* PS5: unlock harvested CUs. CC alone updates enumeration but SPI
+-	 * still dispatches only to enabled WGPs; both writes are required
+-	 * (verified empirically on BC-250). */
+-	if (ps5_cu_unlock > 0) {
+-		int ps5_se, ps5_sh;
+-		u32 ps5_wgp_mask = amdgpu_ps5_viola_fw(adev) ? 0xff : 0x1f;
+-		for (ps5_se = 0; ps5_se < adev->gfx.config.max_shader_engines; ps5_se++) {
+-			for (ps5_sh = 0; ps5_sh < adev->gfx.config.max_sh_per_se; ps5_sh++) {
+-				u32 ps5_cc_orig, ps5_cc_after, ps5_spi_orig, ps5_spi_after;
+-				if (ps5_cu_unlock == 2 && (ps5_se > 0 || ps5_sh > 0))
+-					continue;
+-				gfx_v10_0_select_se_sh(adev, ps5_se, ps5_sh, 0xffffffff, 0);
+-				ps5_cc_orig = RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG);
+-				if (amdgpu_ps5_viola_fw(adev))
+-					/* Clear harvest bits for WGP0-7 only; WGP8-15 do not exist. */
+-					WREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG,
+-						     ps5_cc_orig & ~(ps5_wgp_mask <<
+-								     CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS__SHIFT));
+-				else
+-					WREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG, 0);
+-				ps5_cc_after = RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG);
+-				ps5_spi_orig = RREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK);
+-				WREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK, ps5_wgp_mask);
+-				ps5_spi_after = RREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK);
+-				WREG32_SOC15(GC, 0, mmRLC_PG_ALWAYS_ON_WGP_MASK, ps5_wgp_mask);
+-				if (ps5_cu_unlock == 1 || ps5_cu_unlock == 4) {
+-					WREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG, ps5_cc_orig);
+-					WREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK, ps5_spi_orig);
+-					dev_info(adev->dev,
+-						"ps5-40cu-probe: se=%d sh=%d CC=0x%08x->0x%08x SPI=0x%08x->0x%08x (restored)",
+-						ps5_se, ps5_sh,
+-						ps5_cc_orig, ps5_cc_after,
+-						ps5_spi_orig, ps5_spi_after);
+-				} else {
+-					dev_info(adev->dev,
+-						"ps5-%dcu-enable: mode=%d se=%d sh=%d CC=0x%08x->0x%08x SPI=0x%08x->0x%08x",
+-						amdgpu_ps5_viola_fw(adev) ? 64 : 40,
+-						ps5_cu_unlock, ps5_se, ps5_sh,
+-						ps5_cc_orig, ps5_cc_after,
+-						ps5_spi_orig, ps5_spi_after);
+-				}
+-			}
+-		}
+-		gfx_v10_0_select_se_sh(adev, 0xffffffff, 0xffffffff, 0xffffffff, 0);
+-	}
++	gfx_v10_0_ps5_cu_unlock(adev);
+ 	for (i = 0; i < adev->gfx.config.max_shader_engines; i++) {
+ 		for (j = 0; j < adev->gfx.config.max_sh_per_se; j++) {
+ 			bitmap = i * adev->gfx.config.max_sh_per_se + j;
+diff --git a/drivers/gpu/drm/amd/amdgpu/nv.c b/drivers/gpu/drm/amd/amdgpu/nv.c
+index c6a604a01..d25ecb437 100644
+--- a/drivers/gpu/drm/amd/amdgpu/nv.c
++++ b/drivers/gpu/drm/amd/amdgpu/nv.c
+@@ -73,25 +73,55 @@ static const struct amd_ip_funcs nv_common_ip_funcs;
+ static bool ps5_gfx_clock_gating = true;
+ module_param(ps5_gfx_clock_gating, bool, 0444);
+ MODULE_PARM_DESC(ps5_gfx_clock_gating,
+-	"Enable PS5-specific GFX clock gating (default on)");
++	"GFX clock gating on the PS5 (default on; N turns it off)");
+ 
+-static bool ps5_gfx_clock_gating_extra_revisions = true;
+-module_param(ps5_gfx_clock_gating_extra_revisions, bool, 0444);
+-MODULE_PARM_DESC(ps5_gfx_clock_gating_extra_revisions,
+-	"Enable GFX clock gating on additional non-Pro PS5 revisions (default on)");
++/*
++ * Deprecated trial-era selectors, accepted on the command line for one release
++ * and folded into ps5_gfx_clock_gating when the GPU is set up: a coarse
++ * selector other than 10 turns gating off, a family or extra-revisions
++ * opt-out turns it off on every revision but the reference original.
++ */
++static bool ps5_gfx_cg_legacy_off, ps5_gfx_cg_legacy_extra_off;
++
++static int ps5_gfx_cg_coarse_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int mode;
++	int ret = kstrtouint(val, 0, &mode);
+ 
+-/* Legacy selectors remain opt-outs; either old or new disable wins. */
+-static unsigned int ps5_gfx_coarse_trial = 10;
+-module_param(ps5_gfx_coarse_trial, uint, 0444);
+-MODULE_PARM_DESC(ps5_gfx_coarse_trial,
+-	"Legacy PS5 GFX clock-gating selector: 0=off, 10=full (default); other values disabled");
++	if (ret)
++		return ret;
++	pr_warn("amdgpu: %s is deprecated, use amdgpu.ps5_gfx_clock_gating\n", kp->name);
++	ps5_gfx_cg_legacy_off = mode != 10;
++	return 0;
++}
+ 
+-/* Honor an existing family opt-out on unqualified non-Pro revisions. */
+-static bool ps5_gfx_family_trial = true;
+-module_param(ps5_gfx_family_trial, bool, 0444);
+-MODULE_PARM_DESC(ps5_gfx_family_trial,
+-	"Legacy opt-out of PS5 GFX clock gating on additional non-Pro revisions (default on)");
++static int ps5_gfx_cg_extra_set(const char *val, const struct kernel_param *kp)
++{
++	bool on;
++	int ret = kstrtobool(val, &on);
+ 
++	if (ret)
++		return ret;
++	pr_warn("amdgpu: %s is deprecated, use amdgpu.ps5_gfx_clock_gating\n", kp->name);
++	if (!on)
++		ps5_gfx_cg_legacy_extra_off = true;
++	return 0;
++}
++
++static const struct kernel_param_ops ps5_gfx_cg_coarse_ops = { .set = ps5_gfx_cg_coarse_set };
++static const struct kernel_param_ops ps5_gfx_cg_extra_ops = { .set = ps5_gfx_cg_extra_set };
++module_param_cb(ps5_gfx_coarse_trial, &ps5_gfx_cg_coarse_ops, NULL, 0);
++module_param_cb(ps5_gfx_family_trial, &ps5_gfx_cg_extra_ops, NULL, 0);
++module_param_cb(ps5_gfx_clock_gating_extra_revisions, &ps5_gfx_cg_extra_ops, NULL, 0);
++
++/* The one switch the rest of the driver and userspace read. */
++static bool ps5_gfx_cg_enabled(struct amdgpu_device *adev)
++{
++	if (ps5_gfx_cg_legacy_off ||
++	    (ps5_gfx_cg_legacy_extra_off && amdgpu_is_oberon(adev) && !amdgpu_ps5_reference(adev)))
++		ps5_gfx_clock_gating = false;
++	return ps5_gfx_clock_gating;
++}
+ #endif
+ 
+ 
+@@ -871,22 +901,17 @@ static int nv_common_early_init(struct amdgpu_ip_block *ip_block)
+ 		    amdgpu_ip_version(adev, SDMA0_HWIP, 0) == IP_VERSION(5, 0, 1)) {
+ 			adev->cg_flags |= AMD_CG_SUPPORT_SDMA_MGCG;
+ 			dev_info(adev->dev, "Oberon SDMA MGCG requested (subject to cg_mask)\n");
+-			if (ps5_gfx_clock_gating && ps5_gfx_coarse_trial == 10 &&
+-			    (amdgpu_ps5_reference(adev) ||
+-			     (ps5_gfx_clock_gating_extra_revisions &&
+-			      ps5_gfx_family_trial))) {
++			if (ps5_gfx_cg_enabled(adev)) {
+ 				if ((amdgpu_cg_mask & AMDGPU_OBERON_CG_3D) == AMDGPU_OBERON_CG_3D) {
+ 					adev->cg_flags |= AMDGPU_OBERON_CG_3D;
+ 					adev->gfx.rlc.oberon_cg_enabled = true;
+ 					dev_info(adev->dev, "Oberon GFX CG trial requested: mode=10\n");
+ 				} else
+ 					dev_warn(adev->dev, "Oberon GFX CG: incomplete cg_mask; disabled\n");
+-			} else if (ps5_gfx_coarse_trial && ps5_gfx_coarse_trial != 10) {
+-				dev_warn(adev->dev, "Oberon GFX CG: retired development selector; disabled\n");
+ 			}
+ 		} else if (amdgpu_ps5_viola_cg_compatible(adev) && !adev->no_hw_access &&
+ 			   !amdgpu_sriov_vf(adev) &&
+-			   ps5_gfx_clock_gating && ps5_gfx_coarse_trial == 10 &&
++			   ps5_gfx_cg_enabled(adev) &&
+ 			   (amdgpu_cg_mask & AMDGPU_VIOLA_CG) == AMDGPU_VIOLA_CG) {
+ 			adev->cg_flags |= AMDGPU_VIOLA_CG;
+ 			adev->gfx.rlc.oberon_cg_enabled = true;
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index c97233d53..2ab7027ca 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -95,6 +95,7 @@
+ #include <linux/hwmon.h>
+ #include <asm/amd/node.h>
+ #include <linux/ps5.h>
++#include <linux/ps5/mp1_client.h>
+ #endif
+ 
+ #include <drm/drm_privacy_screen_consumer.h>
+diff --git a/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c b/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c
+index 9b2deee3f..b9345d283 100644
+--- a/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c
++++ b/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c
+@@ -35,6 +35,7 @@
+ 
+ #ifdef CONFIG_X86_PS5
+ #include <linux/ps5.h>
++#include <linux/ps5/mp1_client.h>
+ #endif
+ 
+ /*
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+index f4ed4a536..00345d53e 100644
+--- a/drivers/ps5/.kunitconfig
++++ b/drivers/ps5/.kunitconfig
+@@ -5,3 +5,5 @@ CONFIG_X86_PS5=y
+ CONFIG_PS5_SPCIE=y
+ CONFIG_PS5_MP1=y
+ CONFIG_PS5_KUNIT_TEST=y
++CONFIG_HWMON=y
++CONFIG_PS5_FAN=y
+diff --git a/drivers/ps5/autoservo_param.h b/drivers/ps5/autoservo_param.h
+index 1c9a01262..56a2a23eb 100644
+--- a/drivers/ps5/autoservo_param.h
++++ b/drivers/ps5/autoservo_param.h
+@@ -1,45 +1,20 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Sony's stock fan servo tables, uploaded to the EMC at boot (ICC fan command
++ * 0x0e) as GameOS does in icc_fan_update_autoservo_param(), chosen by the
++ * motherboard ID and the GDDR6 vendor and revision in the boot parameters.
++ * Each is PS5_SERVO_SIZE bytes in the layout ps5-fan.h names.
++ *
++ * Provenance: carried from rmux's driver; that they match GameOS 13.60's own
++ * tables byte for byte is not yet checked (GameOS mining G-FAN1).
++ */
+ 
+ #ifndef _AUTOSERVO_PARAM_H
+ #define _AUTOSERVO_PARAM_H
+ 
+-#define PS5_CURVE_POINTS 8
+-#define PS5_FAN_EMERGENCY_MC 90000
+-
+-struct ps5_fan_curve {
+-	int temp[PS5_CURVE_POINTS];
+-	unsigned int pwm[PS5_CURVE_POINTS];
+-	int stop_temp;
+-};
+-
+-static const struct ps5_fan_curve ps5_fan_quiet_default = {
+-	.temp = { 50000, 60000, 65000, 70000, 75000, 80000, 85000, 87000 },
+-	.pwm = { 26, 77, 102, 128, 166, 204, 242, 255 },
+-	.stop_temp = 45000,
+-};
+-
+-struct ps5_servo_override {
+-	unsigned int offset;
+-	unsigned int value;
+-};
+-
+-static const struct ps5_servo_override ps5_fan_quiet_servo[] = {
+-	{ 0, 50 * 256 },
+-	{ 4, 5243 },
+-	{ 8, 0 },
+-	{ 12, 0 },
+-	{ 16, 64 },
+-	{ 20, 16 },
+-	{ 24, 0x0fffffff },
+-	{ 28, 0x0fffffff },
+-	{ 32, 0x0fffffff },
+-	{ 36, 0x0fffffff },
+-	{ 40, 0 },
+-	{ 56, 70 * 256 },
+-	{ 60, 0 },
+-	{ 64, 2621 },
+-	{ 68, 0 },
+-};
++#include <linux/array_size.h>
++#include <linux/types.h>
++#include <linux/ps5/bootparam.h>
+ 
+ static const u8 autoservo_param_sancarlo[] = {
+ 	0x00, 0x04, 0x33, 0x01, 0x33, 0x01, 0xe1, 0x00, 0x33, 0x01, 0xe1, 0x00,
+@@ -1939,4 +1914,80 @@ static const u8 autoservo_param_d_eiger_denali_micron_130s_y31j[] = {
+ 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+ };
+ 
++/* GDDR6 identity from the boot parameters: vendor in bits 0-3, revision in 4-7 */
++#define PS5_GDDR6_VENDOR(id)		((id) & 0xf)
++#define PS5_GDDR6_REVISION(id)		(((id) >> 4) & 0xf)
++#define PS5_GDDR6_ANY_REVISION		0xff
++
++struct ps5_servo_select {
++	u64 board_mask;
++	u64 board[2];
++	u8 vendor;		/* 0: any */
++	u8 revision;		/* PS5_GDDR6_ANY_REVISION: any */
++	const char *board_name;
++	const char *memory_name;
++	const u8 *table;	/* NULL: the EMC keeps its built-in table */
++};
++
++#define PS5_SERVO_BOARD(mask, name) \
++	.board_mask = PS5_BOARD_MASK_##mask, \
++	.board = { PS5_BOARD_##name##_1, PS5_BOARD_##name##_2 }
++
++static const struct ps5_servo_select ps5_servo_tables[] = {
++	{ PS5_SERVO_BOARD(A, SANCARLO), 0, PS5_GDDR6_ANY_REVISION,
++	  "Sancarlo", NULL, autoservo_param_sancarlo },
++	{ PS5_SERVO_BOARD(A, A_EIGER), PS5_GDDR6_SAMSUNG, PS5_GDDR6_ANY_REVISION,
++	  "A-Eiger", "Samsung", autoservo_param_a_eiger_samsung },
++	{ PS5_SERVO_BOARD(A, A_EIGER), PS5_GDDR6_HYNIX, PS5_GDDR6_ANY_REVISION,
++	  "A-Eiger", "Hynix", autoservo_param_a_eiger_hynix },
++	{ PS5_SERVO_BOARD(A, A_EIGER), PS5_GDDR6_MICRON, PS5_GDDR6_ANY_REVISION,
++	  "A-Eiger", "Micron", autoservo_param_a_eiger_micron },
++	{ PS5_SERVO_BOARD(A, A_DENALI), PS5_GDDR6_SAMSUNG, PS5_GDDR6_ANY_REVISION,
++	  "A-Denali", "Samsung", autoservo_param_a_denali_samsung },
++	{ PS5_SERVO_BOARD(A, A_DENALI), PS5_GDDR6_HYNIX, PS5_GDDR6_ANY_REVISION,
++	  "A-Denali", "Hynix", autoservo_param_a_denali_hynix },
++	{ PS5_SERVO_BOARD(A, A_DENALI), PS5_GDDR6_MICRON, PS5_GDDR6_ANY_REVISION,
++	  "A-Denali", "Micron", autoservo_param_a_denali_micron },
++	{ PS5_SERVO_BOARD(B, B_EIGER_DENALI), PS5_GDDR6_SAMSUNG, 8,
++	  "B-Eiger/Denali", "Samsung D1x", autoservo_param_b_eiger_denali_samsung_d1x },
++	{ PS5_SERVO_BOARD(B, B_EIGER_DENALI), PS5_GDDR6_SAMSUNG, 9,
++	  "B-Eiger/Denali", "Samsung D1z", NULL },
++	{ PS5_SERVO_BOARD(B, B_EIGER_DENALI), PS5_GDDR6_HYNIX, 0,
++	  "B-Eiger/Denali", "Hynix 1x", autoservo_param_b_eiger_denali_hynix_1x_micron_120s },
++	{ PS5_SERVO_BOARD(B, B_EIGER_DENALI), PS5_GDDR6_HYNIX, 1,
++	  "B-Eiger/Denali", "Hynix 1y", autoservo_param_b_eiger_denali_hynix_1y_micron_130s },
++	{ PS5_SERVO_BOARD(B, B_EIGER_DENALI), PS5_GDDR6_MICRON, 0,
++	  "B-Eiger/Denali", "Micron 120s", autoservo_param_b_eiger_denali_hynix_1x_micron_120s },
++	{ PS5_SERVO_BOARD(B, B_EIGER_DENALI), PS5_GDDR6_MICRON, 1,
++	  "B-Eiger/Denali", "Micron 130s", autoservo_param_b_eiger_denali_hynix_1y_micron_130s },
++	{ PS5_SERVO_BOARD(B, D_EIGER_DENALI), PS5_GDDR6_SAMSUNG, 9,
++	  "D-Eiger/Denali", "Samsung D1z", autoservo_param_d_eiger_denali_samsung_d1z },
++	{ PS5_SERVO_BOARD(B, D_EIGER_DENALI), PS5_GDDR6_HYNIX, 1,
++	  "D-Eiger/Denali", "Hynix 1y", autoservo_param_d_eiger_denali_hynix_1y },
++	{ PS5_SERVO_BOARD(B, D_EIGER_DENALI), PS5_GDDR6_MICRON, 1,
++	  "D-Eiger/Denali", "Micron 130s", autoservo_param_d_eiger_denali_micron_130s_y31j },
++	{ PS5_SERVO_BOARD(B, D_EIGER_DENALI), PS5_GDDR6_MICRON, 2,
++	  "D-Eiger/Denali", "Micron Y31J", autoservo_param_d_eiger_denali_micron_130s_y31j },
++};
++
++/* The stock table entry for this board and memory, or NULL for an unknown pair */
++static const struct ps5_servo_select *ps5_servo_select(u64 board_id, u16 gddr6_id)
++{
++	u8 vendor = PS5_GDDR6_VENDOR(gddr6_id), revision = PS5_GDDR6_REVISION(gddr6_id);
++	const struct ps5_servo_select *s;
++
++	for (s = ps5_servo_tables; s < ps5_servo_tables + ARRAY_SIZE(ps5_servo_tables); s++) {
++		u64 board = board_id & s->board_mask;
++
++		if (board != s->board[0] && board != s->board[1])
++			continue;
++		if (s->vendor && s->vendor != vendor)
++			continue;
++		if (s->revision != PS5_GDDR6_ANY_REVISION && s->revision != revision)
++			continue;
++		return s;
++	}
++	return NULL;
++}
++
+ #endif /* _AUTOSERVO_PARAM_H */
+diff --git a/drivers/ps5/fan.c b/drivers/ps5/fan.c
+index 37bcb2bd1..03cc0422d 100644
+--- a/drivers/ps5/fan.c
++++ b/drivers/ps5/fan.c
+@@ -20,23 +20,61 @@
+ #include <linux/ps5/bootparam.h>
+ 
+ #define PS5_FAN_PARAM_OFF		4
+-#define PS5_FAN_PARAM_SIZE		0x6ae
+ 
+-static void bootparam_get_config_board_id(u64 *board_id)
+-{
+-	void __iomem *bootparam = ioremap(PS5_BOOTPARAM_BASE, PS5_BOOTPARAM_SIZE);
+-	*board_id = readq(bootparam + PS5_BOOTPARAM_BOARD_ID);
+-	iounmap(bootparam);
+-}
++/* Linux's quiet fan curve, on the MainSoC temperature in millidegrees */
++static const struct ps5_fan_curve ps5_fan_quiet_default = {
++	.temp = { 50000, 60000, 65000, 70000, 75000, 80000, 85000, 87000 },
++	.pwm = { 26, 77, 102, 128, 166, 204, 242, 255 },
++	.stop_temp = 45000,
++};
+ 
+-static void bootparam_get_config_gddr6_id(u16 *gddr6_id)
+-{
+-	void __iomem *bootparam = ioremap(PS5_BOOTPARAM_BASE, PS5_BOOTPARAM_SIZE);
+-	*gddr6_id = readw(bootparam + PS5_BOOTPARAM_GDDR6_ID);
+-	iounmap(bootparam);
+-}
++/* The MainSoC controller an older kernel's quiet profile wrote into every pattern */
++static const struct ps5_servo_override ps5_fan_quiet_servo[] = {
++	{ PS5_SERVO_TARGET_TEMP, 50 << PS5_TARGETTEMP_SHIFT },
++	{ PS5_SERVO_P_GAIN, 5243 },
++	{ PS5_SERVO_I_GAIN, 0 },
++	{ PS5_SERVO_I_LIMIT, 0 },
++	{ PS5_SERVO_UP_LIMIT, 64 },
++	{ PS5_SERVO_DOWN_LIMIT, 16 },
++	{ PS5_SERVO_LIMIT_6, PS5_SERVO_LIMIT_OFF },
++	{ PS5_SERVO_LIMIT_7, PS5_SERVO_LIMIT_OFF },
++	{ PS5_SERVO_LIMIT_8, PS5_SERVO_LIMIT_OFF },
++	{ PS5_SERVO_LIMIT_9, PS5_SERVO_LIMIT_OFF },
++	{ PS5_SERVO_WORD_10, 0 },
++	{ PS5_SERVO_TEMP_2, 70 << PS5_TARGETTEMP_SHIFT },
++	{ PS5_SERVO_WORD_15, 0 },
++	{ PS5_SERVO_WORD_16, 2621 },
++	{ PS5_SERVO_WORD_17, 0 },
++};
+ 
+-int icc_fan_update_param(const u8 *param)
++/*
++ * The MainSoC controller of the A- and B-board stock tables, for a table the
++ * quiet profile was left in. Sancarlo and the D boards differ; on those
++ * boards the stock table is uploaded at probe, so this is never needed.
++ */
++static const struct ps5_servo_override ps5_fan_retail_servo[] = {
++	{ PS5_SERVO_TARGET_TEMP, 91 << PS5_TARGETTEMP_SHIFT },
++	{ PS5_SERVO_P_GAIN, 5893 },
++	{ PS5_SERVO_I_GAIN, 37 },
++	{ PS5_SERVO_I_LIMIT, PS5_SERVO_LIMIT_OFF },
++	{ PS5_SERVO_UP_LIMIT, PS5_SERVO_LIMIT_OFF },
++	{ PS5_SERVO_DOWN_LIMIT, PS5_SERVO_LIMIT_OFF },
++	{ PS5_SERVO_LIMIT_6, PS5_SERVO_LIMIT_OFF },
++	{ PS5_SERVO_LIMIT_7, PS5_SERVO_LIMIT_OFF },
++	{ PS5_SERVO_LIMIT_8, PS5_SERVO_LIMIT_OFF },
++	{ PS5_SERVO_LIMIT_9, PS5_SERVO_LIMIT_OFF },
++	{ PS5_SERVO_WORD_10, 24040 },
++	{ PS5_SERVO_TEMP_2, 100 << PS5_TARGETTEMP_SHIFT },
++	{ PS5_SERVO_WORD_15, 0 },
++	{ PS5_SERVO_WORD_16, 0 },
++	{ PS5_SERVO_WORD_17, 0 },
++};
++
++/* pattern 3's MainSoC target on the A and B boards, the one value it does not share */
++#define PS5_FAN_RETAIL_P3_TARGET	(86 << PS5_TARGETTEMP_SHIFT)
++#define PS5_FAN_RETAIL_MIN_DUTY		103
++
++static int ps5_fan_upload_table(const u8 *table)
+ {
+ 	u8 *buf;
+ 	struct icc_msg *msg;
+@@ -47,8 +85,8 @@ int icc_fan_update_param(const u8 *param)
+ 	if (!buf)
+ 		return -ENOMEM;
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_FAN, ICC_CMD_FAN_PARAM_UPDATE,
+-			   PS5_FAN_PARAM_OFF + PS5_FAN_PARAM_SIZE);
+-	memcpy(msg->data + PS5_FAN_PARAM_OFF, param, PS5_FAN_PARAM_SIZE);
++			   PS5_FAN_PARAM_OFF + PS5_SERVO_SIZE);
++	memcpy(msg->data + PS5_FAN_PARAM_OFF, table, PS5_SERVO_SIZE);
+ 
+ 	ret = icc_exchange(buf);
+ 	if (!ret)
+@@ -65,140 +103,40 @@ int icc_fan_update_param(const u8 *param)
+ 	kfree(buf);
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(icc_fan_update_param);
+ 
+-int icc_fan_update_autoservo_param(void)
++/* Upload Sony's stock table for this board and memory, as GameOS does at boot */
++static int ps5_fan_load_stock_table(void)
+ {
+-	u64 board_id, board_mask_a, board_mask_b;
++	const struct ps5_servo_select *sel;
++	void __iomem *bootparam;
++	u64 board_id;
+ 	u16 gddr6_id;
+-	u8 gddr6_vendor, gddr6_revision;
+-	const char *board_name = NULL;
+-	const char *gddr6_name = NULL;
+-	const u8 *param = NULL;
+ 	int ret;
+ 
+-	bootparam_get_config_board_id(&board_id);
+-	board_id = be64_to_cpu(board_id);
+-	board_mask_a = board_id & PS5_BOARD_MASK_A;
+-	board_mask_b = board_id & PS5_BOARD_MASK_B;
+-
+-	bootparam_get_config_gddr6_id(&gddr6_id);
+-	gddr6_vendor = gddr6_id & 0xf;
+-	gddr6_revision = (gddr6_id >> 4) & 0xf;
+-
+-	pr_info("FanServo: board_id 0x%016llx mask_a 0x%016llx mask_b 0x%016llx gddr6_id 0x%04x vendor 0x%x revision 0x%x\n",
+-		board_id, board_mask_a, board_mask_b, gddr6_id, gddr6_vendor,
+-		gddr6_revision);
+-
+-	if (board_mask_a == PS5_BOARD_SANCARLO_1 || board_mask_a == PS5_BOARD_SANCARLO_2) {
+-		board_name = "Sancarlo";
+-		param = autoservo_param_sancarlo;
+-	} else if (board_mask_a == PS5_BOARD_A_EIGER_1 || board_mask_a == PS5_BOARD_A_EIGER_2) {
+-		board_name = "A-Eiger";
+-		switch (gddr6_vendor) {
+-		case PS5_GDDR6_SAMSUNG:
+-			gddr6_name = "Samsung";
+-			param = autoservo_param_a_eiger_samsung;
+-			break;
+-		case PS5_GDDR6_HYNIX:
+-			gddr6_name = "Hynix";
+-			param = autoservo_param_a_eiger_hynix;
+-			break;
+-		case PS5_GDDR6_MICRON:
+-			gddr6_name = "Micron";
+-			param = autoservo_param_a_eiger_micron;
+-			break;
+-		default:
+-			pr_info("FanServo: %s Unknown Vendor 0x%x\n", board_name, gddr6_vendor);
+-			goto not_updated;
+-		}
+-	} else if (board_mask_a == PS5_BOARD_A_DENALI_1 || board_mask_a == PS5_BOARD_A_DENALI_2) {
+-		board_name = "A-Denali";
+-		switch (gddr6_vendor) {
+-		case PS5_GDDR6_SAMSUNG:
+-			gddr6_name = "Samsung";
+-			param = autoservo_param_a_denali_samsung;
+-			break;
+-		case PS5_GDDR6_HYNIX:
+-			gddr6_name = "Hynix";
+-			param = autoservo_param_a_denali_hynix;
+-			break;
+-		case PS5_GDDR6_MICRON:
+-			gddr6_name = "Micron";
+-			param = autoservo_param_a_denali_micron;
+-			break;
+-		default:
+-			pr_info("FanServo: %s Unknown Vendor 0x%x\n", board_name, gddr6_vendor);
+-			goto not_updated;
+-		}
+-	} else if (board_mask_b == PS5_BOARD_B_EIGER_DENALI_1 ||
+-		   board_mask_b == PS5_BOARD_B_EIGER_DENALI_2) {
+-		board_name = "B-Eiger/Denali";
+-		if (gddr6_vendor == PS5_GDDR6_SAMSUNG && gddr6_revision == 8) {
+-			gddr6_name = "Samsung D1x";
+-			param = autoservo_param_b_eiger_denali_samsung_d1x;
+-		} else if (gddr6_vendor == PS5_GDDR6_SAMSUNG && gddr6_revision == 9) {
+-			gddr6_name = "Samsung D1z";
+-			param = NULL;
+-		} else if (gddr6_vendor == PS5_GDDR6_HYNIX && gddr6_revision == 0) {
+-			gddr6_name = "Hynix 1x";
+-			param = autoservo_param_b_eiger_denali_hynix_1x_micron_120s;
+-		} else if (gddr6_vendor == PS5_GDDR6_HYNIX && gddr6_revision == 1) {
+-			gddr6_name = "Hynix 1y";
+-			param = autoservo_param_b_eiger_denali_hynix_1y_micron_130s;
+-		} else if (gddr6_vendor == PS5_GDDR6_MICRON && gddr6_revision == 0) {
+-			gddr6_name = "Micron 120s";
+-			param = autoservo_param_b_eiger_denali_hynix_1x_micron_120s;
+-		} else if (gddr6_vendor == PS5_GDDR6_MICRON && gddr6_revision == 1) {
+-			gddr6_name = "Micron 130s";
+-			param = autoservo_param_b_eiger_denali_hynix_1y_micron_130s;
+-		} else {
+-			pr_info("FanServo: %s Unknown Vendor/Revision 0x%x/0x%x\n", board_name, gddr6_vendor, gddr6_revision);
+-			goto not_updated;
+-		}
+-	} else if (board_mask_b == PS5_BOARD_D_EIGER_DENALI_1 ||
+-		   board_mask_b == PS5_BOARD_D_EIGER_DENALI_2) {
+-		board_name = "D-Eiger/Denali";
+-		if (gddr6_vendor == PS5_GDDR6_SAMSUNG && gddr6_revision == 9) {
+-			gddr6_name = "Samsung D1z";
+-			param = autoservo_param_d_eiger_denali_samsung_d1z;
+-		} else if (gddr6_vendor == PS5_GDDR6_HYNIX && gddr6_revision == 1) {
+-			gddr6_name = "Hynix 1y";
+-			param = autoservo_param_d_eiger_denali_hynix_1y;
+-		} else if (gddr6_vendor == PS5_GDDR6_MICRON && gddr6_revision == 1) {
+-			gddr6_name = "Micron 130s";
+-			param = autoservo_param_d_eiger_denali_micron_130s_y31j;
+-		} else if (gddr6_vendor == PS5_GDDR6_MICRON && gddr6_revision == 2) {
+-			gddr6_name = "Micron Y31J";
+-			param = autoservo_param_d_eiger_denali_micron_130s_y31j;
+-		} else {
+-			pr_info("FanServo: %s Unknown Vendor/Revision 0x%x/0x%x\n", board_name, gddr6_vendor, gddr6_revision);
+-			goto not_updated;
+-		}
+-	} else {
+-		pr_info("FanServo: 0x%016llX\n", board_id);
+-		goto not_updated;
+-	}
+-
+-	if (gddr6_name)
+-		pr_info("FanServo: %s %s\n", board_name, gddr6_name);
+-	else
+-		pr_info("FanServo: %s\n", board_name);
+-
+-	if (!param)
+-		goto not_updated;
++	bootparam = ioremap(PS5_BOOTPARAM_BASE, PS5_BOOTPARAM_SIZE);
++	if (!bootparam)
++		return -ENOMEM;
++	board_id = be64_to_cpu((__force __be64)readq(bootparam + PS5_BOOTPARAM_BOARD_ID));
++	gddr6_id = readw(bootparam + PS5_BOOTPARAM_GDDR6_ID);
++	iounmap(bootparam);
+ 
+-	ret = icc_fan_update_param(param);
++	pr_info("FanServo: board_id 0x%016llx gddr6_id 0x%04x vendor 0x%x revision 0x%x\n",
++		board_id, gddr6_id, PS5_GDDR6_VENDOR(gddr6_id), PS5_GDDR6_REVISION(gddr6_id));
++	sel = ps5_servo_select(board_id, gddr6_id);
++	if (!sel || !sel->table) {
++		if (sel)
++			pr_info("FanServo: %s %s has no stock table\n", sel->board_name,
++				sel->memory_name);
++		pr_info("FanServo: Not update\n");
++		return 0;
++	}
++	pr_info("FanServo: %s%s%s\n", sel->board_name, sel->memory_name ? " " : "",
++		sel->memory_name ?: "");
++	ret = ps5_fan_upload_table(sel->table);
+ 	if (ret)
+-		pr_err("Error: %s: %d\n", __func__, ret);
+-
++		pr_err("FanServo: stock table upload failed: %d\n", ret);
+ 	return ret;
+-
+-not_updated:
+-	pr_info("FanServo: Not update\n");
+-	return 0;
+ }
+-EXPORT_SYMBOL_GPL(icc_fan_update_autoservo_param);
+ 
+ static inline struct ps5_fan_curve ps5_fan_default_curve(void)
+ {
+@@ -289,9 +227,6 @@ static inline unsigned int ps5_duty_to_pwm(unsigned int duty)
+ 	return (duty * 255 + 512) / 1024;
+ }
+ 
+-#define PS5_SERVO_SIZE 0x6ae
+-#define PS5_SERVO_BLOCK 0x160
+-#define PS5_SERVO_RECORD 0x20
+ #define PS5_CONTROL_INTERVAL msecs_to_jiffies(500)
+ #define PS5_SYSFS_INTERVAL msecs_to_jiffies(5000)
+ #define PS5_PWM_FULL 0
+@@ -511,82 +446,67 @@ static int ps5_fan_write_pwm(struct ps5_fan_data *data, unsigned int pwm)
+ 	return ret;
+ }
+ 
+-static void ps5_fan_prepare_backup(struct ps5_fan_data *data)
++static void ps5_servo_apply(u8 *table, unsigned int pattern,
++			    const struct ps5_servo_override *o, size_t n)
+ {
+-	int block, zone, field;
++	for (; n--; o++)
++		put_unaligned_le32(o->value, table + ps5_servo_word_offset(pattern, 0, o->word));
++}
+ 
+-	memcpy(data->backup, data->original, PS5_SERVO_SIZE);
+-	for (block = 0; block < 4; block++) {
+-		u8 *head = data->backup + block * 0x160;
+-		u8 *record = head + 0x20;
+-
+-		for (zone = 1; zone < 4; zone++)
+-			put_unaligned_le16(0, head + zone * 4 + 2);
+-
+-		put_unaligned_le16(1024, head);
+-		if (get_unaligned_le16(head + 2) < 103)
+-			put_unaligned_le16(103, head + 2);
+-		put_unaligned_le16(1024, head + 0x10);
+-		for (field = 0; field < ARRAY_SIZE(ps5_fan_quiet_servo);
+-		     field++)
+-			put_unaligned_le32(
+-				ps5_fan_quiet_servo[field].value,
+-				record + ps5_fan_quiet_servo[field].offset);
++/* The quiet table: MainSoC alone drives the fan, at least 10 % duty, quiet controller */
++static void ps5_fan_quiet_table(u8 *table)
++{
++	unsigned int pattern, zone;
++
++	for (pattern = 0; pattern < PS5_SERVO_PATTERNS; pattern++) {
++		u8 *head = table + pattern * PS5_SERVO_BLOCK;
++
++		for (zone = 1; zone < PS5_ZONE_COUNT; zone++)
++			put_unaligned_le16(0, head + PS5_SERVO_DUTY_MIN(zone));
++		put_unaligned_le16(PS5_SERVO_DUTY_FULL, head + PS5_SERVO_DUTY_MAX(0));
++		if (get_unaligned_le16(head + PS5_SERVO_DUTY_MIN(0)) < PS5_FAN_RETAIL_MIN_DUTY)
++			put_unaligned_le16(PS5_FAN_RETAIL_MIN_DUTY, head + PS5_SERVO_DUTY_MIN(0));
++		put_unaligned_le16(PS5_SERVO_DUTY_FULL, head + PS5_SERVO_HEAD_WORD(0));
++		ps5_servo_apply(table, pattern, ps5_fan_quiet_servo,
++				ARRAY_SIZE(ps5_fan_quiet_servo));
+ 	}
+-
+-	put_unaligned_le16(0, data->backup + 0x583);
++	put_unaligned_le16(0, table + PS5_SERVO_TRAILER_MIN_DUTY);
+ }
+ 
+-/* the controller values all retail tables in autoservo_param.h share */
+-static const struct ps5_servo_override ps5_fan_retail_servo[] = {
+-	{ 0, 91 * 256 },
+-	{ 4, 5893 },
+-	{ 8, 37 },
+-	{ 12, 0x0fffffff },
+-	{ 16, 0x0fffffff },
+-	{ 20, 0x0fffffff },
+-	{ 24, 0x0fffffff },
+-	{ 28, 0x0fffffff },
+-	{ 32, 0x0fffffff },
+-	{ 36, 0x0fffffff },
+-	{ 40, 24040 },
+-	{ 56, 100 * 256 },
+-	{ 60, 0 },
+-	{ 64, 0 },
+-	{ 68, 0 },
+-};
++static void ps5_fan_prepare_backup(struct ps5_fan_data *data)
++{
++	memcpy(data->backup, data->original, PS5_SERVO_SIZE);
++	ps5_fan_quiet_table(data->backup);
++}
+ 
+ static bool ps5_fan_quiet_left(const u8 *table)
+ {
+-	int block, field;
+-
+-	for (block = 0; block < 4; block++) {
+-		const u8 *record = table + block * PS5_SERVO_BLOCK + PS5_SERVO_RECORD;
++	unsigned int pattern, i;
+ 
+-		for (field = 0; field < ARRAY_SIZE(ps5_fan_quiet_servo); field++)
+-			if (get_unaligned_le32(record + ps5_fan_quiet_servo[field].offset) !=
+-			    ps5_fan_quiet_servo[field].value)
++	for (pattern = 0; pattern < PS5_SERVO_PATTERNS; pattern++)
++		for (i = 0; i < ARRAY_SIZE(ps5_fan_quiet_servo); i++)
++			if (ps5_servo_word(table, pattern, 0, ps5_fan_quiet_servo[i].word) !=
++			    ps5_fan_quiet_servo[i].value)
+ 				return false;
+-	}
+ 	return true;
+ }
+ 
+ static void ps5_fan_restore_retail(u8 *table)
+ {
+-	int block, zone, field;
++	unsigned int pattern, zone;
+ 
+-	for (block = 0; block < 4; block++) {
+-		u8 *head = table + block * PS5_SERVO_BLOCK;
+-		u8 *record = head + PS5_SERVO_RECORD;
++	for (pattern = 0; pattern < PS5_SERVO_PATTERNS; pattern++) {
++		u8 *head = table + pattern * PS5_SERVO_BLOCK;
++		u16 min = get_unaligned_le16(head + PS5_SERVO_DUTY_MIN(0));
+ 
+-		for (zone = 1; zone < 4; zone++)
+-			put_unaligned_le16(get_unaligned_le16(head + 2), head + zone * 4 + 2);
+-		for (field = 0; field < ARRAY_SIZE(ps5_fan_retail_servo); field++)
+-			put_unaligned_le32(ps5_fan_retail_servo[field].value,
+-					   record + ps5_fan_retail_servo[field].offset);
++		for (zone = 1; zone < PS5_ZONE_COUNT; zone++)
++			put_unaligned_le16(min, head + PS5_SERVO_DUTY_MIN(zone));
++		ps5_servo_apply(table, pattern, ps5_fan_retail_servo,
++				ARRAY_SIZE(ps5_fan_retail_servo));
+ 	}
+-	put_unaligned_le32(86 * 256, table + 3 * PS5_SERVO_BLOCK + PS5_SERVO_RECORD);
+-	put_unaligned_le16(0x67, table + 0x583);
++	put_unaligned_le32(PS5_FAN_RETAIL_P3_TARGET,
++			   table + ps5_servo_word_offset(3, 0, PS5_SERVO_TARGET_TEMP));
++	put_unaligned_le16(PS5_FAN_RETAIL_MIN_DUTY, table + PS5_SERVO_TRAILER_MIN_DUTY);
+ }
+ 
+ static int ps5_fan_reclaim_mainsoc(struct ps5_fan_data *data, u8 mode)
+@@ -707,7 +627,7 @@ static int ps5_fan_table(struct ps5_fan_data *data, bool quiet)
+ 
+ 	if (data->quiet_table == quiet)
+ 		return 0;
+-	ret = icc_fan_update_param(quiet ? data->backup : data->original);
++	ret = ps5_fan_upload_table(quiet ? data->backup : data->original);
+ 	if (!ret) {
+ 		data->quiet_table = quiet;
+ 		data->target_set = false;
+@@ -1016,6 +936,28 @@ static ssize_t curve_reset_store(struct device *dev,
+ }
+ static DEVICE_ATTR_WO(curve_reset);
+ 
++/* Which of the servo table's four blocks the EMC runs in firmware control */
++static ssize_t servo_pattern_store(struct device *dev,
++				   struct device_attribute *attr, const char *buf,
++				   size_t count)
++{
++	struct ps5_fan_data *data = dev_get_drvdata(dev);
++	u8 pattern;
++	int ret;
++
++	ret = kstrtou8(buf, 10, &pattern);
++	if (ret)
++		return ret;
++	mutex_lock(&data->lock);
++	ret = icc_fan_change_servo_pattern(pattern);
++	/* the control loop sets the target again, on the new pattern */
++	if (!ret)
++		data->target_set = false;
++	mutex_unlock(&data->lock);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(servo_pattern);
++
+ static SENSOR_DEVICE_ATTR_2(pwm1_auto_point1_temp, 0644, ps5_curve_show,
+ 			    ps5_curve_store, 0, 0);
+ static SENSOR_DEVICE_ATTR_2(pwm1_auto_point1_pwm, 0644, ps5_curve_show,
+@@ -1065,6 +1007,7 @@ static struct attribute *ps5_curve_attrs[] = {
+ 	PS5_CURVE_ATTRS(8),
+ 	&sensor_dev_attr_pwm1_auto_point1_temp_hyst.dev_attr.attr,
+ 	&dev_attr_curve_reset.attr,
++	&dev_attr_servo_pattern.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(ps5_curve);
+@@ -1083,7 +1026,7 @@ static void ps5_fan_hwmon_cleanup(void *arg)
+ 	ps5_fan_monitor_invalidate(data);
+ 	mutex_unlock(&data->lock);
+ 	cancel_delayed_work_sync(&data->work);
+-	ret = icc_fan_update_param(data->original);
++	ret = ps5_fan_upload_table(data->original);
+ 	data->wire_mode = -1;
+ 	if (ps5_fan_set_mode(data, PS5_FAN_MODE_AUTO) || ret)
+ 		dev_err(data->dev,
+@@ -1119,15 +1062,16 @@ static int ps5_fan_hwmon_probe(struct platform_device *pdev)
+ 		dev_warn(&pdev->dev, "quiet servo table from an older kernel, retail values restored\n");
+ 		ps5_fan_restore_retail(data->original);
+ 	}
+-	data->sony_target = get_unaligned_le32(data->original + PS5_SERVO_RECORD) >> PS5_TARGETTEMP_SHIFT;
+-	duty = get_unaligned_le16(data->original + 2);
++	data->sony_target = ps5_servo_word(data->original, 0, 0, PS5_SERVO_TARGET_TEMP) >>
++			    PS5_TARGETTEMP_SHIFT;
++	duty = get_unaligned_le16(data->original + PS5_SERVO_DUTY_MIN(0));
+ 	data->default_curve = ps5_fan_board_curve(ps5_duty_to_pwm(duty));
+ 	data->curve = data->default_curve;
+ 	dev_info(&pdev->dev, "servo duty 0x%04x pwm %u\n", duty,
+ 		 ps5_duty_to_pwm(duty));
+ 	ps5_fan_prepare_backup(data);
+ 	/* also resets a target an older kernel left */
+-	ret = icc_fan_update_param(data->original);
++	ret = ps5_fan_upload_table(data->original);
+ 	dev_info(&pdev->dev, "servo table upload: %d\n", ret);
+ 	if (ret)
+ 		return ret;
+@@ -1225,7 +1169,7 @@ static void ps5_fan_hwmon_shutdown(struct platform_device *pdev)
+ 
+ static int ps5_fan_probe(struct platform_device *pdev)
+ {
+-	int ret = icc_fan_update_autoservo_param();
++	int ret = ps5_fan_load_stock_table();
+ 
+ 	dev_info(&pdev->dev, "autoservo param load: %d\n", ret);
+ 	if (ret)
+@@ -1275,3 +1219,7 @@ module_exit(ps5_fan_exit);
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("PS5 fan hwmon driver");
+ MODULE_ALIAS("platform:ps5-fan");
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "fan_test.c"
++#endif
+diff --git a/drivers/ps5/fan_test.c b/drivers/ps5/fan_test.c
+new file mode 100644
+index 000000000..cfc6fa922
+--- /dev/null
++++ b/drivers/ps5/fan_test.c
+@@ -0,0 +1,214 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the fan's pure logic: the servo table layout and Sony's
++ * stock tables read through it, the choice of stock table by board and
++ * memory, the quiet table an older kernel left and its retail restore, and
++ * the kernel fan curve. Built into fan.c for its static helpers.
++ */
++
++#include <kunit/test.h>
++
++static void fan_test_layout(struct kunit *test)
++{
++	/* four zone controllers fill a pattern block; four blocks, then the trailer */
++	KUNIT_EXPECT_EQ(test, PS5_SERVO_CTRL(PS5_ZONE_COUNT), PS5_SERVO_BLOCK);
++	KUNIT_EXPECT_EQ(test, PS5_SERVO_PATTERNS * PS5_SERVO_BLOCK, PS5_SERVO_TRAILER);
++	KUNIT_EXPECT_EQ(test, PS5_SERVO_SIZE - PS5_SERVO_TRAILER, 0x12e);
++	/* the byte offsets the old driver wrote: MainSoC controller at 0x20, TEMP_2 at +56 */
++	KUNIT_EXPECT_EQ(test, ps5_servo_word_offset(0, 0, PS5_SERVO_TARGET_TEMP), 0x20);
++	KUNIT_EXPECT_EQ(test, ps5_servo_word_offset(0, 0, PS5_SERVO_TEMP_2), 0x20 + 56);
++	KUNIT_EXPECT_EQ(test, ps5_servo_word_offset(3, 0, PS5_SERVO_TARGET_TEMP),
++			3 * 0x160 + 0x20);
++	KUNIT_EXPECT_EQ(test, ps5_servo_word_offset(3, 3, PS5_SERVO_WORD_17),
++			3 * 0x160 + 0x20 + 3 * 0x50 + 17 * 4);
++	KUNIT_EXPECT_EQ(test, PS5_SERVO_WORDS * 4 + 8, 0x50);
++}
++
++#define FAN_TEST_TABLE(t) { #t, t, sizeof(t) }
++static const struct {
++	const char *name;
++	const u8 *table;
++	size_t size;
++} fan_test_tables[] = {
++	FAN_TEST_TABLE(autoservo_param_sancarlo),
++	FAN_TEST_TABLE(autoservo_param_a_eiger_samsung),
++	FAN_TEST_TABLE(autoservo_param_a_eiger_hynix),
++	FAN_TEST_TABLE(autoservo_param_a_eiger_micron),
++	FAN_TEST_TABLE(autoservo_param_a_denali_samsung),
++	FAN_TEST_TABLE(autoservo_param_a_denali_hynix),
++	FAN_TEST_TABLE(autoservo_param_a_denali_micron),
++	FAN_TEST_TABLE(autoservo_param_b_eiger_denali_samsung_d1x),
++	FAN_TEST_TABLE(autoservo_param_b_eiger_denali_hynix_1x_micron_120s),
++	FAN_TEST_TABLE(autoservo_param_b_eiger_denali_hynix_1y_micron_130s),
++	FAN_TEST_TABLE(autoservo_param_d_eiger_denali_samsung_d1z),
++	FAN_TEST_TABLE(autoservo_param_d_eiger_denali_hynix_1y),
++	FAN_TEST_TABLE(autoservo_param_d_eiger_denali_micron_130s_y31j),
++};
++
++/* the A and B boards, the tables the retail restore reproduces exactly */
++static bool fan_test_retail_family(const u8 *table)
++{
++	return table != autoservo_param_sancarlo &&
++	       table != autoservo_param_d_eiger_denali_samsung_d1z &&
++	       table != autoservo_param_d_eiger_denali_hynix_1y &&
++	       table != autoservo_param_d_eiger_denali_micron_130s_y31j;
++}
++
++static void fan_test_stock_tables(struct kunit *test)
++{
++	unsigned int i, p, z;
++
++	for (i = 0; i < ARRAY_SIZE(fan_test_tables); i++) {
++		const u8 *t = fan_test_tables[i].table;
++
++		KUNIT_EXPECT_EQ_MSG(test, fan_test_tables[i].size, PS5_SERVO_SIZE, "%s",
++				    fan_test_tables[i].name);
++		for (p = 0; p < PS5_SERVO_PATTERNS; p++) {
++			const u8 *head = t + p * PS5_SERVO_BLOCK;
++			u16 floor = get_unaligned_le16(head + PS5_SERVO_DUTY_MIN(0));
++			u32 target = ps5_servo_word(t, p, 0, PS5_SERVO_TARGET_TEMP) >>
++				     PS5_TARGETTEMP_SHIFT;
++
++			/* MainSoC may always reach full duty and has a floor */
++			KUNIT_EXPECT_EQ(test, get_unaligned_le16(head + PS5_SERVO_DUTY_MAX(0)),
++					PS5_SERVO_DUTY_FULL);
++			KUNIT_EXPECT_GT(test, floor, 0);
++			KUNIT_EXPECT_LE(test, floor, PS5_SERVO_DUTY_FULL);
++			KUNIT_EXPECT_GE_MSG(test, target, 60, "%s %u", fan_test_tables[i].name, p);
++			KUNIT_EXPECT_LE_MSG(test, target, 95, "%s %u", fan_test_tables[i].name, p);
++			for (z = 0; z < PS5_ZONE_COUNT; z++) {
++				KUNIT_EXPECT_EQ(test, ps5_servo_word(t, p, z, PS5_SERVO_WORDS),
++						0xffffffff);
++				KUNIT_EXPECT_EQ(test, ps5_servo_word(t, p, z, PS5_SERVO_WORDS + 1),
++						0xffffffff);
++				KUNIT_EXPECT_EQ(test, ps5_servo_word(t, p, z, PS5_SERVO_LIMIT_6),
++						PS5_SERVO_LIMIT_OFF);
++			}
++		}
++		KUNIT_EXPECT_FALSE(test, ps5_fan_quiet_left(t));
++	}
++}
++
++static const u8 *fan_test_pick(u64 board, u8 vendor, u8 revision)
++{
++	const struct ps5_servo_select *s = ps5_servo_select(board, vendor | revision << 4);
++
++	return s ? s->table : ERR_PTR(-ENOENT);
++}
++
++static void fan_test_select(struct kunit *test)
++{
++	unsigned int i;
++
++	/* every entry is reached for both of its board IDs, low byte ignored */
++	for (i = 0; i < ARRAY_SIZE(ps5_servo_tables); i++) {
++		const struct ps5_servo_select *s = &ps5_servo_tables[i];
++		u8 vendor = s->vendor ?: PS5_GDDR6_MICRON;
++		u8 revision = s->revision == PS5_GDDR6_ANY_REVISION ? 3 : s->revision;
++
++		KUNIT_EXPECT_PTR_EQ(test, fan_test_pick(s->board[0] | 0x5a, vendor, revision),
++				    s->table);
++		KUNIT_EXPECT_PTR_EQ(test, fan_test_pick(s->board[1], vendor, revision), s->table);
++	}
++	/* shared tables, as the old driver chose them */
++	KUNIT_EXPECT_PTR_EQ(test, fan_test_pick(PS5_BOARD_B_EIGER_DENALI_1, PS5_GDDR6_MICRON, 0),
++			    &autoservo_param_b_eiger_denali_hynix_1x_micron_120s[0]);
++	KUNIT_EXPECT_PTR_EQ(test, fan_test_pick(PS5_BOARD_D_EIGER_DENALI_2, PS5_GDDR6_MICRON, 2),
++			    &autoservo_param_d_eiger_denali_micron_130s_y31j[0]);
++	KUNIT_EXPECT_PTR_EQ(test, fan_test_pick(PS5_BOARD_SANCARLO_1, PS5_GDDR6_HYNIX, 7),
++			    &autoservo_param_sancarlo[0]);
++	/* B board with Samsung D1z: known, but the EMC keeps its own table */
++	KUNIT_EXPECT_NULL(test, fan_test_pick(PS5_BOARD_B_EIGER_DENALI_1, PS5_GDDR6_SAMSUNG, 9));
++	/* unknown memory, unknown revision, unknown board */
++	KUNIT_EXPECT_TRUE(test, IS_ERR(fan_test_pick(PS5_BOARD_A_EIGER_1, 0x2, 0)));
++	KUNIT_EXPECT_TRUE(test, IS_ERR(fan_test_pick(PS5_BOARD_D_EIGER_DENALI_1,
++						     PS5_GDDR6_HYNIX, 0)));
++	KUNIT_EXPECT_TRUE(test, IS_ERR(fan_test_pick(0, PS5_GDDR6_SAMSUNG, 0)));
++}
++
++static void fan_test_quiet_restore(struct kunit *test)
++{
++	u8 *t = kunit_kmalloc(test, PS5_SERVO_SIZE, GFP_KERNEL);
++	unsigned int i, z;
++
++	KUNIT_ASSERT_NOT_NULL(test, t);
++	for (i = 0; i < ARRAY_SIZE(fan_test_tables); i++) {
++		memcpy(t, fan_test_tables[i].table, PS5_SERVO_SIZE);
++		ps5_fan_quiet_table(t);
++		KUNIT_EXPECT_TRUE(test, ps5_fan_quiet_left(t));
++		for (z = 1; z < PS5_ZONE_COUNT; z++)
++			KUNIT_EXPECT_EQ(test, get_unaligned_le16(t + PS5_SERVO_DUTY_MIN(z)), 0);
++		KUNIT_EXPECT_GE(test, get_unaligned_le16(t + PS5_SERVO_DUTY_MIN(0)),
++				PS5_FAN_RETAIL_MIN_DUTY);
++		ps5_fan_restore_retail(t);
++		KUNIT_EXPECT_FALSE(test, ps5_fan_quiet_left(t));
++		if (fan_test_retail_family(fan_test_tables[i].table))
++			KUNIT_EXPECT_MEMEQ_MSG(test, t, fan_test_tables[i].table, PS5_SERVO_SIZE,
++					       "%s", fan_test_tables[i].name);
++	}
++}
++
++static void fan_test_curve(struct kunit *test)
++{
++	struct ps5_fan_curve c = ps5_fan_default_curve();
++	bool running = false;
++	unsigned int pwm;
++
++	KUNIT_EXPECT_EQ(test, ps5_fan_curve_valid(&c), 0);
++	KUNIT_EXPECT_EQ(test, ps5_fan_interpolate(&c, 30000), 26);
++	KUNIT_EXPECT_EQ(test, ps5_fan_interpolate(&c, 55000), 52);
++	KUNIT_EXPECT_EQ(test, ps5_fan_interpolate(&c, 80000), 204);
++	KUNIT_EXPECT_EQ(test, ps5_fan_interpolate(&c, 95000), 255);
++
++	/* off below the stop temperature, on from the first point, hysteresis between */
++	KUNIT_EXPECT_EQ(test, ps5_fan_auto_pwm(&c, 47000, 47000, &running), 0);
++	KUNIT_EXPECT_EQ(test, ps5_fan_auto_pwm(&c, 50000, 50000, &running), 26);
++	KUNIT_EXPECT_EQ(test, ps5_fan_auto_pwm(&c, 47000, 47000, &running), 26);
++	KUNIT_EXPECT_EQ(test, ps5_fan_auto_pwm(&c, 44000, 44000, &running), 0);
++
++	/* the board's duty floor raises the low points and keeps the curve valid */
++	c = ps5_fan_board_curve(ps5_duty_to_pwm(307));
++	KUNIT_EXPECT_EQ(test, c.pwm[0], 76);
++	KUNIT_EXPECT_EQ(test, c.pwm[1], 77);
++	KUNIT_EXPECT_EQ(test, ps5_fan_curve_valid(&c), 0);
++
++	c = ps5_fan_default_curve();
++	c.pwm[PS5_CURVE_POINTS - 1] = 250;
++	KUNIT_EXPECT_EQ(test, ps5_fan_curve_valid(&c), -EINVAL);
++	c = ps5_fan_default_curve();
++	c.temp[3] = c.temp[2];
++	KUNIT_EXPECT_EQ(test, ps5_fan_curve_valid(&c), -EINVAL);
++	c = ps5_fan_default_curve();
++	c.stop_temp = c.temp[0];
++	KUNIT_EXPECT_EQ(test, ps5_fan_curve_valid(&c), -EINVAL);
++	c = ps5_fan_default_curve();
++	c.temp[7] = PS5_FAN_EMERGENCY_MC + 1;
++	KUNIT_EXPECT_EQ(test, ps5_fan_curve_valid(&c), -EINVAL);
++
++	/* rate limits: up 26, down 13 per step */
++	KUNIT_EXPECT_EQ(test, ps5_fan_slew(255, 100), 126);
++	KUNIT_EXPECT_EQ(test, ps5_fan_slew(0, 100), 87);
++	KUNIT_EXPECT_EQ(test, ps5_fan_slew(110, 100), 110);
++
++	/* hwmon 0-255 against the EMC's 0-1024, round trip exact */
++	KUNIT_EXPECT_EQ(test, ps5_pwm_to_duty(255), PS5_SERVO_DUTY_FULL);
++	KUNIT_EXPECT_EQ(test, ps5_duty_to_pwm(103), 26);
++	for (pwm = 0; pwm <= 255; pwm++)
++		KUNIT_EXPECT_EQ(test, ps5_duty_to_pwm(ps5_pwm_to_duty(pwm)), pwm);
++}
++
++static struct kunit_case fan_test_cases[] = {
++	KUNIT_CASE(fan_test_layout),
++	KUNIT_CASE(fan_test_stock_tables),
++	KUNIT_CASE(fan_test_select),
++	KUNIT_CASE(fan_test_quiet_restore),
++	KUNIT_CASE(fan_test_curve),
++	{}
++};
++
++static struct kunit_suite fan_test_suite = {
++	.name = "ps5_fan",
++	.test_cases = fan_test_cases,
++};
++
++kunit_test_suite(fan_test_suite);
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index c945dc255..e84a6d740 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -11,6 +11,7 @@
+ #include <linux/pm_qos.h>
+ #include <linux/math64.h>
+ #include <linux/ps5.h>
++#include <linux/ps5/mp1_client.h>
+ #include <linux/ratelimit.h>
+ #include <linux/units.h>
+ #include <linux/workqueue.h>
+diff --git a/drivers/ps5/mp1/bapm.c b/drivers/ps5/mp1/bapm.c
+index 94c247bcc..08b175923 100644
+--- a/drivers/ps5/mp1/bapm.c
++++ b/drivers/ps5/mp1/bapm.c
+@@ -495,7 +495,7 @@ static void mp1_set_bapm_param_set_all(const struct bapm_param_set *set)
+ 	}
+ }
+ 
+-int mp1_viola_enable_wgps(void)
++int ps5_mp1_viola_enable_wgps(void)
+ {
+ 	struct mp1_msg msg = {};
+ 	u32 before;
+@@ -521,7 +521,7 @@ int mp1_viola_enable_wgps(void)
+ 	pr_info("Viola: verified %u WGPs active (was %u)\n", msg.resp_val, before);
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(mp1_viola_enable_wgps);
++EXPORT_SYMBOL_GPL(ps5_mp1_viola_enable_wgps);
+ 
+ /*
+  * Called by amdgpu once it runs the PS5 Pro (Viola) GPU firmware.  Set 3
+diff --git a/drivers/ps5/mp1/clock.c b/drivers/ps5/mp1/clock.c
+index da7e7e52b..37ec724ac 100644
+--- a/drivers/ps5/mp1/clock.c
++++ b/drivers/ps5/mp1/clock.c
+@@ -69,62 +69,16 @@ static bool demand_governor_running;
+ #define GFX_ALLOWANCE_STOCK_MW MP1_UMODE_C0_GPU_MW
+ #define GFX_ALLOWANCE_EXPERIMENTAL_MAX_MW 225000U /* Experimental operator ceiling; stock default unchanged. */
+ #define GFX_ALLOWANCE_MIN_MW 60000U
+-/* Inert legacy readback for older image-owned ps5-perf helpers. */
+-static unsigned int oberon_boost_target_c = 85;
+ static unsigned int oberon_graphics_max_mw = GFX_ALLOWANCE_STOCK_MW;
+ static unsigned int clock_power_limit_mw = GFX_ALLOWANCE_STOCK_MW;
+ static const struct kernel_param_ops clock_power_limit_ops = { .get = param_get_uint };
+ module_param_cb(oberon_graphics_limit_mw, &clock_power_limit_ops, &clock_power_limit_mw, 0444);
+-MODULE_PARM_DESC(oberon_graphics_limit_mw, "Read-only hardware-qualified graphics allowance ceiling in mW");
+-
+-/* Legacy image compatibility; adaptive control is disabled. */
+-static bool oberon_adaptive_power;
+-
+-static int thermal_adaptive_set(const char *val, const struct kernel_param *kp)
+-{
+-	bool requested;
+-	int ret = kstrtobool(val, &requested);
+-
+-	if (ret)
+-		return ret;
+-	if (requested)
+-		return -EOPNOTSUPP;
+-	if (system_state < SYSTEM_RUNNING)
+-		return 0;
+-	guard(mutex)(&mp1_state_mutex);
+-	if (!clock_power_tuning || !ps5_mp1_autonomous_available())
+-		return -ENODEV;
+-	return 0;
+-}
+-
+-static const struct kernel_param_ops thermal_adaptive_ops = {
+-	.set = thermal_adaptive_set, .get = param_get_bool,
+-};
+-module_param_cb(oberon_adaptive_power, &thermal_adaptive_ops, &oberon_adaptive_power, 0644);
+-MODULE_PARM_DESC(oberon_adaptive_power, "Legacy compatibility: fixed graphics allowance only (N)");
+-
+-/* Legacy image compatibility: the retired target has no policy effect.
+- * Do not silently accept a non-default thermal preference. */
+-static int power_target_set(const char *val, const struct kernel_param *kp)
+-{
+-	unsigned int requested;
+-	int ret = kstrtouint(val, 0, &requested);
+-
+-	if (ret)
+-		return ret;
+-	return requested == 85 ? 0 : -EOPNOTSUPP;
+-}
++MODULE_PARM_DESC(oberon_graphics_limit_mw, "Graphics allowance ceiling in mW on this board; above the 173000 stock value is experimental, not physically qualified");
+ 
+ static int power_max_set(const char *val, const struct kernel_param *kp);
+-static const struct kernel_param_ops power_target_ops = {
+-	.set = power_target_set, .get = param_get_uint,
+-};
+-
+ static const struct kernel_param_ops power_max_ops = {
+ 	.set = power_max_set, .get = param_get_uint,
+ };
+-module_param_cb(oberon_boost_target_c, &power_target_ops, &oberon_boost_target_c, 0644);
+-MODULE_PARM_DESC(oberon_boost_target_c, "Deprecated compatibility value (85); no allowance control");
+ module_param_cb(oberon_graphics_max_mw, &power_max_ops, &oberon_graphics_max_mw, 0644);
+ MODULE_PARM_DESC(oberon_graphics_max_mw, "Requested graphics allowance in mW (60000 to hardware-qualified limit, stock default 173000)");
+ static u32 active_graphics_allowance_mw = GFX_ALLOWANCE_STOCK_MW;
+@@ -302,7 +256,7 @@ int mp1_universal_mode_exit(void)
+ 	return ret;
+ }
+ 
+-int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_mhz_max)
++int ps5_mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_mhz_max)
+ {
+ 	u32 params[5];
+ 
+@@ -312,7 +266,7 @@ int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_m
+ 
+ 	return mp1_universal_mode_enter(params);
+ }
+-EXPORT_SYMBOL_GPL(mp1_boost_enter);
++EXPORT_SYMBOL_GPL(ps5_mp1_boost_enter);
+ /* Do not infer a hardware state after a failed transaction. In particular,
+  * never issue a P-state request until Universal Mode exit is acknowledged. */
+ static int clock_exit_locked(void)
+@@ -790,7 +744,6 @@ static int clock_policy_show(struct seq_file *m, void *unused)
+ 		   clock_gpu_boot_initial_mhz, clock_gpu_boot_acked,
+ 		   clock_gpu_boot_rejects, clock_gpu_boot_ack_mhz,
+ 		   clock_gpu_boot_first_rejected, clock_gpu_boot_first_recovered);
+-	seq_printf(m, "adaptive_power_enabled %d\n", oberon_adaptive_power);
+ 	mp1_telemetry_show(m);
+ 	return 0;
+ }
+diff --git a/drivers/ps5/mp1/core.c b/drivers/ps5/mp1/core.c
+index 3076e5a45..6250630d5 100644
+--- a/drivers/ps5/mp1/core.c
++++ b/drivers/ps5/mp1/core.c
+@@ -55,21 +55,21 @@ static int mp1_configure_s3_pwr_off_reg_addr_low(u64 addr)
+ 	return mp1_send(&msg, PS5_SMC_MSG_CONFIGURE_S3_PWR_OFF_REGISTER_ADDRESS_LOW);
+ }
+ 
+-void mp1_set_pm1_addr(u64 addr)
++void ps5_mp1_set_pm1_addr(u64 addr)
+ {
+ 	mp1_configure_s3_pwr_off_reg_addr_high(addr);
+ 	mp1_configure_s3_pwr_off_reg_addr_low(addr);
+ }
+-EXPORT_SYMBOL_GPL(mp1_set_pm1_addr);
++EXPORT_SYMBOL_GPL(ps5_mp1_set_pm1_addr);
+ 
+-int mp1_set_sleep_entry(void)
++int ps5_mp1_set_sleep_entry(void)
+ {
+ 	struct mp1_msg msg = {};
+ 
+ 	msg.arg = 3; /* S3 */
+ 	return mp1_send(&msg, PS5_SMC_MSG_SLEEP_ENTRY);
+ }
+-EXPORT_SYMBOL_GPL(mp1_set_sleep_entry);
++EXPORT_SYMBOL_GPL(ps5_mp1_set_sleep_entry);
+ 
+ int ps5_mp1_query_gfxclk(u32 *mhz)
+ {
+@@ -203,7 +203,7 @@ static void mp1_publish_diagnostics(void)
+ 
+ static void mp1_sleep_entry(void)
+ {
+-	mp1_set_sleep_entry();
++	ps5_mp1_set_sleep_entry();
+ }
+ 
+ static const struct ps5_spcie_client_ops mp1_spcie_client = {
+@@ -214,6 +214,10 @@ static int __init mp1_init(void)
+ {
+ 	int ret;
+ 
++	/* No mailbox requests or BAPM MSR writes anywhere but a PS5 */
++	if (!ps5_is_ps5())
++		return -ENODEV;
++
+ 	mp1_transport_init(mp1_oberon_platform());
+ 	ret = mp1_universal_mode_exit();
+ 	mp1_clock_init(ret);
+diff --git a/drivers/ps5/mp1/internal.h b/drivers/ps5/mp1/internal.h
+index e3164e10c..bcf6ea86c 100644
+--- a/drivers/ps5/mp1/internal.h
++++ b/drivers/ps5/mp1/internal.h
+@@ -24,6 +24,7 @@
+ 
+ #include <linux/mutex.h>
+ #include <linux/types.h>
++#include <linux/ps5/mp1_client.h>
+ 
+ struct dentry;
+ struct device;
+diff --git a/drivers/ps5/ps5-fan.h b/drivers/ps5/ps5-fan.h
+index 89e1b8434..ea91fe96a 100644
+--- a/drivers/ps5/ps5-fan.h
++++ b/drivers/ps5/ps5-fan.h
+@@ -3,6 +3,7 @@
+ #define _PS5_FAN_H
+ 
+ #include <linux/ps5.h>
++#include <linux/unaligned.h>
+ 
+ #define PS5_FAN_CURSET_SET_LEN	0x40
+ #define PS5_FAN_CURSET_GET_LEN	ICC_MSG_MIN_SIZE
+@@ -46,4 +47,73 @@ enum ps5_curset_id {
+ 
+ #define PS5_TARGETTEMP_SHIFT	8
+ 
++#define PS5_CURVE_POINTS	8
++#define PS5_FAN_EMERGENCY_MC	90000
++
++struct ps5_fan_curve {
++	int temp[PS5_CURVE_POINTS];
++	unsigned int pwm[PS5_CURVE_POINTS];
++	int stop_temp;
++};
++
++/*
++ * The EMC's servo table (ICC fan 0x0e uploads it, 0x0f reads it back): one
++ * block per servo pattern, then a trailer. Each block starts with every
++ * zone's duty range (le16, 0-1024 = 0-100 %) and holds one PI controller per
++ * zone (20 le32 words). Words 0-5 are the controller settings ICC fan
++ * commands 6 and 7 name (target, gains, limits); the rest are labelled by
++ * position, their meaning not yet known (GameOS mining G-FAN1).
++ */
++#define PS5_SERVO_SIZE			0x6ae
++#define PS5_SERVO_PATTERNS		ICC_FAN_SERVO_PATTERNS
++#define PS5_SERVO_BLOCK			0x160
++#define PS5_SERVO_DUTY_MAX(zone)	((zone) * 4)
++#define PS5_SERVO_DUTY_MIN(zone)	((zone) * 4 + 2)
++#define PS5_SERVO_HEAD_WORD(zone)	(0x10 + (zone) * 2)	/* le16, unknown */
++#define PS5_SERVO_CTRL(zone)		(0x20 + (zone) * 0x50)
++#define PS5_SERVO_TRAILER		0x580	/* 0x12e bytes, not decoded */
++#define PS5_SERVO_TRAILER_MIN_DUTY	0x583	/* le16: 103 on retail tables, 225 on Sancarlo */
++#define PS5_SERVO_DUTY_FULL		1024
++#define PS5_SERVO_LIMIT_OFF		0x0fffffff
++
++enum ps5_servo_word {
++	PS5_SERVO_TARGET_TEMP = 0,	/* deg C << PS5_TARGETTEMP_SHIFT */
++	PS5_SERVO_P_GAIN,
++	PS5_SERVO_I_GAIN,
++	PS5_SERVO_I_LIMIT,
++	PS5_SERVO_UP_LIMIT,		/* how fast duty may rise */
++	PS5_SERVO_DOWN_LIMIT,		/* how fast duty may fall */
++	PS5_SERVO_LIMIT_6,		/* words 6-9: PS5_SERVO_LIMIT_OFF on every stock table */
++	PS5_SERVO_LIMIT_7,
++	PS5_SERVO_LIMIT_8,
++	PS5_SERVO_LIMIT_9,
++	PS5_SERVO_WORD_10,
++	PS5_SERVO_WORD_11,
++	PS5_SERVO_WORD_12,
++	PS5_SERVO_WORD_13,
++	PS5_SERVO_TEMP_2,		/* a second temperature, deg C << PS5_TARGETTEMP_SHIFT */
++	PS5_SERVO_WORD_15,
++	PS5_SERVO_WORD_16,
++	PS5_SERVO_WORD_17,
++	PS5_SERVO_WORDS,		/* words 18-19 are 0xffffffff padding */
++};
++
++static inline size_t ps5_servo_word_offset(unsigned int pattern, unsigned int zone,
++					   enum ps5_servo_word word)
++{
++	return pattern * PS5_SERVO_BLOCK + PS5_SERVO_CTRL(zone) + word * sizeof(u32);
++}
++
++static inline u32 ps5_servo_word(const u8 *table, unsigned int pattern, unsigned int zone,
++				 enum ps5_servo_word word)
++{
++	return get_unaligned_le32(table + ps5_servo_word_offset(pattern, zone, word));
++}
++
++/* A controller setting Linux writes, with the value it writes */
++struct ps5_servo_override {
++	enum ps5_servo_word word;
++	u32 value;
++};
++
+ #endif /* _PS5_FAN_H */
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index adb4c47a1..f3684cbfe 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -10,7 +10,6 @@
+ #endif
+ 
+ #include <linux/module.h>
+-#include <linux/miscdevice.h>
+ #include <linux/input.h>
+ #include <linux/pci.h>
+ #include <linux/ps5.h>
+@@ -51,10 +50,6 @@
+ 
+ #define ICC_BUZZER_SHORT	1
+ 
+-#define ICC_IOC_MAGIC		'I'
+-
+-#define ICC_FAN_CHANGE_SERVO_PATTERN	_IOW(ICC_IOC_MAGIC, 1, u8)
+-
+ struct spcie_dev;
+ 
+ struct spcie_icc_dev {
+@@ -650,6 +645,8 @@ int icc_fan_change_servo_pattern(u8 pattern)
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
+ 
++	if (pattern >= ICC_FAN_SERVO_PATTERNS)
++		return -EINVAL;
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_FAN, ICC_CMD_FAN_SERVO_PATTERN_SET, 4);
+ 	msg->data[0] = pattern;
+ 	msg->data[1] = pattern;
+@@ -890,34 +887,6 @@ static irqreturn_t icc_interrupt(int irq, void *dev)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static long icc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+-{
+-	switch (cmd) {
+-	case ICC_FAN_CHANGE_SERVO_PATTERN:
+-	{
+-		u8 pattern;
+-
+-		if (copy_from_user(&pattern, (u8 __user *)arg, sizeof(u8)))
+-			return -EFAULT;
+-		return icc_fan_change_servo_pattern(pattern);
+-	}
+-
+-	default:
+-		return -ENOTTY;
+-	}
+-}
+-
+-static const struct file_operations icc_fops = {
+-	.owner = THIS_MODULE,
+-	.unlocked_ioctl = icc_ioctl,
+-};
+-
+-static struct miscdevice icc_misc_device = {
+-	.minor = MISC_DYNAMIC_MINOR,
+-	.name = "icc",
+-	.fops = &icc_fops,
+-};
+-
+ static int spcie_power_button_init(struct spcie_icc_dev *icc_dev)
+ {
+ 	int ret;
+@@ -1039,15 +1008,8 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+ 	/* Set up the clients (HDMI) */
+ 	spcie_clients_set_up(true);
+ 
+-	ret = misc_register(&icc_misc_device);
+-	if (ret)
+-		goto err_clients;
+-
+ 	return 0;
+ 
+-err_clients:
+-	spcie_clients_set_up(false);
+-	spcie_icc_quiesce(sdev, vector);
+ err_input:
+ 	spcie_power_button_remove(icc_dev);
+ err_clear:
+@@ -1059,7 +1021,6 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+ static int spcie_icc_remove(struct spcie_dev *sdev)
+ {
+ 	spcie_clients_set_up(false);
+-	misc_deregister(&icc_misc_device);
+ 	spcie_icc_quiesce(sdev, pci_irq_vector(sdev->pdev, SPCIE_SUBFUNC_ICC));
+ 	spcie_power_button_remove(sdev->icc_dev);
+ 	return 0;
+diff --git a/drivers/ps5/usbc_dp.c b/drivers/ps5/usbc_dp.c
+index ec59434fd..0e554b4a7 100644
+--- a/drivers/ps5/usbc_dp.c
++++ b/drivers/ps5/usbc_dp.c
+@@ -35,10 +35,6 @@ static unsigned int dp_lanes = 4;
+ module_param(dp_lanes, uint, 0444);
+ MODULE_PARM_DESC(dp_lanes, "Maximum source lane budget: 4 (default), or 2; actual link is negotiated independently of controller mode");
+ 
+-static unsigned int pdcon_mode = USBC_MODE_NORMAL;
+-module_param(pdcon_mode, uint, 0444);
+-MODULE_PARM_DESC(pdcon_mode, "USB-C controller operating mode: 5=NORMAL, 3=DETECT_ONLY, 4=USB_CHARGING (default: 5)");
+-
+ static bool probe_without_hpd;
+ module_param(probe_without_hpd, bool, 0444);
+ MODULE_PARM_DESC(probe_without_hpd, "Probe native AUX with low HPD; connect only after a valid DPCD reply (default: off)");
+@@ -207,7 +203,7 @@ EXPORT_SYMBOL_GPL(ps5_usbc_dp_get_mode);
+ 
+ int ps5_usbc_dp_enable(void)
+ {
+-	u8 expected = pdcon_mode;
++	u8 expected = USBC_MODE_NORMAL;
+ 	u8 observed;
+ 	unsigned int attempt;
+ 	int ret;
+@@ -216,7 +212,7 @@ int ps5_usbc_dp_enable(void)
+ 		return 0;
+ 	if (!spcie_is_initialized())
+ 		return -EPROBE_DEFER;
+-	if ((dp_lanes != 2 && dp_lanes != 4) || pdcon_mode > 255)
++	if (dp_lanes != 2 && dp_lanes != 4)
+ 		return -EINVAL;
+ 	/* Save the baseline before any setter, including a failed transition. */
+ 	if (!saved_mode_valid) {
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 70eea3883..32e4ab7f1 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -150,57 +150,12 @@ void ps5_hdmi_set_hotplug_handler(void (*handler)(void *data), void *data);
+ void ps5_hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *msg),
+ 			      void *data);
+ 
+-void mp1_set_pm1_addr(u64 addr);
+-int mp1_set_sleep_entry(void);
+-int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_mhz_max);
+-
+-#define PS5_PSTATE_BOOST 0xff
+-bool ps5_mp1_clock_active(void);
+-bool ps5_mp1_autonomous_available(void);
+-int ps5_mp1_clock_set_cpu(unsigned int pstate);
+-int ps5_mp1_clock_disable_boost(void);
+-int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
+-			 unsigned long hold_until,
+-			 bool *issue, bool *autonomous);
+-void ps5_mp1_clock_gpu_invalidate(void);
+-
+-struct ps5_demand_snapshot {
+-	bool boost, ready, valid, suspended, governor;
+-	unsigned int gpu_busy;
+-	int pstate;
+-};
+-
+-bool ps5_mp1_demand_active(void);
+-void ps5_mp1_demand_gpu_sample(unsigned int busy, bool valid);
+-void ps5_mp1_demand_snapshot(struct ps5_demand_snapshot *s);
+-void ps5_mp1_demand_set_governor(bool running);
+-struct ps5_cpu_demand {
+-	unsigned int peak, mean, valid_cpus, online_cpus, target_khz;
+-	bool valid, allow;
+-	u64 high_ms, low_ms, invalid_ms;
+-};
+-
+-void ps5_mp1_cpu_demand(const struct ps5_cpu_demand *d);
+-bool ps5_mp1_power_active(void);
+-
+ ktime_t amdgpu_ps5_get_gfx_busy_ns(struct pci_dev *pdev);
+ 
+ u64 ps5_svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3);
+ 
+-/* PS5 Pro (Viola) */
+-void ps5_mp1_viola_init(void);
+-
+-int mp1_viola_enable_wgps(void);
+-int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp);
+-int ps5_mp1_query_gfxclk(u32 *mhz);
+-int ps5_mp1_read_gfxclk_cached(u32 *mhz);
+-bool ps5_mp1_rail_monitor_supported(void);
+-int ps5_mp1_read_gfx_rail(long vals[3]);
+ int ps5_fan_read_pwm_cached(long *value);
+-int ps5_mp1_request_gfxclk(u32 mhz);
+ void ps5_gpufreq_resync(void);
+-/* gpufreq's resync, called by MP1 when universal mode changes the GPU clock. */
+-void ps5_mp1_set_gpufreq_resync(void (*resync)(void));
+ int ps5_soc_temp(int *millidegrees);
+ 
+ /* GPU busy time so far, ns. */
+diff --git a/include/linux/ps5/icc.h b/include/linux/ps5/icc.h
+index 955f3cb30..1cc1bd5f0 100644
+--- a/include/linux/ps5/icc.h
++++ b/include/linux/ps5/icc.h
+@@ -130,7 +130,8 @@ enum icc_service_id {
+ #define ICC_CMD_FAN_DUTY_SET			0x04
+ #define ICC_CMD_FAN_CURSET_SET			0x06
+ #define ICC_CMD_FAN_CURSET_GET			0x07
+-#define ICC_CMD_FAN_SERVO_PATTERN_SET		0x0b
++#define ICC_CMD_FAN_SERVO_PATTERN_SET		0x0b	/* one byte per zone; GameOS takes 0-3 */
++#define ICC_FAN_SERVO_PATTERNS			4
+ #define ICC_CMD_FAN_PARAM_UPDATE		0x0e
+ #define ICC_CMD_FAN_SERVO_TABLE_GET		0x0f
+ 
+@@ -233,7 +234,5 @@ int icc_indicator_set_led(const u8 setting[], size_t setting_size);
+ int icc_indicator_set_led_white(u8 level);
+ 
+ int icc_fan_change_servo_pattern(u8 pattern);
+-int icc_fan_update_param(const u8 *param);
+-int icc_fan_update_autoservo_param(void);
+ 
+ #endif /* _LINUX_PS5_ICC_H */
+diff --git a/include/linux/ps5/mp1_client.h b/include/linux/ps5/mp1_client.h
+new file mode 100644
+index 000000000..3e02f3073
+--- /dev/null
++++ b/include/linux/ps5/mp1_client.h
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The MP1 (SMU) driver's interface for other kernel code: the CPU and GPU
++ * clock owner, the demand exchange with cpufreq and gpufreq, GPU clock and
++ * rail readouts, and the PS5 Pro (Viola) setup amdgpu asks for. The MP1
++ * register map and message catalogue are in <linux/ps5/mp1.h>.
++ */
++
++#ifndef _LINUX_PS5_MP1_CLIENT_H
++#define _LINUX_PS5_MP1_CLIENT_H
++
++#include <linux/types.h>
++
++/* Raw transport and the S3 entry path (held: DEC-S3) */
++int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp);
++void ps5_mp1_set_pm1_addr(u64 addr);
++int ps5_mp1_set_sleep_entry(void);
++
++/* Clock owner: Linux by P-state, or the SMU in Universal Mode (boost) */
++#define PS5_PSTATE_BOOST 0xff
++int ps5_mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_mhz_max);
++bool ps5_mp1_clock_active(void);
++bool ps5_mp1_autonomous_available(void);
++int ps5_mp1_clock_set_cpu(unsigned int pstate);
++int ps5_mp1_clock_disable_boost(void);
++int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
++			    unsigned long hold_until,
++			    bool *issue, bool *autonomous);
++void ps5_mp1_clock_gpu_invalidate(void);
++bool ps5_mp1_power_active(void);
++
++/* Demand exchange with cpufreq and gpufreq */
++struct ps5_demand_snapshot {
++	bool boost, ready, valid, suspended, governor;
++	unsigned int gpu_busy;
++	int pstate;
++};
++
++struct ps5_cpu_demand {
++	unsigned int peak, mean, valid_cpus, online_cpus, target_khz;
++	bool valid, allow;
++	u64 high_ms, low_ms, invalid_ms;
++};
++
++bool ps5_mp1_demand_active(void);
++void ps5_mp1_demand_gpu_sample(unsigned int busy, bool valid);
++void ps5_mp1_demand_snapshot(struct ps5_demand_snapshot *s);
++void ps5_mp1_demand_set_governor(bool running);
++void ps5_mp1_cpu_demand(const struct ps5_cpu_demand *d);
++
++/* GPU clock and rail readouts */
++int ps5_mp1_query_gfxclk(u32 *mhz);
++int ps5_mp1_read_gfxclk_cached(u32 *mhz);
++int ps5_mp1_request_gfxclk(u32 mhz);
++bool ps5_mp1_rail_monitor_supported(void);
++int ps5_mp1_read_gfx_rail(long vals[3]);
++/* gpufreq's resync, called by MP1 when Universal Mode changes the GPU clock. */
++void ps5_mp1_set_gpufreq_resync(void (*resync)(void));
++
++/* PS5 Pro (Viola) */
++void ps5_mp1_viola_init(void);
++int ps5_mp1_viola_enable_wgps(void);
++
++#endif /* _LINUX_PS5_MP1_CLIENT_H */

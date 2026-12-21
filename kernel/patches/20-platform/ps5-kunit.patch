@@ -1,0 +1,1369 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 02:00:00 +0000
+Subject: [PATCH] ps5: KUnit tests for the platform's pure logic
+
+Unit tests for the PS5 code that needs no console, so the coming rewrites
+(the device model, the governor) can change structure without a boot test
+for every corner (WP-KTEST). PS5_KUNIT_TEST builds each test into the file
+it tests; drivers/ps5/.kunitconfig runs them all with kunit.py in an
+x86_64 QEMU guest.
+
+- ps5_tmr: HPSM decoding against the survey's 13-slot handoff tables
+  (13.60 base/Slim and Pro), every rejection reason, which TMRs count as
+  moving, the release checks, and the E820 rewrite: the reclaim gains the
+  window less the four moving TMRs (78.06 MiB, about 930 MiB net as
+  measured), the conservative map keeps the window, a rewrite never fills
+  a hole.
+- ps5_identity: GPU ID to model, the CPU model ranges (original 0x46,
+  Slim 0x48, Pro 0x4d), the /sys/firmware/ps5 model strings.
+- ps5_icc: header layout, icc_msg_init() padding, the reply length check,
+  the byte-sum checksum, and the request checks icc_query() makes before
+  it looks at the transport.
+- ps5_mp1_transport, ps5_mp1_budget: every message ID's class, the stall
+  accounting that separates firmware time from waiting, and the sliding
+  one-second clock budget (window, slot reuse, refusals, budget 0).
+- ps5_mp1_telemetry: binary32 rail decoding, the power/voltage/current
+  agreement check, the qualified DF profiles.
+- ps5_mp1_bapm: the three BAPM sets pinned by CRC, and the set
+  mp1.ps5_bapm_set picks.
+
+To make them testable, without changing behaviour: ps5_cpu_model_in_range()
+out of ps5_cpu_matches(); mp1_class_stat_add(), mp1_load_count_locked() and
+mp1_budget_admit_at_locked() out of the transport's load accounting;
+telemetry_coherent() and df_profile_qualified() out of the telemetry
+sampler and the DF profile query.
+
+PS5_LED now depends on LEDS_CLASS: without it the driver does not link.
+
+diff --git a/arch/x86/platform/ps5/identity.c b/arch/x86/platform/ps5/identity.c
+index 417a81a6f..0abae185b 100644
+--- a/arch/x86/platform/ps5/identity.c
++++ b/arch/x86/platform/ps5/identity.c
+@@ -39,11 +39,9 @@ static enum ps5_model __init ps5_model_from_gpu(u16 device)
+ 	}
+ }
+ 
+-static bool __init ps5_cpu_matches(enum ps5_model model, u8 cpu_model)
++/* Is @cpu_model in the family 17h model range of @model's SoC? */
++static bool __init ps5_cpu_model_in_range(enum ps5_model model, u8 cpu_model)
+ {
+-	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD ||
+-	    boot_cpu_data.x86 != PS5_CPU_FAMILY)
+-		return false;
+ 	if (model == PS5_MODEL_PRO)
+ 		return cpu_model >= PS5_CPU_MODEL_VIOLA_FIRST &&
+ 		       cpu_model <= PS5_CPU_MODEL_VIOLA_LAST;
+@@ -51,6 +49,14 @@ static bool __init ps5_cpu_matches(enum ps5_model model, u8 cpu_model)
+ 	       cpu_model <= PS5_CPU_MODEL_OBERON_LAST;
+ }
+ 
++static bool __init ps5_cpu_matches(enum ps5_model model, u8 cpu_model)
++{
++	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD ||
++	    boot_cpu_data.x86 != PS5_CPU_FAMILY)
++		return false;
++	return ps5_cpu_model_in_range(model, cpu_model);
++}
++
+ void __init ps5_identity_init(void)
+ {
+ 	struct ps5_identity *id = &ps5_ident;
+@@ -213,3 +219,7 @@ static int __init ps5_identity_sysfs_init(void)
+ 	return ret;
+ }
+ late_initcall(ps5_identity_sysfs_init);
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "identity_test.c"
++#endif
+diff --git a/arch/x86/platform/ps5/identity_test.c b/arch/x86/platform/ps5/identity_test.c
+new file mode 100644
+index 000000000..b8803501e
+--- /dev/null
++++ b/arch/x86/platform/ps5/identity_test.c
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the PS5 identity: GPU ID to model, CPU model ranges and
++ * the names userspace reads. Built into identity.c: these are __init helpers.
++ * Console values from the WP-VAR reports (original 0x840F60, Slim 0x840F80,
++ * Pro 0x840FD0).
++ */
++
++#include <kunit/test.h>
++
++static void __init ps5_identity_test_gpu(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(PS5_GPU_ID_OBERON_13FB), PS5_MODEL_ORIGINAL);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(PS5_GPU_ID_OBERON_13FC), PS5_MODEL_REVISED);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(PS5_GPU_ID_OBERON_13DB), PS5_MODEL_REVISED);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(PS5_GPU_ID_VIOLA_13DA), PS5_MODEL_PRO);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(PS5_GPU_ID_VIOLA_13DC), PS5_MODEL_PRO);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(0x0000), PS5_MODEL_UNKNOWN);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(0x13fd), PS5_MODEL_UNKNOWN);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(0xffff), PS5_MODEL_UNKNOWN);
++}
++
++static void __init ps5_identity_test_cpu_range(struct kunit *test)
++{
++	/* original 0x46, Slim 0x48, Pro 0x4d */
++	KUNIT_EXPECT_TRUE(test, ps5_cpu_model_in_range(PS5_MODEL_ORIGINAL, 0x46));
++	KUNIT_EXPECT_TRUE(test, ps5_cpu_model_in_range(PS5_MODEL_REVISED, 0x48));
++	KUNIT_EXPECT_TRUE(test, ps5_cpu_model_in_range(PS5_MODEL_PRO, 0x4d));
++	KUNIT_EXPECT_TRUE(test, ps5_cpu_model_in_range(PS5_MODEL_PRO, 0x4c));
++
++	KUNIT_EXPECT_TRUE(test, ps5_cpu_model_in_range(PS5_MODEL_ORIGINAL, 0x44));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_ORIGINAL, 0x43));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_ORIGINAL, 0x49));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_ORIGINAL, 0x4d));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_PRO, 0x46));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_PRO, 0x4b));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_PRO, 0x4e));
++}
++
++/* /sys/firmware/ps5/model is ABI: these strings never change. */
++static void __init ps5_identity_test_names(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, ARRAY_SIZE(ps5_model_ids), PS5_MODEL_PRO + 1);
++	KUNIT_EXPECT_STREQ(test, ps5_model_ids[PS5_MODEL_UNKNOWN], "unknown");
++	KUNIT_EXPECT_STREQ(test, ps5_model_ids[PS5_MODEL_ORIGINAL], "original");
++	KUNIT_EXPECT_STREQ(test, ps5_model_ids[PS5_MODEL_REVISED], "revised");
++	KUNIT_EXPECT_STREQ(test, ps5_model_ids[PS5_MODEL_PRO], "pro");
++
++	KUNIT_EXPECT_STREQ(test, ps5_model_name(PS5_MODEL_ORIGINAL), "original (Oberon)");
++	KUNIT_EXPECT_STREQ(test, ps5_model_name(PS5_MODEL_REVISED), "revised (Oberon)");
++	KUNIT_EXPECT_STREQ(test, ps5_model_name(PS5_MODEL_PRO), "Pro (Viola)");
++	KUNIT_EXPECT_STREQ(test, ps5_model_name(PS5_MODEL_UNKNOWN), "unknown");
++}
++
++/* Not __initdata: KUnit reads the suite after init (see kunit_test_init_section_suites). */
++static struct kunit_case __refdata ps5_identity_test_cases[] = {
++	KUNIT_CASE(ps5_identity_test_gpu),
++	KUNIT_CASE(ps5_identity_test_cpu_range),
++	KUNIT_CASE(ps5_identity_test_names),
++	{}
++};
++
++static struct kunit_suite __refdata ps5_identity_test_suite = {
++	.name = "ps5_identity",
++	.test_cases = ps5_identity_test_cases,
++};
++
++kunit_test_init_section_suites(&ps5_identity_test_suite);
+diff --git a/arch/x86/platform/ps5/tmr.c b/arch/x86/platform/ps5/tmr.c
+index 608ff00c0..bc73c4d0a 100644
+--- a/arch/x86/platform/ps5/tmr.c
++++ b/arch/x86/platform/ps5/tmr.c
+@@ -481,3 +481,7 @@ char *__init ps5_tmr_memory_setup(void)
+ 	tmr_publish(pa != 0, before, 0);
+ 	return who;
+ }
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "tmr_test.c"
++#endif
+diff --git a/arch/x86/platform/ps5/tmr_test.c b/arch/x86/platform/ps5/tmr_test.c
+new file mode 100644
+index 000000000..94870d000
+--- /dev/null
++++ b/arch/x86/platform/ps5/tmr_test.c
+@@ -0,0 +1,352 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the TMR-aware memory map: HPSM table decoding, the release
++ * checks and the E820 rewrite. Built into tmr.c: these are __init helpers on
++ * __initdata state, which nothing else uses outside a PS5 boot.
++ *
++ * The tables are the handoff tables of the TMR survey (evidence archive,
++ * "Slots" and "Survey data"): the 13 active slots, with the moving slots of
++ * the 13.60 base/Slim boot of 16 December and the first 13.60 Pro boot. Sizes
++ * are the survey's, rounded to the 64 KiB the table uses.
++ */
++
++#include <kunit/test.h>
++
++struct tmr_test_slot {
++	unsigned int slot;
++	u64 addr, size;
++};
++
++static const struct tmr_test_slot tmr_test_base[] __initconst = {
++	{ 7, 0x100e0000, 0xd50000 },	/* GameOS kernel text */
++	{ 10, 0x13630000, SZ_64K },	/* IOMMU event-log page */
++	{ 1, 0x13f20000, 0x20a0000 },
++	{ 6, 0x16200000, 0x2010000 },	/* ZCN/MP4 pool */
++	{ 24, 0x62ff0000, SZ_4M },	/* inside the hypervisor region */
++	{ 33, BASE_HV_START, HV_TMR_SIZE },
++	{ 12, 0x60000000, 0x5f0000 },	/* MP4 firmware */
++	{ 13, VCN_TMR_START, SZ_4M },	/* VCN firmware */
++	{ 11, MP3_TMR_START, SZ_8M },	/* MP3 firmware */
++	{ 20, 0x00070000, 0x30000 },	/* real-mode area */
++	{ 22, 0x7f9d0000, 0x630000 },	/* ACPI, end of low RAM */
++	{ 23, 0x7f9d0000, 0x3c0000 },
++	{ 25, 0x7fff0000, SZ_64K },
++};
++
++/* 78.0625 MiB: the four moving slots above */
++#define TMR_TEST_BASE_MOVING	(0xd50000 + SZ_64K + 0x20a0000 + 0x2010000)
++
++static const struct tmr_test_slot tmr_test_pro[] __initconst = {
++	{ 7, 0x887660000, 0xd50000 },
++	{ 10, 0x88abb0000, SZ_64K },
++	{ 1, 0x88b4a0000, 0x24a0000 },
++	{ 6, 0x88dc00000, 0x2420000 },
++	{ 24, 0x8e0a90000, SZ_4M },
++	{ 33, PRO_HV_TMR_START, HV_TMR_SIZE },
++	{ 12, PRO_HV_START, 0x5f0000 },
++	{ 13, VCN_TMR_START, SZ_4M },
++	{ 11, MP3_TMR_START, SZ_8M },
++	{ 20, 0x00070000, 0x30000 },
++	{ 22, 0x7f9d0000, 0x630000 },
++	{ 23, 0x7f9d0000, 0x3c0000 },
++	{ 25, 0x7fff0000, SZ_64K },
++};
++
++static u8 *__init tmr_test_table(struct kunit *test,
++				 const struct tmr_test_slot *slots,
++				 unsigned int n)
++{
++	u8 *p = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
++	unsigned int i;
++
++	KUNIT_ASSERT_NOT_NULL(test, p);
++	put_unaligned_le32(HPSM_MAGIC, p);
++	for (i = 0; i < n; i++) {
++		u8 *s = p + TMR_OFFSET + slots[i].slot * TMR_STRIDE;
++
++		put_unaligned_le64(1, s);
++		put_unaligned_le64(slots[i].addr, s + 8);
++		put_unaligned_le64(slots[i].size, s + 16);
++	}
++	return p;
++}
++
++static u8 *__init tmr_test_slot_entry(u8 *p, unsigned int slot)
++{
++	return p + TMR_OFFSET + slot * TMR_STRIDE;
++}
++
++static void __init tmr_test_decode_base(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_base, ARRAY_SIZE(tmr_test_base));
++
++	memset(&tmr_diagnostics, 0, sizeof(tmr_diagnostics));
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_EQ(test, nr_tmrs, 13);
++	/* decoded in slot order: slot 1 first */
++	KUNIT_EXPECT_EQ(test, tmrs[0].start, 0x13f20000);
++	KUNIT_EXPECT_EQ(test, tmrs[0].end, 0x13f20000 + 0x20a0000);
++	KUNIT_EXPECT_TRUE(test, tmr_has_anchor(BASE_HV_START, HV_TMR_SIZE));
++	KUNIT_EXPECT_NULL(test, tmr_diagnostics.reject_reason);
++
++	/* the base table is not a Pro table: the Pro hypervisor anchor is missing */
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, true));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.reject_reason, "fixed anchor TMR missing");
++}
++
++static void __init tmr_test_decode_pro(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_pro, ARRAY_SIZE(tmr_test_pro));
++
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, true));
++	KUNIT_EXPECT_EQ(test, nr_tmrs, 13);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++}
++
++static void __init tmr_test_decode_reject(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_base, ARRAY_SIZE(tmr_test_base));
++	u8 *s;
++
++	/* not HPSM: rejected without a reason (the scan moves on) */
++	memset(&tmr_diagnostics, 0, sizeof(tmr_diagnostics));
++	put_unaligned_le32(HPSM_MAGIC + 1, p);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_NULL(test, tmr_diagnostics.reject_reason);
++	put_unaligned_le32(HPSM_MAGIC, p);
++
++	put_unaligned_le32(1, p + 4);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.reject_reason, "version is not 0");
++	put_unaligned_le32(0, p + 4);
++
++	/* an active entry not 64 KiB aligned, empty, or past 64 GiB */
++	s = tmr_test_slot_entry(p, 10);
++	put_unaligned_le64(0x13630000 + SZ_4K, s + 8);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.reject_reason, "malformed entry");
++	put_unaligned_le64(0x13630000, s + 8);
++	put_unaligned_le64(0, s + 16);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	put_unaligned_le64(TMR_LIMIT, s + 8);
++	put_unaligned_le64(SZ_64K, s + 16);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	put_unaligned_le64(TMR_LIMIT - SZ_64K, s + 8);
++	put_unaligned_le64(SZ_128K, s + 16);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++
++	/* an inactive entry is not read, whatever it holds */
++	put_unaligned_le64(0, s);
++	KUNIT_EXPECT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_EQ(test, nr_tmrs, 12);
++
++	/* a fixed anchor of the wrong size */
++	s = tmr_test_slot_entry(p, 13);
++	put_unaligned_le64(SZ_8M, s + 16);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.reject_reason, "fixed anchor TMR missing");
++}
++
++static void __init tmr_test_decode_few(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_base, 3);
++
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.reject_reason, "fewer than 4 active entries");
++}
++
++static void __init tmr_test_moving(struct kunit *test)
++{
++	/* base/Slim: anywhere in [1 MiB, 1 GiB), even wholly below 16 MiB (run 9 A) */
++	KUNIT_EXPECT_TRUE(test, tmr_is_moving(0x00920000, 0x01670000, false));
++	KUNIT_EXPECT_TRUE(test, tmr_is_moving(0x100e0000, 0x10e30000, false));
++	KUNIT_EXPECT_FALSE(test, tmr_is_moving(0x00070000, 0x000a0000, false));
++	KUNIT_EXPECT_FALSE(test, tmr_is_moving(BASE_HV_START, BASE_HV_END, false));
++	/* Pro: the DDR5 outside the hypervisor carve-out */
++	KUNIT_EXPECT_TRUE(test, tmr_is_moving(0x887660000, 0x8883b0000, true));
++	KUNIT_EXPECT_FALSE(test, tmr_is_moving(PRO_HV_START, PRO_HV_START + 0x5f0000, true));
++	KUNIT_EXPECT_FALSE(test, tmr_is_moving(0x100e0000, 0x10e30000, true));
++}
++
++static void __init tmr_test_release_allowed(struct kunit *test)
++{
++	struct tmr_test_slot slots[ARRAY_SIZE(tmr_test_base)];
++	u8 *p;
++
++	p = tmr_test_table(test, tmr_test_base, ARRAY_SIZE(tmr_test_base));
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_TRUE(test, tmr_release_allowed(false));
++
++	p = tmr_test_table(test, tmr_test_pro, ARRAY_SIZE(tmr_test_pro));
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, true));
++	KUNIT_EXPECT_TRUE(test, tmr_release_allowed(true));
++
++	/* three moving slots: refused */
++	p = tmr_test_table(test, tmr_test_base + 1, ARRAY_SIZE(tmr_test_base) - 1);
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_FALSE(test, tmr_release_allowed(false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.refuse_reason, "fewer than 4 moving TMRs");
++
++	/* all four moving slots below 16 MiB: none in the release window */
++	memcpy(slots, tmr_test_base, sizeof(slots));
++	slots[0] = (struct tmr_test_slot){ 7, 0x00100000, SZ_4M };
++	slots[1] = (struct tmr_test_slot){ 10, 0x00500000, SZ_64K };
++	slots[2] = (struct tmr_test_slot){ 1, 0x00600000, SZ_4M };
++	slots[3] = (struct tmr_test_slot){ 6, 0x00a00000, SZ_4M };
++	p = tmr_test_table(test, slots, ARRAY_SIZE(slots));
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_FALSE(test, tmr_release_allowed(false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.refuse_reason,
++			   "no TMR intersects the release window");
++
++	/* more than 256 MiB of the window covered */
++	memcpy(slots, tmr_test_base, sizeof(slots));
++	slots[3] = (struct tmr_test_slot){ 6, 0x16200000, SZ_256M };
++	p = tmr_test_table(test, slots, ARRAY_SIZE(slots));
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_FALSE(test, tmr_release_allowed(false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.refuse_reason,
++			   "TMRs cover more than 256 MiB of the window");
++}
++
++/* A base/Slim loader map, as the survey boots handed it over. */
++static const struct e820_entry tmr_test_e820_base[] __initconst = {
++	{ 0x00000000, 0x0009f000, E820_TYPE_RAM },
++	{ 0x0009f000, 0x00061000, E820_TYPE_RESERVED },
++	{ 0x00100000, 0x00f00000, E820_TYPE_RAM },
++	{ LOW_START, LOW_END - LOW_START, E820_TYPE_RESERVED },
++	{ LOW_END, 0x20000000, E820_TYPE_RAM },
++	{ 0x60000000, 0x20000000, E820_TYPE_RESERVED },
++	{ 0x100000000, BASE_DRAM_TAIL - 0x100000000, E820_TYPE_RAM },
++	{ BASE_DRAM_TAIL, BASE_DRAM_END - BASE_DRAM_TAIL, E820_TYPE_RESERVED },
++};
++
++static void __init tmr_test_load(const struct e820_entry *e, unsigned int n)
++{
++	memset(&candidate, 0, sizeof(candidate));
++	memcpy(candidate.entries, e, n * sizeof(*e));
++	candidate.nr_entries = n;
++}
++
++/* Sorted, non-overlapping, and no RAM over any TMR. */
++static void __init tmr_test_check_map(struct kunit *test)
++{
++	unsigned int i, j;
++
++	for (i = 0; i < candidate.nr_entries; i++) {
++		const struct e820_entry *e = &candidate.entries[i];
++
++		KUNIT_EXPECT_GT(test, e->size, 0);
++		if (i)
++			KUNIT_EXPECT_GE(test, e->addr, candidate.entries[i - 1].addr +
++						       candidate.entries[i - 1].size);
++		if (e->type != E820_TYPE_RAM)
++			continue;
++		for (j = 0; j < nr_tmrs; j++)
++			KUNIT_EXPECT_FALSE_MSG(test,
++					       tmr_ranges_overlap(e->addr, e->addr + e->size,
++								  tmrs[j].start, tmrs[j].end),
++					       "RAM [%#llx-%#llx) over TMR [%#llx-%#llx)",
++					       e->addr, e->addr + e->size,
++					       tmrs[j].start, tmrs[j].end);
++	}
++}
++
++/* The reclaim transaction ps5_tmr_memory_setup() runs on base/Slim. */
++static void __init tmr_test_reclaim_base(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_base, ARRAY_SIZE(tmr_test_base));
++	u64 before, released = 0;
++
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	tmr_test_load(tmr_test_e820_base, ARRAY_SIZE(tmr_test_e820_base));
++	before = tmr_ram_bytes(&candidate);
++
++	KUNIT_ASSERT_TRUE(test, tmr_rewrite_range(LOW_START, LOW_TAIL, E820_TYPE_RESERVED,
++						  E820_TYPE_RAM, &released));
++	KUNIT_ASSERT_TRUE(test, tmr_reserve_range(LOW_TAIL, LOW_END));
++	KUNIT_ASSERT_TRUE(test, tmr_protect_ranges());
++
++	KUNIT_EXPECT_EQ(test, released, LOW_TAIL - LOW_START);
++	/*
++	 * Net gain: the window less the four moving TMRs (about 929.9 MiB, as
++	 * the reclaim boots measured), less the real-mode TMR's part of the
++	 * RAM below 640 KiB.
++	 */
++	KUNIT_EXPECT_EQ(test, tmr_ram_bytes(&candidate) - before,
++			released - TMR_TEST_BASE_MOVING - (0x9f000 - 0x70000));
++	tmr_test_check_map(test);
++}
++
++/* The conservative map: the window stays reserved, TMRs are still protected. */
++static void __init tmr_test_conservative_base(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_base, ARRAY_SIZE(tmr_test_base));
++	u64 before;
++
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	tmr_test_load(tmr_test_e820_base, ARRAY_SIZE(tmr_test_e820_base));
++	before = tmr_ram_bytes(&candidate);
++	KUNIT_ASSERT_TRUE(test, tmr_reserve_range(LOW_START, LOW_END));
++	KUNIT_ASSERT_TRUE(test, tmr_protect_ranges());
++	KUNIT_EXPECT_EQ(test, before - tmr_ram_bytes(&candidate), 0x9f000 - 0x70000);
++	tmr_test_check_map(test);
++}
++
++/* A rewrite splits only entries of the requested type and never fills a hole. */
++static void __init tmr_test_rewrite(struct kunit *test)
++{
++	static const struct e820_entry map[] __initconst = {
++		{ 0x1000000, 0x1000000, E820_TYPE_RESERVED },
++		{ 0x3000000, 0x1000000, E820_TYPE_RESERVED },
++		{ 0x4000000, 0x1000000, E820_TYPE_ACPI },
++	};
++	u64 changed = 0;
++
++	tmr_test_load(map, ARRAY_SIZE(map));
++	KUNIT_ASSERT_TRUE(test, tmr_rewrite_range(0x1800000, 0x4800000, E820_TYPE_RESERVED,
++						  E820_TYPE_RAM, &changed));
++	KUNIT_EXPECT_EQ(test, changed, 0x800000 + 0x1000000);
++	KUNIT_ASSERT_EQ(test, candidate.nr_entries, 4);
++	KUNIT_EXPECT_EQ(test, candidate.entries[0].addr, 0x1000000);
++	KUNIT_EXPECT_EQ(test, candidate.entries[0].size, 0x800000);
++	KUNIT_EXPECT_EQ(test, candidate.entries[0].type, E820_TYPE_RESERVED);
++	KUNIT_EXPECT_EQ(test, candidate.entries[1].addr, 0x1800000);
++	KUNIT_EXPECT_EQ(test, candidate.entries[1].size, 0x800000);
++	KUNIT_EXPECT_EQ(test, candidate.entries[1].type, E820_TYPE_RAM);
++	/* the hole at 0x2000000 stays a hole */
++	KUNIT_EXPECT_EQ(test, candidate.entries[2].addr, 0x3000000);
++	KUNIT_EXPECT_EQ(test, candidate.entries[2].type, E820_TYPE_RAM);
++	KUNIT_EXPECT_EQ(test, candidate.entries[3].type, E820_TYPE_ACPI);
++
++	/* adjacent entries of one type merge back together */
++	KUNIT_ASSERT_TRUE(test, tmr_rewrite_range(0x1000000, 0x1800000, E820_TYPE_RESERVED,
++						  E820_TYPE_RAM, NULL));
++	KUNIT_EXPECT_EQ(test, candidate.nr_entries, 3);
++	KUNIT_EXPECT_EQ(test, candidate.entries[0].size, 0x1000000);
++
++	/* overlapping input is refused, not repaired */
++	candidate.entries[1].addr = 0x1800000;
++	KUNIT_EXPECT_FALSE(test, tmr_rewrite_range(0, 1, E820_TYPE_RAM, E820_TYPE_RAM, NULL));
++}
++
++/* Not __initdata: KUnit reads the suite after init (see kunit_test_init_section_suites). */
++static struct kunit_case __refdata tmr_test_cases[] = {
++	KUNIT_CASE(tmr_test_decode_base),
++	KUNIT_CASE(tmr_test_decode_pro),
++	KUNIT_CASE(tmr_test_decode_reject),
++	KUNIT_CASE(tmr_test_decode_few),
++	KUNIT_CASE(tmr_test_moving),
++	KUNIT_CASE(tmr_test_release_allowed),
++	KUNIT_CASE(tmr_test_reclaim_base),
++	KUNIT_CASE(tmr_test_conservative_base),
++	KUNIT_CASE(tmr_test_rewrite),
++	{}
++};
++
++static struct kunit_suite __refdata tmr_test_suite = {
++	.name = "ps5_tmr",
++	.test_cases = tmr_test_cases,
++};
++
++kunit_test_init_section_suites(&tmr_test_suite);
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+new file mode 100644
+index 000000000..f4ed4a536
+--- /dev/null
++++ b/drivers/ps5/.kunitconfig
+@@ -0,0 +1,7 @@
++CONFIG_KUNIT=y
++CONFIG_PCI=y
++CONFIG_X86_EXTENDED_PLATFORM=y
++CONFIG_X86_PS5=y
++CONFIG_PS5_SPCIE=y
++CONFIG_PS5_MP1=y
++CONFIG_PS5_KUNIT_TEST=y
+diff --git a/drivers/ps5/Kconfig b/drivers/ps5/Kconfig
+index c87e8d2c0..4ff90fcae 100644
+--- a/drivers/ps5/Kconfig
++++ b/drivers/ps5/Kconfig
+@@ -98,7 +98,7 @@ config PS5_BUZZER
+ 
+ config PS5_LED
+ 	tristate "PS5 power indicator LED"
+-	depends on PS5_SPCIE
++	depends on PS5_SPCIE && LEDS_CLASS
+ 	default y
+ 	help
+ 	  The power indicator, through the Salina ICC, as LED class devices
+@@ -120,4 +120,20 @@ config PS5_CEC
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called ps5-cec.
+ 
++config PS5_KUNIT_TEST
++	bool "KUnit tests for the PS5 platform and drivers" if !KUNIT_ALL_TESTS
++	depends on KUNIT=y
++	select CRC32
++	default KUNIT_ALL_TESTS
++	help
++	  Unit tests for the PS5 code that needs no console: the TMR
++	  memory map, console identity, the ICC message codec, and the
++	  MP1 message classes, mailbox budget, telemetry decoding, DF
++	  profiles and BAPM tables. Each test is built into the file it
++	  tests and runs at boot with the other KUnit tests; drivers
++	  built as modules run theirs when loaded. Run them all with
++	  tools/testing/kunit/kunit.py and drivers/ps5/.kunitconfig.
++
++	  If unsure, say N.
++
+ endmenu
+diff --git a/drivers/ps5/mp1/bapm.c b/drivers/ps5/mp1/bapm.c
+index 1bf379091..94c247bcc 100644
+--- a/drivers/ps5/mp1/bapm.c
++++ b/drivers/ps5/mp1/bapm.c
+@@ -550,3 +550,7 @@ void mp1_bapm_init(void)
+ 		mp1_set_wc_cpu(1);
+ 	mp1_set_bapm_param_set_all(&bapm_param_set_2);
+ }
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "bapm_test.c"
++#endif
+diff --git a/drivers/ps5/mp1/bapm_test.c b/drivers/ps5/mp1/bapm_test.c
+new file mode 100644
+index 000000000..1374660a8
+--- /dev/null
++++ b/drivers/ps5/mp1/bapm_test.c
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the BAPM tables (F-032, archive S36-S38): the three
++ * parameter sets are pinned by CRC so an edit cannot slip through unnoticed,
++ * and the set mp1.ps5_bapm_set picks is checked. Built into bapm.c: the
++ * tables are static. Nothing is written to MP1 or the MSRs.
++ */
++
++#include <kunit/test.h>
++#include <linux/crc32.h>
++
++struct bapm_test_set {
++	const struct bapm_param_set *set;
++	u32 crc;
++	unsigned int gfx_cacw_len, params;
++};
++
++/* CRCs of the tables as merged; change them only with the tables. */
++static const struct bapm_test_set bapm_test_sets[] = {
++	{ &bapm_param_set_1, 0xb0b9221a, 64, 155 },
++	{ &bapm_param_set_2, 0x122777bf, 64, 155 },
++	{ &bapm_param_set_3, 0x65519314, 88, 155 },
++};
++
++static unsigned int bapm_test_params(const struct bapm_param_set *set)
++{
++	unsigned int i, n = 0;
++
++	for (i = 0; i < ARRAY_SIZE(set->bapm_param); i++)
++		n += !!set->bapm_param[i][0];
++	return n;
++}
++
++static void bapm_test_tables(struct kunit *test)
++{
++	unsigned int i;
++
++	/* no padding: the CRC covers exactly the values */
++	KUNIT_EXPECT_EQ(test, sizeof(struct bapm_param_set),
++			sizeof(u64) * 21 + sizeof(u32) * (80 + 88) + sizeof(u64) +
++			sizeof(u32) * 176 * 2);
++
++	for (i = 0; i < ARRAY_SIZE(bapm_test_sets); i++) {
++		const struct bapm_test_set *t = &bapm_test_sets[i];
++		const struct bapm_param_set *set = t->set;
++
++		KUNIT_EXPECT_EQ_MSG(test, crc32_le(~0, (const u8 *)set, sizeof(*set)),
++				    t->crc, "set %u", i + 1);
++		KUNIT_EXPECT_LE_MSG(test, set->gfx_cacw_len, ARRAY_SIZE(set->gfx_cacw),
++				    "set %u", i + 1);
++		KUNIT_EXPECT_EQ_MSG(test, set->gfx_cacw_len, t->gfx_cacw_len, "set %u", i + 1);
++		KUNIT_EXPECT_EQ_MSG(test, bapm_test_params(set), t->params, "set %u", i + 1);
++	}
++}
++
++static void bapm_test_viola_set(struct kunit *test)
++{
++	int saved = ps5_bapm_set;
++
++	ps5_bapm_set = 0;
++	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_3);
++	ps5_bapm_set = 1;
++	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_1);
++	ps5_bapm_set = 2;
++	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_2);
++	ps5_bapm_set = 3;
++	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_3);
++	ps5_bapm_set = 4;
++	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_3);
++	ps5_bapm_set = -1;
++	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_3);
++	ps5_bapm_set = saved;
++}
++
++static struct kunit_case bapm_test_cases[] = {
++	KUNIT_CASE(bapm_test_tables),
++	KUNIT_CASE(bapm_test_viola_set),
++	{}
++};
++
++static struct kunit_suite bapm_test_suite = {
++	.name = "ps5_mp1_bapm",
++	.test_cases = bapm_test_cases,
++};
++
++kunit_test_suite(bapm_test_suite);
+diff --git a/drivers/ps5/mp1/telemetry.c b/drivers/ps5/mp1/telemetry.c
+index 3701281da..60d1b9c8d 100644
+--- a/drivers/ps5/mp1/telemetry.c
++++ b/drivers/ps5/mp1/telemetry.c
+@@ -162,6 +162,22 @@ static int telemetry_scale(u32 raw, u32 scale, u32 limit, long *val)
+ 	return 0;
+ }
+ 
++/*
++ * Do power, voltage and current agree? mV * mA = uW, against the power field.
++ * A qualification tolerance, not a calibration: independent firmware fields
++ * can disagree at normal transitions, so reject only a tuple beyond 15% +
++ * 0.1 W, and report one beyond the old 5% + 0.1 W limit as @wide. Never
++ * synthesize power from voltage and current.
++ */
++static bool telemetry_coherent(const long vals[3], u64 *difference, bool *wide)
++{
++	u64 product = (u64)vals[1] * vals[2];
++
++	*difference = product > vals[0] ? product - vals[0] : vals[0] - product;
++	*wide = *difference > (u64)vals[0] / 20 + 100000;
++	return *difference <= (u64)vals[0] * 15 / 100 + 100000;
++}
++
+ /* Temporary T1 qualification counters: boot cumulative, under MP1 mutex.
+  * Classify the existing decision only; never read or alter firmware here.
+  */
+@@ -282,7 +298,7 @@ static int telemetry_sample(int rail, long vals[3])
+ {
+ 	struct mp1_rail_sample *s = &telemetry_samples[rail];
+ 	u32 raw[3], again[3];
+-	u64 product, difference;
++	u64 difference;
+ 	bool wide_consistency;
+ 	int ret;
+ 
+@@ -327,15 +343,7 @@ static int telemetry_sample(int rail, long vals[3])
+ 		ret = -ENODATA;
+ 		goto invalid;
+ 	}
+-	/* mV * mA = uW. Qualification tolerance, not a calibration. */
+-	product = (u64)vals[1] * vals[2];
+-	difference = product > vals[0] ? product - vals[0] : vals[0] - product;
+-	/* Independent firmware fields can disagree at
+-	 * normal transitions. Retain the old limit as an attribution
+-	 * threshold, but reject tuples beyond 15% + 0.1 W.
+-	 * Never synthesize power from voltage and current. */
+-	wide_consistency = difference > (u64)vals[0] / 20 + 100000;
+-	if (difference > (u64)vals[0] * 15 / 100 + 100000) {
++	if (!telemetry_coherent(vals, &difference, &wide_consistency)) {
+ 		telemetry_diag_note(rail, TEL_DIAG_CONSISTENCY);
+ 		telemetry_diag_mismatch(rail, vals, difference);
+ 		/* Do not publish this tuple or renew its freshness. Preserve
+@@ -469,6 +477,17 @@ static const struct hwmon_channel_info * const telemetry_channels[] = {
+  * The returned values describe a DF P-state, not an instantaneous clock
+  * measurement or an effective GDDR data rate.
+  */
++/*
++ * The DF profiles observed on GameOS and Linux (DEC-DF): state 2 FCLK 750 /
++ * UCLK 425 MHz, state 3 FCLK 1200 / UCLK 875 MHz. Anything else is reported
++ * as unqualified, with its raw values.
++ */
++static bool df_profile_qualified(u32 state, u32 fclk, u32 uclk)
++{
++	return (state == 2 && fclk == 750 && uclk == 425) ||
++	       (state == 3 && fclk == 1200 && uclk == 875);
++}
++
+ static bool df_clock_attempted, df_clock_blocked;
+ static unsigned long df_clock_next;
+ static ssize_t df_clock_profile_show(struct device *dev,
+@@ -520,8 +539,7 @@ static ssize_t df_clock_profile_show(struct device *dev,
+ 		goto limit;
+ 	}
+ 	/* Don't advertise unexpected values as qualified frequencies. */
+-	if ((state == 2 && fclk == 750 && uclk == 425) ||
+-	    (state == 3 && fclk == 1200 && uclk == 875)) {
++	if (df_profile_qualified(state, fclk, uclk)) {
+ 		df_clock_cache.state = state;
+ 		df_clock_cache.fclk = fclk;
+ 		df_clock_cache.uclk = uclk;
+@@ -1005,6 +1023,10 @@ void mp1_telemetry_exit(void)
+ 	if (telemetry_owned)
+ 		telemetry_stop(TELEMETRY_RESTART_NONE);
+ }
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "telemetry_test.c"
++#endif
+ #else
+ bool ps5_mp1_rail_monitor_supported(void)
+ {
+diff --git a/drivers/ps5/mp1/telemetry_test.c b/drivers/ps5/mp1/telemetry_test.c
+new file mode 100644
+index 000000000..5c531202a
+--- /dev/null
++++ b/drivers/ps5/mp1/telemetry_test.c
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the MP1 telemetry decode: the IEEE binary32 rail fields to
++ * integer units without kernel FP (F-028 to F-030), the power/voltage/current
++ * agreement check, and which DF profiles count as qualified (DEC-DF). Built
++ * into telemetry.c: the helpers are static.
++ */
++
++#include <kunit/test.h>
++
++struct telemetry_scale_case {
++	u32 raw, scale, limit;
++	int ret;
++	long val;
++};
++
++static const struct telemetry_scale_case telemetry_scale_cases[] = {
++	/* power in uW: the 28.9 W CPU-only BOOST GFX rail, truncated */
++	{ 0x41e73333, 1000000, 250000000, 0, 28899999 },
++	{ 0x4019999a, 1000000, 250000000, 0, 2400000 },	/* 2.4 W idle GFX */
++	/* voltage in mV */
++	{ 0x3f600000, 1000, 2000, 0, 875 },		/* 0.875 V */
++	{ 0x3f9e0419, 1000, 2000, 0, 1234 },		/* 1.2345 V truncates */
++	{ 0x40000000, 1000, 2000, 0, 2000 },		/* 2.0 V: at the limit */
++	{ 0x40200000, 1000, 2000, -ERANGE, 0 },		/* 2.5 V: past it */
++	/* current in mA */
++	{ 0x42041eb8, 1000, 250000, 0, 33029 },		/* 33.03 A */
++	/* zero and subnormals read as zero */
++	{ 0x00000000, 1000, 2000, 0, 0 },
++	{ 0x00000001, 1000, 2000, 0, 0 },
++	{ 0x007fffff, 1000000, 250000000, 0, 0 },
++	/* sign, infinity and NaN are no reading */
++	{ 0x80000000, 1000, 2000, -ENODATA, 0 },
++	{ 0xbf800000, 1000, 2000, -ENODATA, 0 },
++	{ 0x7f800000, 1000, 2000, -ENODATA, 0 },
++	{ 0x7fc00000, 1000, 2000, -ENODATA, 0 },
++	/* 2^23 and above cannot be a physical rail value */
++	{ 0x4b000000, 1, U32_MAX, -ERANGE, 0 },
++	/* tiny normals shift out to zero */
++	{ 0x00800000, 1000000, 250000000, 0, 0 },
++	{ 0x3a83126f, 1000, 2000, 0, 1 },		/* 0.001 V: 1 mV */
++	{ 0x3a03126f, 1000, 2000, 0, 0 },		/* 0.0005 V truncates to 0 */
++};
++
++static void telemetry_test_scale(struct kunit *test)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(telemetry_scale_cases); i++) {
++		const struct telemetry_scale_case *c = &telemetry_scale_cases[i];
++		long val = -1;
++		int ret = telemetry_scale(c->raw, c->scale, c->limit, &val);
++
++		KUNIT_EXPECT_EQ_MSG(test, ret, c->ret, "raw %#x", c->raw);
++		if (!c->ret)
++			KUNIT_EXPECT_EQ_MSG(test, val, c->val, "raw %#x", c->raw);
++		else
++			KUNIT_EXPECT_EQ_MSG(test, val, -1, "raw %#x: value written", c->raw);
++	}
++}
++
++static void telemetry_test_coherent(struct kunit *test)
++{
++	u64 difference;
++	bool wide;
++	/* uW, mV, mA */
++	long exact[3] = { 10000000, 1000, 10000 };
++	long near[3] = { 10000000, 1000, 10650 };	/* 6.5%: past 5% + 0.1 W */
++	long edge[3] = { 10000000, 1000, 11600 };	/* 16% - 0.1 W: limit */
++	long far[3] = { 10000000, 1000, 11601 };
++	long low[3] = { 50000, 1000, 140 };		/* 0.05 W rail: 0.09 W apart */
++
++	KUNIT_EXPECT_TRUE(test, telemetry_coherent(exact, &difference, &wide));
++	KUNIT_EXPECT_EQ(test, difference, 0);
++	KUNIT_EXPECT_FALSE(test, wide);
++
++	KUNIT_EXPECT_TRUE(test, telemetry_coherent(near, &difference, &wide));
++	KUNIT_EXPECT_EQ(test, difference, 650000);
++	KUNIT_EXPECT_TRUE(test, wide);
++
++	KUNIT_EXPECT_TRUE(test, telemetry_coherent(edge, &difference, &wide));
++	KUNIT_EXPECT_EQ(test, difference, 1600000);
++	KUNIT_EXPECT_FALSE(test, telemetry_coherent(far, &difference, &wide));
++
++	/* the 0.1 W floor keeps near-idle rails usable */
++	KUNIT_EXPECT_TRUE(test, telemetry_coherent(low, &difference, &wide));
++	KUNIT_EXPECT_EQ(test, difference, 90000);
++	KUNIT_EXPECT_FALSE(test, wide);
++
++	/* product below power is judged the same way */
++	near[2] = 9350;
++	KUNIT_EXPECT_TRUE(test, telemetry_coherent(near, &difference, &wide));
++	KUNIT_EXPECT_EQ(test, difference, 650000);
++	KUNIT_EXPECT_TRUE(test, wide);
++}
++
++static void telemetry_test_df_profile(struct kunit *test)
++{
++	KUNIT_EXPECT_TRUE(test, df_profile_qualified(2, 750, 425));
++	KUNIT_EXPECT_TRUE(test, df_profile_qualified(3, 1200, 875));
++	KUNIT_EXPECT_FALSE(test, df_profile_qualified(3, 750, 425));
++	KUNIT_EXPECT_FALSE(test, df_profile_qualified(2, 1200, 875));
++	KUNIT_EXPECT_FALSE(test, df_profile_qualified(3, 1200, 1750));
++	KUNIT_EXPECT_FALSE(test, df_profile_qualified(0, 0, 0));
++	KUNIT_EXPECT_FALSE(test, df_profile_qualified(1, 1200, 875));
++}
++
++static struct kunit_case telemetry_test_cases[] = {
++	KUNIT_CASE(telemetry_test_scale),
++	KUNIT_CASE(telemetry_test_coherent),
++	KUNIT_CASE(telemetry_test_df_profile),
++	{}
++};
++
++static struct kunit_suite telemetry_test_suite = {
++	.name = "ps5_mp1_telemetry",
++	.test_cases = telemetry_test_cases,
++};
++
++kunit_test_suite(telemetry_test_suite);
+diff --git a/drivers/ps5/mp1/transport.c b/drivers/ps5/mp1/transport.c
+index 746c06557..5361414c7 100644
+--- a/drivers/ps5/mp1/transport.c
++++ b/drivers/ps5/mp1/transport.c
+@@ -315,28 +315,26 @@ struct mp1_stats_sample {
+ 	bool issued;
+ };
+ 
+-static void mp1_load_record_locked(enum mp1_class class,
+-				   const struct mp1_stats_sample *sample,
+-				   u64 elapsed, u64 lock_wait, int ret)
++/* One issued transaction: busy time, of which stalls, and the lock wait. */
++static void mp1_class_stat_add(struct mp1_class_stat *s, u64 elapsed,
++			       u64 stall_ns, u64 lock_wait, int ret)
+ {
+-	struct mp1_class_stat *s = &mp1_load.class[class];
+-	u64 now_slot;
+-	int i;
+-
+-	lockdep_assert_held(&mp1_xfer_mutex);
+-	if (!sample->issued)
+-		return;
+ 	s->issued++;
+ 	if (ret)
+ 		s->errors++;
+ 	s->busy_ns += elapsed;
+ 	s->busy_max_ns = max(s->busy_max_ns, elapsed);
+-	s->stall_ns += sample->stall_ns;
+-	s->fw_max_ns = max(s->fw_max_ns, elapsed - min(elapsed, sample->stall_ns));
++	s->stall_ns += stall_ns;
++	s->fw_max_ns = max(s->fw_max_ns, elapsed - min(elapsed, stall_ns));
+ 	s->lock_wait_max_ns = max(s->lock_wait_max_ns, lock_wait);
++}
+ 
+-	now_slot = mp1_load_slot();
+-	i = now_slot % MP1_BUDGET_SLOTS;
++/* Count one transaction of @class in the 100 ms slot @now_slot. */
++static void mp1_load_count_locked(enum mp1_class class, u64 now_slot)
++{
++	int i = now_slot % MP1_BUDGET_SLOTS;
++
++	lockdep_assert_held(&mp1_xfer_mutex);
+ 	if (mp1_load.slot[i] != now_slot) {
+ 		mp1_load.slot[i] = now_slot;
+ 		mp1_load.count[i] = 0;
+@@ -352,6 +350,30 @@ static void mp1_load_record_locked(enum mp1_class class,
+ 				  mp1_load_second_locked(mp1_load.clock, now_slot));
+ }
+ 
++static void mp1_load_record_locked(enum mp1_class class,
++				   const struct mp1_stats_sample *sample,
++				   u64 elapsed, u64 lock_wait, int ret)
++{
++	lockdep_assert_held(&mp1_xfer_mutex);
++	if (!sample->issued)
++		return;
++	mp1_class_stat_add(&mp1_load.class[class], elapsed, sample->stall_ns,
++			   lock_wait, ret);
++	mp1_load_count_locked(class, mp1_load_slot());
++}
++
++/* The budget check at @now_slot; counts a refusal. */
++static bool mp1_budget_admit_at_locked(u64 now_slot)
++{
++	unsigned int budget = READ_ONCE(mbox_budget);
++
++	lockdep_assert_held(&mp1_xfer_mutex);
++	if (!budget || mp1_load_second_locked(mp1_load.clock, now_slot) < budget)
++		return true;
++	mp1_load.refused++;
++	return false;
++}
++
+ /*
+  * Ask before a discretionary CPU clock request: false when the clock
+  * transactions of the last second already used the budget. Never ask before
+@@ -359,15 +381,9 @@ static void mp1_load_record_locked(enum mp1_class class,
+  */
+ bool mp1_budget_admit_locked(void)
+ {
+-	unsigned int budget = READ_ONCE(mbox_budget);
+-
+ 	lockdep_assert_held(&mp1_state_mutex);
+ 	guard(mutex)(&mp1_xfer_mutex);
+-	if (!budget ||
+-	    mp1_load_second_locked(mp1_load.clock, mp1_load_slot()) < budget)
+-		return true;
+-	mp1_load.refused++;
+-	return false;
++	return mp1_budget_admit_at_locked(mp1_load_slot());
+ }
+ 
+ static bool oberon_mbox_stats;
+@@ -691,3 +707,7 @@ void mp1_transport_debugfs(struct dentry *dir)
+ 			WRITE_ONCE(mp1_stats_active, false);
+ 	}
+ }
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "transport_test.c"
++#endif
+diff --git a/drivers/ps5/mp1/transport_test.c b/drivers/ps5/mp1/transport_test.c
+new file mode 100644
+index 000000000..441b34ad1
+--- /dev/null
++++ b/drivers/ps5/mp1/transport_test.c
+@@ -0,0 +1,212 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the MP1 transport's pure logic: which class each message
++ * belongs to, the stall accounting that separates firmware time from waiting,
++ * and the sliding one-second mailbox budget (WP-PM-SPLIT, WP-MP1). Built into
++ * transport.c: the class table and the load view are static. No message is
++ * sent; the load view is saved and restored around each test.
++ */
++
++#include <kunit/test.h>
++
++static void mp1_test_classes(struct kunit *test)
++{
++	static const u8 cpu[] = { 0x0b, 0x0c, 0x22, 0x23 };
++	static const u8 gpu[] = { 0x0e, 0x0f };
++	static const u8 telemetry[] = { 0x02, 0x03, 0x1b, 0x1c, 0x1d };
++	static const u8 diag[] = { 0x11, 0x13, 0x1e, 0x37 };
++	enum mp1_class want[256];
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(want); i++)
++		want[i] = MP1_CLASS_PLATFORM;
++	for (i = 0; i < ARRAY_SIZE(cpu); i++)
++		want[cpu[i]] = MP1_CLASS_CPU;
++	for (i = 0; i < ARRAY_SIZE(gpu); i++)
++		want[gpu[i]] = MP1_CLASS_GPU;
++	for (i = 0; i < ARRAY_SIZE(telemetry); i++)
++		want[telemetry[i]] = MP1_CLASS_TELEMETRY;
++	for (i = 0; i < ARRAY_SIZE(diag); i++)
++		want[diag[i]] = MP1_CLASS_DIAG;
++
++	/* every main mailbox message, so a new one cannot land in a class unseen */
++	for (i = 0; i < ARRAY_SIZE(want); i++)
++		KUNIT_EXPECT_EQ_MSG(test, mp1_main_class(i), want[i], "main msgid %#x", i);
++
++	/* the test mailbox: only the DF profile queries are diagnostics */
++	for (i = 0; i < 256; i++)
++		KUNIT_EXPECT_EQ_MSG(test, mp1_test_class(i),
++				    i == PS5_SMC_MSG_QUERY_DF_FCLK_PROFILE ||
++				    i == PS5_SMC_MSG_QUERY_DF_UCLK_PROFILE ?
++				    MP1_CLASS_DIAG : MP1_CLASS_PLATFORM,
++				    "test msgid %#x", i);
++
++	/* the budget counts CPU and GPU clock traffic only */
++	for (i = 0; i < MP1_CLASSES; i++) {
++		KUNIT_EXPECT_EQ(test, mp1_class_is_clock(i),
++				i == MP1_CLASS_CPU || i == MP1_CLASS_GPU);
++		KUNIT_EXPECT_NOT_NULL(test, mp1_class_names[i]);
++	}
++}
++
++static void mp1_test_stall_accounting(struct kunit *test)
++{
++	struct mp1_class_stat s = {};
++
++	/* 0.89 ms, the measured 0x0B transaction, with no stall */
++	mp1_class_stat_add(&s, 890000, 0, 1000, 0);
++	KUNIT_EXPECT_EQ(test, s.issued, 1);
++	KUNIT_EXPECT_EQ(test, s.errors, 0);
++	KUNIT_EXPECT_EQ(test, s.fw_max_ns, 890000);
++	KUNIT_EXPECT_EQ(test, s.busy_max_ns, 890000);
++
++	/* 61 ms busy, 60 ms of it preempted: the firmware took 1 ms */
++	mp1_class_stat_add(&s, 61000000, 60000000, 5000, -ETIMEDOUT);
++	KUNIT_EXPECT_EQ(test, s.issued, 2);
++	KUNIT_EXPECT_EQ(test, s.errors, 1);
++	KUNIT_EXPECT_EQ(test, s.busy_ns, 61890000);
++	KUNIT_EXPECT_EQ(test, s.busy_max_ns, 61000000);
++	KUNIT_EXPECT_EQ(test, s.stall_ns, 60000000);
++	KUNIT_EXPECT_EQ(test, s.fw_max_ns, 1000000);
++	KUNIT_EXPECT_EQ(test, s.lock_wait_max_ns, 5000);
++
++	/* stalls longer than the transaction (clock edges) never wrap */
++	mp1_class_stat_add(&s, 100, 500, 0, 0);
++	KUNIT_EXPECT_EQ(test, s.fw_max_ns, 1000000);
++	KUNIT_EXPECT_EQ(test, s.stall_ns, 60000500);
++}
++
++/* The load view is shared with the real transport: test on a cleared one. */
++struct mp1_test_load {
++	typeof(mp1_load) saved;
++	unsigned int budget;
++};
++
++static int mp1_test_load_init(struct kunit *test)
++{
++	struct mp1_test_load *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
++
++	if (!t)
++		return -ENOMEM;
++	guard(mutex)(&mp1_xfer_mutex);
++	t->saved = mp1_load;
++	t->budget = READ_ONCE(mbox_budget);
++	memset(&mp1_load, 0, sizeof(mp1_load));
++	test->priv = t;
++	return 0;
++}
++
++static void mp1_test_load_exit(struct kunit *test)
++{
++	struct mp1_test_load *t = test->priv;
++
++	guard(mutex)(&mp1_xfer_mutex);
++	mp1_load = t->saved;
++	WRITE_ONCE(mbox_budget, t->budget);
++}
++
++/* far from slot 0, where the cleared view's slots sit */
++#define MP1_TEST_SLOT	1000000
++
++static void mp1_test_count(enum mp1_class class, u64 slot, unsigned int n)
++{
++	while (n--)
++		mp1_load_count_locked(class, slot);
++}
++
++static void mp1_test_window(struct kunit *test)
++{
++	guard(mutex)(&mp1_xfer_mutex);
++	u64 s = MP1_TEST_SLOT;
++	unsigned int i;
++
++	/* 20 clock transactions in each of ten 100 ms slots: 200 in the second */
++	for (i = 0; i < MP1_BUDGET_SLOTS; i++)
++		mp1_test_count(MP1_CLASS_GPU, s + i, 20);
++	KUNIT_EXPECT_EQ(test, mp1_load_second_locked(mp1_load.clock, s + 9), 200);
++	KUNIT_EXPECT_EQ(test, mp1_load_second_locked(mp1_load.count, s + 9), 200);
++	KUNIT_EXPECT_EQ(test, mp1_load.clock_peak, 200);
++
++	/* a slot later the oldest drops out, before anything new is counted */
++	KUNIT_EXPECT_EQ(test, mp1_load_second_locked(mp1_load.clock, s + 10), 180);
++	/* its array entry is reused for the new slot, starting from zero */
++	mp1_test_count(MP1_CLASS_CPU, s + 10, 1);
++	KUNIT_EXPECT_EQ(test, mp1_load_second_locked(mp1_load.clock, s + 10), 181);
++	KUNIT_EXPECT_EQ(test, mp1_load.slot[(s + 10) % MP1_BUDGET_SLOTS], s + 10);
++
++	/* a second of silence empties the window; the peak stays */
++	KUNIT_EXPECT_EQ(test, mp1_load_second_locked(mp1_load.clock, s + 20), 0);
++	KUNIT_EXPECT_EQ(test, mp1_load.clock_peak, 200);
++}
++
++static void mp1_test_window_classes(struct kunit *test)
++{
++	guard(mutex)(&mp1_xfer_mutex);
++	u64 s = MP1_TEST_SLOT;
++
++	/* telemetry, platform and diagnostics load the mailbox, not the budget */
++	mp1_test_count(MP1_CLASS_TELEMETRY, s, 5);
++	mp1_test_count(MP1_CLASS_PLATFORM, s, 80);	/* boot BAPM burst */
++	mp1_test_count(MP1_CLASS_DIAG, s, 3);
++	mp1_test_count(MP1_CLASS_CPU, s, 2);
++	mp1_test_count(MP1_CLASS_GPU, s, 1);
++	KUNIT_EXPECT_EQ(test, mp1_load_second_locked(mp1_load.count, s), 91);
++	KUNIT_EXPECT_EQ(test, mp1_load_second_locked(mp1_load.clock, s), 3);
++	KUNIT_EXPECT_EQ(test, mp1_load.peak, 91);
++	KUNIT_EXPECT_EQ(test, mp1_load.clock_peak, 3);
++}
++
++static void mp1_test_budget(struct kunit *test)
++{
++	guard(mutex)(&mp1_xfer_mutex);
++	u64 s = MP1_TEST_SLOT;
++
++	WRITE_ONCE(mbox_budget, 200);
++	mp1_test_count(MP1_CLASS_CPU, s, 100);
++	mp1_test_count(MP1_CLASS_GPU, s + 5, 99);
++	KUNIT_EXPECT_TRUE(test, mp1_budget_admit_at_locked(s + 5));
++	mp1_test_count(MP1_CLASS_GPU, s + 5, 1);
++	/* 200 in the last second: a discretionary CPU request waits */
++	KUNIT_EXPECT_FALSE(test, mp1_budget_admit_at_locked(s + 5));
++	KUNIT_EXPECT_FALSE(test, mp1_budget_admit_at_locked(s + 9));
++	KUNIT_EXPECT_EQ(test, mp1_load.refused, 2);
++	/* once slot s leaves the window, 100 remain */
++	KUNIT_EXPECT_TRUE(test, mp1_budget_admit_at_locked(s + 10));
++
++	/* platform traffic never uses the budget */
++	mp1_test_count(MP1_CLASS_PLATFORM, s + 10, 1000);
++	KUNIT_EXPECT_TRUE(test, mp1_budget_admit_at_locked(s + 10));
++
++	/* mp1.mbox_budget=0: no limit */
++	WRITE_ONCE(mbox_budget, 0);
++	mp1_test_count(MP1_CLASS_CPU, s + 10, 10000);
++	KUNIT_EXPECT_TRUE(test, mp1_budget_admit_at_locked(s + 10));
++	KUNIT_EXPECT_EQ(test, mp1_load.refused, 2);
++}
++
++static struct kunit_case mp1_transport_test_cases[] = {
++	KUNIT_CASE(mp1_test_classes),
++	KUNIT_CASE(mp1_test_stall_accounting),
++	{}
++};
++
++static struct kunit_suite mp1_transport_test_suite = {
++	.name = "ps5_mp1_transport",
++	.test_cases = mp1_transport_test_cases,
++};
++
++static struct kunit_case mp1_budget_test_cases[] = {
++	KUNIT_CASE(mp1_test_window),
++	KUNIT_CASE(mp1_test_window_classes),
++	KUNIT_CASE(mp1_test_budget),
++	{}
++};
++
++static struct kunit_suite mp1_budget_test_suite = {
++	.name = "ps5_mp1_budget",
++	.init = mp1_test_load_init,
++	.exit = mp1_test_load_exit,
++	.test_cases = mp1_budget_test_cases,
++};
++
++kunit_test_suites(&mp1_transport_test_suite, &mp1_budget_test_suite);
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index 61fe0e11f..adb4c47a1 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -1641,3 +1641,7 @@ module_pci_driver(spcie_driver);
+ MODULE_AUTHOR("Andy Nguyen");
+ MODULE_DESCRIPTION("PlayStation 5 Salina PCI Express glue driver");
+ MODULE_LICENSE("GPL");
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "spcie_test.c"
++#endif
+diff --git a/drivers/ps5/spcie_test.c b/drivers/ps5/spcie_test.c
+new file mode 100644
+index 000000000..cc4b95d38
+--- /dev/null
++++ b/drivers/ps5/spcie_test.c
+@@ -0,0 +1,141 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the ICC message codec: the header and padding a request
++ * starts with, the reply length check, the 16-bit byte-sum checksum, and the
++ * request checks icc_query() makes before it touches the transport. Built
++ * into spcie.c for the static checksum.
++ */
++
++#include <kunit/test.h>
++
++static void icc_test_layout(struct kunit *test)
++{
++	/* the 12-byte header the EMC reads (F-068: result at data[0..1]) */
++	KUNIT_EXPECT_EQ(test, sizeof(struct icc_msg), 12);
++	KUNIT_EXPECT_EQ(test, offsetof(struct icc_msg, service_id), 1);
++	KUNIT_EXPECT_EQ(test, offsetof(struct icc_msg, msg_type), 2);
++	KUNIT_EXPECT_EQ(test, offsetof(struct icc_msg, unk_04), 4);
++	KUNIT_EXPECT_EQ(test, offsetof(struct icc_msg, id), 6);
++	KUNIT_EXPECT_EQ(test, offsetof(struct icc_msg, length), 8);
++	KUNIT_EXPECT_EQ(test, offsetof(struct icc_msg, checksum), 10);
++	KUNIT_EXPECT_EQ(test, offsetof(struct icc_msg, data), ICC_MSG_RESULT_OFFSET);
++}
++
++static void icc_test_msg_init(struct kunit *test)
++{
++	u8 *buf = kunit_kmalloc(test, ICC_MSG_MAX_SIZE, GFP_KERNEL);
++	struct icc_msg *msg;
++	size_t i;
++
++	KUNIT_ASSERT_NOT_NULL(test, buf);
++	memset(buf, 0xa5, ICC_MSG_MAX_SIZE);
++	msg = icc_msg_init(buf, ICC_SERVICE_ID_NVS, ICC_CMD_NVS_READ, 6);
++	KUNIT_EXPECT_PTR_EQ(test, (void *)msg, (void *)buf);
++	KUNIT_EXPECT_EQ(test, msg->service_id, ICC_SERVICE_ID_NVS);
++	KUNIT_EXPECT_EQ(test, msg->msg_type, ICC_CMD_NVS_READ);
++	/* short requests are padded to the 32-byte minimum */
++	KUNIT_EXPECT_EQ(test, msg->length, ICC_MSG_MIN_SIZE);
++	/* the transport fills these in */
++	KUNIT_EXPECT_EQ(test, msg->magic, 0);
++	KUNIT_EXPECT_EQ(test, msg->id, 0);
++	KUNIT_EXPECT_EQ(test, msg->checksum, 0);
++	/* the whole buffer is cleared, not only the message */
++	for (i = 0; i < ICC_MSG_MAX_SIZE; i++)
++		if (buf[i] && i >= sizeof(*msg))
++			KUNIT_FAIL(test, "byte %zu not cleared: %#x", i, buf[i]);
++
++	msg = icc_msg_init(buf, ICC_SERVICE_ID_INDICATOR, 0, ICC_MSG_MIN_SIZE);
++	KUNIT_EXPECT_EQ(test, msg->length, sizeof(*msg) + ICC_MSG_MIN_SIZE);
++	msg = icc_msg_init(buf, ICC_SERVICE_ID_HDMI, 0, ICC_MSG_MAX_SIZE - sizeof(*msg));
++	KUNIT_EXPECT_EQ(test, msg->length, ICC_MSG_MAX_SIZE);
++}
++
++static void icc_test_reply_check(struct kunit *test)
++{
++	struct icc_msg msg = { .length = ICC_MSG_MIN_SIZE };
++
++	KUNIT_EXPECT_EQ(test, icc_reply_check(&msg, 0), 0);
++	KUNIT_EXPECT_EQ(test, icc_reply_check(&msg, ICC_MSG_MIN_SIZE - sizeof(msg)), 0);
++	KUNIT_EXPECT_EQ(test, icc_reply_check(&msg, ICC_MSG_MIN_SIZE - sizeof(msg) + 1),
++			-EPROTO);
++	msg.length = sizeof(msg);
++	KUNIT_EXPECT_EQ(test, icc_reply_check(&msg, 0), 0);
++	KUNIT_EXPECT_EQ(test, icc_reply_check(&msg, 2), -EPROTO);
++	msg.length = 0;
++	KUNIT_EXPECT_EQ(test, icc_reply_check(&msg, 0), -EPROTO);
++}
++
++static void icc_test_checksum(struct kunit *test)
++{
++	u8 *buf = kunit_kzalloc(test, ICC_MSG_MAX_SIZE, GFP_KERNEL);
++	struct icc_msg *msg = (struct icc_msg *)buf;
++	size_t i;
++
++	KUNIT_ASSERT_NOT_NULL(test, buf);
++	/* a button notification request as sent at boot: service 8, type 1, ID 5 */
++	msg->magic = ICC_MSG_MAGIC;
++	msg->service_id = ICC_SERVICE_ID_BUTTON;
++	msg->msg_type = 1;
++	msg->unk_04 = ICC_MSG_UNK_04;
++	msg->id = 5;
++	msg->length = ICC_MSG_MIN_SIZE;
++	msg->data[0] = 2;
++	msg->data[1] = 1;
++	KUNIT_EXPECT_EQ(test, icc_checksum(msg), 0x76);
++
++	/* only msg->length bytes count */
++	buf[ICC_MSG_MIN_SIZE] = 0xff;
++	KUNIT_EXPECT_EQ(test, icc_checksum(msg), 0x76);
++
++	/* a full-size message: the 16-bit sum wraps */
++	for (i = 0; i < ICC_MSG_MAX_SIZE; i++)
++		buf[i] = i * 7 + 3;
++	msg->magic = ICC_MSG_MAGIC;
++	msg->length = ICC_MSG_MAX_SIZE;
++	msg->checksum = 0;
++	KUNIT_EXPECT_EQ(test, icc_checksum(msg), 0xefa8);
++}
++
++/* Malformed requests are refused before the transport is looked at. */
++static void icc_test_query_args(struct kunit *test)
++{
++	u8 *buf = kunit_kzalloc(test, ICC_MSG_MAX_SIZE, GFP_KERNEL);
++	struct icc_msg *msg;
++
++	KUNIT_ASSERT_NOT_NULL(test, buf);
++	msg = icc_msg_init(buf, ICC_SERVICE_ID_GENERAL, 0, 2);
++	KUNIT_EXPECT_EQ(test, icc_query(NULL, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE), -EINVAL);
++	KUNIT_EXPECT_EQ(test, icc_query(buf, ICC_MSG_MAX_SIZE, NULL, ICC_MSG_MAX_SIZE), -EINVAL);
++	KUNIT_EXPECT_EQ(test, icc_query(buf, sizeof(*msg) - 1, buf, ICC_MSG_MAX_SIZE),
++			-EMSGSIZE);
++	KUNIT_EXPECT_EQ(test, icc_query(buf, ICC_MSG_MAX_SIZE, buf, sizeof(*msg) - 1),
++			-EMSGSIZE);
++	/* a short request is padded to 32 bytes, so its buffer must hold 32 */
++	KUNIT_EXPECT_EQ(test, icc_query(buf, ICC_MSG_MIN_SIZE - 1, buf, ICC_MSG_MAX_SIZE),
++			-EMSGSIZE);
++	msg->length = ICC_MSG_MAX_SIZE + 1;
++	KUNIT_EXPECT_EQ(test, icc_query(buf, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE),
++			-EMSGSIZE);
++
++	/* a valid request with no transport: only where none is bound */
++	if (READ_ONCE(icc_query_dev))
++		kunit_skip(test, "ICC transport present; not sending a request");
++	msg = icc_msg_init(buf, ICC_SERVICE_ID_GENERAL, 0, 2);
++	KUNIT_EXPECT_EQ(test, icc_query(buf, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE), -ENODEV);
++}
++
++static struct kunit_case icc_test_cases[] = {
++	KUNIT_CASE(icc_test_layout),
++	KUNIT_CASE(icc_test_msg_init),
++	KUNIT_CASE(icc_test_reply_check),
++	KUNIT_CASE(icc_test_checksum),
++	KUNIT_CASE(icc_test_query_args),
++	{}
++};
++
++static struct kunit_suite icc_test_suite = {
++	.name = "ps5_icc",
++	.test_cases = icc_test_cases,
++};
++
++kunit_test_suite(icc_test_suite);

@@ -30,18 +30,12 @@ install -Dm644 -t "$M/extra/ps5-iw620" /work/mwifiex/mlan.ko /work/mwifiex/moal.
 depmod -b "$ST/usr" "$KVER"
 
 echo "=== RPM ==="
-LEGACY=()
-if [ -d /work/legacy-etc ]; then
-    cp -a /work/legacy-etc "$ST/etc"
-    LEGACY=(--define "legacy_etc 1")
-fi
 rpmbuild -bb --quiet \
     --define "_topdir /work/rpmbuild" \
     --define "stagedir $ST" \
     --define "kver $KVER" \
     --define "ver ${KVER%%-*}" \
     --define "rel $RELEASE" \
-    "${LEGACY[@]}" \
     /kernel/builder/linux-ps5.spec
 mkdir -p /work/linux-bin
 mv /work/rpmbuild/RPMS/x86_64/linux-ps5-*.rpm /work/linux-bin/

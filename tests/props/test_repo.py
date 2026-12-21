@@ -54,6 +54,33 @@ class GpuIds(unittest.TestCase):
         self.assertEqual(self.model({}), ["unknown"])
         self.assertEqual(self.model({"/sys/firmware/ps5/model": "pro", gpu: "0x13fb"}), ["pro", "pro"], "the kernel's answer first")
 
+    def test_iw620(self):
+        """S115: the Pro (and late originals) have MediaTek Wi-Fi; the IW620 units go by the chip, not the model."""
+        with tempfile.TemporaryDirectory() as root:
+            def has(devices):
+                for i, (vendor, device) in enumerate(devices):
+                    d = f"{root}/sys/bus/pci/devices/0000:40:00.{i}"
+                    os.makedirs(d, exist_ok=True)
+                    for name, value in (("vendor", vendor), ("device", device)):
+                        with open(f"{d}/{name}", "w", encoding="utf-8") as f:
+                            f.write(value + "\n")
+                run = subprocess.run(["sh", "-c", '. "$1"; ps5_has_iw620', "sh", repo_file(self.MODEL)],
+                                     env={"PS5_ROOT": root}, capture_output=True, text=True)
+                self.assertEqual(run.stderr, "")
+                return run.returncode == 0
+            self.assertFalse(has([]))
+            self.assertFalse(has([("0x104d", "0x9107"), ("0x14c3", "0x7925")]), "MT7925")
+            self.assertTrue(has([("0x104d", "0x9107"), ("0x14c3", "0x7925"), ("0x1b4b", "0x2b56")]), "IW620")
+        for unit in ("ps5-stage-firmware", "ps5-wifi-repair"):
+            self.assertIn("ps5_has_iw620", read(f"image/features/wifi/files/etc/systemd/system/{unit}.service"), unit)
+
+    def test_harvest(self):
+        """ps5-harvest ships in the image and masks what it saves the way ps5-report does (#121)."""
+        self.assertIn('tools/ps5-harvest.sh" /usr/bin/ps5-harvest', read("image/build_files/build.sh"))
+        text = read("tools/ps5-harvest.sh")
+        self.assertIn("ps5-report --mask", text)
+        self.assertIn('grep -v "Serial Number"', text)
+
     def test_directmesh(self):
         mesa = set(re.findall(r"^\+\s+case 0x(13[0-9a-f]{2}):", read("image/mesa/directmesh/0001-ps5-pci-id.patch"), re.M))
         self.assertEqual(self.model_ids("original") | self.model_ids("revised"), mesa, "Oberon in model.sh")

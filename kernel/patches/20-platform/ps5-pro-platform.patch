@@ -1,0 +1,408 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 07:08:39 +0000
+Subject: [PATCH] PS5: Pro platform defaults: ACPI on every model, BAPM by CPU
+
+The PS5 ACPI compatibility path was admitted only on Oberon GPUs, so on
+the Pro the SCI (IRQ 9) request failed and the ACPI interpreter never
+started: no namespace, no processor objects, no acpi_idle (HLT only)
+and no tables in sysfs. The Pro carries the same SIE/PPR FADT, MADT,
+DSDT and SSDT (same sizes and IDs) and the same idle MSRs (CStateBaseAddr
+0x413, CStateConfig 0x484848), so admit every PS5 model and keep the
+complete FADT/MADT match as the gate. A PS5 whose tables do not match
+now says which one, instead of failing silently. The _CST C2 state
+follows from this on the Pro, with processor.ps5_c2=0 as before.
+
+Choose the BAPM table once, at MP1 init, by CPU as GameOS does (F-081,
+F-093): Viola CPU models 0x4c-0x4d get the V table, every other model
+the C0 table, and the Oberon A0 CPU (CPUID 0x840f40) none. The Pro used
+to get the C0 table at MP1 init and the V table again once amdgpu loaded
+the Viola firmware. mp1.ps5_bapm_set still forces a set on any console.
+The init line names the table and how many MP1 writes were refused.
+
+The Viola GFX clock-gating harvest check names the check that failed and
+logs the values it read, so the Pro's verification failure (gating
+stays off) can be diagnosed. Nothing it writes changes.
+
+diff --git a/arch/x86/kernel/acpi/boot.c b/arch/x86/kernel/acpi/boot.c
+index ec24a02ea..53e4869f3 100644
+--- a/arch/x86/kernel/acpi/boot.c
++++ b/arch/x86/kernel/acpi/boot.c
+@@ -1646,7 +1646,7 @@ int __init early_acpi_boot_init(void)
+ }
+ 
+ #ifdef CONFIG_X86_PS5
+-/* Compatibility for the matched Oberon SIE/PPR legacy-register stub.
++/* Compatibility for the matched PS5 SIE/PPR legacy-register stub (all models).
+  * This is not a claim that the firmware implements reduced ACPI sleep.
+  * Never synthesize an SCI, change raw tables or ignore a failed IRQ request.
+  */
+@@ -1774,30 +1774,35 @@ void __init oberon_acpi_apply(void)
+ 	memset(&f->xpm_timer_block, 0, sizeof(f->xpm_timer_block));
+ }
+ 
+-static bool __init oberon_acpi_hardware(void)
++static void __init oberon_acpi_init(void)
+ {
++	const char *why = NULL;
++
+ 	/*
+-	 * A known non-Pro GPU (PS5 identity, read at boot from 0000:20:00.0),
+-	 * then the complete FADT/MADT match below. Do not reject a board only
+-	 * because its PCI revision differs.
++	 * Every PS5 model (PS5 identity, read at boot from 0000:20:00.0): the
++	 * Pro ships the same SIE/PPR tables as the original. The complete
++	 * FADT/MADT match below is what admits a board; a PCI revision or
++	 * model difference alone never does.
+ 	 */
+-	return ps5_is_oberon();
+-}
+-
+-static void __init oberon_acpi_init(void)
+-{
+-	if (!oberon_acpi_hardware() || acpi_disabled || acpi_strict || acpi_ioapic || !acpi_lapic ||
+-	    acpi_gbl_reduced_hardware ||
+-	    acpi_table_parse(ACPI_SIG_FADT, oberon_match_fadt) ||
+-	    acpi_table_parse(ACPI_SIG_MADT, oberon_match_madt) ||
+-	    !oberon_fadt_ok || !oberon_madt_ok) {
++	if (!ps5_is_ps5())
++		return;
++	if (acpi_disabled || acpi_strict || acpi_ioapic || !acpi_lapic ||
++	    acpi_gbl_reduced_hardware)
++		why = "ACPI mode";
++	else if (acpi_table_parse(ACPI_SIG_FADT, oberon_match_fadt) || !oberon_fadt_ok)
++		why = "FADT";
++	else if (acpi_table_parse(ACPI_SIG_MADT, oberon_match_madt) || !oberon_madt_ok)
++		why = "MADT";
++	if (why) {
++		pr_warn("PS5: ACPI compatibility not applied: %s does not match the known layout\n",
++			why);
+ 		return;
+ 	}
+ 	oberon_acpi_active = true;
+ 	/* Leave the existing non-ACPI PCI resource/IRQ path in charge. */
+ 	acpi_disable_pci();
+ 	oberon_acpi_apply();
+-	pr_info("Oberon ACPI compatibility active: namespace and _CST idle; no legacy SCI or ACPI sleep setup\n");
++	pr_info("PS5: ACPI compatibility active: namespace and _CST idle; no legacy SCI or ACPI sleep setup\n");
+ }
+ #else
+ static inline void oberon_acpi_init(void) { }
+diff --git a/drivers/acpi/processor_idle.c b/drivers/acpi/processor_idle.c
+index cac84ea5a..52360a8a8 100644
+--- a/drivers/acpi/processor_idle.c
++++ b/drivers/acpi/processor_idle.c
+@@ -52,9 +52,10 @@ module_param(latency_factor, uint, 0644);
+ 
+ #ifdef CONFIG_X86_PS5
+ /*
+- * Oberon's _CST declares C1 (MWAIT, 1 us) and C2 (I/O port read, 400 us), and
+- * nothing deeper. C2 is core power-gating (CC6). processor.ps5_c2=0 registers
+- * it disabled; cpuidle sysfs can still enable it at run time.
++ * The PS5 _CST (original and Pro alike) declares C1 (MWAIT, 1 us) and C2 (I/O
++ * port read, 400 us), and nothing deeper. C2 is core power-gating (CC6).
++ * processor.ps5_c2=0 registers it disabled; cpuidle sysfs can still enable it
++ * at run time.
+  */
+ static bool ps5_c2 __read_mostly = true;
+ module_param(ps5_c2, bool, 0444);
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+index 52a73ab83..5eb70bfe1 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -5790,6 +5790,7 @@ static int gfx_v10_0_viola_harvest(struct amdgpu_device *adev)
+ 	u32 expected, busy, mask = oberon_cg_override_mask() &
+ 		~RLC_CGTT_MGCG_OVERRIDE__GFXIP_MGLS_OVERRIDE_MASK;
+ 	unsigned int i, j, pass, total = 0, touched = 0;
++	const char *why = NULL;
+ 	int r, release;
+ 	const u32 broadcast = 0xe0000000U;
+ 
+@@ -5817,20 +5818,27 @@ static int gfx_v10_0_viola_harvest(struct amdgpu_device *adev)
+ 	r = -EIO;
+ 	mutex_lock(&adev->grbm_idx_mutex);
+ 	if (RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX) != broadcast) {
+-		r = -EIO;
++		why = "GRBM index not broadcast";
+ 		goto unlock;
+ 	}
+ 	gfx_v10_0_oberon_cg_snapshot(adev, &snapshot);
+ 	busy = RREG32_SOC15(GC, 0, mmGRBM_STATUS);
+ 	if (!viola_cg_baseline(&snapshot, mask, true) || busy == U32_MAX ||
+-	    (busy & GRBM_STATUS__GUI_ACTIVE_MASK))
++	    (busy & GRBM_STATUS__GUI_ACTIVE_MASK)) {
++		why = busy == U32_MAX || (busy & GRBM_STATUS__GUI_ACTIVE_MASK) ?
++		      "GFX busy" : "CG baseline";
++		dev_info(adev->dev, "Viola CG harvest: override=%08x/%08x ctrl=%08x ctrl_3d=%08x poll=%08x cp_mem=%08x rlc_mem=%08x grbm=%08x\n",
++			 snapshot.override, mask, snapshot.ctrl, snapshot.ctrl_3d,
++			 snapshot.poll, snapshot.cp_mem, snapshot.rlc_mem, busy);
+ 		goto unlock;
++	}
+ 	for (pass = 0; pass < 2; pass++) {
+ 		for (i = 0; i < 2; i++) {
+ 			for (j = 0; j < 2; j++) {
+ 				struct viola_sa *a = &sa[i][j];
+ 				gfx_v10_0_select_se_sh(adev, i, j, 0, 0);
+ 				expected = (i << 16) | (j << 8);
++				why = "GRBM index select";
+ 				if (RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX) != expected)
+ 					goto restore;
+ 				if (!pass) {
+@@ -5841,15 +5849,23 @@ static int gfx_v10_0_viola_harvest(struct amdgpu_device *adev)
+ 					if (a->old_utcl == U32_MAX ||
+ 					    !viola_cg_predict_targets(a->cc, a->user,
+ 						adev->gfx.cu_info.bitmap[0][i][j], a->old_gcr,
+-						&a->gcr, &a->utcl))
++						&a->gcr, &a->utcl)) {
++						why = "array prediction";
++						dev_info(adev->dev, "Viola CG harvest: se=%u sh=%u cc=%08x user=%08x gcr=%08x utcl=%08x cu=%08x\n",
++							 i, j, a->cc, a->user, a->old_gcr,
++							 a->old_utcl,
++							 adev->gfx.cu_info.bitmap[0][i][j]);
+ 						goto restore;
++					}
+ 					total += 8 - hweight32((a->cc >> 16) & 0xffU);
+ 				} else {
++					why = "array changed between passes";
+ 					if (RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG) != a->cc ||
+ 					    RREG32_SOC15(GC, 0, mmGC_USER_SHADER_ARRAY_CONFIG) != a->user ||
+ 					    RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA) != a->old_gcr ||
+ 					    RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE) != a->old_utcl)
+ 						goto restore;
++					why = "register write readback";
+ 					touched++;
+ 					if (a->gcr != a->old_gcr)
+ 						WREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA, a->gcr);
+@@ -5864,8 +5880,12 @@ static int gfx_v10_0_viola_harvest(struct amdgpu_device *adev)
+ 				}
+ 			}
+ 		}
+-		if (total != 30)
++		if (total != 30) {
++			why = "active WGP total";
++			dev_info(adev->dev, "Viola CG harvest: %u active WGPs, expected 30\n",
++				 total);
+ 			goto restore;
++		}
+ 	}
+ 	r = 0;
+ restore:
+@@ -5893,13 +5913,16 @@ static int gfx_v10_0_viola_harvest(struct amdgpu_device *adev)
+ 			 r == -EUCLEAN ? "unverified" : "verified");
+ 	}
+ 	gfx_v10_0_select_se_sh(adev, U32_MAX, U32_MAX, U32_MAX, 0);
++	if (!r)
++		why = "GRBM index restore";
+ 	if (RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX) != broadcast)
+ 		r = -EUCLEAN;
+ unlock:
+ 	mutex_unlock(&adev->grbm_idx_mutex);
+ 	release = amdgpu_gfx_rlc_end_gating(adev, true, false);
+ 	if (r || release) {
+-		dev_err(adev->dev, "Viola CG harvest: verification failed r=%d release=%d; blocked\n", r, release);
++		dev_err(adev->dev, "Viola CG harvest: verification failed r=%d release=%d (%s); blocked\n",
++			r, release, r && why ? why : "RLC release");
+ 		return release ? -EUCLEAN : r;
+ 	}
+ 	adev->gfx.rlc.oberon_harvest_verified = true;
+diff --git a/drivers/ps5/mp1/bapm.c b/drivers/ps5/mp1/bapm.c
+index 08b175923..a21fcfd37 100644
+--- a/drivers/ps5/mp1/bapm.c
++++ b/drivers/ps5/mp1/bapm.c
+@@ -1,9 +1,10 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * MP1 BAPM setup: the DPM weight MSRs, L3 and GFX CAC weights and BAPM
+- * parameters (F-032, archive S36-S38). Set 2 at init on every console; the
+- * Pro's set 3 once amdgpu runs the Viola GPU firmware, which also enables its
+- * 30 WGPs.
++ * parameters (F-032, archive S36-S38). One table per boot, chosen at init by
++ * the CPU as GameOS does (F-081, F-093): Viola CPU models 0x4c-0x4d get the
++ * V table (set 3), every other model the C0 table (set 2), and the Oberon A0
++ * CPU (CPUID 0x840f40) gets none. Set 1 is only reachable by mp1.ps5_bapm_set.
+  */
+ 
+ #define pr_fmt(fmt) "mp1: " fmt
+@@ -460,9 +461,10 @@ static void update_bapm_weights_smp(void *info)
+ 
+ static int ps5_bapm_set;
+ module_param(ps5_bapm_set, int, 0444);
+-MODULE_PARM_DESC(ps5_bapm_set, "PS5 Pro with Viola GPU firmware: BAPM parameter set (0=auto, 1..3)");
++MODULE_PARM_DESC(ps5_bapm_set, "PS5 BAPM parameter set (0=by CPU as GameOS, 1..3 force a set)");
+ 
+-static const struct bapm_param_set *mp1_viola_bapm_param_set(void)
++/* The table GameOS would load for this CPU, or NULL where it loads none. */
++static const struct bapm_param_set *mp1_bapm_param_set(u8 cpu_model, u32 cpuid)
+ {
+ 	switch (ps5_bapm_set) {
+ 	case 1:
+@@ -473,26 +475,32 @@ static const struct bapm_param_set *mp1_viola_bapm_param_set(void)
+ 		return &bapm_param_set_3;
+ 	}
+ 
+-	/* Viola (PS5 Pro) uses the third BAPM tuning table. */
+-	return &bapm_param_set_3;
++	if (cpuid == PS5_CPUID_OBERON_A0)
++		return NULL;
++	if (cpu_model >= PS5_CPU_MODEL_VIOLA_FIRST && cpu_model <= PS5_CPU_MODEL_VIOLA_LAST)
++		return &bapm_param_set_3;
++	return &bapm_param_set_2;
+ }
+ 
+-static void mp1_set_bapm_param_set_all(const struct bapm_param_set *set)
++/* Returns how many MP1 writes the firmware refused. */
++static unsigned int mp1_set_bapm_param_set_all(const struct bapm_param_set *set)
+ {
++	unsigned int refused = 0;
+ 	int i;
+ 
+ 	on_each_cpu(update_bapm_weights_smp, (void *)set, 1);
+ 
+ 	for (i = 0; i < 80; i++)
+-		mp1_bapm_set_l3_cacw(i, set->l3_cacw[i]);
++		refused += !!mp1_bapm_set_l3_cacw(i, set->l3_cacw[i]);
+ 
+ 	for (i = 0; i < set->gfx_cacw_len && i < ARRAY_SIZE(set->gfx_cacw); i++)
+-		mp1_bapm_set_gfx_cacw(i, set->gfx_cacw[i]);
++		refused += !!mp1_bapm_set_gfx_cacw(i, set->gfx_cacw[i]);
+ 
+ 	for (i = 0; i < 176; i++) {
+ 		if (set->bapm_param[i][0])
+-			mp1_bapm_write_param(i, set->bapm_param[i][1]);
++			refused += !!mp1_bapm_write_param(i, set->bapm_param[i][1]);
+ 	}
++	return refused;
+ }
+ 
+ int ps5_mp1_viola_enable_wgps(void)
+@@ -524,8 +532,8 @@ int ps5_mp1_viola_enable_wgps(void)
+ EXPORT_SYMBOL_GPL(ps5_mp1_viola_enable_wgps);
+ 
+ /*
+- * Called by amdgpu once it runs the PS5 Pro (Viola) GPU firmware.  Set 3
+- * overwrites everything set 2 wrote in mp1_init().
++ * Called by amdgpu once it runs the PS5 Pro (Viola) GPU firmware. The BAPM
++ * table was already chosen by CPU in mp1_bapm_init().
+  */
+ void ps5_mp1_viola_init(void)
+ {
+@@ -533,22 +541,41 @@ void ps5_mp1_viola_init(void)
+ 		return;
+ 	mp1_viola = true;
+ 
+-	pr_info("Set BAPM params (Viola)\n");
+-	mp1_set_bapm_param_set_all(mp1_viola_bapm_param_set());
+ 	pr_info("Oberon telemetry: platform=viola profile=unqualified; rail reporting not enabled\n");
+ }
+ EXPORT_SYMBOL_GPL(ps5_mp1_viola_init);
+ 
+-/* Init on every console: workload class 1 (test mailbox 0x9c/0x9b), then set 2. */
++static const char *mp1_bapm_set_name(const struct bapm_param_set *set)
++{
++	if (set == &bapm_param_set_3)
++		return "V (set 3)";
++	if (set == &bapm_param_set_2)
++		return "C0 (set 2)";
++	return "set 1";
++}
++
++/* Init on every console: workload class 1 (test mailbox 0x9c/0x9b), then the CPU's table. */
+ void mp1_bapm_init(void)
+ {
++	const struct ps5_identity *id = ps5_identity();
++	const struct bapm_param_set *set;
++	unsigned int refused;
+ 	int mode = 0;
+ 
+-	pr_info("Set BAPM params\n");
+ 	mp1_get_wc_cpu(&mode);
+ 	if (mode != 1)
+ 		mp1_set_wc_cpu(1);
+-	mp1_set_bapm_param_set_all(&bapm_param_set_2);
++
++	set = mp1_bapm_param_set(id->cpu_model, id->cpuid);
++	if (!set) {
++		pr_info("BAPM: not supported on the Oberon A0 CPU (CPUID %06x), no table set\n",
++			id->cpuid);
++		return;
++	}
++	refused = mp1_set_bapm_param_set_all(set);
++	pr_info("BAPM: %s table for CPU model 0x%02x%s, %u writes refused\n",
++		mp1_bapm_set_name(set), id->cpu_model, ps5_bapm_set ? " (mp1.ps5_bapm_set)" : "",
++		refused);
+ }
+ 
+ #if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
+diff --git a/drivers/ps5/mp1/bapm_test.c b/drivers/ps5/mp1/bapm_test.c
+index 1374660a8..2cdc8e7fe 100644
+--- a/drivers/ps5/mp1/bapm_test.c
++++ b/drivers/ps5/mp1/bapm_test.c
+@@ -2,8 +2,8 @@
+ /*
+  * KUnit tests for the BAPM tables (F-032, archive S36-S38): the three
+  * parameter sets are pinned by CRC so an edit cannot slip through unnoticed,
+- * and the set mp1.ps5_bapm_set picks is checked. Built into bapm.c: the
+- * tables are static. Nothing is written to MP1 or the MSRs.
++ * and the set chosen by CPU (or forced by mp1.ps5_bapm_set) is checked.
++ * Built into bapm.c: the tables are static. Nothing is written to MP1 or the MSRs.
+  */
+ 
+ #include <kunit/test.h>
+@@ -53,28 +53,37 @@ static void bapm_test_tables(struct kunit *test)
+ 	}
+ }
+ 
+-static void bapm_test_viola_set(struct kunit *test)
++static void bapm_test_set_by_cpu(struct kunit *test)
+ {
+ 	int saved = ps5_bapm_set;
+ 
++	/* By CPU as GameOS (F-081, F-093) */
+ 	ps5_bapm_set = 0;
+-	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_3);
++	KUNIT_EXPECT_PTR_EQ(test, mp1_bapm_param_set(0x4d, 0x840fd0), &bapm_param_set_3);
++	KUNIT_EXPECT_PTR_EQ(test, mp1_bapm_param_set(0x4c, 0x840fc0), &bapm_param_set_3);
++	KUNIT_EXPECT_PTR_EQ(test, mp1_bapm_param_set(0x46, 0x840f60), &bapm_param_set_2);
++	KUNIT_EXPECT_PTR_EQ(test, mp1_bapm_param_set(0x48, 0x840f80), &bapm_param_set_2);
++	KUNIT_EXPECT_PTR_EQ(test, mp1_bapm_param_set(0x4b, 0x840fb0), &bapm_param_set_2);
++	KUNIT_EXPECT_PTR_EQ(test, mp1_bapm_param_set(0x4e, 0x840fe0), &bapm_param_set_2);
++	KUNIT_EXPECT_NULL(test, mp1_bapm_param_set(0x44, PS5_CPUID_OBERON_A0));
++
++	/* The parameter forces a set on any CPU, A0 included; others mean auto */
+ 	ps5_bapm_set = 1;
+-	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_1);
++	KUNIT_EXPECT_PTR_EQ(test, mp1_bapm_param_set(0x4d, 0x840fd0), &bapm_param_set_1);
+ 	ps5_bapm_set = 2;
+-	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_2);
++	KUNIT_EXPECT_PTR_EQ(test, mp1_bapm_param_set(0x4d, 0x840fd0), &bapm_param_set_2);
+ 	ps5_bapm_set = 3;
+-	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_3);
++	KUNIT_EXPECT_PTR_EQ(test, mp1_bapm_param_set(0x44, PS5_CPUID_OBERON_A0), &bapm_param_set_3);
+ 	ps5_bapm_set = 4;
+-	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_3);
++	KUNIT_EXPECT_PTR_EQ(test, mp1_bapm_param_set(0x46, 0x840f60), &bapm_param_set_2);
+ 	ps5_bapm_set = -1;
+-	KUNIT_EXPECT_PTR_EQ(test, mp1_viola_bapm_param_set(), &bapm_param_set_3);
++	KUNIT_EXPECT_PTR_EQ(test, mp1_bapm_param_set(0x4d, 0x840fd0), &bapm_param_set_3);
+ 	ps5_bapm_set = saved;
+ }
+ 
+ static struct kunit_case bapm_test_cases[] = {
+ 	KUNIT_CASE(bapm_test_tables),
+-	KUNIT_CASE(bapm_test_viola_set),
++	KUNIT_CASE(bapm_test_set_by_cpu),
+ 	{}
+ };
+ 
+diff --git a/drivers/ps5/mp1/internal.h b/drivers/ps5/mp1/internal.h
+index bcf6ea86c..9b8abe521 100644
+--- a/drivers/ps5/mp1/internal.h
++++ b/drivers/ps5/mp1/internal.h
+@@ -9,7 +9,7 @@
+  *                allowance and the demand exchange with cpufreq and gpufreq
+  *   telemetry.c  rail reporting, the cached GFX clock and the DF profile
+  *                diagnostics
+- *   bapm.c       BAPM parameter sets, the Pro's Viola set and its WGP count
++ *   bapm.c       BAPM parameter sets chosen by CPU, the Pro's WGP count
+  *   core.c       module init and exit, /dev/mp1, the unchecked client API
+  *                and the sleep entry
+  *

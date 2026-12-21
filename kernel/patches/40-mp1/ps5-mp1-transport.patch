@@ -1,0 +1,1177 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:00:00 +0000
+Subject: [PATCH] ps5: mp1: hang latch, transport lock, firmware time, clean
+ hand-off
+
+Harden the MP1 mailbox transport (WP-MP1):
+
+Hang latch (F-059). GameOS waits about 2 s for a response, dumps two MP1
+registers and then fails every later request at once. Do the same: a
+response timeout on either mailbox logs the two registers and latches the
+mailbox off until reboot, so a hung MP1 costs one 2 s wait instead of one
+per request with the lock held. Requests then fail with -EIO, the checked
+clock policy reports itself unavailable, and a firmware rejection
+(response other than 1) still does not latch. mp1.hang_latch=0 keeps
+retrying every request, as before. Timeouts now return -ETIMEDOUT.
+
+Two locks. mp1_mbox_mutex becomes mp1_state_mutex: the clock owner and
+telemetry state, held across a sequence of transactions. The transport
+gets its own lock for one transaction, the load view, the statistics and
+the latch, taken after the state lock. The unchecked senders (queries,
+/dev/mp1, BAPM setup, the sleep entry) take only the transport lock and no
+longer wait behind a clock sequence. The main and test mailboxes share one
+transaction path.
+
+Firmware time. The load view splits each class's wall time: stall_ns
+counts response polls that were preempted or interrupted (a poll gap over
+100 us), fw_max_ns is the longest transaction less its stalls, and
+lock_wait_max_ns the longest wait for the transport lock. This tells a slow
+firmware answer from a preempted poller (one 61 ms GFX transaction on a
+cold boot, pm-r02).
+
+Hand-off across boot and kexec. At start the driver records the response
+register (boot_resp); a zero means a request is still in flight from
+before, and the first request waits for it. At reboot and kexec, after
+every driver's shutdown, the transport lets the transaction in flight
+finish and starts no other, so the next kernel finds the mailbox idle.
+
+/sys/kernel/debug/ps5_mp1/mailbox adds hang_latch, hung, timeouts,
+boot_resp (and hung_msgid, hung_state when latched) and the new per-class
+columns at the end of each class line.
+
+diff --git a/drivers/ps5/mp1/clock.c b/drivers/ps5/mp1/clock.c
+index b9a6dfbcc..da7e7e52b 100644
+--- a/drivers/ps5/mp1/clock.c
++++ b/drivers/ps5/mp1/clock.c
+@@ -37,14 +37,15 @@
+ #define GPU_MHZ_MIN		MP1_UMODE_DEFAULT_GPU_MIN_MHZ
+ #define GPU_MHZ_MAX		MP1_UMODE_DEFAULT_GPU_MAX_MHZ
+ 
+-/* Clock ownership and diagnostics are serialized by mp1_mbox_mutex. */
++/* Clock ownership and diagnostics are serialized by mp1_state_mutex. */
+ static bool clock_policy_active, clock_faulted, clock_suspended;
+ static bool clock_power_tuning, clock_first_entry_verified;
+ static bool clock_legacy_entry_denied;
+ 
+ bool ps5_mp1_autonomous_available(void)
+ {
+-	return READ_ONCE(clock_policy_active) && !READ_ONCE(clock_faulted);
++	return READ_ONCE(clock_policy_active) && !READ_ONCE(clock_faulted) &&
++	       !mp1_transport_hung();
+ }
+ EXPORT_SYMBOL_GPL(ps5_mp1_autonomous_available);
+ 
+@@ -90,7 +91,7 @@ static int thermal_adaptive_set(const char *val, const struct kernel_param *kp)
+ 		return -EOPNOTSUPP;
+ 	if (system_state < SYSTEM_RUNNING)
+ 		return 0;
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	if (!clock_power_tuning || !ps5_mp1_autonomous_available())
+ 		return -ENODEV;
+ 	return 0;
+@@ -138,7 +139,7 @@ EXPORT_SYMBOL_GPL(ps5_mp1_power_active);
+ 
+ static void power_reset_locked(void)
+ {
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	active_graphics_allowance_mw = GFX_ALLOWANCE_STOCK_MW;
+ }
+ 
+@@ -160,7 +161,7 @@ static enum clock_owner clock_owner;
+ 
+ static void clock_owner_set_locked(enum clock_owner owner)
+ {
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	mp1_df_invalidate_locked();
+ 	clock_owner = owner;
+ }
+@@ -168,7 +169,7 @@ static void clock_owner_set_locked(enum clock_owner owner)
+ /* Ownership known and healthy: the context DF diagnostics are valid in. */
+ bool mp1_clock_steady_locked(void)
+ {
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	return clock_policy_active && !clock_faulted && !clock_suspended &&
+ 	       clock_owner != CLOCK_OWNER_UNKNOWN;
+ }
+@@ -187,7 +188,7 @@ EXPORT_SYMBOL_GPL(ps5_mp1_demand_active);
+ 
+ enum clock_owner mp1_clock_owner_locked(void)
+ {
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	return clock_owner;
+ }
+ 
+@@ -198,7 +199,7 @@ bool mp1_clock_faulted(void)
+ 
+ bool mp1_clock_suspended_locked(void)
+ {
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	return clock_suspended;
+ }
+ 
+@@ -225,7 +226,7 @@ static int mp1_universal_mode_request_locked(u32 *params)
+ 	struct mp1_msg msg = {};
+ 	int ret;
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 
+ 	ret = mp1_smn_write(MP1_C2PMSG_56, params[1]);
+ 	if (ret)
+@@ -246,13 +247,15 @@ static int mp1_universal_mode_request_locked(u32 *params)
+ 
+ static int mp1_universal_mode_request(u32 *params)
+ {
+-	struct mutex *lock __free(mp1_mbox_unlock) = mp1_mbox_lock();
++	struct mutex *lock = mp1_state_lock();
++	int ret = -EBUSY;
+ 
+ 	if (!lock)
+ 		return -EBUSY;
+-	if (clock_policy_active || clock_legacy_entry_denied)
+-		return -EBUSY;
+-	return mp1_universal_mode_request_locked(params);
++	if (!clock_policy_active && !clock_legacy_entry_denied)
++		ret = mp1_universal_mode_request_locked(params);
++	mutex_unlock(lock);
++	return ret;
+ }
+ 
+ static void (*mp1_gpufreq_resync)(void);
+@@ -319,7 +322,7 @@ static int clock_exit_locked(void)
+ 	u64 started_ns;
+ 	int ret;
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	if (clock_owner == CLOCK_OWNER_HOST)
+ 		return 0;
+ 	was_boost = clock_owner == CLOCK_OWNER_BOOST;
+@@ -349,7 +352,7 @@ static int clock_host_locked(unsigned int pstate)
+ 	};
+ 	int ret;
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	power_reset_locked();
+ 	ret = clock_exit_locked();
+ 	if (ret)
+@@ -374,7 +377,7 @@ int mp1_clock_query_gfx_locked(u32 *mhz)
+ 	struct mp1_msg msg = {};
+ 	int ret;
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	ret = mp1_send_locked(&msg, PS5_SMC_MSG_QUERY_GFXCLK);
+ 	if (ret)
+ 		return ret;
+@@ -391,7 +394,7 @@ static int power_apply_locked(u32 budget)
+ 	u32 params[5];
+ 	int ret;
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	if (!ps5_mp1_power_active() || budget < GFX_ALLOWANCE_MIN_MW || budget > clock_power_limit_mw ||
+ 	    clock_owner != CLOCK_OWNER_BOOST || clock_faulted || clock_suspended ||
+ 	    !clock_gpu_admissible_locked())
+@@ -433,7 +436,7 @@ static int power_max_set(const char *val, const struct kernel_param *kp)
+ 	ret = kstrtouint(val, 0, &requested);
+ 	if (ret)
+ 		return ret;
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	if (!clock_power_tuning || !ps5_mp1_autonomous_available())
+ 		return -ENODEV;
+ 	if (requested < GFX_ALLOWANCE_MIN_MW || requested > clock_power_limit_mw)
+@@ -460,7 +463,7 @@ int ps5_mp1_clock_set_cpu(unsigned int pstate)
+ 
+ 	if (!ps5_mp1_clock_active() || (pstate > 7 && pstate != PS5_PSTATE_BOOST))
+ 		return -EINVAL;
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	if (clock_suspended)
+ 		return -EBUSY;
+ 	if (pstate != PS5_PSTATE_BOOST) {
+@@ -519,7 +522,7 @@ EXPORT_SYMBOL_GPL(ps5_mp1_clock_set_cpu);
+ 
+ int ps5_mp1_clock_disable_boost(void)
+ {
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	if (clock_owner != CLOCK_OWNER_HOST)
+ 		return clock_host_locked(5);
+ 	return 0;
+@@ -541,7 +544,7 @@ int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
+ 	*autonomous = false;
+ 	if (!ps5_mp1_clock_active())
+ 		return -EINVAL;
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	/* Choose the retention lease under the ownership lock, never from
+ 	 * a stale caller-side snapshot. Host admission keeps the 5C margin. */
+ 	/* Resume invalidates ownership until the CPU path confirms HOST.
+@@ -640,7 +643,7 @@ void ps5_mp1_demand_gpu_sample(unsigned int busy, bool valid)
+ {
+ 	if (!ps5_mp1_demand_active())
+ 		return;
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	demand_gpu_busy = min(busy, 100U);
+ 	demand_gpu_sample_until = valid && !clock_suspended ?
+ 		jiffies + msecs_to_jiffies(750) : 0;
+@@ -649,7 +652,7 @@ EXPORT_SYMBOL_GPL(ps5_mp1_demand_gpu_sample);
+ 
+ void ps5_mp1_demand_set_governor(bool running)
+ {
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	demand_governor_running = running;
+ 	memset(&cpu_demand, 0, sizeof(cpu_demand));
+ 
+@@ -661,7 +664,7 @@ EXPORT_SYMBOL_GPL(ps5_mp1_demand_set_governor);
+ 
+ void ps5_mp1_demand_snapshot(struct ps5_demand_snapshot *s)
+ {
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	s->boost = clock_owner == CLOCK_OWNER_BOOST;
+ 	s->ready = clock_gpu_admissible_locked() && !clock_faulted && !clock_suspended;
+ 	s->valid = demand_gpu_sample_until && time_before(jiffies, demand_gpu_sample_until);
+@@ -674,7 +677,7 @@ EXPORT_SYMBOL_GPL(ps5_mp1_demand_snapshot);
+ 
+ void ps5_mp1_cpu_demand(const struct ps5_cpu_demand *d)
+ {
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	cpu_demand = *d;
+ }
+ EXPORT_SYMBOL_GPL(ps5_mp1_cpu_demand);
+@@ -684,7 +687,7 @@ void ps5_mp1_clock_gpu_invalidate(void)
+ {
+ 	if (!ps5_mp1_clock_active())
+ 		return;
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	mp1_df_invalidate_locked();
+ 	clock_gpu_ready = false;
+ 	demand_gpu_sample_until = 0;
+@@ -699,7 +702,7 @@ static int clock_pm_event(struct notifier_block *nb, unsigned long action,
+ {
+ 	int ret;
+ 
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	switch (action) {
+ 	case PM_SUSPEND_PREPARE:
+ 	case PM_HIBERNATION_PREPARE:
+@@ -739,7 +742,7 @@ static int core_pstate_show(struct seq_file *m, void *unused)
+ 	unsigned int core;
+ 	int ret;
+ 
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	if (clock_suspended || clock_owner != CLOCK_OWNER_HOST) {
+ 		seq_printf(m, "owner %s: not queried\n",
+ 			   clock_owner == CLOCK_OWNER_BOOST ? "boost" : "unknown");
+@@ -762,7 +765,7 @@ DEFINE_SHOW_ATTRIBUTE(core_pstate);
+ 
+ static int clock_policy_show(struct seq_file *m, void *unused)
+ {
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	seq_printf(m, "active %d\nowner %s\npstate %d\ngpu_ready %d\nfaulted %d\nsuspended %d\n",
+ 		clock_policy_active, clock_owner == CLOCK_OWNER_BOOST ? "boost" :
+ 		clock_owner == CLOCK_OWNER_HOST ? "host" : "unknown", clock_pstate,
+@@ -826,7 +829,7 @@ void mp1_clock_init(int exit_ret)
+ 		return;
+ 	}
+ 	clock_pm_registered = true;
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	clock_owner_set_locked(exit_ret ? CLOCK_OWNER_UNKNOWN : CLOCK_OWNER_HOST);
+ 	ret = exit_ret ?: mp1_clock_query_gfx_locked(&mhz);
+ 	if (!ret)
+@@ -844,7 +847,7 @@ void mp1_clock_init(int exit_ret)
+ /* A failed GFX clock query from telemetry: latch the fault, fall back to HOST. */
+ void mp1_clock_fault_locked(void)
+ {
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	if (!clock_policy_active)
+ 		return;
+ 	clock_faulted = true;
+@@ -861,7 +864,7 @@ void mp1_power_policy_enable(void)
+ 	 * Thermal retention qualification is independent of that range.
+ 	 */
+ 	if (ps5_mp1_autonomous_available()) {
+-		guard(mutex)(&mp1_mbox_mutex);
++		guard(mutex)(&mp1_state_mutex);
+ 		clock_power_limit_mw = GFX_ALLOWANCE_EXPERIMENTAL_MAX_MW;
+ 		if (oberon_graphics_max_mw > clock_power_limit_mw) {
+ 			pr_warn("Oberon: requested allowance clamped to %u mW on this board\n",
+diff --git a/drivers/ps5/mp1/core.c b/drivers/ps5/mp1/core.c
+index 1da1751c2..3076e5a45 100644
+--- a/drivers/ps5/mp1/core.c
++++ b/drivers/ps5/mp1/core.c
+@@ -223,6 +223,7 @@ static int __init mp1_init(void)
+ 	if (ret) {
+ 		mp1_transport_exit();
+ 		mp1_clock_exit();
++		mp1_transport_unregister();
+ 		return ret;
+ 	}
+ 
+@@ -243,6 +244,7 @@ static void __exit mp1_exit(void)
+ 	mp1_telemetry_exit();
+ 	misc_deregister(&mp1_misc_device);
+ 	mp1_universal_mode_exit();
++	mp1_transport_unregister();
+ }
+ 
+ module_init(mp1_init);
+diff --git a/drivers/ps5/mp1/internal.h b/drivers/ps5/mp1/internal.h
+index 0a6ff4804..e3164e10c 100644
+--- a/drivers/ps5/mp1/internal.h
++++ b/drivers/ps5/mp1/internal.h
+@@ -13,14 +13,15 @@
+  *   core.c       module init and exit, /dev/mp1, the unchecked client API
+  *                and the sleep entry
+  *
+- * The clock and telemetry layers reach MP1 only through the transport. One
+- * mutex, mp1_mbox_mutex, serializes the mailbox together with the clock and
+- * telemetry state, as it did before the split.
++ * The clock and telemetry layers reach MP1 only through the transport. Two
++ * locks, in this order: mp1_state_mutex guards the clock and telemetry state
++ * across a sequence of transactions; the transport's own lock guards one
++ * transaction, the load view and the hang latch, and is the only lock the
++ * unchecked senders take.
+  */
+ #ifndef _PS5_MP1_INTERNAL_H
+ #define _PS5_MP1_INTERNAL_H
+ 
+-#include <linux/cleanup.h>
+ #include <linux/mutex.h>
+ #include <linux/types.h>
+ 
+@@ -38,11 +39,10 @@ struct mp1_msg {
+ };
+ 
+ /* transport.c */
+-/* One mailbox transaction at a time; also guards clock and telemetry state. */
+-extern struct mutex mp1_mbox_mutex;
+-/* Takes the mailbox lock, polling when IRQs are off; NULL if not taken. */
+-struct mutex *mp1_mbox_lock(void);
+-DEFINE_FREE(mp1_mbox_unlock, struct mutex *, if (_T) mutex_unlock(_T))
++/* The clock and telemetry state; taken before the transport lock. */
++extern struct mutex mp1_state_mutex;
++/* Takes the state lock, polling when IRQs are off; NULL if not taken. */
++struct mutex *mp1_state_lock(void);
+ 
+ int mp1_smn_read(u32 reg, u32 *val);
+ int mp1_smn_write(u32 reg, u32 val);
+@@ -53,6 +53,8 @@ int mp1_test_send(struct mp1_msg *msg, u8 msgid);
+ bool mp1_budget_admit_locked(void);
+ void mp1_transport_init(bool oberon);
+ void mp1_transport_exit(void);
++void mp1_transport_unregister(void);
++bool mp1_transport_hung(void);
+ bool mp1_stats_active_get(void);
+ void mp1_transport_debugfs(struct dentry *dir);
+ 
+diff --git a/drivers/ps5/mp1/telemetry.c b/drivers/ps5/mp1/telemetry.c
+index 11cf58817..3701281da 100644
+--- a/drivers/ps5/mp1/telemetry.c
++++ b/drivers/ps5/mp1/telemetry.c
+@@ -38,7 +38,7 @@ static u64 df_clock_context_epoch;
+ 
+ void mp1_df_invalidate_locked(void)
+ {
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	df_clock_cache.valid = false;
+ 	df_clock_context_epoch++;
+ }
+@@ -92,7 +92,7 @@ int ps5_mp1_read_gfxclk_cached(u32 *mhz)
+ 	u32 actual;
+ 	int ret = -ENODATA;
+ 
+-	if (!mutex_trylock(&mp1_mbox_mutex))
++	if (!mutex_trylock(&mp1_state_mutex))
+ 		return -EAGAIN;
+ 	if (gfx_clock_blocked || mp1_clock_faulted() ||
+ 	    (mp1_power_tuning() ? (!telemetry_owned || telemetry_uncertain) :
+@@ -119,7 +119,7 @@ int ps5_mp1_read_gfxclk_cached(u32 *mhz)
+ 	gfx_clock_valid = true;
+ 	*mhz = gfx_clock_mhz;
+ out:
+-	mutex_unlock(&mp1_mbox_mutex);
++	mutex_unlock(&mp1_state_mutex);
+ 	return ret;
+ }
+ 
+@@ -127,7 +127,7 @@ static int telemetry_read_raw(int rail, u32 raw[3])
+ {
+ 	int i, ret;
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	for (i = 0; i < 3; i++) {
+ 		ret = mp1_smn_read(MP1_TELEMETRY_GPU_LIVE + rail * 24 + i * 4,
+ 				     &raw[i]);
+@@ -221,7 +221,7 @@ static void telemetry_diag_mismatch(int rail, const long vals[3], u64 difference
+ {
+ 	struct telemetry_mismatch *m = &telemetry_mismatches[rail][telemetry_diag_owner()];
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	memcpy(m->vals, vals, sizeof(m->vals));
+ 	m->last_uw = difference;
+ 	if (difference > m->max_uw)
+@@ -232,7 +232,7 @@ static void telemetry_diag_note(int rail, enum telemetry_diag_reason reason)
+ {
+ 	int owner = telemetry_diag_owner();
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	telemetry_diag[rail][owner][reason]++;
+ }
+ 
+@@ -243,7 +243,7 @@ void mp1_telemetry_show(struct seq_file *m)
+ 	int rail, owner, reason;
+ 	bool cached_clock;
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	seq_printf(m, "telemetry_owned %u\ntelemetry_uncertain %u\n",
+ 		   (unsigned int)telemetry_owned,
+ 		   (unsigned int)telemetry_uncertain);
+@@ -286,7 +286,7 @@ static int telemetry_sample(int rail, long vals[3])
+ 	bool wide_consistency;
+ 	int ret;
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	if (!telemetry_owned || telemetry_uncertain) {
+ 		telemetry_diag_note(rail, TEL_DIAG_UNAVAILABLE);
+ 		return -ENODATA;
+@@ -379,7 +379,7 @@ static int telemetry_hwmon_sample_locked(int rail, long vals[3])
+ 	struct mp1_rail_cache *c = &telemetry_cache[rail];
+ 	int ret;
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
+ 	if (!telemetry_owned || telemetry_uncertain) {
+ 		telemetry_diag_note(rail, TEL_DIAG_UNAVAILABLE);
+ 		return -ENODATA;
+@@ -408,7 +408,7 @@ bool ps5_mp1_rail_monitor_supported(void)
+ /* Read-only existing GFX rail tuple: microwatts, millivolts, milliamps. */
+ int ps5_mp1_read_gfx_rail(long vals[3])
+ {
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	return telemetry_hwmon_sample_locked(0, vals);
+ }
+ 
+@@ -432,7 +432,7 @@ static int telemetry_hwmon_read(struct device *dev, enum hwmon_sensor_types type
+ 	case hwmon_curr: index = 2; break;
+ 	default: return -EOPNOTSUPP;
+ 	}
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	ret = telemetry_hwmon_sample_locked(channel, vals);
+ 	if (!ret)
+ 		*val = vals[index];
+@@ -479,7 +479,7 @@ static ssize_t df_clock_profile_show(struct device *dev,
+ 	ssize_t ret;
+ 
+ 	/* Don't queue extra diagnostic traffic behind normal clock management. */
+-	if (!mutex_trylock(&mp1_mbox_mutex))
++	if (!mutex_trylock(&mp1_state_mutex))
+ 		return -EAGAIN;
+ 	if (!telemetry_owned || telemetry_uncertain || df_clock_blocked ||
+ 	    !mp1_clock_steady_locked()) {
+@@ -541,7 +541,7 @@ static ssize_t df_clock_profile_show(struct device *dev,
+ limit:
+ 	df_clock_next = jiffies + msecs_to_jiffies(1000);
+ out:
+-	mutex_unlock(&mp1_mbox_mutex);
++	mutex_unlock(&mp1_state_mutex);
+ 	return ret;
+ }
+ 
+@@ -560,7 +560,7 @@ static ssize_t df_clock_cached_show(char *buf, enum df_clock_cache_field field)
+ 	unsigned long now;
+ 	ssize_t ret = -ENODATA;
+ 
+-	if (!mutex_trylock(&mp1_mbox_mutex))
++	if (!mutex_trylock(&mp1_state_mutex))
+ 		return -EAGAIN;
+ 	now = jiffies;
+ 	if (!telemetry_owned || telemetry_uncertain || df_clock_blocked ||
+@@ -594,7 +594,7 @@ static ssize_t df_clock_cached_show(char *buf, enum df_clock_cache_field field)
+ 		break;
+ 	}
+ out:
+-	mutex_unlock(&mp1_mbox_mutex);
++	mutex_unlock(&mp1_state_mutex);
+ 	return ret;
+ }
+ 
+@@ -645,7 +645,7 @@ static ssize_t telemetry_peak_raw_show(struct device *dev,
+ 	int i, ret;
+ 	ssize_t len = 0;
+ 
+-	if (!mutex_trylock(&mp1_mbox_mutex))
++	if (!mutex_trylock(&mp1_state_mutex))
+ 		return -EAGAIN;
+ 	if (!telemetry_supported || !telemetry_owned || telemetry_uncertain ||
+ 	    mp1_viola || telemetry_driver_if != MP1_DRIVER_IF_TELEMETRY ||
+@@ -670,7 +670,7 @@ static ssize_t telemetry_peak_raw_show(struct device *dev,
+ 				     reg[i], first[i], second[i]);
+ 	ret = len;
+ out:
+-	mutex_unlock(&mp1_mbox_mutex);
++	mutex_unlock(&mp1_state_mutex);
+ 	return ret;
+ }
+ static DEVICE_ATTR(telemetry_peak_raw, 0400, telemetry_peak_raw_show, NULL);
+@@ -721,7 +721,7 @@ static bool telemetry_handover_tried;
+  * populated, either still reporting or retaining values after its STOP, so
+  * cold acquisition would refuse it. Our own acknowledged STOP takes the place
+  * of the paired suspend STOP. Attempted at most once per boot, and only when
+- * this kernel was started by kexec; caller holds mp1_mbox_mutex.
++ * this kernel was started by kexec; caller holds mp1_state_mutex.
+  */
+ static bool telemetry_kexec_handover_locked(void)
+ {
+@@ -759,7 +759,7 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 	bool retained = false, handover = false;
+ 	int rail, pass, ret;
+ 
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	/* A restart is a single-use permission from our acknowledged STOP,
+ 	 * not a second cold acquisition of the report provider.
+ 	 */
+@@ -872,7 +872,7 @@ static int telemetry_stop(enum telemetry_restart_mode mode)
+ 	struct mp1_msg msg = {};
+ 	int ret;
+ 
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_state_mutex);
+ 	telemetry_restart = TELEMETRY_RESTART_NONE;
+ 	mp1_df_invalidate_locked();
+ 	gfx_clock_valid = false;
+diff --git a/drivers/ps5/mp1/transport.c b/drivers/ps5/mp1/transport.c
+index 7392e5324..746c06557 100644
+--- a/drivers/ps5/mp1/transport.c
++++ b/drivers/ps5/mp1/transport.c
+@@ -31,6 +31,7 @@
+ #include <linux/ktime.h>
+ #include <linux/mm.h>
+ #include <linux/seq_file.h>
++#include <linux/syscore_ops.h>
+ #include <linux/ps5/mp1.h>
+ #include <asm/amd/node.h>
+ 
+@@ -54,32 +55,86 @@ int mp1_smn_write(u32 reg, u32 val)
+ 	return ret ? -EIO : 0;
+ }
+ 
+-/* init, amdgpu, gpufreq, sleep and ioctls all send: one at a time. */
+-DEFINE_MUTEX(mp1_mbox_mutex);
+-#define MP1_LOCK_POLLS	200000	/* 2 s at 10 us */
+-
+ /*
+- * Sleep entry sends with IRQs off (icc_power_suspend): poll for the lock
+- * there instead of sleeping. NULL if not taken; callers must fail closed.
++ * Two locks, always taken in this order:
++ *
++ *   mp1_state_mutex  the clock owner and telemetry state; held across a
++ *                    sequence of transactions (leave Universal Mode, then a
++ *                    P-state), so no other checked sequence interleaves
++ *   mp1_xfer_mutex   the mailbox itself: one transaction, the load view,
++ *                    the statistics and the hang latch
++ *
++ * Unchecked senders (queries, /dev/mp1, the sleep entry, BAPM setup) take
++ * only the transport lock: they never wait behind a clock sequence.
+  */
+-struct mutex *mp1_mbox_lock(void)
++/* the clock owner and telemetry state */
++DEFINE_MUTEX(mp1_state_mutex);
++/* one mailbox transaction, the load view and the hang latch */
++static DEFINE_MUTEX(mp1_xfer_mutex);
++#define MP1_LOCK_POLLS	200000	/* 2 s at 10 us */
++
++/* Sleep entry runs with IRQs off (icc_power_suspend): poll, never sleep. */
++static bool mp1_trylock_polled(struct mutex *lock)
+ {
+ 	int i;
+ 
+ 	if (!irqs_disabled()) {
+-		mutex_lock(&mp1_mbox_mutex);
+-		return &mp1_mbox_mutex;
++		mutex_lock(lock);
++		return true;
+ 	}
+ 	for (i = 0; i < MP1_LOCK_POLLS; i++) {
+-		if (mutex_trylock(&mp1_mbox_mutex))
+-			return &mp1_mbox_mutex;
++		if (mutex_trylock(lock))
++			return true;
+ 		udelay(10);
+ 	}
+-	return NULL;
++	return false;
+ }
+ 
+-static int mp1fw_waitmsg(u32 reg, u8 msgid)
++/* Takes the state lock, polling when IRQs are off; NULL if not taken. */
++struct mutex *mp1_state_lock(void)
++{
++	return mp1_trylock_polled(&mp1_state_mutex) ? &mp1_state_mutex : NULL;
++}
++
++/*
++ * The hang latch (F-059): GameOS waits up to about 2 s for a response, then
++ * dumps two MP1 registers and fails every later request at once, for good.
++ * Linux does the same by default, so a hung MP1 costs one 2 s wait instead
++ * of one per request with the transport lock held. Only a timeout latches; a
++ * firmware rejection (response other than 1) does not. mp1.hang_latch=0
++ * keeps trying every request, as before.
++ */
++static bool hang_latch = true;
++module_param(hang_latch, bool, 0644);
++MODULE_PARM_DESC(hang_latch,
++		 "Stop using the MP1 mailbox after a 2 s timeout, as GameOS does (default Y; N retries every request)");
++
++/* Under mp1_xfer_mutex. */
++static struct {
++	bool hung;		/* latched: every request fails with -EIO */
++	bool closed;		/* shut down for reboot or kexec: -ESHUTDOWN */
++	u8 hung_msgid;
++	u32 hung_dump[2];
++	u64 hung_ns;
++	u32 timeouts;
++	u32 boot_resp;		/* response register when the driver started */
++} mp1_xport;
++
++bool mp1_transport_hung(void)
+ {
++	return READ_ONCE(mp1_xport.hung);
++}
++
++/*
++ * A poll that took longer than this was not the firmware: the task was
++ * preempted or interrupted between two reads (preempt=full). Counted as a
++ * stall, so the load view can tell firmware time from waiting.
++ */
++#define MP1_STALL_NS	(100 * NSEC_PER_USEC)
++
++static int mp1fw_waitmsg(u32 reg, u8 msgid, u64 *stall_ns)
++{
++	u64 prev = ktime_get_ns(), now;
+ 	int timeout = 0, ret;
+ 	u32 val;
+ 
+@@ -90,8 +145,12 @@ static int mp1fw_waitmsg(u32 reg, u8 msgid)
+ 		if (val)
+ 			break;
+ 		udelay(MP1_MAILBOX_POLL_US);
++		now = ktime_get_ns();
++		if (now - prev > MP1_STALL_NS)
++			*stall_ns += now - prev;
++		prev = now;
+ 		if (++timeout == MP1_MAILBOX_POLLS)
+-			return -EBUSY;
++			return -ETIMEDOUT;
+ 	}
+ 
+ 	if (timeout >= 10000)
+@@ -101,6 +160,46 @@ static int mp1fw_waitmsg(u32 reg, u8 msgid)
+ 	return 0;
+ }
+ 
++/* A response wait timed out: latch (unless mp1.hang_latch=0) and dump. */
++static void mp1_hang_locked(u8 msgid, int channel)
++{
++	u32 dump[2] = {};
++
++	lockdep_assert_held(&mp1_xfer_mutex);
++	mp1_xport.timeouts++;
++	if (amd_smn_read(0, MP1_SMN_HANG_DUMP0, &dump[0]) ||
++	    amd_smn_read(0, MP1_SMN_HANG_DUMP1, &dump[1])) {
++		dump[0] = ~0U;
++		dump[1] = ~0U;
++	}
++	if (!READ_ONCE(hang_latch)) {
++		pr_err("%s mailbox timeout, msgid=0x%X (state %08x %08x); not latched\n",
++		       channel ? "test" : "main", msgid, dump[0], dump[1]);
++		return;
++	}
++	mp1_xport.hung_msgid = msgid;
++	mp1_xport.hung_dump[0] = dump[0];
++	mp1_xport.hung_dump[1] = dump[1];
++	mp1_xport.hung_ns = ktime_get_ns();
++	WRITE_ONCE(mp1_xport.hung, true);
++	pr_err("%s mailbox timeout, msgid=0x%X (state %08x %08x): MP1 hung, mailbox latched off until reboot\n",
++	       channel ? "test" : "main", msgid, dump[0], dump[1]);
++}
++
++/* 0 when a transaction may start; the transport lock is held. */
++static int mp1_xfer_admit_locked(void)
++{
++	lockdep_assert_held(&mp1_xfer_mutex);
++	if (mp1_xport.closed)
++		return -ESHUTDOWN;
++	if (mp1_xport.hung) {
++		pr_err_once("mailbox hung since msgid 0x%X; request refused\n",
++			    mp1_xport.hung_msgid);
++		return -EIO;
++	}
++	return 0;
++}
++
+ /*
+  * Message classes. GPU first: GPU clock requests and queries are never
+  * refused, and they count against the budget before CPU requests do.
+@@ -171,9 +270,12 @@ module_param(mbox_budget, uint, 0644);
+ MODULE_PARM_DESC(mbox_budget,
+ 		 "MP1 clock transactions a second before discretionary CPU clock requests wait (0 = no limit, default 200)");
+ 
+-/* Always on, under mp1_mbox_mutex. */
++/* Always on, under mp1_xfer_mutex. */
+ struct mp1_class_stat {
+ 	u64 issued, errors, busy_ns, busy_max_ns;
++	u64 stall_ns;		/* of busy_ns: polls that were preempted or interrupted */
++	u64 fw_max_ns;		/* longest transaction less its stalls: firmware time */
++	u64 lock_wait_max_ns;	/* longest wait for the transport lock */
+ };
+ 
+ static struct {
+@@ -207,22 +309,31 @@ static u64 mp1_load_slot(void)
+ 	return div_u64(ktime_get_ns(), MP1_BUDGET_SLOT_MS * NSEC_PER_MSEC);
+ }
+ 
+-static void mp1_load_record_locked(enum mp1_class class, bool issued,
+-				   u64 elapsed, int ret)
++struct mp1_stats_sample {
++	u64 wait_ns;		/* in the response waits */
++	u64 stall_ns;		/* of which preempted or interrupted */
++	bool issued;
++};
++
++static void mp1_load_record_locked(enum mp1_class class,
++				   const struct mp1_stats_sample *sample,
++				   u64 elapsed, u64 lock_wait, int ret)
+ {
+ 	struct mp1_class_stat *s = &mp1_load.class[class];
+ 	u64 now_slot;
+ 	int i;
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
+-	if (!issued)
++	lockdep_assert_held(&mp1_xfer_mutex);
++	if (!sample->issued)
+ 		return;
+ 	s->issued++;
+ 	if (ret)
+ 		s->errors++;
+ 	s->busy_ns += elapsed;
+-	if (elapsed > s->busy_max_ns)
+-		s->busy_max_ns = elapsed;
++	s->busy_max_ns = max(s->busy_max_ns, elapsed);
++	s->stall_ns += sample->stall_ns;
++	s->fw_max_ns = max(s->fw_max_ns, elapsed - min(elapsed, sample->stall_ns));
++	s->lock_wait_max_ns = max(s->lock_wait_max_ns, lock_wait);
+ 
+ 	now_slot = mp1_load_slot();
+ 	i = now_slot % MP1_BUDGET_SLOTS;
+@@ -250,7 +361,8 @@ bool mp1_budget_admit_locked(void)
+ {
+ 	unsigned int budget = READ_ONCE(mbox_budget);
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_state_mutex);
++	guard(mutex)(&mp1_xfer_mutex);
+ 	if (!budget ||
+ 	    mp1_load_second_locked(mp1_load.clock, mp1_load_slot()) < budget)
+ 		return true;
+@@ -267,11 +379,6 @@ struct mp1_stats_stat {
+ 	u64 service_ns, service_max_ns, wait_ns, wait_max_ns;
+ };
+ 
+-struct mp1_stats_sample {
+-	u64 wait_ns;
+-	bool issued;
+-};
+-
+ static struct mp1_stats_stat mp1_stats[2][256];
+ static bool mp1_stats_active;
+ 
+@@ -293,166 +400,147 @@ static void mp1_stats_record(struct mp1_stats_stat *s,
+ 		s->wait_max_ns = sample->wait_ns;
+ }
+ 
+-static int mp1_stats_waitmsg(u32 reg, u8 msgid, struct mp1_stats_sample *sample,
+-			     bool timed)
++/* The two host mailboxes; the third (64/80/88) belongs to another agent. */
++struct mp1_mailbox {
++	const char *name;
++	u32 msg, arg, resp;
++	bool test;
++};
++
++static const struct mp1_mailbox mp1_mailboxes[2] = {
++	{ "main", MP1_C2PMSG_66, MP1_C2PMSG_82, MP1_C2PMSG_90, false },
++	{ "test", MP1_C2PMSG_72, MP1_C2PMSG_98, MP1_C2PMSG_96, true },
++};
++
++static int mp1_wait_locked(const struct mp1_mailbox *box, u8 msgid,
++			   struct mp1_stats_sample *sample, const char *when)
+ {
+-	u64 start;
++	u64 start = ktime_get_ns();
+ 	int ret;
+ 
+-	if (!timed)
+-		return mp1fw_waitmsg(reg, msgid);
+-	start = ktime_get_ns();
+-	ret = mp1fw_waitmsg(reg, msgid);
++	ret = mp1fw_waitmsg(box->resp, msgid, &sample->stall_ns);
+ 	sample->wait_ns += ktime_get_ns() - start;
++	if (ret == -ETIMEDOUT)
++		mp1_hang_locked(msgid, box->test);
++	if (ret)
++		pr_err("%s mailbox %s wait failed: %d, msgid=0x%X\n",
++		       box->name, when, ret, msgid);
+ 	return ret;
+ }
+ 
+-static int mp1fw_sendmsg_transport_locked(struct mp1_msg *msg, u8 msgid,
+-					  struct mp1_stats_sample *sample, bool timed)
++static int mp1_transact_locked(const struct mp1_mailbox *box,
++			       struct mp1_msg *msg, u8 msgid,
++			       struct mp1_stats_sample *sample)
+ {
+ 	u32 resp, resp_val;
+ 	int ret;
+ 
+-	lockdep_assert_held(&mp1_mbox_mutex);
++	lockdep_assert_held(&mp1_xfer_mutex);
+ 
+-	ret = mp1_stats_waitmsg(MP1_C2PMSG_90, msgid, sample, timed);
+-	if (ret) {
+-		pr_err("%s: pre-send wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
++	ret = mp1_wait_locked(box, msgid, sample, "pre-send");
++	if (ret)
+ 		return ret;
+-	}
+ 
+-	ret = mp1_smn_write(MP1_C2PMSG_90, 0);
++	ret = mp1_smn_write(box->resp, 0);
+ 	if (ret)
+ 		return ret;
+-	ret = mp1_smn_write(MP1_C2PMSG_82, msg->arg);
++	ret = mp1_smn_write(box->arg, msg->arg);
+ 	if (ret)
+ 		return ret;
+-	if (msg->extra == 1) {
++	if (!box->test && msg->extra == 1) {
+ 		ret = mp1_smn_write(MP1_C2PMSG_81, msg->extra_arg);
+ 		if (ret)
+ 			return ret;
+ 	}
+-	ret = mp1_smn_write(MP1_C2PMSG_66, msgid);
++	ret = mp1_smn_write(box->msg, msgid);
+ 	if (ret)
+ 		return ret;
+ 	sample->issued = true;
+ 
+-	ret = mp1_stats_waitmsg(MP1_C2PMSG_90, msgid, sample, timed);
+-	if (ret) {
+-		pr_err("%s: completion wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
++	ret = mp1_wait_locked(box, msgid, sample, "completion");
++	if (ret)
+ 		return ret;
+-	}
+ 
+-	ret = mp1_smn_read(MP1_C2PMSG_90, &resp);
++	ret = mp1_smn_read(box->resp, &resp);
+ 	if (ret)
+ 		return ret;
+-	ret = mp1_smn_read(MP1_C2PMSG_82, &resp_val);
++	ret = mp1_smn_read(box->arg, &resp_val);
+ 	if (ret)
+ 		return ret;
++	if (box->test) {
++		/* 0x75 also answers 0xf8; the test mailbox keeps no payload on rejection */
++		if (resp != 1 && !(msgid == 0x75 && resp == 0xf8)) {
++			pr_err("test mailbox: invalid response msgid=0x%X, resp=0x%08X\n",
++			       msgid, resp);
++			return -EINVAL;
++		}
++		msg->resp = resp;
++		msg->resp_val = resp_val;
++		return 0;
++	}
+ 	/* Keep completed response and payload even on firmware rejection.
+ 	 * A non-success code is not necessarily an invalid argument.
+ 	 */
+ 	msg->resp = resp;
+ 	msg->resp_val = resp_val;
+ 	if (resp != 1) {
+-		pr_err("%s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
++		pr_err("main mailbox: invalid response msgid=0x%X, resp=0x%08X\n",
++		       msgid, resp);
+ 		return -EINVAL;
+ 	}
+-
+ 	return 0;
+ }
+ 
+-int mp1_send_locked(struct mp1_msg *msg, u8 msgid)
++/* One transaction under the transport lock, counted in the load view. */
++static int mp1_xfer(int channel, struct mp1_msg *msg, u8 msgid)
+ {
++	const struct mp1_mailbox *box = &mp1_mailboxes[channel];
+ 	struct mp1_stats_sample sample = {};
+-	bool timed = READ_ONCE(mp1_stats_active);
+-	u64 start, elapsed;
++	u64 queued = ktime_get_ns(), start, elapsed;
++	bool timed;
+ 	int ret;
+ 
++	if (!mp1_trylock_polled(&mp1_xfer_mutex))
++		return -EBUSY;
+ 	start = ktime_get_ns();
+-	ret = mp1fw_sendmsg_transport_locked(msg, msgid, &sample, timed);
+-	elapsed = ktime_get_ns() - start;
+-	mp1_load_record_locked(mp1_main_class(msgid), sample.issued, elapsed, ret);
+-	if (timed)
+-		mp1_stats_record(&mp1_stats[0][msgid], &sample, elapsed, ret);
++	ret = mp1_xfer_admit_locked();
++	if (!ret) {
++		timed = READ_ONCE(mp1_stats_active);
++		ret = mp1_transact_locked(box, msg, msgid, &sample);
++		elapsed = ktime_get_ns() - start;
++		mp1_load_record_locked(box->test ? mp1_test_class(msgid) :
++				       mp1_main_class(msgid),
++				       &sample, elapsed, start - queued, ret);
++		if (timed)
++			mp1_stats_record(&mp1_stats[channel][msgid], &sample,
++					 elapsed, ret);
++	}
++	mutex_unlock(&mp1_xfer_mutex);
+ 	return ret;
+ }
+ 
+-int mp1_send(struct mp1_msg *msg, u8 msgid)
++/* Checked senders: the clock owner or telemetry, holding the state lock. */
++int mp1_send_locked(struct mp1_msg *msg, u8 msgid)
+ {
+-	struct mutex *lock __free(mp1_mbox_unlock) = mp1_mbox_lock();
+-
+-	if (!lock)
+-		return -EBUSY;
+-
+-	return mp1_send_locked(msg, msgid);
++	lockdep_assert_held(&mp1_state_mutex);
++	return mp1_xfer(0, msg, msgid);
+ }
+ 
+-static int mp1fw_test_sendmsg_transport_locked(struct mp1_msg *msg, u8 msgid,
+-					       struct mp1_stats_sample *sample, bool timed)
++int mp1_test_send_locked(struct mp1_msg *msg, u8 msgid)
+ {
+-	u32 resp, resp_val;
+-	int ret;
+-
+-	lockdep_assert_held(&mp1_mbox_mutex);
+-
+-	ret = mp1_stats_waitmsg(MP1_C2PMSG_96, msgid, sample, timed);
+-	if (ret) {
+-		pr_err("%s: pre-send wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
+-		return ret;
+-	}
+-	ret = mp1_smn_write(MP1_C2PMSG_96, 0);
+-	if (ret)
+-		return ret;
+-	ret = mp1_smn_write(MP1_C2PMSG_98, msg->arg);
+-	if (ret)
+-		return ret;
+-	ret = mp1_smn_write(MP1_C2PMSG_72, msgid);
+-	if (ret)
+-		return ret;
+-	sample->issued = true;
+-	ret = mp1_stats_waitmsg(MP1_C2PMSG_96, msgid, sample, timed);
+-	if (ret) {
+-		pr_err("%s: completion wait failed: %d, msgid=0x%X\n", __func__, ret, msgid);
+-		return ret;
+-	}
+-	ret = mp1_smn_read(MP1_C2PMSG_96, &resp);
+-	if (ret)
+-		return ret;
+-	ret = mp1_smn_read(MP1_C2PMSG_98, &resp_val);
+-	if (ret)
+-		return ret;
+-	if ((msgid != 0x75 && resp != 1) || (msgid == 0x75 && resp != 1 && resp != 0xf8)) {
+-		pr_err("%s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
+-		return -EINVAL;
+-	}
+-
+-	msg->resp = resp;
+-	msg->resp_val = resp_val;
+-
+-	return 0;
++	lockdep_assert_held(&mp1_state_mutex);
++	return mp1_xfer(1, msg, msgid);
+ }
+ 
+-int mp1_test_send_locked(struct mp1_msg *msg, u8 msgid)
++/* Unchecked senders: the transport lock only. */
++int mp1_send(struct mp1_msg *msg, u8 msgid)
+ {
+-	struct mp1_stats_sample sample = {};
+-	bool timed = READ_ONCE(mp1_stats_active);
+-	u64 start, elapsed;
+-	int ret;
+-
+-	start = ktime_get_ns();
+-	ret = mp1fw_test_sendmsg_transport_locked(msg, msgid, &sample, timed);
+-	elapsed = ktime_get_ns() - start;
+-	mp1_load_record_locked(mp1_test_class(msgid), sample.issued, elapsed, ret);
+-	if (timed)
+-		mp1_stats_record(&mp1_stats[1][msgid], &sample, elapsed, ret);
+-	return ret;
++	return mp1_xfer(0, msg, msgid);
+ }
+ 
+ int mp1_test_send(struct mp1_msg *msg, u8 msgid)
+ {
+-	guard(mutex)(&mp1_mbox_mutex);
+-	return mp1_test_send_locked(msg, msgid);
++	return mp1_xfer(1, msg, msgid);
+ }
+ 
+ static int mp1_stats_show(struct seq_file *m, void *unused)
+@@ -464,10 +552,10 @@ static int mp1_stats_show(struct seq_file *m, void *unused)
+ 	snapshot = kvmalloc(sizeof(mp1_stats), GFP_KERNEL);
+ 	if (!snapshot)
+ 		return -ENOMEM;
+-	mutex_lock(&mp1_mbox_mutex);
++	mutex_lock(&mp1_xfer_mutex);
+ 	memcpy(snapshot, mp1_stats, sizeof(mp1_stats));
+ 	stamp = ktime_get_ns();
+-	mutex_unlock(&mp1_mbox_mutex);
++	mutex_unlock(&mp1_xfer_mutex);
+ 
+ 	seq_printf(m, "snapshot_mono_ns %llu\n", (unsigned long long)stamp);
+ 	seq_puts(m, "channel id attempts issued ok errors service_ns service_max_ns wait_ns wait_max_ns\n");
+@@ -494,13 +582,17 @@ static int mp1_stats_show(struct seq_file *m, void *unused)
+ }
+ DEFINE_SHOW_ATTRIBUTE(mp1_stats);
+ 
+-/* The always-on load view: per class, the last second, the peak, the budget. */
++/*
++ * The always-on load view: the budget, the last second, the peak, the
++ * transport state and, per class, wall time split into firmware time and
++ * stalls (busy_max_ns = fw_max_ns + preemption or interrupts while polling).
++ */
+ static int mp1_load_show(struct seq_file *m, void *unused)
+ {
+ 	u64 now_slot;
+ 	int class;
+ 
+-	guard(mutex)(&mp1_mbox_mutex);
++	guard(mutex)(&mp1_xfer_mutex);
+ 	now_slot = mp1_load_slot();
+ 	seq_printf(m, "budget_per_s %u\nlast_s %u\npeak_per_s %u\n",
+ 		   READ_ONCE(mbox_budget),
+@@ -509,19 +601,65 @@ static int mp1_load_show(struct seq_file *m, void *unused)
+ 	seq_printf(m, "clock_last_s %u\nclock_peak_per_s %u\ncpu_refused %llu\n",
+ 		   mp1_load_second_locked(mp1_load.clock, now_slot),
+ 		   mp1_load.clock_peak, mp1_load.refused);
+-	seq_puts(m, "class issued errors busy_ns busy_max_ns\n");
++	seq_printf(m, "hang_latch %c\nhung %c\ntimeouts %u\nboot_resp 0x%x\n",
++		   READ_ONCE(hang_latch) ? 'Y' : 'N', mp1_xport.hung ? 'Y' : 'N',
++		   mp1_xport.timeouts, mp1_xport.boot_resp);
++	if (mp1_xport.hung)
++		seq_printf(m, "hung_msgid 0x%02x\nhung_state %08x %08x\nhung_mono_ns %llu\n",
++			   mp1_xport.hung_msgid, mp1_xport.hung_dump[0],
++			   mp1_xport.hung_dump[1], mp1_xport.hung_ns);
++	seq_puts(m, "class issued errors busy_ns busy_max_ns stall_ns fw_max_ns lock_wait_max_ns\n");
+ 	for (class = 0; class < MP1_CLASSES; class++) {
+ 		const struct mp1_class_stat *s = &mp1_load.class[class];
+ 
+-		seq_printf(m, "%s %llu %llu %llu %llu\n", mp1_class_names[class],
+-			   s->issued, s->errors, s->busy_ns, s->busy_max_ns);
++		seq_printf(m, "%s %llu %llu %llu %llu %llu %llu %llu\n",
++			   mp1_class_names[class], s->issued, s->errors,
++			   s->busy_ns, s->busy_max_ns, s->stall_ns, s->fw_max_ns,
++			   s->lock_wait_max_ns);
+ 	}
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(mp1_load);
+ 
++/*
++ * Reboot and kexec: after every driver's shutdown, let the transaction in
++ * flight finish and start no other, so the next kernel finds the mailbox
++ * idle. Runs after the telemetry stop (a reboot notifier) and device
++ * shutdown.
++ */
++static void mp1_transport_shutdown(void *data)
++{
++	bool locked = mp1_trylock_polled(&mp1_xfer_mutex);
++
++	WRITE_ONCE(mp1_xport.closed, true);
++	if (locked)
++		mutex_unlock(&mp1_xfer_mutex);
++}
++
++static const struct syscore_ops mp1_transport_syscore_ops = {
++	.shutdown = mp1_transport_shutdown,
++};
++
++static struct syscore mp1_transport_syscore = {
++	.ops = &mp1_transport_syscore_ops,
++};
++
++/*
++ * At start the main mailbox should be idle (response non-zero). A zero is a
++ * request still in flight from before: firmware, or the kernel that kexec'd
++ * this one. The first request waits for it like any other, and latches if it
++ * never completes.
++ */
+ void mp1_transport_init(bool oberon)
+ {
++	u32 resp;
++
++	if (!mp1_smn_read(MP1_C2PMSG_90, &resp)) {
++		mp1_xport.boot_resp = resp;
++		if (!resp)
++			pr_info("main mailbox busy at start (response 0); the first request waits for it\n");
++	}
++	register_syscore(&mp1_transport_syscore);
+ 	if (oberon_mbox_stats && IS_ENABLED(CONFIG_DEBUG_FS) && oberon)
+ 		WRITE_ONCE(mp1_stats_active, true);
+ }
+@@ -531,6 +669,11 @@ void mp1_transport_exit(void)
+ 	WRITE_ONCE(mp1_stats_active, false);
+ }
+ 
++void mp1_transport_unregister(void)
++{
++	unregister_syscore(&mp1_transport_syscore);
++}
++
+ bool mp1_stats_active_get(void)
+ {
+ 	return READ_ONCE(mp1_stats_active);
