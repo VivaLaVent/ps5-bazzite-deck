@@ -1,0 +1,75 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Subject: [PATCH] amdgpu: show the fan duty when there is no tachometer
+
+On AMD only fan1_input, the speed in RPM, is read. A GPU whose hwmon has
+no tachometer but a pwm1, such as the PS5's, showed a fan at 0%.
+
+Read pwm1 (0 to 255) when there is no fan1_input and show it in percent,
+which the HUD already does for NVIDIA. RPM is set where a speed is
+stored, so gpu_metrics without a fan speed no longer turns the unit back.
+---
+ src/amdgpu.cpp | 16 ++++++++++++++--
+ src/amdgpu.h   |  1 +
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/src/amdgpu.cpp b/src/amdgpu.cpp
+index 388fb5e..730d5ee 100644
+--- a/src/amdgpu.cpp
++++ b/src/amdgpu.cpp
+@@ -319,7 +319,6 @@ void AMDGPU::get_samples_and_copy(struct amdgpu_common_metrics metrics_buffer[ME
+ 			UPDATE_METRIC_MAX(is_other_throttled);
+ 
+ 			UPDATE_METRIC_MAX(fan_speed);
+-			metrics.fan_rpm = true;
+ 
+ 			metrics.load = amdgpu_common_metrics.gpu_load_percent;
+ 			metrics.powerUsage = amdgpu_common_metrics.average_gfx_power_w;
+@@ -342,8 +341,10 @@ void AMDGPU::get_samples_and_copy(struct amdgpu_common_metrics metrics_buffer[ME
+ 			metrics.is_other_throttled = amdgpu_common_metrics.is_other_throttled;
+ 
+ 			// Set only if gpu_metrics has value larger than 0, otherwise use hwmon
+-			if (amdgpu_common_metrics.fan_speed > 0)
++			if (amdgpu_common_metrics.fan_speed > 0) {
+ 				metrics.fan_speed = amdgpu_common_metrics.fan_speed;
++				metrics.fan_rpm = true;
++			}
+ 		}
+ 	}
+ }
+@@ -434,6 +435,14 @@ void AMDGPU::get_sysfs_metrics() {
+ 			value = 0;
+ 		metrics.fan_speed = value;
+ 		metrics.fan_rpm = true;
++	} else if (sysfs_nodes.fan_pwm) {
++		rewind(sysfs_nodes.fan_pwm);
++		fflush(sysfs_nodes.fan_pwm);
++		if (fscanf(sysfs_nodes.fan_pwm, "%" PRId64, &value) != 1)
++			value = 0;
++		// 0-255, shown as percent
++		metrics.fan_speed = (value * 100 + 127) / 255;
++		metrics.fan_rpm = false;
+ 	}
+ 
+ 	if (sysfs_nodes.vram_total) {
+@@ -550,6 +559,9 @@ AMDGPU::AMDGPU(std::string pci_dev, uint32_t device_id, uint32_t vendor_id) {
+ 
+ 			sysfs_nodes.power_limit = fopen((hwmon_path + dir + "/power1_cap").c_str(), "r");
+ 			sysfs_nodes.fan = fopen((hwmon_path + dir + "/fan1_input").c_str(), "r");
++			// no tachometer: fall back to the duty cycle
++			if (!sysfs_nodes.fan)
++				sysfs_nodes.fan_pwm = fopen((hwmon_path + dir + "/pwm1").c_str(), "r");
+ 		}
+ 	}
+ 
+diff --git a/src/amdgpu.h b/src/amdgpu.h
+index 9d30885..74241d0 100644
+--- a/src/amdgpu.h
++++ b/src/amdgpu.h
+@@ -439,6 +439,7 @@ struct amdgpu_files
+     FILE *power_limit;
+     FILE *gtt_used;
+     FILE *fan;
++    FILE *fan_pwm;
+     FILE *gpu_voltage_soc;
+ };
+ 

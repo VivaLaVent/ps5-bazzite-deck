@@ -76,7 +76,11 @@ class GpuIds(unittest.TestCase):
 
     def test_harvest(self):
         """ps5-harvest ships in the image and masks what it saves the way ps5-report does (#121)."""
-        self.assertIn('tools/ps5-harvest.sh" /usr/bin/ps5-harvest', read("image/build_files/build.sh"))
+        build = read("image/build_files/build.sh")
+        self.assertIn('tools/ps5-harvest.sh" /usr/bin/ps5-harvest', build)
+        copied = re.search(r"^COPY (.*) /deck/tools/$", read("image/Containerfile"), re.M).group(1).split()
+        for tool in re.findall(r"\$CTX/deck/(tools/[\w.-]+)", build):
+            self.assertIn(tool, copied, "build.sh installs a tool the Containerfile doesn't copy")
         text = read("tools/ps5-harvest.sh")
         self.assertIn("ps5-report --mask", text)
         self.assertIn('grep -v "Serial Number"', text)

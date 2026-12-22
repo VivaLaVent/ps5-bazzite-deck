@@ -15,5 +15,5 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 This license covers the project's own scripts and tooling. The patches under
 kernel/ are GPL-2.0-only (see kernel/LICENSE.md and kernel/COPYING); the
-patches under loader/ and image/mesa/ stay under their upstream projects'
-licenses.
+patches under loader/, image/mesa/ and image/mangohud/ stay under their
+upstream projects' licenses.
