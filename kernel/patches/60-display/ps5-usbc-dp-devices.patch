@@ -36,19 +36,20 @@ index bbb9dbcb7..e6b83d48c 100644
  
  /* Prepare the FAT port before attachment can negotiate DP and assert HPD.
   * AMDGPU calls this policy only after selecting a unique USB-C/HDMI route;
-@@ -42,6 +47,11 @@ static bool probe_without_hpd;
+@@ -42,6 +47,12 @@ static bool probe_without_hpd;
  module_param(probe_without_hpd, bool, 0444);
  MODULE_PARM_DESC(probe_without_hpd, "Probe native AUX with low HPD; connect only after a valid DPCD reply (default: off)");
  
 +/* PD vendors of common adapters, docks and displays: VIA, Realtek, Cypress, TI, ITE */
-+static char *extra_device = "2109:0000-ffff,0bda:0000-ffff,04b4:0000-ffff,0451:0000-ffff,048d:0000-ffff";
++static char *extra_device =
++	"2109:0000-ffff,0bda:0000-ffff,04b4:0000-ffff,0451:0000-ffff,048d:0000-ffff";
 +module_param(extra_device, charp, 0444);
 +MODULE_PARM_DESC(extra_device, "DisplayPort partners added to Sony's table, from their USB-PD identity: up to 5 comma-separated VID:PID or VID:PIDMIN-PIDMAX in hex (default: VIA, Realtek, Cypress, TI and ITE; empty: none)");
 +
  static u8 saved_mode;
  static bool saved_mode_valid;
  
-@@ -74,8 +84,8 @@ static bool usbc_busy(u16 result)
+@@ -74,8 +85,8 @@ static bool usbc_busy(u16 result)
  static int checked_query_data(u8 service, u16 command, const u8 *data,
  			      size_t data_size, size_t reply_size, u8 *payload)
  {
@@ -59,7 +60,7 @@ index bbb9dbcb7..e6b83d48c 100644
  	struct icc_msg *request = (struct icc_msg *)query;
  	u8 *buffer;
  	struct icc_msg *msg;
-@@ -121,6 +131,35 @@ static int checked_query(u8 service, u16 command, u8 first, u8 second,
+@@ -121,6 +132,35 @@ static int checked_query(u8 service, u16 command, u8 first, u8 second,
  				  reply_size, payload);
  }
  
@@ -95,7 +96,7 @@ index bbb9dbcb7..e6b83d48c 100644
  static int usbc_set_supported_devices(void)
  {
  	/* ICC 0x19 replaces the RAM table, so retain both original firmware entries.
-@@ -131,15 +170,33 @@ static int usbc_set_supported_devices(void)
+@@ -131,15 +171,33 @@ static int usbc_set_supported_devices(void)
  	 * if PDCON already negotiated USB before this policy was installed.
  	 */
  	static const u8 devices[] = {
