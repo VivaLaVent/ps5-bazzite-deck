@@ -4,37 +4,21 @@ on:
     branches: [disk-image-check]
 permissions:
   contents: read
+  packages: read
 jobs:
   check:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        release: [v3.5.19, v3.5.16]
     steps:
-      - name: Look at the owners in the published image
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Look for what changes owners
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
-          sudo docker image prune -af >/dev/null
-          df -h / /mnt
-          W=/mnt/w; [ "$(df --output=avail / | tail -1)" -gt "$(df --output=avail /mnt | tail -1)" ] && W=/w
-          sudo mkdir -p $W && sudo chown "$USER" $W && cd $W
-          gh release download "${{ matrix.release }}" --repo "$GITHUB_REPOSITORY" --pattern '*.img.7z.*'
-          ls -l
-          7z x -y "$(ls *.7z.001)" >/dev/null && rm -f *.7z.*
-          L=$(sudo losetup -rfP --show *.img); lsblk -f "$L"
-          sudo mkdir -p /m
-          for p in "$L"p*; do
-            sudo mount -o ro,noload "$p" /m 2>/dev/null || continue
-            if sudo test -d /m/ostree/deploy; then
-              for d in /m/ostree/deploy/default/deploy/*.0; do
-                echo "== $d"; sudo stat -c '%A %u:%g %y %n' "$d" "$d/etc" "$d/etc/passwd" "$d/etc/sudoers" "$d/etc/sudo.conf" "$d/etc/shadow" "$d/etc/fstab"
-                echo "not root in etc: $(sudo find "$d/etc" -uid 1000 | wc -l) of $(sudo find "$d/etc" | wc -l)"
-                sudo cat "$d/etc/passwd"
-              done
-              sudo find /m/ostree/deploy/default/var -maxdepth 3 -printf '%M %U:%G %p\n' | head -40
-            fi
-            sudo umount /m
-          done
+          sudo podman pull -q ghcr.io/vivalavent/ps5-bazzite-bootc:stable
+          cat > /tmp/look.sh <<'S'
+          echo "=== packages"; rpm -qa | grep -iE "plasma-setup|initial-setup|homed|steamos|jupiter|sddm|plasma-login|accountsservice|gamescope-session|ublue-os" | sort
+          echo "=== chown in scripts"; grep -rIlE "chown|chmod (-R )?0?700" /usr/bin /usr/sbin /usr/libexec /usr/lib/systemd /usr/lib/tmpfiles.d /etc/profile.d /usr/share/ublue-os /usr/share/gamescope-session-plus /usr/lib/dracut 2>/dev/null
+          echo "=== lines"; grep -rInE "chown" /usr/bin /usr/sbin /usr/libexec /usr/lib/systemd /etc/profile.d /usr/share/ublue-os /usr/share/gamescope-session-plus 2>/dev/null | cut -c1-220 | head -150
+          echo "=== units with User= and a directory"; grep -rlE "^(Configuration|State|Runtime|Cache|Logs)Directory" /usr/lib/systemd/system /etc/systemd/system 2>/dev/null | xargs grep -lE "^User=" | while read f; do echo "$f: $(grep -E '^(User|.*Directory.*)=' "$f" | tr '\n' ' ')"; done
+          echo "=== ConfigurationDirectory anywhere"; grep -rnE "ConfigurationDirectory" /usr/lib/systemd /etc/systemd 2>/dev/null
+          echo "=== enabled"; ls /etc/systemd/system/*.wants | head -200
+          S
+          sudo podman run --rm -v /tmp/look.sh:/look.sh:ro ghcr.io/vivalavent/ps5-bazzite-bootc:stable bash /look.sh
