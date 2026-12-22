@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.18] – unreleased
+## [v3.5.18] – 2026-12-22
 Pre-release on top of v3.5.17. Reuses v3.5.10's loader. #252 to #254.
 - `60-display/ps5-edid-extension-count.patch` (#226): `edid_ext_blocks()` follows the HF-EEODB, for all seven EDID parsers in `hdmi.c`
 - `60-display/ps5-flava3-hdcp-auto.patch` (#189): `hdmi.flava3_hdcp` defaults to -2: mode 2 when the SMU firmware is `0x00335900` or older, 3 otherwise. MP1 records the SMU version as soon as it is read. Known versions: 4.50 `0x00335900`, other original PS5s `0x00335a00`, Slim `0x004a1400`
