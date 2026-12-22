@@ -118,3 +118,4 @@
 70-connectivity/ps5-pro-bluetooth.patch                 # the Pro starts its Bluetooth module as in v3.5.16: poller on, default page scan; an all-ones USB calibration is no longer fatal
 60-display/ps5-verde-freesync.patch                     # VERDE: hdmi.verde_freesync=1, VRR on displays with only a FreeSync range, off by default
 60-display/ps5-flava3-surround.patch                    # FLAVA3: 5.1 and 7.1 LPCM without an option, the chip follows the stream's channels (#132)
+60-display/ps5-hdmi-commands.patch                     # HDMI programs built per caller instead of in one shared buffer, every EMC answer checked and refusals logged, no empty VERDE program (WP-HDMI-CORE stage 1)
