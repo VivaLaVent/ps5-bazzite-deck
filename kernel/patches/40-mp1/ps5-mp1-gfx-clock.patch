@@ -1,0 +1,519 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:05:08 +0000
+Subject: [PATCH] PS5: GFX clock readings no longer decide the clock policy
+
+The measured GFX clock (QueryGfxclk) feeds amdgpu's freq1_input and
+devfreq. Any query without a usable answer, even one value outside
+500-2230 MHz, latched a clock policy fault: BOOST stayed off until the
+next boot because a sensor read went wrong.
+
+Keep measurement apart from control. A refused or out-of-range answer
+gives no reading, is counted, and is asked again after a pause that
+doubles from 0.5 s to 64 s. Only a failed mailbox is still a fault.
+
+A reader that finds MP1 busy gets the last sample if it is at most 1 s
+old instead of EAGAIN. Samples are dropped when the clock owner changes
+between HOST and BOOST and before sleep, so no reading outlives a
+transition.
+
+Without a reading devfreq's governor works from the clock the SMU last
+accepted, not from the one it wanted.
+
+debugfs ps5_mp1/clock_policy shows the requested clock beside the
+measured one, with the sample's age and the refusal counts.
+
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index e84a6d740..c1851804a 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -319,8 +319,12 @@ static int ps5_gpufreq_status(struct device *dev,
+ 	u64 busy = gf->busy_ns(dev->parent);
+ 	ktime_t now = ktime_get();
+ 
+-	if (ps5_gpufreq_cur_freq(dev, &stat->current_frequency))
+-		stat->current_frequency = READ_ONCE(gf->want);
++	/* Without a reading, the governor works from the clock the SMU accepted. */
++	if (ps5_gpufreq_cur_freq(dev, &stat->current_frequency)) {
++		int mhz = READ_ONCE(gf->mhz);
++
++		stat->current_frequency = mhz ? mhz * HZ_PER_MHZ : READ_ONCE(gf->want);
++	}
+ 	stat->busy_time = busy - gf->busy;
+ 	stat->total_time = ktime_to_ns(ktime_sub(now, gf->stamp));
+ 	gf->busy = busy;
+diff --git a/drivers/ps5/mp1/clock.c b/drivers/ps5/mp1/clock.c
+index 37ec724ac..0f519a780 100644
+--- a/drivers/ps5/mp1/clock.c
++++ b/drivers/ps5/mp1/clock.c
+@@ -104,6 +104,7 @@ static bool clock_pm_registered;
+ static int clock_pstate = -1;
+ static unsigned long clock_gpu_ready_until;
+ static bool clock_gpu_ready, clock_gpu_needs_set;
++static u32 clock_gpu_acked_mhz;	/* holds while !clock_gpu_needs_set */
+ /* Boot admission is distinct from acknowledged UniversalModeExit. */
+ #define CLOCK_GPU_BOOT_ATTEMPTS 3
+ static bool clock_gpu_boot_acked;
+@@ -117,6 +118,7 @@ static void clock_owner_set_locked(enum clock_owner owner)
+ {
+ 	lockdep_assert_held(&mp1_state_mutex);
+ 	mp1_df_invalidate_locked();
++	mp1_gfx_clock_invalidate_locked();
+ 	clock_owner = owner;
+ }
+ 
+@@ -146,11 +148,6 @@ enum clock_owner mp1_clock_owner_locked(void)
+ 	return clock_owner;
+ }
+ 
+-bool mp1_clock_faulted(void)
+-{
+-	return READ_ONCE(clock_faulted);
+-}
+-
+ bool mp1_clock_suspended_locked(void)
+ {
+ 	lockdep_assert_held(&mp1_state_mutex);
+@@ -325,7 +322,10 @@ static bool clock_gpu_admissible_locked(void)
+ 	return !clock_faulted && clock_gpu_ready && time_before(jiffies, clock_gpu_ready_until);
+ }
+ 
+-/* The existing read-only clock query is also an admission sanity check. */
++/*
++ * The existing read-only clock query is also an admission sanity check.
++ * -EINVAL: refused; -ERANGE: answered with *mhz outside the GPU's range.
++ */
+ int mp1_clock_query_gfx_locked(u32 *mhz)
+ {
+ 	struct mp1_msg msg = {};
+@@ -335,9 +335,9 @@ int mp1_clock_query_gfx_locked(u32 *mhz)
+ 	ret = mp1_send_locked(&msg, PS5_SMC_MSG_QUERY_GFXCLK);
+ 	if (ret)
+ 		return ret;
++	*mhz = msg.resp_val;
+ 	if (msg.resp_val < 500 || msg.resp_val > GPU_MHZ_MAX)
+ 		return -ERANGE;
+-	*mhz = msg.resp_val;
+ 	return 0;
+ }
+ 
+@@ -549,6 +549,8 @@ int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
+ 	if (*issue) {
+ 		ret = mp1_send_locked(&msg, PS5_SMC_MSG_REQUEST_GFXCLK);
+ 		clock_gpu_needs_set = !!ret;
++		if (!ret)
++			clock_gpu_acked_mhz = mhz;
+ 		if (!clock_gpu_boot_acked) {
+ 			pr_info("Oberon GFX admission: initial=%u request=%u pstate=%d governor=%d faulted=%d ret=%d resp=0x%08x payload=0x%08x\n",
+ 				clock_gpu_boot_initial_mhz, mhz, clock_pstate,
+@@ -667,6 +669,7 @@ static int clock_pm_event(struct notifier_block *nb, unsigned long action,
+ 		if (ret)
+ 			return notifier_from_errno(ret);
+ 		mp1_df_invalidate_locked();
++		mp1_gfx_clock_invalidate_locked();
+ 		clock_suspended = true;
+ 		break;
+ 	case PM_POST_SUSPEND:
+@@ -744,6 +747,10 @@ static int clock_policy_show(struct seq_file *m, void *unused)
+ 		   clock_gpu_boot_initial_mhz, clock_gpu_boot_acked,
+ 		   clock_gpu_boot_rejects, clock_gpu_boot_ack_mhz,
+ 		   clock_gpu_boot_first_rejected, clock_gpu_boot_first_recovered);
++	/* What Linux asked for and the SMU accepted; in BOOST the SMU decides. */
++	seq_printf(m, "gpu_requested_mhz %u\n",
++		   clock_owner == CLOCK_OWNER_HOST && !clock_gpu_needs_set ?
++		   clock_gpu_acked_mhz : 0);
+ 	mp1_telemetry_show(m);
+ 	return 0;
+ }
+@@ -797,7 +804,7 @@ void mp1_clock_init(int exit_ret)
+ 		pr_info("Oberon: checked clock policy available\n");
+ }
+ 
+-/* A failed GFX clock query from telemetry: latch the fault, fall back to HOST. */
++/* The mailbox failed under a telemetry query: latch the fault, fall back to HOST. */
+ void mp1_clock_fault_locked(void)
+ {
+ 	lockdep_assert_held(&mp1_state_mutex);
+diff --git a/drivers/ps5/mp1/internal.h b/drivers/ps5/mp1/internal.h
+index 9b8abe521..7ebc465d5 100644
+--- a/drivers/ps5/mp1/internal.h
++++ b/drivers/ps5/mp1/internal.h
+@@ -67,7 +67,6 @@ void mp1_clock_init(int exit_ret);
+ void mp1_clock_exit(void);
+ void mp1_clock_debugfs(struct dentry *dir);
+ enum clock_owner mp1_clock_owner_locked(void);
+-bool mp1_clock_faulted(void);
+ bool mp1_clock_suspended_locked(void);
+ bool mp1_clock_steady_locked(void);
+ void mp1_clock_fault_locked(void);
+@@ -82,6 +81,7 @@ void mp1_telemetry_init(struct device *parent);
+ void mp1_telemetry_exit(void);
+ void mp1_telemetry_show(struct seq_file *m);
+ void mp1_df_invalidate_locked(void);
++void mp1_gfx_clock_invalidate_locked(void);
+ 
+ /* bapm.c */
+ extern bool mp1_viola;
+diff --git a/drivers/ps5/mp1/telemetry.c b/drivers/ps5/mp1/telemetry.c
+index 60d1b9c8d..d4b7d7179 100644
+--- a/drivers/ps5/mp1/telemetry.c
++++ b/drivers/ps5/mp1/telemetry.c
+@@ -81,48 +81,176 @@ struct mp1_rail_cache {
+ 
+ static struct mp1_rail_cache telemetry_cache[2];
+ 
+-/* Read actual GFX clock on demand, independently of devfreq requests. */
+-#define MP1_GFX_CACHE_MS 250
+-static bool gfx_clock_attempted, gfx_clock_valid, gfx_clock_blocked;
+-static unsigned long gfx_clock_next;
+-static u32 gfx_clock_mhz;
++/*
++ * The measured GFX clock (QueryGfxclk), sampled when hwmon or devfreq asks.
++ * It is a measurement, not control: an answer that is refused or out of
++ * range is counted and gives no reading, and the clock policy goes on.
++ * Only a failed mailbox is a policy fault. A sample is dropped when the
++ * clock owner changes, so no reading outlives a HOST/BOOST transition.
++ */
++#define MP1_GFX_CACHE_MS 250	/* one sample answers every reader this long */
++#define MP1_GFX_BUSY_MS 1000	/* oldest sample given while MP1 is busy */
++#define MP1_GFX_RETRY_MS 500	/* pause after a refusal, doubled each time */
++#define MP1_GFX_RETRY_SHIFT 7	/* up to 64 s */
++
++struct gfx_clock {
++	u32 mhz;
++	unsigned long sampled;	/* when mhz was read */
++	unsigned long retry;	/* no query before this after a refusal */
++	unsigned int refused;	/* unusable answers in a row */
++	bool valid;
++	bool blocked;		/* the mailbox failed: no more queries */
++	u64 samples, busy_hits, busy_misses, rejected, out_of_range;
++	u32 last_out_of_range;
++};
+ 
+-int ps5_mp1_read_gfxclk_cached(u32 *mhz)
++static struct gfx_clock gfx_clock;
++/* Innermost: lets a reader take the last sample while MP1 is busy. */
++static DEFINE_SPINLOCK(gfx_clock_lock);
++
++static bool gfx_clock_recent(const struct gfx_clock *c, unsigned long now,
++			     unsigned int max_ms, u32 *mhz)
+ {
+-	u32 actual;
+-	int ret = -ENODATA;
++	if (!c->valid || time_after(now, c->sampled + msecs_to_jiffies(max_ms)))
++		return false;
++	*mhz = c->mhz;
++	return true;
++}
+ 
+-	if (!mutex_trylock(&mp1_state_mutex))
+-		return -EAGAIN;
+-	if (gfx_clock_blocked || mp1_clock_faulted() ||
+-	    (mp1_power_tuning() ? (!telemetry_owned || telemetry_uncertain) :
+-	     !ps5_mp1_autonomous_available()))
+-		goto out;
+-	if (gfx_clock_attempted && time_before(jiffies, gfx_clock_next)) {
+-		if (gfx_clock_valid) {
+-			*mhz = gfx_clock_mhz;
+-			ret = 0;
+-		}
+-		goto out;
++static bool gfx_clock_due(const struct gfx_clock *c, unsigned long now)
++{
++	return !c->blocked && (!c->refused || time_after_eq(now, c->retry));
++}
++
++/* Files one query's result; true if the mailbox itself failed. */
++static bool gfx_clock_note(struct gfx_clock *c, unsigned long now, int ret,
++			   u32 mhz)
++{
++	c->valid = !ret;
++	switch (ret) {
++	case 0:
++		c->mhz = mhz;
++		c->sampled = now;
++		c->refused = 0;
++		c->samples++;
++		return false;
++	case -ERANGE:
++		c->out_of_range++;
++		c->last_out_of_range = mhz;
++		break;
++	case -EINVAL:
++		c->rejected++;
++		break;
++	case -ESHUTDOWN:	/* closed for kexec: not a fault */
++		c->blocked = true;
++		return false;
++	default:
++		c->blocked = true;
++		return true;
++	}
++	c->retry = now + msecs_to_jiffies(MP1_GFX_RETRY_MS <<
++					  min(c->refused, MP1_GFX_RETRY_SHIFT));
++	c->refused++;
++	return false;
++}
++
++void mp1_gfx_clock_invalidate_locked(void)
++{
++	lockdep_assert_held(&mp1_state_mutex);
++	guard(spinlock)(&gfx_clock_lock);
++	gfx_clock.valid = false;
++}
++
++static bool gfx_clock_readable_locked(void)
++{
++	lockdep_assert_held(&mp1_state_mutex);
++	if (mp1_transport_hung() || mp1_clock_suspended_locked())
++		return false;
++	return mp1_power_tuning() ? telemetry_owned && !telemetry_uncertain :
++				    ps5_mp1_clock_active();
++}
++
++static int gfx_clock_sample_locked(u32 *mhz)
++{
++	bool failed;
++	u32 actual = 0;
++	int ret;
++
++	lockdep_assert_held(&mp1_state_mutex);
++	if (!gfx_clock_readable_locked())
++		return -ENODATA;
++	scoped_guard(spinlock, &gfx_clock_lock) {
++		/* Another reader may have sampled since the caller looked. */
++		if (gfx_clock_recent(&gfx_clock, jiffies, MP1_GFX_CACHE_MS, mhz))
++			return 0;
++		if (!gfx_clock_due(&gfx_clock, jiffies))
++			return -ENODATA;
+ 	}
+-	gfx_clock_attempted = true;
+-	gfx_clock_valid = false;
+ 	ret = mp1_clock_query_gfx_locked(&actual);
+-	gfx_clock_next = jiffies + msecs_to_jiffies(MP1_GFX_CACHE_MS);
+-	if (ret) {
+-		gfx_clock_blocked = true;
++	scoped_guard(spinlock, &gfx_clock_lock)
++		failed = gfx_clock_note(&gfx_clock, jiffies, ret, actual);
++	if (failed) {
+ 		mp1_clock_fault_locked();
+-		pr_warn("Oberon: invalid GFX clock query (%d); autonomous mode blocked until reinitialization\n", ret);
+-		goto out;
++		pr_warn("Oberon: GFX clock query failed (%d); autonomous mode blocked until reinitialization\n",
++			ret);
++	} else if (ret == -ERANGE || ret == -EINVAL) {
++		pr_warn_once("Oberon: GFX clock query gave no reading (%d, %u MHz); clock policy unchanged\n",
++			     ret, actual);
+ 	}
+-	gfx_clock_mhz = actual;
+-	gfx_clock_valid = true;
+-	*mhz = gfx_clock_mhz;
+-out:
++	if (ret)
++		return -ENODATA;
++	*mhz = actual;
++	return 0;
++}
++
++int ps5_mp1_read_gfxclk_cached(u32 *mhz)
++{
++	int ret;
++
++	scoped_guard(spinlock, &gfx_clock_lock) {
++		if (gfx_clock_recent(&gfx_clock, jiffies, MP1_GFX_CACHE_MS, mhz))
++			return 0;
++	}
++	if (!mutex_trylock(&mp1_state_mutex)) {
++		guard(spinlock)(&gfx_clock_lock);
++		if (gfx_clock_recent(&gfx_clock, jiffies, MP1_GFX_BUSY_MS, mhz)) {
++			gfx_clock.busy_hits++;
++			return 0;
++		}
++		gfx_clock.busy_misses++;
++		return -EAGAIN;
++	}
++	ret = gfx_clock_sample_locked(mhz);
+ 	mutex_unlock(&mp1_state_mutex);
+ 	return ret;
+ }
+ 
++static void gfx_clock_show_locked(struct seq_file *m)
++{
++	struct gfx_clock c;
++	unsigned long now;
++	u32 mhz;
++
++	lockdep_assert_held(&mp1_state_mutex);
++	scoped_guard(spinlock, &gfx_clock_lock) {
++		c = gfx_clock;
++		now = jiffies;
++	}
++	/* The last sample only; showing it never queries. */
++	if (gfx_clock_recent(&c, now, MP1_GFX_CACHE_MS, &mhz))
++		seq_printf(m, "telemetry_cached_gfx_clock_valid 1\ntelemetry_cached_gfx_clock_mhz %u\n",
++			   mhz);
++	else
++		seq_puts(m, "telemetry_cached_gfx_clock_valid 0\n");
++	if (c.samples)
++		seq_printf(m, "gfx_clock_last_mhz %u\ngfx_clock_last_age_ms %u\n",
++			   c.mhz, jiffies_to_msecs(now - c.sampled));
++	seq_printf(m, "gfx_clock_samples %llu\ngfx_clock_busy_hits %llu\ngfx_clock_busy_misses %llu\n",
++		   c.samples, c.busy_hits, c.busy_misses);
++	seq_printf(m, "gfx_clock_rejected %llu\ngfx_clock_out_of_range %llu\ngfx_clock_last_out_of_range_mhz %u\ngfx_clock_blocked %d\n",
++		   c.rejected, c.out_of_range, c.last_out_of_range, c.blocked);
++}
++
+ static int telemetry_read_raw(int rail, u32 raw[3])
+ {
+ 	int i, ret;
+@@ -257,7 +385,6 @@ void mp1_telemetry_show(struct seq_file *m)
+ 	static const char * const rails[] = { "gfx", "cpu" };
+ 	static const char * const owners[] = { "host", "boost", "unknown" };
+ 	int rail, owner, reason;
+-	bool cached_clock;
+ 
+ 	lockdep_assert_held(&mp1_state_mutex);
+ 	seq_printf(m, "telemetry_owned %u\ntelemetry_uncertain %u\n",
+@@ -265,18 +392,7 @@ void mp1_telemetry_show(struct seq_file *m)
+ 		   (unsigned int)telemetry_uncertain);
+ 	seq_printf(m, "telemetry_smu_version 0x%08x\ntelemetry_driver_if %u\n",
+ 		   telemetry_smu_version, telemetry_driver_if);
+-	/* Observe only the existing hwmon getter cache; never issue a query
+-	 * here. This is a recent observation, not a synchronous clock read. */
+-	cached_clock = gfx_clock_attempted && gfx_clock_valid &&
+-		       !gfx_clock_blocked && !mp1_clock_faulted() &&
+-		       !mp1_clock_suspended_locked() &&
+-		       telemetry_owned && !telemetry_uncertain &&
+-		       time_before(jiffies, gfx_clock_next);
+-	seq_printf(m, "telemetry_cached_gfx_clock_valid %u\n",
+-		   (unsigned int)cached_clock);
+-	if (cached_clock)
+-		seq_printf(m, "telemetry_cached_gfx_clock_mhz %u\n",
+-			   gfx_clock_mhz);
++	gfx_clock_show_locked(m);
+ 	for (rail = 0; rail < 2; rail++) {
+ 		for (owner = 0; owner < 3; owner++) {
+ 			struct telemetry_mismatch *d = &telemetry_mismatches[rail][owner];
+@@ -874,8 +990,7 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 	memset(telemetry_samples, 0, sizeof(telemetry_samples));
+ 	memset(telemetry_cache, 0, sizeof(telemetry_cache));
+ 	mp1_df_invalidate_locked();
+-	gfx_clock_valid = false;
+-	gfx_clock_attempted = false;
++	mp1_gfx_clock_invalidate_locked();
+ 	telemetry_smu_version = version;
+ 	ps5_identity_set_smu_version(version);
+ 	telemetry_driver_if = MP1_DRIVER_IF_TELEMETRY; /* checked above */
+@@ -893,8 +1008,7 @@ static int telemetry_stop(enum telemetry_restart_mode mode)
+ 	guard(mutex)(&mp1_state_mutex);
+ 	telemetry_restart = TELEMETRY_RESTART_NONE;
+ 	mp1_df_invalidate_locked();
+-	gfx_clock_valid = false;
+-	gfx_clock_attempted = false;
++	mp1_gfx_clock_invalidate_locked();
+ 	if (telemetry_uncertain)
+ 		return -EIO;
+ 	if (!telemetry_owned)
+@@ -1045,6 +1159,8 @@ int ps5_mp1_read_gfxclk_cached(u32 *mhz)
+ 
+ void mp1_telemetry_show(struct seq_file *m) { }
+ 
++void mp1_gfx_clock_invalidate_locked(void) { }
++
+ void mp1_telemetry_init(struct device *parent)
+ {
+ 	pr_info("Oberon telemetry: admission result=skipped stage=hwmon-config ret=%d\n",
+diff --git a/drivers/ps5/mp1/telemetry_test.c b/drivers/ps5/mp1/telemetry_test.c
+index 5c531202a..f53f1a3f1 100644
+--- a/drivers/ps5/mp1/telemetry_test.c
++++ b/drivers/ps5/mp1/telemetry_test.c
+@@ -2,8 +2,9 @@
+ /*
+  * KUnit tests for the MP1 telemetry decode: the IEEE binary32 rail fields to
+  * integer units without kernel FP (F-028 to F-030), the power/voltage/current
+- * agreement check, and which DF profiles count as qualified (DEC-DF). Built
+- * into telemetry.c: the helpers are static.
++ * agreement check, which DF profiles count as qualified (DEC-DF), and how
++ * long a GFX clock sample is good for (WP-T2B). Built into telemetry.c: the
++ * helpers are static.
+  */
+ 
+ #include <kunit/test.h>
+@@ -105,10 +106,78 @@ static void telemetry_test_df_profile(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, df_profile_qualified(1, 1200, 875));
+ }
+ 
++static void telemetry_test_gfx_clock_age(struct kunit *test)
++{
++	/* across the jiffies wrap */
++	unsigned long t = -msecs_to_jiffies(100);
++	struct gfx_clock c = {};
++	u32 mhz = 0;
++
++	KUNIT_EXPECT_FALSE(test, gfx_clock_recent(&c, t, MP1_GFX_CACHE_MS, &mhz));
++	KUNIT_EXPECT_TRUE(test, gfx_clock_due(&c, t));
++
++	KUNIT_EXPECT_FALSE(test, gfx_clock_note(&c, t, 0, 2047));
++	KUNIT_EXPECT_TRUE(test, gfx_clock_recent(&c, t + msecs_to_jiffies(MP1_GFX_CACHE_MS),
++						 MP1_GFX_CACHE_MS, &mhz));
++	KUNIT_EXPECT_EQ(test, mhz, 2047);
++
++	/* past the cache: only a reader that finds MP1 busy still gets it */
++	t += msecs_to_jiffies(MP1_GFX_BUSY_MS);
++	KUNIT_EXPECT_FALSE(test, gfx_clock_recent(&c, t, MP1_GFX_CACHE_MS, &mhz));
++	KUNIT_EXPECT_TRUE(test, gfx_clock_recent(&c, t, MP1_GFX_BUSY_MS, &mhz));
++	KUNIT_EXPECT_FALSE(test, gfx_clock_recent(&c, t + 1, MP1_GFX_BUSY_MS, &mhz));
++}
++
++static void telemetry_test_gfx_clock_refused(struct kunit *test)
++{
++	struct gfx_clock c = {};
++	unsigned long t = 1000;
++	unsigned int i, wait;
++	u32 mhz = 0;
++
++	/* an answer without a reading: no fault, no old value, a later retry */
++	gfx_clock_note(&c, t, 0, 500);
++	KUNIT_EXPECT_FALSE(test, gfx_clock_note(&c, t, -ERANGE, 200));
++	KUNIT_EXPECT_FALSE(test, gfx_clock_recent(&c, t, MP1_GFX_BUSY_MS, &mhz));
++	KUNIT_EXPECT_EQ(test, c.last_out_of_range, 200);
++	KUNIT_EXPECT_FALSE(test, gfx_clock_due(&c, t));
++	KUNIT_EXPECT_TRUE(test, gfx_clock_due(&c, t + msecs_to_jiffies(MP1_GFX_RETRY_MS)));
++
++	/* the pause doubles up to its limit */
++	for (i = 1; i < 12; i++) {
++		KUNIT_EXPECT_FALSE(test, gfx_clock_note(&c, t, -EINVAL, 0));
++		wait = MP1_GFX_RETRY_MS << min(i, MP1_GFX_RETRY_SHIFT);
++		KUNIT_EXPECT_FALSE(test, gfx_clock_due(&c, t + msecs_to_jiffies(wait) - 1));
++		KUNIT_EXPECT_TRUE(test, gfx_clock_due(&c, t + msecs_to_jiffies(wait)));
++	}
++	KUNIT_EXPECT_EQ(test, c.rejected, 11);
++	KUNIT_EXPECT_EQ(test, c.out_of_range, 1);
++
++	/* one good answer clears it */
++	gfx_clock_note(&c, t, 0, 900);
++	KUNIT_EXPECT_TRUE(test, gfx_clock_due(&c, t));
++	KUNIT_EXPECT_TRUE(test, gfx_clock_recent(&c, t, MP1_GFX_CACHE_MS, &mhz));
++	KUNIT_EXPECT_EQ(test, mhz, 900);
++}
++
++static void telemetry_test_gfx_clock_failed(struct kunit *test)
++{
++	struct gfx_clock hung = {}, closed = {};
++
++	/* a dead mailbox is a fault; one closed for kexec is not */
++	KUNIT_EXPECT_TRUE(test, gfx_clock_note(&hung, 0, -ETIMEDOUT, 0));
++	KUNIT_EXPECT_FALSE(test, gfx_clock_due(&hung, 0));
++	KUNIT_EXPECT_FALSE(test, gfx_clock_note(&closed, 0, -ESHUTDOWN, 0));
++	KUNIT_EXPECT_FALSE(test, gfx_clock_due(&closed, 0));
++}
++
+ static struct kunit_case telemetry_test_cases[] = {
+ 	KUNIT_CASE(telemetry_test_scale),
+ 	KUNIT_CASE(telemetry_test_coherent),
+ 	KUNIT_CASE(telemetry_test_df_profile),
++	KUNIT_CASE(telemetry_test_gfx_clock_age),
++	KUNIT_CASE(telemetry_test_gfx_clock_refused),
++	KUNIT_CASE(telemetry_test_gfx_clock_failed),
+ 	{}
+ };
+ 

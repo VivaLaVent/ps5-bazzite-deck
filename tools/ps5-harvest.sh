@@ -126,6 +126,17 @@ xhci_sample() {
     cat /sys/module/xhci_hcd/parameters/salina_poll 2>/dev/null | sed 's/^/salina_poll=/'
 }
 
+gpu_clock() {
+    # the clock each model's own path reports: freq1_input everywhere, the SMU table on the Pro, MP1's record on Oberon
+    local h
+    for h in /sys/class/hwmon/hwmon*; do
+        [ "$(cat "$h/name" 2>/dev/null)" = amdgpu ] || continue
+        for _ in 1 2 3 4 5; do echo "freq1_input $(cat "$h/freq1_input" 2>&1 | tail -1)"; sleep 0.3; done
+        [ -e "$h/device/pp_dpm_sclk" ] && sed 's/^/pp_dpm_sclk /' "$h/device/pp_dpm_sclk" 2>&1
+    done
+    grep -E '^(owner|faulted|gpu_requested_mhz|gfx_clock_)' /sys/kernel/debug/ps5_mp1/clock_policy 2>/dev/null || echo "(no MP1 clock record)"
+}
+
 rtc() {
     echo "system time (UTC): $(date -u '+%F %T')"
     timedatectl show -p NTPSynchronized 2>/dev/null
@@ -143,6 +154,7 @@ rtc() {
     klog | grep -E "mp1: |BAPM|PS5: SMU firmware|CPU clock control|ps5-gpufreq|cpufreq" | head -40
     section "GPU"
     klog | grep -E "CG harvest|PS5 GFX CG|CG profile|Viola|PS5 Pro|WGPs|RLC reinit|SMU is initialized" | head -40
+    section "GPU clock"; gpu_clock
     section "PCI host bridge windows and BARs"
     klog | grep -E "host bridge window|PS5: .*window|BAR [0-9]+: (no space|failed)|can't claim|resource .* conflict" | head -60
     section "Wi-Fi and Bluetooth"

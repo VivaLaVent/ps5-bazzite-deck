@@ -96,3 +96,4 @@
 30-salina/ps5-icc-transport.patch                      # ICC replies matched on service, command and ID; lost doorbell interrupt found while waiting; GameOS mailbox reset and resend; timeout history and debugfs ps5_icc; notifications held while asleep (WP-P4F)
 30-salina/ps5-icc-result.patch                         # ICC requests fail on a non-zero result; every client but HDMI on the shared helper; USB-C busy resend (WP-P4F)
 20-platform/ps5-ras-umc.patch                          # corrected memory-controller machine checks at info level; ps5.ras=0 off (DEC-RAS)
+40-mp1/ps5-mp1-gfx-clock.patch                         # GFX clock readings apart from the clock policy: a bad sample is no fault, sample age, requested against measured (WP-T2B, CLK-02)
