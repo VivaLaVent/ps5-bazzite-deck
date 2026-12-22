@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.17] – unreleased
+## [v3.5.17] – 2026-12-22
 Pre-release on top of v3.5.16. Reuses v3.5.10's loader. Delta's #229 to #237, #239, #241 to #247 and #249.
 - #230 `40-mp1/ps5-core-pstate-query.patch`: `/sys/kernel/debug/ps5_mp1/core_pstate`, the SMU's P-state per core. `LEGACY_ETC` dropped from the kernel build
 - #231 `40-mp1/ps5-mp1-split.patch`: `mp1.c` split into transport, clock owner, telemetry, BAPM and core; mailbox classes, statistics and a clock budget (`mp1.mbox_budget`, 200 a second)
