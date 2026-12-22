@@ -3,7 +3,7 @@
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.5.17] – unreleased
-Pre-release on top of v3.5.16. Reuses v3.5.10's loader. Delta's #229 to #237 and #239.
+Pre-release on top of v3.5.16. Reuses v3.5.10's loader. Delta's #229 to #237, #239, #241 to #247 and #249.
 - #230 `40-mp1/ps5-core-pstate-query.patch`: `/sys/kernel/debug/ps5_mp1/core_pstate`, the SMU's P-state per core. `LEGACY_ETC` dropped from the kernel build
 - #231 `40-mp1/ps5-mp1-split.patch`: `mp1.c` split into transport, clock owner, telemetry, BAPM and core; mailbox classes, statistics and a clock budget (`mp1.mbox_budget`, 200 a second)
 - #232 `40-mp1/ps5-mp1-transport.patch`: hang latch after a 2 s timeout (`mp1.hang_latch`), a transport lock apart from the clock state, firmware time apart from stalls, idle mailbox at kexec
@@ -14,9 +14,17 @@ Pre-release on top of v3.5.16. Reuses v3.5.10's loader. Delta's #229 to #237 and
 - #237 `20-platform/ps5-pro-platform.patch`: the ACPI path on every model whose FADT and MADT match, BAPM table by CPU; `ps5-harvest`; `ps5-stage-firmware` and `ps5-wifi-repair` only with an IW620
 - #239 `30-salina/ps5-icc-transport.patch`, `ps5-icc-result.patch`: replies matched on service, command and ID; lost interrupts found while waiting; mailbox reset and resend (`spcie.icc_recovery`); non-zero results are errors
 - #229 `20-platform/ps5-ras-umc.patch`: corrected UMC records as one info line (`ps5.ras`); `ps5-report` lists machine checks, UMC counters and PCIe AER totals
+- #241 `60-display/ps5-hdmi-registers.patch`: `<linux/ps5/hdmi.h>`, names for the HDMI bridge's programs and registers. No functional change
+- #242 `40-mp1/ps5-mp1-gfx-clock.patch`: a refused or out-of-range GFX clock answer gives no reading and is retried after 0.5 to 64 s, and only a failed mailbox is a policy fault
+- #243 `image/Containerfile` copies `ps5-harvest.sh` into the build context; without it the image build would stop. `tests/props/test_repo.py` compares the two lists
+- #244 `image/mangohud`: MangoHud 0.8.4 with the fan's duty from `pwm1` when there is no tachometer. With another version in the base image, Bazzite's own stays and the build warns
+- #245 `40-mp1/ps5-umc-clock.patch` (module `ps5_umc`, `ps5_umc.enable=0` off): memory clock from the UMC counters as `freq2_input`, Oberon only. `50-gpu/ps5-gpu-busy.patch`: `gpu_busy_percent` from the ring accounting
+- #246 `70-connectivity/ps5-bluetooth-page-scan.patch`, `ps5-bluetooth-contract.patch`: page scan of the internal modules at GameOS's rate, interlaced (`btusb.ps5_page_scan=0` off)
+- #247 `30-salina/ps5-ethernet-recovery.patch`, `ps5-sata-link-status.patch`, `ps5-salina-usb-errors.patch`: MAC reset and restart after DMA or PHY failures (`mts.recovery=0` off), ethtool speed and counters, SATA PHY states told apart, xHCI probe deferral without the -517 error
+- #249 `70-connectivity/ps5-bluetooth-start.patch`: btusb resubmits an interrupt or bulk URB that completes before `HCI_RUNNING`
 - The kernel source is cloned from github.com/gregkh/linux (the stable maintainer's mirror, same v7.3.9 tag object `a4f8e73`): git.kernel.org failed most downloads on 21 Dec with a broken pack
 - ps5-linux-patches `770c0a6` #99 (S3 wake path) reviewed, held with the other S3 work
-- Checked here: Kernel check on every PR's head with a run (CI): no checkpatch findings on new lines, no W=1 warnings, rmux's 118 files byte for byte, KUnit 42 of 42 on #239. #229 conflicted with the others in `series`: resolved here, all 94 patches apply on 7.3.9 (`d88db0afb`), property and script tests pass, Kernel check on the merged main. Tested by the author on an original PS5. Not run on a Slim or Pro
+- Checked here: Kernel check on every PR's head with a run (CI): no checkpatch findings on new lines, no W=1 warnings, rmux's 118 files byte for byte, KUnit on every kernel PR. #229 and #245 to #249 conflicted with others in `series`: resolved here, all 104 patches apply on 7.3.9 (`d88db0afb`), property and script tests pass, Kernel check on the merged main. Tested by the author on an original PS5. The image, MangoHud included, was not built here. Not run on a Slim or Pro
 
 ## [v3.5.16] – 2026-12-20
 Pre-release on top of v3.5.15. Reuses v3.5.10's loader. Delta's #225 and #227.
