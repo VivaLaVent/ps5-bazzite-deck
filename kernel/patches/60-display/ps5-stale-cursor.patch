@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:21:07 +0100
+Subject: [PATCH] drm/amd/display: dcn201: turn off the cursor of the previous
+ session
+
+After a switch from the desktop to Game Mode a 256x256 block of changing
+garbage can stay on the screen, over every game, until a reboot (#201, on
+an original PS5 and a Pro). It is the desktop's hardware cursor, scanning
+out memory that has been freed.
+
+DCN 2.0.1 has no plane power gating registers, so nothing resets a pipe's
+cursor when the plane goes away, and when the pipe is enabled again the
+cursor is only programmed if the new stream has one. Game Mode's stream is
+a new one and has none.
+
+Turn the cursor off on a full update of a pipe whose stream has no cursor,
+with dpp_force_disable_cursor() as other DCNs do for the pipe they cannot
+power gate. Found by reading the code against the photos in #201; not tried
+on a console.
+
+diff --git a/drivers/gpu/drm/amd/display/dc/dpp/dcn201/dcn201_dpp.c b/drivers/gpu/drm/amd/display/dc/dpp/dcn201/dcn201_dpp.c
+index d78ab3ffd..987dec9bc 100644
+--- a/drivers/gpu/drm/amd/display/dc/dpp/dcn201/dcn201_dpp.c
++++ b/drivers/gpu/drm/amd/display/dc/dpp/dcn201/dcn201_dpp.c
+@@ -285,6 +285,7 @@ static struct dpp_funcs dcn201_dpp_funcs = {
+ 	.set_cursor_position = dpp1_set_cursor_position,
+ 	.set_optional_cursor_attributes = dpp1_cnv_set_optional_cursor_attributes,
+ 	.dpp_dppclk_control = dpp1_dppclk_control,
++	.dpp_force_disable_cursor = dpp_force_disable_cursor,
+ 	.dpp_set_hdr_multiplier = dpp2_set_hdr_multiplier,
+ 	.dpp_get_gamut_remap = dpp2_cm_get_gamut_remap,
+ };
+diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.c b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.c
+index 7b820bdae..eccaa0fc8 100644
+--- a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.c
++++ b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.c
+@@ -27,6 +27,7 @@
+ #include "basics/dc_common.h"
+ #include "core_types.h"
+ #include "resource.h"
++#include "dcn10/dcn10_hwseq.h"
+ #include "dcn201_hwseq.h"
+ #include "dcn201/dcn201_optc.h"
+ #include "dce/dce_hwseq.h"
+@@ -556,6 +557,24 @@ void dcn201_pipe_control_lock(
+ 		hws->funcs.verify_allow_pstate_change_high(dc);
+ }
+ 
++/*
++ * There is no plane power gating here, so a pipe keeps the cursor of whatever used it last, and a
++ * stream without a cursor programs none: after a switch from the desktop to Game Mode the desktop's
++ * cursor stayed on, showing its freed memory as a coloured block. Turn it off for such a stream.
++ */
++void dcn201_program_pipe(struct dc *dc, struct pipe_ctx *pipe_ctx, struct dc_state *context)
++{
++	struct dpp *dpp = pipe_ctx->plane_res.dpp;
++
++	dcn10_program_pipe(dc, pipe_ctx, context);
++
++	if (pipe_ctx->plane_state->update_bits.full_update &&
++	    pipe_ctx->stream->cursor_attributes.address.quad_part == 0) {
++		dc->hwss.set_cursor_position(pipe_ctx);
++		dpp->funcs->dpp_force_disable_cursor(dpp);
++	}
++}
++
+ void dcn201_set_cursor_attribute(struct pipe_ctx *pipe_ctx)
+ {
+ 	struct dc_cursor_attributes *attributes = &pipe_ctx->stream->cursor_attributes;
+diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.h b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.h
+index 6a50a9894..4573500c9 100644
+--- a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.h
++++ b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.h
+@@ -35,6 +35,7 @@ void dcn201_unblank_stream(struct pipe_ctx *pipe_ctx,
+ void dcn201_update_plane_addr(const struct dc *dc, struct pipe_ctx *pipe_ctx);
+ void dcn201_plane_atomic_disconnect(struct dc *dc, struct dc_state *state, struct pipe_ctx *pipe_ctx);
+ void dcn201_update_mpcc(struct dc *dc, struct pipe_ctx *pipe_ctx);
++void dcn201_program_pipe(struct dc *dc, struct pipe_ctx *pipe_ctx, struct dc_state *context);
+ void dcn201_set_cursor_attribute(struct pipe_ctx *pipe_ctx);
+ void dcn201_pipe_control_lock(
+ 	struct dc *dc,
+diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_init.c b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_init.c
+index dec57fb4c..22edcbd3f 100644
+--- a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_init.c
++++ b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_init.c
+@@ -98,7 +98,7 @@ static const struct hw_sequencer_funcs dcn201_funcs = {
+ static const struct hwseq_private_funcs dcn201_private_funcs = {
+ 	.init_pipes = NULL,
+ 	.plane_atomic_disconnect = dcn201_plane_atomic_disconnect,
+-	.program_pipe = dcn10_program_pipe,
++	.program_pipe = dcn201_program_pipe,
+ 	.update_mpcc = dcn201_update_mpcc,
+ 	.set_input_transfer_func = dcn20_set_input_transfer_func,
+ 	.set_output_transfer_func = dcn20_set_output_transfer_func,

@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:21:28 +0100
+Subject: [PATCH] hdmi: FLAVA3: hdmi.vrr_after_link, a test switch for VRR at
+ 2160p120
+
+At 2160p120 the switch to follow mode starts 250 ms after the video setup,
+while the FRL link may still be training. On one console VRR works after
+about half of the starts only, and the TV reports a fixed 120 Hz (#147).
+
+With vrr_after_link=1 the switch waits until the link check sees the link
+up. Off by default: other consoles have VRR at 2160p120 as it is, and
+whether this helps can only be told on a console. Writable at runtime, so
+both can be compared without a restart.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 287d02b1f..bfad09d7d 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -1239,6 +1239,7 @@ static struct {
+ static bool flava3_surround;
+ static DEFINE_MUTEX(flava3_audio_lock);
+ static int vrr_icc(const u8 *body, int n);
++static void vrr_follow_after_link(void);
+ 
+ static void flava3_audio_again(void)
+ {
+@@ -1264,6 +1265,7 @@ static void frl_check_fn(struct work_struct *work)
+ 		if (!hdmi_reg_read(0x7019, &v) && (v & 0x40)) {
+ 			pr_info("hdmi: 4K120 link up (0x7019=%02x)\n", v);
+ 			flava3_audio_again();
++			vrr_follow_after_link();
+ 			return;
+ 		}
+ 		msleep(250);
+@@ -1628,6 +1630,14 @@ module_param(vrr, bool, 0444);
+ 
+ MODULE_PARM_DESC(vrr, "VRR on FLAVA3 consoles: offer the TV's VRR range, switched with Steam's VRR setting (default on; 0 never offers it)");
+ 
++/*
++ * At 4K120 the switch to VRR runs while the FRL link may still be coming up. On one console VRR
++ * works after about half of the starts only (#147); this waits for the link, to tell if that is why.
++ */
++static bool vrr_after_link;
++module_param(vrr_after_link, bool, 0644);
++MODULE_PARM_DESC(vrr_after_link, "FLAVA3: at 4K120, switch to VRR once the link is up (default off, for testing)");
++
+ #define VRR_FOLLOW_STEP_MS	250	/* between the follow steps (tested up to 1000) */
+ /* Never below 48 Hz, the PS5 system's floor: lower, OLEDs flicker visibly. */
+ #define VRR_MIN_HZ		48
+@@ -1636,6 +1646,7 @@ MODULE_PARM_DESC(vrr, "VRR on FLAVA3 consoles: offer the TV's VRR range, switche
+ static bool vrr_requested;		/* VRR switched on, as last set up */
+ static bool vrr_follow;			/* ... and the chip goes to follow mode */
+ static bool vrr_follow_pending;		/* the setup's unmute waits for the follow block */
++static bool vrr_follow_waits;		/* ... and that waits for the FRL link (vrr_after_link) */
+ static unsigned int vrr_follow_hz = 60;
+ static unsigned int vrr_min_hz = VRR_MIN_HZ;	/* the range's low end, also sent in the FreeSync SPD */
+ static atomic_t vrr_follow_gen = ATOMIC_INIT(0);	/* bumped by every setup and VRR switch */
+@@ -2017,13 +2028,24 @@ bool ps5_hdmi_get_vrr_mode(void)
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_get_vrr_mode);
+ 
++static void vrr_follow_after_link(void)
++{
++	if (xchg(&vrr_follow_waits, false))
++		mod_delayed_work(system_dfl_wq, &vrr_follow_work, 0);
++}
++
+ /* end of a setup: the follow block once the timing packet flows, picture muted until then */
+ static void vrr_follow_after_setup(const struct drm_display_mode *mode)
+ {
++	WRITE_ONCE(vrr_follow_waits, false);
+ 	if (!READ_ONCE(vrr_follow))
+ 		return;
+ 	WRITE_ONCE(vrr_follow_pending, true);
+ 	vrr_follow_hz = mode ? drm_mode_vrefresh(mode) : 60;
++	if (setup_frl && READ_ONCE(vrr_after_link)) {
++		WRITE_ONCE(vrr_follow_waits, true);	/* frl_check_fn() starts it */
++		return;
++	}
+ 	mod_delayed_work(system_dfl_wq, &vrr_follow_work, msecs_to_jiffies(VRR_FOLLOW_STEP_MS));
+ }
+ 

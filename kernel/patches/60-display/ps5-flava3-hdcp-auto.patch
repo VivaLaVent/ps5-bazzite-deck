@@ -5,12 +5,14 @@ Subject: [PATCH] hdmi: FLAVA3: pick the HDCP mode by the SMU firmware
 
 Original PS5s on system software 4.03 and 4.50 stay black after the logo
 with mode 3, the default since v3.4.3: six consoles in #189. The five that
-tried mode 2 have a picture with it. The chip accepts mode 3 and announces no failure, so the
-driver has nothing to react to. The SMU firmware tells these consoles
-apart: 0x00335900 on 4.50, 0x00335a00 on the newer ones that work with 3.
+tried mode 2 have a picture with it. The chip accepts mode 3 and announces
+no failure, so the driver has nothing to react to. The SMU firmware tells
+these consoles apart: 0x00335900 on 4.50, 0x00335a00 on the newer ones that
+work with 3.
 
-Use 2 below 0x00335a00 and 3 otherwise, or when the version is unknown (the
-Pro). If the display fails HDCP with mode 2, flava3_hdcp_failed() stops it
+Use 2 up to 0x00335900 and 3 otherwise, or when the version is unknown (the
+Pro). A console on 5.50 has a picture with 3 and its version is not known,
+so anything newer than 4.50's stays on 3. If the display fails HDCP with mode 2, flava3_hdcp_failed() stops it
 and unmutes, as before. hdmi.flava3_hdcp= still sets any mode by hand.
 
 Record the SMU version as soon as MP1 answers, not only once telemetry has
@@ -39,7 +41,7 @@ index 4492aed41..a359c26e2 100755
   */
 -static int flava3_hdcp = 3;
 +#define FLAVA3_HDCP_AUTO	(-2)
-+#define SMU_FLAVA3_HDCP_OFF	0x00335a00	/* first known to show a picture with mode 3 */
++#define SMU_FLAVA3_HDCP_ON	0x00335900	/* the newest known to need mode 2 */
 +
 +static int flava3_hdcp = FLAVA3_HDCP_AUTO;
  module_param(flava3_hdcp, int, 0644);
@@ -55,7 +57,7 @@ index 4492aed41..a359c26e2 100755
 +	if (mode != FLAVA3_HDCP_AUTO)
 +		return mode;
 +	smu = READ_ONCE(ps5_identity()->smu_version);
-+	return smu && smu < SMU_FLAVA3_HDCP_OFF ? 2 : 3;
++	return smu && smu <= SMU_FLAVA3_HDCP_ON ? 2 : 3;
 +}
 +
 +static void flava3_send_hdcp_mode(void)
