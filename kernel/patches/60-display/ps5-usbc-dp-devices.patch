@@ -1,0 +1,134 @@
+From 090a02a1db0f4a3fb60603af024942db937af6c6 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:27:52 +0100
+Subject: [PATCH] usbc_dp: let more displays use the front USB-C port
+
+The port controller starts DisplayPort only for devices in its table, and
+ours held Sony's two entries and one cable vendor: most USB-C displays,
+docks and adapters stayed black with usbc_dp.enable=1.
+
+Fill the five free records with the PD chip vendors ps5-linux-patches #72
+(3c4b1b2, Slip) tries first, and add its extra_device= to name others. If
+the controller refuses the larger table, Sony's is sent as before. The
+automatic start and vendor search of #72 are not taken: usbc_dp.enable stays
+off by default, since starting DisplayPort resets a drive on that port.
+
+diff --git a/drivers/ps5/usbc_dp.c b/drivers/ps5/usbc_dp.c
+index bbb9dbcb7..e6b83d48c 100644
+--- a/drivers/ps5/usbc_dp.c
++++ b/drivers/ps5/usbc_dp.c
+@@ -16,6 +16,7 @@
+ #include <linux/notifier.h>
+ #include <linux/ps5.h>
+ #include <linux/slab.h>
++#include <linux/unaligned.h>
+ #include <drm/display/drm_dp.h>
+ 
+ /* The USB-C child's ICC handle once bound; display code calls in through exported functions. */
+@@ -23,6 +24,10 @@ static struct ps5_icc_client *usbc_icc;
+ 
+ #define PS5_USBC_PORT 0
+ #define USBC_MODE_NORMAL 5
++#define USBC_DEVICE_SIZE 10
++#define USBC_SONY_DEVICES 3
++#define USBC_EXTRA_DEVICES 5
++#define USBC_MAX_DEVICES (USBC_SONY_DEVICES + USBC_EXTRA_DEVICES)
+ 
+ /* Prepare the FAT port before attachment can negotiate DP and assert HPD.
+  * AMDGPU calls this policy only after selecting a unique USB-C/HDMI route;
+@@ -42,6 +47,11 @@ static bool probe_without_hpd;
+ module_param(probe_without_hpd, bool, 0444);
+ MODULE_PARM_DESC(probe_without_hpd, "Probe native AUX with low HPD; connect only after a valid DPCD reply (default: off)");
+ 
++/* PD vendors of common adapters, docks and displays: VIA, Realtek, Cypress, TI, ITE */
++static char *extra_device = "2109:0000-ffff,0bda:0000-ffff,04b4:0000-ffff,0451:0000-ffff,048d:0000-ffff";
++module_param(extra_device, charp, 0444);
++MODULE_PARM_DESC(extra_device, "DisplayPort partners added to Sony's table, from their USB-PD identity: up to 5 comma-separated VID:PID or VID:PIDMIN-PIDMAX in hex (default: VIA, Realtek, Cypress, TI and ITE; empty: none)");
++
+ static u8 saved_mode;
+ static bool saved_mode_valid;
+ 
+@@ -74,8 +84,8 @@ static bool usbc_busy(u16 result)
+ static int checked_query_data(u8 service, u16 command, const u8 *data,
+ 			      size_t data_size, size_t reply_size, u8 *payload)
+ {
+-	/* The three supported-device records need 32 payload + 12 header bytes. */
+-	u8 query[44] = {};
++	/* The largest request: a full supported-device table. */
++	u8 query[sizeof(struct icc_msg) + 2 + USBC_MAX_DEVICES * USBC_DEVICE_SIZE] = {};
+ 	struct icc_msg *request = (struct icc_msg *)query;
+ 	u8 *buffer;
+ 	struct icc_msg *msg;
+@@ -121,6 +131,35 @@ static int checked_query(u8 service, u16 command, u8 first, u8 second,
+ 				  reply_size, payload);
+ }
+ 
++/* Fills records from extra_device; returns how many, or -EINVAL. */
++static int usbc_parse_extra_devices(const char *p, u8 *records)
++{
++	int count = 0;
++
++	while (p && *p) {
++		u8 *record = records + count * USBC_DEVICE_SIZE;
++		u16 vid, pid_min, pid_max;
++		int fields, end = 0;
++
++		if (count == USBC_EXTRA_DEVICES)
++			return -EINVAL;
++		fields = sscanf(p, "%hx:%hx%n-%hx%n", &vid, &pid_min, &end, &pid_max, &end);
++		if (fields == 2)
++			pid_max = pid_min;
++		if (fields < 2 || pid_min > pid_max || (p[end] && p[end] != ','))
++			return -EINVAL;
++		put_unaligned_le16(vid, record);
++		put_unaligned_le16(pid_min, record + 2);
++		put_unaligned_le16(pid_max, record + 4);
++		put_unaligned_le32(0, record + 6);
++		count++;
++		p += end;
++		if (*p == ',' && !*++p)
++			return -EINVAL;
++	}
++	return count;
++}
++
+ static int usbc_set_supported_devices(void)
+ {
+ 	/* ICC 0x19 replaces the RAM table, so retain both original firmware entries.
+@@ -131,15 +170,33 @@ static int usbc_set_supported_devices(void)
+ 	 * if PDCON already negotiated USB before this policy was installed.
+ 	 */
+ 	static const u8 devices[] = {
+-		PS5_USBC_PORT, 3,
++		PS5_USBC_PORT, USBC_SONY_DEVICES,
+ 		0x4c, 0x05, 0xde, 0x0c, 0xde, 0x0c, 0x02, 0, 0, 0,
+ 		0x4c, 0x05, 0x6b, 0x0d, 0x75, 0x0d, 0, 0, 0, 0,
+ 		0xe3, 0x05, 0, 0, 0xff, 0xff, 0, 0, 0, 0,
+ 	};
+-	int ret;
++	u8 table[2 + USBC_MAX_DEVICES * USBC_DEVICE_SIZE];
++	int extra, ret;
+ 
+ 	BUILD_BUG_ON(sizeof(struct icc_msg) != 12);
+-	BUILD_BUG_ON(sizeof(devices) != 32);
++	BUILD_BUG_ON(sizeof(devices) != 2 + USBC_SONY_DEVICES * USBC_DEVICE_SIZE);
++	extra = usbc_parse_extra_devices(extra_device, table + sizeof(devices));
++	if (extra < 0)
++		pr_warn("ignoring invalid extra_device \"%s\"\n", extra_device);
++	if (extra > 0) {
++		memcpy(table, devices, sizeof(devices));
++		table[1] += extra;
++		ret = checked_query_data(ICC_SERVICE_ID_USBC,
++					 ICC_CMD_USBC_SET_SUPPORTED_DEVICES, table,
++					 sizeof(devices) + extra * USBC_DEVICE_SIZE, 0, NULL);
++		if (!ret) {
++			pr_info("USB-C controller accepted Sony's devices and %s\n",
++				extra_device);
++			return 0;
++		}
++		pr_warn("table with extra_device refused (%d), using Sony's devices only\n",
++			ret);
++	}
+ 	ret = checked_query_data(ICC_SERVICE_ID_USBC,
+ 				 ICC_CMD_USBC_SET_SUPPORTED_DEVICES, devices,
+ 				 sizeof(devices), 0, NULL);

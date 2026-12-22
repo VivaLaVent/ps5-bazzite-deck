@@ -106,3 +106,7 @@
 70-connectivity/ps5-bluetooth-contract.patch           # GameOS Bluetooth module values in <linux/ps5/bluetooth.h>, no code change (DEC-BT)
 70-connectivity/ps5-bluetooth-page-scan.patch          # the adapter always listens for a controller, as GameOS does (ps5_page_scan=0 off)
 70-connectivity/ps5-bluetooth-start.patch              # an event that arrives while btusb opens no longer ends reception: no more HCI Reset timeout at boot (WP-BT-CORE stage 1)
+60-display/ps5-edid-extension-count.patch              # every EDID block is read when the count is in the HF-EEODB: VRR on some HDMI 2.1 TVs (#226)
+60-display/ps5-flava3-hdcp-auto.patch                  # HDCP mode 2 on old system software: picture on 4.03 and 4.50 (#189)
+60-display/ps5-usbc-dp-devices.patch                   # five more PD vendors and usbc_dp.extra_device= for the USB-C display output (#251)
+60-display/ps5-no-rgba8888.patch                       # no plane offers a format amdgpu_dm cannot scan out

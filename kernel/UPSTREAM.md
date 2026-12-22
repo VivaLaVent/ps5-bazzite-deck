@@ -18,7 +18,7 @@ tree already does it), **n/a** (does not apply to our tree).
 | `fdc3eeb` #67 | HDMI FRL, 4:2:0 fallback, ALLM and bounded recovery on by default | hold | Our display stack is a different one; ALLM, 4:2:0 fallback and recovery policy are candidates for the display work |
 | `495ea3d` #68 | Name the PS5 Pro (Viola) CPU | have | `patches/20-platform/ps5-viola-cpu-name.patch` |
 | `f683ac4` #71 | MT7921 Bluetooth pairing and kexec; fan probe on all models | have | `ps5-bluetooth.patch`, `ps5-fan.patch` |
-| `3c4b1b2` #72 | Automatic USB-C DisplayPort | hold | User feature; with the USB-C work |
+| `3c4b1b2` #72 | Automatic USB-C DisplayPort | port / hold | Ported (#251): `extra_device` and the PD vendors it tries (`ps5-usbc-dp-devices.patch`), no RGBA8888 planes (`ps5-no-rgba8888.patch`). Hold: starting by itself, the vendor search and hiding the empty HDMI output while USB-C is active |
 | `5f6b5d3` #74 | VERDE HDMI limited to 8 bpc | have | `ps5-display.patch` keeps every PS5 connector at 8 bpc |
 | `c5f999d` #75 | Linux 7.3.1; IW620 Bluetooth fixes | have | `ps5-bluetooth.patch`; we are on 7.3.9 |
 | `7842e18` #77 | KFD TLB flush on GFX1013 | have | `ps5-gpu.patch`, `ps5-oberon-gpuvm-kfd-completion.patch` |

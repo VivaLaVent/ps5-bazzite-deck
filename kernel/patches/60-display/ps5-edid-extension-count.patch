@@ -1,0 +1,108 @@
+From 96bb9b5c1ffb00331fb2380f60f8853ddcdfd9f3 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:27:51 +0100
+Subject: [PATCH] hdmi: count EDID extensions the way HDMI 2.1 displays report
+ them
+
+A display with more than one EDID extension may report 1 in the base block
+and the real number in the HDMI Forum EDID Extension Override Data Block.
+The DRM core follows it, so the EDID in sysfs is complete, but the parsers
+here read only byte 0x7e and never saw the later blocks. A Hisense 55U7SG
+on a VERDE Slim lost its FreeSync range that way: 'PS5 VRR: not available,
+range 0-0 Hz' with 48-165 Hz in the EDID (#226).
+
+Use one helper for the count in all of them: SCDC, HDMI VRR, BT.2020, FRL,
+HDR and both VRR ranges.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 9b3b3b028..4492aed41 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -149,6 +149,24 @@ static unsigned int sink_tmds_khz;	/* the sink's TMDS limit at the last probe (p
+ 
+ static u8 last_edid_id[10];
+ 
++/*
++ * Number of EDID extension blocks. A display with more than one can report 1 in
++ * the base block and the real number in the HDMI Forum EDID Extension Override
++ * Data Block, bytes 4 to 6 of the first CTA block (HF-EEODB, HDMI 2.1 10.3.6).
++ */
++static int edid_ext_blocks(const u8 *e, int len)
++{
++	const u8 *cta = e + EDID_LENGTH;
++
++	if (len < EDID_LENGTH)
++		return 0;
++	if (e[0x7e] && len >= 2 * EDID_LENGTH && cta[0] == 0x02 && cta[1] >= 3 &&
++	    cta[2] >= 7 && cta[4] >> 5 == 7 && (cta[4] & 0x1f) >= 2 &&
++	    cta[5] == 0x78 && cta[6])
++		return cta[6];
++	return e[0x7e];
++}
++
+ /*
+  * SCDC sink: an HF-VSDB with SCDC_Present, or 4K / 4:2:0-only modes (an HDMI 2.x TV
+  * showing its HDMI 1.4 EDID still lists those and needs the Source Version to come back).
+@@ -159,7 +177,7 @@ static bool edid_has_scdc(const u8 *e, int len)
+ 
+ 	if (len < 256)
+ 		return false;
+-	for (ext = 1; ext <= e[0x7e] && (ext + 1) * 128 <= len; ext++) {
++	for (ext = 1; ext <= edid_ext_blocks(e, len) && (ext + 1) * 128 <= len; ext++) {
+ 		const u8 *b = &e[ext * 128];
+ 		int d = b[2];
+ 
+@@ -196,7 +214,7 @@ static bool edid_hf_vrr(const u8 *edid, size_t size)
+ 
+ 	if (size < EDID_LENGTH)
+ 		return false;
+-	size = min(size, (size_t)(edid[126] + 1) * EDID_LENGTH);
++	size = min(size, (size_t)(edid_ext_blocks(edid, size) + 1) * EDID_LENGTH);
+ 	for (off = EDID_LENGTH; off + EDID_LENGTH <= size; off += EDID_LENGTH) {
+ 		const u8 *blk = edid + off;
+ 		u8 end = blk[2], sum = 0;
+@@ -232,7 +250,7 @@ static bool edid_hf_vrr(const u8 *edid, size_t size)
+  */
+ static void edid_list_bt2020_rgb(u8 *e, int len)
+ {
+-	int ext = len >= EDID_LENGTH ? e[0x7e] : 0, x, i;
++	int ext = edid_ext_blocks(e, len), x, i;
+ 	u8 *col = NULL, *blk = NULL;
+ 	bool pq = false;
+ 
+@@ -1095,7 +1113,7 @@ static bool frl_offer_ok(void)
+ 
+ static void edid_frl_caps(const u8 *e, int len, u8 *max_frl, bool *y422)
+ {
+-	int ext, n = len >= 128 ? e[0x7e] : 0, i;
++	int ext, n = edid_ext_blocks(e, len), i;
+ 
+ 	*max_frl = 0;
+ 	*y422 = false;
+@@ -1617,7 +1635,7 @@ static int verde_vrr_range(int *min_hz, int *max_hz, const char **src)
+ 		return -ENODATA;
+ 	}
+ 
+-	n = e[0x7e];
++	n = edid_ext_blocks(e, elen);
+ 	for (ext = 1; ext <= n && (ext + 1) * 128 <= elen; ext++) {
+ 		const u8 *b = &e[ext * 128];
+ 
+@@ -1672,7 +1690,7 @@ int ps5_hdmi_vrr_range(int *min_hz, int *max_hz, const char **src)
+ 		return -ENODATA;
+ 	}
+ 
+-	n = e[0x7e];
++	n = edid_ext_blocks(e, len);
+ 	for (ext = 1; ext <= n && (ext + 1) * 128 <= len; ext++) {
+ 		const u8 *b = &e[ext * 128];
+ 		int d = b[2];
+@@ -3268,7 +3286,7 @@ static void fix_edid(u8 *edid)
+ /* VERDE without verde_infoframes has no HDR setup: without the HDR Static Metadata block nothing switches to an HDR output the TV never learns of. */
+ static void verde_drop_hdr(u8 *e, int len)
+ {
+-	int ext = len >= EDID_LENGTH ? e[0x7e] : 0, x, i, j;
++	int ext = edid_ext_blocks(e, len), x, i, j;
+ 
+ 	for (x = 1; x <= ext && (x + 1) * EDID_LENGTH <= len; x++) {
+ 		u8 *b = e + x * EDID_LENGTH;
