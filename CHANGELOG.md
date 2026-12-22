@@ -6,6 +6,9 @@ Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/
 Pre-release on top of v3.5.19.
 - KDE no longer connects Bluetooth devices by itself after a wake and at login (`/etc/xdg/bluedevilglobalrc`, dirtymisfit): its connection crossed the controller's own, which BlueZ then refused (`Refusing input device connect: Operation already in progress`), and the controller stayed connected without sending anything
 - `ps5-bt-wake`: a DualSense that is connected after a wake but sends no reports is disconnected, so the next press of PS brings it back
+- `60-display/ps5-flava3-surround.patch` (#132): on FLAVA3, 5.1 and 7.1 LPCM work without `hdmi.audio_channels`. The HDA driver passes on the channel count of the stream it prepares, and the chip's count and allocation follow. `hdmi.audio_channels` is -1 by default; 2 to 8 still fix the count. VERDE stays at two channels unless the option is set
+- `60-display/ps5-verde-freesync.patch`: `hdmi.verde_freesync=1` (default off) offers VRR on VERDE to displays that have a FreeSync range but no HDMI VRR, with AMD's FreeSync packet in the SPD InfoFrame (mihirishere6, LG HDR 4K)
+- Checked here: all 116 patches apply on 7.3.9 (`d88db0afb`), the objects they touch build with W=1 and no warnings. Not run on a console
 
 ## [v3.5.19] – 2026-12-22
 Pre-release on top of v3.5.18. Reuses v3.5.10's loader. #255, #257, #258.

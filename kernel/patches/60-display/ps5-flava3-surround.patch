@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:55:28 +0100
+Subject: [PATCH] hdmi: FLAVA3: set the chip up for the channels that play
+
+The HDMI chip is set up for two channels, so 5.1 and 7.1 LPCM came out as
+stereo until somebody added hdmi.audio_channels=8 (#132). Always using the
+sink's maximum is no way out: that gave silence in stereo on some setups.
+
+The HDA driver knows the count when a stream is prepared. It passes it on, and
+FLAVA3's channel count and allocation are written to the running output, with
+the same two registers and the same trigger as the full setup. The next mode
+set, and the repeat once a 4K120 link is up, use that count too. Compressed
+streams keep the two channels they had.
+
+hdmi.audio_channels is now -1 by default, which means this. Stereo gives the
+same writes as before. VERDE stays at two channels by default: more than two is
+not confirmed there. Not tried on a console.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 8186121c7..1fbf78d4c 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -1253,9 +1253,11 @@ static struct {
+ 	int len;
+ } flava3_audio[2];
+ static bool flava3_surround;
++static int stream_channels = 2;		/* of the last PCM stream, ps5_hdmi_set_stream_channels() */
+ static DEFINE_MUTEX(flava3_audio_lock);
+ static int vrr_icc(const u8 *body, int n);
+ static void vrr_follow_after_link(void);
++static int flava3_send_channels(void);
+ 
+ static void flava3_audio_again(void)
+ {
+@@ -1266,6 +1268,8 @@ static void flava3_audio_again(void)
+ 		return;
+ 	for (i = 0; i < ARRAY_SIZE(flava3_audio) && !ret; i++)
+ 		ret = vrr_icc(flava3_audio[i].buf, flava3_audio[i].len);
++	if (!ret)
++		ret = flava3_send_channels();
+ 	pr_info("hdmi: audio channels set again after the 4K120 link came up (%d)\n", ret);
+ }
+ 
+@@ -1968,6 +1972,14 @@ static int vrr_icc_write(u8 code, u16 reg, const u8 *data, int len)
+ 	return vrr_icc(b, n);
+ }
+ 
++/* one mask write of one register (code, then a 2/3 command), as vrr_icc_write() */
++static int vrr_icc_mask(u8 code, u16 reg, u8 value, u8 mask)
++{
++	const u8 b[] = { code, 13, 0, 1, 0x02, 9, 0x03, 1, 1, reg >> 8, reg & 0xff, value, mask };
++
++	return vrr_icc(b, sizeof(b));
++}
++
+ /* the unmute the setup left to the follow block (same code as ps5_hdmi_set_video_mute) */
+ static void vrr_follow_unmute(void)
+ {
+@@ -2196,7 +2208,6 @@ static void setAudioConfigAdditional(int channels)
+ 
+ static void sceHdmiSetAudioConfigFlava3(int channels)
+ {
+-	guard(mutex)(&flava3_audio_lock);
+ 	flava3_surround = channels > 2;
+ 	setHdmiAudioConfigBasic(channels);
+ 	setAudioConfigAdditional(channels);
+@@ -2279,13 +2290,12 @@ static int configDpLinkTrainingVerde(bool vrr)
+ }
+ 
+ /*
+- * Test switch: the chip is set up for the most channels the TV or receiver advertises, not for
+- * what is playing; reports of silence in stereo, sound only in 7.1, and noise with Dolby Digital
+- * point there. 0 keeps that count.
++ * The channels the chip is set up for. -1: what is playing (FLAVA3), stereo on VERDE, where more
++ * has not been confirmed. 0, the most the sink advertises, gave silence in stereo on some.
+  */
+-static unsigned int audio_channels = 2;
+-module_param(audio_channels, uint, 0644);
+-MODULE_PARM_DESC(audio_channels, "PS5: audio channels the HDMI chip is set up for (default 2; 0 = the most the sink advertises, for 5.1/7.1 PCM)");
++static int audio_channels = -1;
++module_param(audio_channels, int, 0644);
++MODULE_PARM_DESC(audio_channels, "PS5: audio channels the HDMI chip is set up for (default -1: what is playing on FLAVA3, 2 on VERDE; 0 = the most the sink advertises; 2-8)");
+ 
+ /* of the last audio setup; the video setups send the InfoFrame too */
+ static int verde_channels = 2;
+@@ -2902,7 +2912,10 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_video_mute);
+ 
+ void ps5_hdmi_set_audio_config(int channels)
+ {
+-	if (audio_channels >= 2 && audio_channels <= 8)
++	guard(mutex)(&flava3_audio_lock);
++	if (audio_channels < 0)
++		channels = hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 ? stream_channels : 2;
++	else if (audio_channels >= 2 && audio_channels <= 8)
+ 		channels = audio_channels;
+ 	channels = clamp(channels, 2, 8);
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+@@ -2913,6 +2926,37 @@ void ps5_hdmi_set_audio_config(int channels)
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_audio_config);
+ 
++/*
++ * The count and allocation alone, for the running output, without the shared i2c_ctx: a mode set on
++ * another thread may be filling it.
++ */
++static int flava3_send_channels(void)
++{
++	if (audio_channels >= 0)
++		return 0;
++	return vrr_icc_mask(0x02, 0x70ae, stream_channels - 1, 0x07) ?:
++	       vrr_icc_mask(0x02, 0x7267, hdmi_channel_allocation(stream_channels), 0xff) ?:
++	       vrr_icc_write(0x02, 0x7204, (u8[]){ 0x10 }, 1);
++}
++
++/* From the HDA driver when a stream is prepared. */
++void ps5_hdmi_set_stream_channels(int channels)
++{
++	int ret;
++
++	guard(mutex)(&flava3_audio_lock);
++	channels = clamp(channels, 2, 8);
++	if (channels == stream_channels)
++		return;
++	stream_channels = channels;
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || audio_channels >= 0)
++		return;
++	flava3_surround = channels > 2;
++	ret = flava3_send_channels();
++	pr_info("hdmi: audio set up for %d channels (%d)\n", channels, ret);
++}
++EXPORT_SYMBOL_GPL(ps5_hdmi_set_stream_channels);
++
+ void ps5_hdmi_set_audio_mute(int mute)
+ {
+ 	i2c_init(4);
+@@ -2928,14 +2972,6 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_audio_mute);
+ /* Longer than the 3.2 s an HDCP failure takes to show after an output start (rmux's base driver: 5 s). */
+ #define HDCP_ABORT_MS	5000
+ 
+-/* one mask write of one register (code, then a 2/3 command), as vrr_icc_write() */
+-static int vrr_icc_mask(u8 code, u16 reg, u8 value, u8 mask)
+-{
+-	const u8 b[] = { code, 13, 0, 1, 0x02, 9, 0x03, 1, 1, reg >> 8, reg & 0xff, value, mask };
+-
+-	return vrr_icc(b, sizeof(b));
+-}
+-
+ /* FLAVA3 event 0x04 shortly after an output start: see flava3_hdcp. */
+ static void flava3_hdcp_failed(void)
+ {
+diff --git a/include/linux/ps5/hdmi.h b/include/linux/ps5/hdmi.h
+index cab1c8259..c889290d4 100644
+--- a/include/linux/ps5/hdmi.h
++++ b/include/linux/ps5/hdmi.h
+@@ -147,4 +147,6 @@
+ #define VERDE_REG_HF_VSIF		0x30e0
+ #define VERDE_REG_PACKET_TRIGGER	0x300a
+ 
++void ps5_hdmi_set_stream_channels(int channels);
++
+ #endif /* _LINUX_PS5_HDMI_H */
+diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
+index 8020178b6..c9e11d896 100644
+--- a/sound/hda/codecs/hdmi/hdmi.c
++++ b/sound/hda/codecs/hdmi/hdmi.c
+@@ -22,6 +22,9 @@
+ #include <linux/slab.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5/hdmi.h>
++#endif
+ #include <sound/core.h>
+ #include <sound/jack.h>
+ #include <sound/asoundef.h>
+@@ -570,6 +573,9 @@ void snd_hda_hdmi_setup_audio_infoframe(struct hda_codec *codec,
+ 
+ 	spec->ops.pin_setup_infoframe(codec, pin_nid, dev_id,
+ 				      ca, active_channels, eld->info.conn_type);
++#ifdef CONFIG_X86_PS5
++	ps5_hdmi_set_stream_channels(non_pcm ? 2 : active_channels);
++#endif
+ 
+ 	per_pin->non_pcm = non_pcm;
+ }

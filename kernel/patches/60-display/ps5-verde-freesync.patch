@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:54:39 +0100
+Subject: [PATCH] hdmi: VERDE: test option for VRR on FreeSync-only displays
+
+VERDE offers VRR only to a sink with HDMI VRR in its HDMI Forum block. A
+monitor with nothing but AMD's block (LG HDR 4K, 40-61 Hz) gets none, while
+FLAVA3 does offer it there.
+
+hdmi.verde_freesync=1 lifts that check. As such a display does not know the
+HDMI VRR packet, the SPD InfoFrame carries AMD's FreeSync one (supported,
+enabled and active, with the range) while VRR runs. Off by default, and
+without it every byte sent is the same as before. Not tried on a console.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index a63ee920a..8186121c7 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -1141,6 +1141,9 @@ static bool verde_vrr = true;
+ module_param(verde_vrr, bool, 0444);
+ MODULE_PARM_DESC(verde_vrr, "VERDE: HDMI VRR for sinks with HDMI VRR and a FreeSync range (default on)");
+ static bool sink_hf_vrr;			/* the sink's EDID has HDMI VRR (edid_hf_vrr()) */
++static bool verde_freesync;
++module_param(verde_freesync, bool, 0444);
++MODULE_PARM_DESC(verde_freesync, "VERDE: VRR for sinks with a FreeSync range but no HDMI VRR (test, default off)");
+ /* amdgpu's last ps5_hdmi_set_vrr_mode(), VERDE with verde_vrr */
+ static bool verde_vrr_want;
+ static bool verde_vrr_bad;			/* a VRR setup failed ... */
+@@ -1875,14 +1878,14 @@ static bool verde_vrr_failed_now(void)
+ 
+ /*
+  * Why VRR is not offered for this display even though the chip can: 0 nothing, 1 no HDMI VRR in the
+- * EDID (the official sink_hf_vrr rule), 2 a VRR setup failed for it. FLAVA3 and VERDE without
+- * verde_vrr: always 0.
++ * EDID (the official sink_hf_vrr rule, unless hdmi.verde_freesync), 2 a VRR setup failed for it.
++ * FLAVA3 and VERDE without verde_vrr: always 0.
+  */
+ int ps5_hdmi_vrr_block(void)
+ {
+ 	if (!ps5_hdmi_verde_vrr())
+ 		return 0;
+-	if (!READ_ONCE(sink_hf_vrr))
++	if (!READ_ONCE(sink_hf_vrr) && !verde_freesync)
+ 		return 1;
+ 	return verde_vrr_failed_now() ? 2 : 0;
+ }
+@@ -2475,6 +2478,23 @@ static const u8 verde_spd[28] = {
+ 	[27] = 0x08,
+ };
+ 
++/* The SPD InfoFrame: Sony's, or AMD's FreeSync one while VRR runs on a sink without HDMI VRR. */
++static void verde_queue_spd(bool vrr)
++{
++	u8 spd[sizeof(verde_spd)] = { 0x01, 0x08, 0x00, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x07 };
++	const char *src;
++	int lo, hi;
++
++	if (!vrr || READ_ONCE(sink_hf_vrr) || verde_vrr_range(&lo, &hi, &src)) {
++		i2c_write_data(0x31d0, (u8 *)verde_spd, sizeof(verde_spd));
++		return;
++	}
++	spd[9] = lo;
++	spd[10] = hi;
++	spd[2] = -(HDMI_INFOFRAME_TYPE_SPD + spd[0] + spd[1] + spd[3] + spd[8] + lo + hi);
++	i2c_write_data(0x31d0, spd, sizeof(spd));
++}
++
+ /* VRR registers of the TMDS setup (frl false, refresh from the mode) and of the FRL packet sequence (frl true). */
+ static void queueVerdeVrr(unsigned int refresh, bool frl)
+ {
+@@ -2522,7 +2542,7 @@ static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, uns
+ 	i2c_init(0);
+ 	i2c_begin_block();
+ 	i2c_write_data(0x3058, avi, sizeof(avi));
+-	i2c_write_data(0x31d0, (u8 *)verde_spd, sizeof(verde_spd));
++	verde_queue_spd(vrr);
+ 	i2c_end_block();
+ 	i2c_begin_block();
+ 	i2c_write_data(0x3033, depth, sizeof(depth));
+@@ -2610,7 +2630,7 @@ static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 ran
+ 	i2c_init(0);
+ 	i2c_begin_block();
+ 	i2c_write_data(0x3058, avi, sizeof(avi));
+-	i2c_write_data(0x31d0, (u8 *)verde_spd, sizeof(verde_spd));
++	verde_queue_spd(vrr);
+ 	i2c_end_block();
+ 	i2c_begin_block();
+ 	i2c_write_data(0x3033, depth, sizeof(depth));
