@@ -97,3 +97,6 @@
 30-salina/ps5-icc-result.patch                         # ICC requests fail on a non-zero result; every client but HDMI on the shared helper; USB-C busy resend (WP-P4F)
 20-platform/ps5-ras-umc.patch                          # corrected memory-controller machine checks at info level; ps5.ras=0 off (DEC-RAS)
 60-display/ps5-hdmi-registers.patch                    # <linux/ps5/hdmi.h>: the HDMI bridge programs and registers decoded from GameOS, no code change (DEC-HDMI)
+40-mp1/ps5-mp1-gfx-clock.patch                         # GFX clock readings apart from the clock policy: a bad sample is no fault, sample age, requested against measured (WP-T2B, CLK-02)
+40-mp1/ps5-umc-clock.patch                             # measured memory clock from the running UMC counter as amdgpu freq2_input; ps5_umc.enable=0 off (WP-CAL, CLK-03)
+50-gpu/ps5-gpu-busy.patch                              # gpu_busy_percent from the ring accounting the clock governor uses: compute work counts too (WP-CAL, TEL-05)

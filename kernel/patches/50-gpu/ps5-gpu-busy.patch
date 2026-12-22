@@ -1,0 +1,109 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 02:29:12 +0000
+Subject: [PATCH] PS5: gpu_busy_percent counts compute work too
+
+On Oberon gpu_busy_percent summed the graphics engine's fdinfo time of
+the open files. Compute-only load read 0% at full load: a compute job
+of 98% true share showed 0, while graphics jobs were within a point
+(cal-r01).
+
+Use the ring accounting the GPU clock governor already runs on: the
+share of the last half second in which a graphics or compute ring had
+work. It covers ROCm user queues, holds no DRM file lock, and gives
+every reader the same window. The helper in amdgpu_fdinfo.c has no
+other user and goes.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_fdinfo.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_fdinfo.c
+index 23eb2286e..c2b9f13da 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_fdinfo.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_fdinfo.c
+@@ -127,31 +127,3 @@ void amdgpu_show_fdinfo(struct drm_printer *p, struct drm_file *file)
+ 			   ktime_to_ns(usage[hw_ip]));
+ 	}
+ }
+-
+-#ifdef CONFIG_X86_PS5
+-ktime_t amdgpu_ps5_get_gfx_busy_ns(struct pci_dev *pdev)
+-{
+-	struct drm_device *ddev = pci_get_drvdata(pdev);
+-	struct drm_file *file;
+-	ktime_t total = 0;
+-
+-	if (!ddev)
+-		return 0;
+-
+-	mutex_lock(&ddev->filelist_mutex);
+-	list_for_each_entry(file, &ddev->filelist, lhead) {
+-		struct amdgpu_fpriv *fpriv = file->driver_priv;
+-		ktime_t usage[AMDGPU_HW_IP_NUM] = { 0 };
+-
+-		if (!fpriv)
+-			continue;
+-
+-		amdgpu_ctx_mgr_usage(&fpriv->ctx_mgr, usage);
+-		total = ktime_add(total, usage[AMDGPU_HW_IP_GFX]);
+-	}
+-	mutex_unlock(&ddev->filelist_mutex);
+-
+-	return total;
+-}
+-EXPORT_SYMBOL_GPL(amdgpu_ps5_get_gfx_busy_ns);
+-#endif
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index d9edebca2..5ff7bfd83 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -664,37 +664,14 @@ void dm_ps5_underflow_work_func(struct work_struct *work)
+ 
+ /*
+  * amdgpu reads GPU load from the SMU, which belongs to Sony's firmware here: overlays showed 0 %.
+- * Use the GFX busy time instead, at most every 500 ms.
++ * Use the time the graphics and compute rings had work instead, over the last half second.
+  */
+-static DEFINE_MUTEX(ps5_busy_lock);
+-static ktime_t ps5_busy_last_t;
+-static u64 ps5_busy_last_ns;
+-static int ps5_busy_pct;
+-
+ static ssize_t ps5_gpu_busy_percent_show(struct device *d, struct device_attribute *attr,
+ 					 char *buf)
+ {
+-	ktime_t now = ktime_get();
+-	int pct;
+-
+-	mutex_lock(&ps5_busy_lock);
+-	if (!ps5_busy_last_t || ktime_ms_delta(now, ps5_busy_last_t) >= 500) {
+-		/* GFX busy time from amdgpu's fdinfo accounting */
+-		u64 busy = ktime_to_ns(amdgpu_ps5_get_gfx_busy_ns(to_pci_dev(d)));
+-
+-		if (ps5_busy_last_t) {
+-			s64 dt = ktime_to_ns(ktime_sub(now, ps5_busy_last_t));
+-			u64 db = busy > ps5_busy_last_ns ? busy - ps5_busy_last_ns : 0;
+-
+-			ps5_busy_pct = dt > 0 ? (int)min_t(u64, div64_u64(db * 100, dt), 100) : 0;
+-		}
+-		ps5_busy_last_t = now;
+-		ps5_busy_last_ns = busy;
+-	}
+-	pct = ps5_busy_pct;
+-	mutex_unlock(&ps5_busy_lock);
++	struct amdgpu_device *adev = drm_to_adev(dev_get_drvdata(d));
+ 
+-	return sysfs_emit(buf, "%d\n", pct);
++	return sysfs_emit(buf, "%u\n", amdgpu_fence_ps5_busy_percent(adev));
+ }
+ static struct device_attribute ps5_dev_attr_gpu_busy =
+ 	__ATTR(gpu_busy_percent, 0444, ps5_gpu_busy_percent_show, NULL);
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 261780624..8e8a33fac 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -117,8 +117,6 @@ void ps5_hdmi_set_hotplug_handler(void (*handler)(void *data), void *data);
+ void ps5_hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *msg),
+ 			      void *data);
+ 
+-ktime_t amdgpu_ps5_get_gfx_busy_ns(struct pci_dev *pdev);
+-
+ u64 ps5_svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3);
+ 
+ int ps5_fan_read_pwm_cached(long *value);

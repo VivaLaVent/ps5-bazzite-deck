@@ -350,7 +350,7 @@ def collect(root=P('/'), model='unknown', gameos='unknown', provenance=None):
     result['mp1']={'status':policy['status'],'fields':{}}
     for line in policy.get('value','').splitlines():
         k,sep,v=line.partition(' ')
-        if sep and k in {'telemetry_smu_version','telemetry_driver_if','telemetry_owned','telemetry_uncertain','telemetry_cached_gfx_clock_valid','telemetry_cached_gfx_clock_mhz','telemetry_cached_gfx_clock_remaining_ms'} and re.fullmatch(r'0x[0-9a-fA-F]+|\d+',v):result['mp1']['fields'][k]=v
+        if sep and k in {'telemetry_smu_version','telemetry_driver_if','telemetry_owned','telemetry_uncertain','telemetry_cached_gfx_clock_valid','telemetry_cached_gfx_clock_mhz','gpu_requested_mhz','gfx_clock_last_mhz','gfx_clock_last_age_ms','gfx_clock_samples','gfx_clock_busy_hits','gfx_clock_busy_misses','gfx_clock_rejected','gfx_clock_out_of_range','gfx_clock_last_out_of_range_mhz','gfx_clock_blocked'} and re.fullmatch(r'0x[0-9a-fA-F]+|\d+',v):result['mp1']['fields'][k]=v
     result['mp1']['note']='Only acknowledged existing reporting identity where exported; absent is not unsupported. Pro identity not inferred; no new firmware query.'
     # No marketing model inferred from PCI alone. Distinguish family candidates.
     families={'0x13fb':'oberon-13fb','0x13fc':'oberon-13fc','0x13db':'oberon-13db','0x13da':'viola-13da','0x13dc':'viola-13dc'}
@@ -656,6 +656,45 @@ if [ -n "$RAILS" ]; then
     echo "  Firmware maximum candidates: explicit root-only diagnostic available; not sampled by ps5-report"
   else echo "  Firmware maximum candidates: not exposed"; fi
 else echo "  Electrical provider: unavailable (see admission above)"; fi
+# The measured GPU clock (freq1_input), beside what Linux asked the SMU for. In boost the SMU picks the clock itself.
+GCLK=; for h in /sys/class/hwmon/hwmon*; do [ "$(cat "$h/name" 2>/dev/null)" = amdgpu ] && GCLK=$h/freq1_input && break; done
+if [ ! -e "$GCLK" ]; then echo "  GPU clock: no measured value exposed"
+elif HZ=$(timeout 2 cat "$GCLK" 2>/dev/null) && [[ "$HZ" =~ ^[0-9]+$ ]]; then echo "  GPU clock: $((HZ / 1000000)) MHz, as the SMU reports it"
+else echo "  GPU clock: no reading right now"; fi
+sudo -n cat /sys/kernel/debug/ps5_mp1/clock_policy 2>/dev/null | awk '
+  {v[$1]=$2}
+  END {
+    if (!("gpu_requested_mhz" in v)) exit
+    if (v["owner"] == "boost") print "    boost: the SMU sets the clock, Linux requests none"
+    else print "    requested by Linux: " (v["gpu_requested_mhz"] ? v["gpu_requested_mhz"] " MHz" : "nothing accepted yet")
+    if ("gfx_clock_last_mhz" in v) print "    last sample: " v["gfx_clock_last_mhz"] " MHz, " v["gfx_clock_last_age_ms"] " ms old"
+    print "    samples " v["gfx_clock_samples"] ", refused " v["gfx_clock_rejected"] ", out of range " v["gfx_clock_out_of_range"] ", busy with no recent sample " v["gfx_clock_busy_misses"]
+    if (v["gfx_clock_out_of_range"]) print "    last out-of-range value: " v["gfx_clock_last_out_of_range_mhz"] " MHz"
+    if (v["gfx_clock_blocked"]) print "    readings stopped: the SMU mailbox failed"
+  }'
+MCLK=${GCLK%freq1_input}freq2_input
+if [ ! -e "$MCLK" ]; then echo "  Memory clock: no measured value exposed"
+elif HZ=$(timeout 2 cat "$MCLK" 2>/dev/null) && [[ "$HZ" =~ ^[0-9]+$ ]]; then echo "  Memory clock: $((HZ / 1000000)) MHz, measured (1750 nominal)"
+else echo "  Memory clock: no reading (counter not running)"; fi
+# What the memory controllers moved in one second: two counters per channel, 32 bytes a count (PS5_UMC_PERFMON_EVENT_* in
+# <linux/ps5/soc.h>). A channel can't reach 2^32 counts in that time, so the low words are enough.
+umc_traffic() {
+  local regs=/sys/kernel/debug/ps5_umc/registers a b i n=0 rd=0 wr=0 x y
+  mapfile -t a < <(sudo -n cat $regs 2>/dev/null); sleep 1; mapfile -t b < <(sudo -n cat $regs 2>/dev/null)
+  for i in "${!a[@]}"; do
+    read -ra x <<< "${a[i]}"; read -ra y <<< "${b[i]}"
+    [ "${x[*]:3:3}" = "82000000 80000126 80000226" ] && [ "${y[*]:0:2}" = "${x[*]:0:2}" ] || continue
+    [[ "${x[13]}${x[15]}${y[13]}${y[15]}" =~ ^[0-9a-f]+$ ]] && (( y[2] > x[2] )) || continue
+    # counts x 32 bytes / ns = GB/s; in MB/s to stay in whole numbers
+    rd=$((rd + ((0x${y[13]} - 0x${x[13]}) & 0xffffffff) * 32000 / (y[2] - x[2])))
+    wr=$((wr + ((0x${y[15]} - 0x${x[15]}) & 0xffffffff) * 32000 / (y[2] - x[2])))
+    n=$((n + 1))
+  done
+  if [ $n = 0 ]; then echo "  Memory traffic: no reading"
+  else printf '  Memory traffic: %d.%d GB/s read, %d.%d GB/s written, over 1 s on %d channels (about 446 GB/s at most in all)\n' \
+    $((rd / 1000)) $((rd % 1000 / 100)) $((wr / 1000)) $((wr % 1000 / 100)) $n; fi
+}
+[ -e "$MCLK" ] && umc_traffic
 if [ -n "$FH" ]; then
   PWM=$(timeout 2 cat "$FH/pwm1" 2>/dev/null)
   if [[ "$PWM" =~ ^[0-9]{1,3}$ ]] && (( 10#$PWM <= 255 )); then
