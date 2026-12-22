@@ -15,7 +15,7 @@ sees the link up. Only with more than two channels: stereo is unchanged.
 That the late setup is the cause is a deduction, not tried on a console.
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index c46983a40..e90cc1208 100755
+index c46983a40..1debf3004 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -1227,6 +1227,31 @@ static int hdmi_reg_read(u16 reg, u8 *val)
@@ -25,7 +25,7 @@ index c46983a40..e90cc1208 100755
 +/*
 + * FLAVA3's last audio setup, as sent. Over FRL the link is up only seconds after it, and the chip
 + * latches an InfoFrame only with a running output, so 5.1 and 7.1 stayed stereo at 4K120: the check
-+ * sends the same programs again once the link is up. No shared i2c_ctx there: it runs from a work item.
++ * sends the same programs again once the link is up, without the shared i2c_ctx.
 + */
 +static struct {
 +	u8 buf[ICC_MSG_MAX_SIZE];
