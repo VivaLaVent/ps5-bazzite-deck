@@ -115,3 +115,4 @@
 60-display/ps5-flava3-frl-audio.patch                   # FLAVA3: 5.1 and 7.1 LPCM at 4K120, the audio setup again once the FRL link is up
 60-display/ps5-stale-cursor.patch                       # the desktop's cursor no longer stays on as a coloured block in Game Mode (#201)
 60-display/ps5-flava3-vrr-after-link.patch              # hdmi.vrr_after_link=1: VRR at 4K120 once the FRL link is up, a test switch (#147)
+30-salina/ps5-salina-poll-models.patch                  # the Salina xHCI poller stays on, except on the original PS5: Bluetooth on the Pro

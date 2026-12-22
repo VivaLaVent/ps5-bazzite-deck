@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:10:31 +0100
+Subject: [PATCH] ps5: salina xhci: keep the 1 ms poller on all but the
+ original PS5
+
+v3.5.17 stopped polling the Salina xHCI's event ring beside its MSI. That
+the MSI carries everything was seen on an original console. A Pro has no
+Bluetooth in v3.5.17 (sargntpi), and the Bluetooth module is on this
+controller.
+
+Make salina_poll automatic: off on the original PS5, on elsewhere, as it
+was up to v3.5.16. 0 and 1 set it by hand. Y and N are no longer accepted.
+
+diff --git a/Documentation/ABI/testing/sysfs-module-ps5 b/Documentation/ABI/testing/sysfs-module-ps5
+index cfa052af6..c99ee099d 100644
+--- a/Documentation/ABI/testing/sysfs-module-ps5
++++ b/Documentation/ABI/testing/sysfs-module-ps5
+@@ -27,9 +27,9 @@ Description:
+ 		xhci_pci.ps5_ariel_lpm
+ 		  N turns Ariel USB3 link power management off.
+ 		xhci_hcd.salina_poll
+-		  Y also polls the Salina xHCI event ring every 1 ms beside
+-		  its MSI, the old behaviour, as a fallback. Default N: the
+-		  MSI alone, as under GameOS.
++		  1 also polls the Salina xHCI event ring every 1 ms beside
++		  its MSI, 0 leaves it to the MSI alone, as under GameOS.
++		  Default -1: 0 on the original PS5, 1 on the others.
+ 		btusb.ps5_tx_ep (0644)
+ 		  MediaTek Bluetooth bulk OUT endpoint (default 0x02).
+ 
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index a08ad70dc..a6094919f 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -28,6 +28,7 @@
+ 
+ #include <linux/ps5.h>
+ #include <linux/ps5/bootparam.h>
++#include <linux/ps5/model.h>
+ #include <linux/ps5/salina.h>
+ 
+ #define SALINA_XHCI_BAR_SIZE 0x140000
+@@ -49,10 +50,18 @@ static struct salina_xhci_dev salina_xhci;
+  * kept as a fallback: salina_poll=1 runs it beside the MSI, and the
+  * controller's debugfs directory (usb/xhci/<bdf>/ps5_salina_poller) then
+  * counts how often a poll found events the interrupt had not handled yet.
++ *
++ * That was seen on the original PS5 only. On a Pro, Bluetooth was gone in the
++ * first release without the poller, so other models keep it.
+  */
+-static bool salina_poll_enabled;
+-module_param_named(salina_poll, salina_poll_enabled, bool, 0444);
+-MODULE_PARM_DESC(salina_poll, "Also poll the PS5 Salina xHCI event ring every 1 ms (fallback; default: MSI only)");
++static int salina_poll_mode = -1;
++module_param_named(salina_poll, salina_poll_mode, int, 0444);
++MODULE_PARM_DESC(salina_poll, "Also poll the PS5 Salina xHCI event ring every 1 ms (1 on, 0 off; default -1: on, except on the original PS5)");
++
++static bool salina_poll_enabled(void)
++{
++	return salina_poll_mode < 0 ? ps5_model() != PS5_MODEL_ORIGINAL : salina_poll_mode;
++}
+ 
+ struct salina_xhci_poller {
+ 	struct xhci_hcd *xhci;
+@@ -592,7 +601,7 @@ static void salina_xhci_poll_fn(struct work_struct *w)
+ static int salina_poller_show(struct seq_file *m, void *unused)
+ {
+ 	seq_printf(m, "enabled: %d\nrunning: %d\npolls: %lld\nfound: %lld\n",
+-		   salina_poll_enabled, READ_ONCE(salina_poll.running),
++		   salina_poll_enabled(), READ_ONCE(salina_poll.running),
+ 		   atomic64_read(&salina_poll.polls),
+ 		   atomic64_read(&salina_poll.found));
+ 	return 0;
+@@ -619,7 +628,7 @@ void salina_start_xhci_poller(struct xhci_hcd *xhci)
+ {
+ 	salina_poller_debugfs_init(xhci);
+ 
+-	if (!salina_poll_enabled)
++	if (!salina_poll_enabled())
+ 		return;
+ 
+ 	if (READ_ONCE(salina_poll.running))
