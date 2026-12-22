@@ -1,0 +1,106 @@
+From 20744a16cf71f9c12c0a132ee40611d254efbe54 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:27:52 +0100
+Subject: [PATCH] hdmi: FLAVA3: pick the HDCP mode by the SMU firmware
+
+Original PS5s on system software 4.03 and 4.50 stay black after the logo
+with mode 3, the default since v3.4.3: six consoles in #189. The five that
+tried mode 2 have a picture with it. The chip accepts mode 3 and announces no failure, so the
+driver has nothing to react to. The SMU firmware tells these consoles
+apart: 0x00335900 on 4.50, 0x00335a00 on the newer ones that work with 3.
+
+Use 2 below 0x00335a00 and 3 otherwise, or when the version is unknown (the
+Pro). If the display fails HDCP with mode 2, flava3_hdcp_failed() stops it
+and unmutes, as before. hdmi.flava3_hdcp= still sets any mode by hand.
+
+Record the SMU version as soon as MP1 answers, not only once telemetry has
+started.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 4492aed41..a359c26e2 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -20,6 +20,7 @@
+ #include <linux/mutex.h>
+ #include <linux/ps5.h>
+ #include <linux/ps5/hdmi.h>
++#include <linux/ps5/model.h>
+ #include <drm/drm_edid.h>
+ #include <linux/unaligned.h>
+ #include <linux/console.h>
+@@ -575,14 +576,32 @@ static void verde_send_hdcp_mode(void)
+  * mode change after boot ended in a black screen (#97). As rmux's base driver does: HDCP off before
+  * each start, and if it fails all the same, stopped and the output unmuted (flava3_hdcp_failed()).
+  * -1 sends nothing and recovers nothing.
++ *
++ * On the original PS5 with old system software the picture stays black with
++ * mode 3 and comes up with 2 (#189: 4.03 and 4.50, SMU firmware 0x00335900 on
++ * 4.50). Newer system software has 0x00335a00. -2 picks the mode by that.
+  */
+-static int flava3_hdcp = 3;
++#define FLAVA3_HDCP_AUTO	(-2)
++#define SMU_FLAVA3_HDCP_OFF	0x00335a00	/* first known to show a picture with mode 3 */
++
++static int flava3_hdcp = FLAVA3_HDCP_AUTO;
+ module_param(flava3_hdcp, int, 0644);
+-MODULE_PARM_DESC(flava3_hdcp, "FLAVA3: HDCP mode sent before each HDMI output start, 0 to 3 as the official hdcp_mode (default 3: off, HDCP 2.2 bit set; -1: none, and no unmute after an HDCP failure)");
++MODULE_PARM_DESC(flava3_hdcp, "FLAVA3: HDCP mode sent before each HDMI output start, 0 to 3 as the official hdcp_mode (default -2: 2 on old system software, else 3, off with the HDCP 2.2 bit set; -1: none, and no unmute after an HDCP failure)");
+ 
+-static void flava3_send_hdcp_mode(void)
++static int flava3_hdcp_mode(void)
+ {
+ 	int mode = READ_ONCE(flava3_hdcp);
++	u32 smu;
++
++	if (mode != FLAVA3_HDCP_AUTO)
++		return mode;
++	smu = READ_ONCE(ps5_identity()->smu_version);
++	return smu && smu < SMU_FLAVA3_HDCP_OFF ? 2 : 3;
++}
++
++static void flava3_send_hdcp_mode(void)
++{
++	int mode = flava3_hdcp_mode();
+ 	int ret;
+ 
+ 	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || mode < 0 || mode > 3)
+@@ -593,6 +612,9 @@ static void flava3_send_hdcp_mode(void)
+ 	ret = i2c_exec();
+ 	if (ret)
+ 		pr_warn("flava3: HDCP mode %d not sent: %d\n", mode, ret);
++	else
++		pr_info_once("flava3: HDCP mode %d (SMU firmware 0x%08x)\n", mode,
++			     READ_ONCE(ps5_identity()->smu_version));
+ }
+ 
+ static void i2c_cmd_5_3(u8 unk)
+@@ -2797,7 +2819,7 @@ static void flava3_hdcp_failed(void)
+ 	bool follow = READ_ONCE(vrr_follow_pending);
+ 	int ret, video = 0, audio;
+ 
+-	if (READ_ONCE(flava3_hdcp) < 0 || !started || ms >= HDCP_ABORT_MS)
++	if (flava3_hdcp_mode() < 0 || !started || ms >= HDCP_ABORT_MS)
+ 		return;
+ 	ret = stopHdcpHw();
+ 	/* not through the shared i2c_ctx: a mode set on another thread may be filling it */
+diff --git a/drivers/ps5/mp1/telemetry.c b/drivers/ps5/mp1/telemetry.c
+index d4b7d7179..71358d8f3 100644
+--- a/drivers/ps5/mp1/telemetry.c
++++ b/drivers/ps5/mp1/telemetry.c
+@@ -920,6 +920,8 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 		return ret;
+ 	}
+ 	version = msg.resp_val;
++	/* Known even if the telemetry does not start: the HDMI driver uses it. */
++	ps5_identity_set_smu_version(version);
+ 	if (mode == TELEMETRY_RESTART_NONE)
+ 		pr_info("Oberon telemetry: profile-candidate smu=0x%08x\n", version);
+ 	if (mode != TELEMETRY_RESTART_NONE && version != telemetry_smu_version) {
+@@ -992,7 +994,6 @@ static int telemetry_start(enum telemetry_restart_mode mode)
+ 	mp1_df_invalidate_locked();
+ 	mp1_gfx_clock_invalidate_locked();
+ 	telemetry_smu_version = version;
+-	ps5_identity_set_smu_version(version);
+ 	telemetry_driver_if = MP1_DRIVER_IF_TELEMETRY; /* checked above */
+ 	telemetry_owned = true;
+ 	pr_info("Oberon telemetry: reporting %s acknowledged\n",

@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:33:27 +0100
+Subject: [PATCH] hdmi: VERDE: send the real channel count in the audio
+ InfoFrame
+
+The three places that write VERDE's audio InfoFrame send fixed bytes that say
+two channels, front left and right, and the audio setup ignores its channels
+argument. hdmi.audio_channels therefore never told the display about 5.1 or
+7.1 (#132).
+
+Fill in the channel count, the channel allocation (the table FLAVA3 uses) and
+the checksum. With two channels, the default, the bytes are the same as
+before. Not tried on a console; the bridge may need more than the InfoFrame.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 9c0c86b91..c46983a40 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -2088,18 +2088,18 @@ static void setHdmiAudioConfigBasic(int channels)
+ 	i2c_exec();
+ }
+ 
++/* CTA-861 channel allocation of the audio InfoFrame */
++static u8 hdmi_channel_allocation(int channels)
++{
++	static const u8 ca[] = { 0x00, 0x00, 0x00, 0x02, 0x03, 0x09, 0x0b, 0x11, 0x13 };
++
++	return ca[channels];
++}
++
+ static void setAudioConfigAdditional(int channels)
+ {
+-	u8 val = 0x00;
++	u8 val = hdmi_channel_allocation(channels);
+ 
+-	switch (channels) {
+-	case 3: val = 0x02; break;
+-	case 4: val = 0x03; break;
+-	case 5: val = 0x09; break;
+-	case 6: val = 0x0b; break;
+-	case 7: val = 0x11; break;
+-	case 8: val = 0x13; break;
+-	}
+ 	i2c_init(2);
+ 	i2c_mask(0x70b0, 0x00, 0xff);
+ 	i2c_mask(0x70b1, 0x79, 0xff);
+@@ -2205,6 +2205,28 @@ static int configDpLinkTrainingVerde(bool vrr)
+ 	return i2c_exec();
+ }
+ 
++/*
++ * Test switch: the chip is set up for the most channels the TV or receiver advertises, not for
++ * what is playing; reports of silence in stereo, sound only in 7.1, and noise with Dolby Digital
++ * point there. 0 keeps that count.
++ */
++static unsigned int audio_channels = 2;
++module_param(audio_channels, uint, 0644);
++MODULE_PARM_DESC(audio_channels, "PS5: audio channels the HDMI chip is set up for (default 2; 0 = the most the sink advertises, for 5.1/7.1 PCM)");
++
++/* of the last audio setup; the video setups send the InfoFrame too */
++static int verde_channels = 2;
++
++/* Audio InfoFrame: version, length, checksum, channel count, two unused, channel allocation */
++static void verde_queue_audio_infoframe(void)
++{
++	u8 frame[8] = { 0x01, 0x0a, 0x00, verde_channels - 1, 0x00, 0x00,
++			hdmi_channel_allocation(verde_channels), 0x00 };
++
++	frame[2] = -(HDMI_INFOFRAME_TYPE_AUDIO + frame[0] + frame[1] + frame[3] + frame[6]);
++	i2c_write_data(0x307a, frame, sizeof(frame));
++}
++
+ /* the audio clock block of the TMDS setup and of the FRL output sequence, queued into the running message */
+ static void queueVerdeAudio(void)
+ {
+@@ -2434,7 +2456,7 @@ static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, uns
+ 	i2c_end_block();
+ 	i2c_begin_block();
+ 	i2c_write_data(0x3033, depth, sizeof(depth));
+-	i2c_write_data(0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
++	verde_queue_audio_infoframe();
+ 	if (vrr)
+ 		queueVerdeVrr(min(drm_mode_vrefresh(mode), 255), false);
+ 	i2c_write_data(0x3000, packets, sizeof(packets));
+@@ -2522,7 +2544,7 @@ static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 ran
+ 	i2c_end_block();
+ 	i2c_begin_block();
+ 	i2c_write_data(0x3033, depth, sizeof(depth));
+-	i2c_write_data(0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
++	verde_queue_audio_infoframe();
+ 	if (vrr)
+ 		queueVerdeVrr(0, true);
+ 	i2c_write_data(0x3000, packets, sizeof(packets));
+@@ -2678,6 +2700,7 @@ static void setHdmiVideoConfigVerde(const struct drm_display_mode *mode, unsigne
+ 
+ static void setAudioConfigForVerde(int channels)
+ {
++	verde_channels = channels;
+ 	i2c_init(2);
+ 	i2c_waitclear(0x102, 0x80);
+ 	i2c_cmd_2_1(0xf1, 0x01);
+@@ -2698,7 +2721,7 @@ static void setAudioConfigForVerde(int channels)
+ 	i2c_waitclear(0x108, 0x10);
+ 	i2c_mask(0x108, 0x10, 0x10);
+ 	i2c_waitclear(0x108, 0x10);
+-	i2c_write_data(0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
++	verde_queue_audio_infoframe();
+ 	i2c_mask(0x3000, 0x40, 0xc0);
+ 	i2c_mask(0x3005, 0x80, 0xc0);
+ 	i2c_cmd_2_1(0x300a, 0x01);
+@@ -2787,19 +2810,11 @@ void ps5_hdmi_set_video_mute(int mute)
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_video_mute);
+ 
+-/*
+- * Test switch: the chip is set up for the most channels the TV or receiver advertises, not for
+- * what is playing; reports of silence in stereo, sound only in 7.1, and noise with Dolby Digital
+- * point there. 0 keeps that count.
+- */
+-static unsigned int audio_channels = 2;
+-module_param(audio_channels, uint, 0644);
+-MODULE_PARM_DESC(audio_channels, "PS5: audio channels the HDMI chip is set up for (default 2; 0 = the most the sink advertises, for 5.1/7.1 PCM)");
+-
+ void ps5_hdmi_set_audio_config(int channels)
+ {
+ 	if (audio_channels >= 2 && audio_channels <= 8)
+ 		channels = audio_channels;
++	channels = clamp(channels, 2, 8);
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+ 		sceHdmiSetAudioConfigFlava3(channels);
+ 	} else {

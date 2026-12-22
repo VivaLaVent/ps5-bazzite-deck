@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:36:51 +0100
+Subject: [PATCH] hdmi: FLAVA3: set the audio channels again once the 4K120
+ link is up
+
+With hdmi.audio_channels above 2, 5.1 works at 1440p120 and 2160p60 but
+stays stereo at 2160p120 (dirtymisfit, v3.5.4 and v3.5.6). The audio setup
+runs right after the video setup. Over TMDS there is an output by then; over
+FRL the link comes up seconds later, and the chip only latches InfoFrames
+with a running output (the official driver waits for the link first).
+
+Keep the two audio programs as sent and send them again when the link check
+sees the link up. Only with more than two channels: stereo is unchanged.
+That the late setup is the cause is a deduction, not tried on a console.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index c46983a40..1debf3004 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -1227,6 +1227,31 @@ static int hdmi_reg_read(u16 reg, u8 *val)
+ 	return ret;
+ }
+ 
++/*
++ * FLAVA3's last audio setup, as sent. Over FRL the link is up only seconds after it, and the chip
++ * latches an InfoFrame only with a running output, so 5.1 and 7.1 stayed stereo at 4K120: the check
++ * sends the same programs again once the link is up, without the shared i2c_ctx.
++ */
++static struct {
++	u8 buf[ICC_MSG_MAX_SIZE];
++	int len;
++} flava3_audio[2];
++static bool flava3_surround;
++static DEFINE_MUTEX(flava3_audio_lock);
++static int vrr_icc(const u8 *body, int n);
++
++static void flava3_audio_again(void)
++{
++	int i, ret = 0;
++
++	guard(mutex)(&flava3_audio_lock);
++	if (!flava3_surround)
++		return;
++	for (i = 0; i < ARRAY_SIZE(flava3_audio) && !ret; i++)
++		ret = vrr_icc(flava3_audio[i].buf, flava3_audio[i].len);
++	pr_info("hdmi: audio channels set again after the 4K120 link came up (%d)\n", ret);
++}
++
+ static void frl_check_fn(struct work_struct *work)
+ {
+ 	int seq = atomic_read(&frl_check_seq), i;
+@@ -1238,6 +1263,7 @@ static void frl_check_fn(struct work_struct *work)
+ 			return;		/* a new setup started */
+ 		if (!hdmi_reg_read(0x7019, &v) && (v & 0x40)) {
+ 			pr_info("hdmi: 4K120 link up (0x7019=%02x)\n", v);
++			flava3_audio_again();
+ 			return;
+ 		}
+ 		msleep(250);
+@@ -2064,6 +2090,13 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
+ 	bt2020_enabled = bt2020;
+ }
+ 
++static void flava3_audio_exec(int n)
++{
++	i2c_exec();
++	flava3_audio[n].len = i2c_ctx.msg_hdr->length;
++	memcpy(flava3_audio[n].buf, i2c_ctx.msg_buf, flava3_audio[n].len);
++}
++
+ static void setHdmiAudioConfigBasic(int channels)
+ {
+ 	i2c_init(2);
+@@ -2085,7 +2118,7 @@ static void setHdmiAudioConfigBasic(int channels)
+ 	i2c_mask(0x70ac, 0x01, 0x21);
+ 	i2c_mask(0x70ab, 0x81, 0x89);
+ 	i2c_mask(0x70a9, 0x08, 0x08);
+-	i2c_exec();
++	flava3_audio_exec(0);
+ }
+ 
+ /* CTA-861 channel allocation of the audio InfoFrame */
+@@ -2120,11 +2153,13 @@ static void setAudioConfigAdditional(int channels)
+ 	i2c_mask(0x7203, 0x10, 0x10);
+ 	i2c_delay(30);
+ 	i2c_write(0x70a8, 0xc0);
+-	i2c_exec();
++	flava3_audio_exec(1);
+ }
+ 
+ static void sceHdmiSetAudioConfigFlava3(int channels)
+ {
++	guard(mutex)(&flava3_audio_lock);
++	flava3_surround = channels > 2;
+ 	setHdmiAudioConfigBasic(channels);
+ 	setAudioConfigAdditional(channels);
+ }
