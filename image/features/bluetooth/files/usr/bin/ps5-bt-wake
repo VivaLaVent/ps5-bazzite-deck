@@ -1,26 +1,20 @@
 #!/bin/bash
-# After a wake: a controller that reconnected while Linux was still waking up can stay connected without its input
-# channels (BlueZ: "Refusing input device connect: Operation already in progress"). Connect them; if that doesn't
-# help, disconnect the controller, so that the next press of PS brings it back.
+# After a wake: disconnects a DualSense that is connected but sends nothing, so that the next press of PS brings it back.
 set -u
-dead() {
-    local m
-    for m in $(timeout 5 bluetoothctl devices Connected 2>/dev/null | cut -d' ' -f2); do
-        timeout 5 bluetoothctl info "$m" 2>/dev/null | grep -q 'Icon: input-gaming' || continue
-        cat "${PS5_ROOT:-}"/sys/class/input/input*/uniq 2>/dev/null | grep -qixF "$m" || echo "$m"
-    done
-}
-declare -A seen
-for _ in $(seq 20); do
-    for m in $(dead); do
-        seen[$m]=$((${seen[$m]:-0} + 1))
-        case ${seen[$m]} in
-            4) echo "a controller is connected without input: connecting it"
-               timeout 10 bluetoothctl connect "$m" >/dev/null ;;
-            8) echo "still no input: disconnecting it, press PS again"
-               timeout 5 bluetoothctl disconnect "$m" >/dev/null ;;
+silent=
+for _ in 1 2 3 4 5; do
+    sleep 2
+    now=
+    for d in "${PS5_ROOT:-}"/sys/bus/hid/drivers/playstation/0005:*; do
+        h=$(ls "$d/hidraw" 2>/dev/null) || continue
+        [ -n "$(timeout 2 head -c 1 "${PS5_ROOT:-}/dev/$h")" ] && continue
+        m=$(sed -n 's/^HID_UNIQ=//p' "$d/uevent")
+        now="$now $m"
+        case "$silent " in *" $m "*)
+            echo "a controller is connected but sends nothing: disconnecting it, press PS again"
+            timeout 5 bluetoothctl disconnect "$m" >/dev/null ;;
         esac
     done
-    sleep 1
+    silent=$now
 done
 exit 0
