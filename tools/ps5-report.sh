@@ -596,6 +596,19 @@ echo "  from the loader via the initrd (/run/ps5): $(if [ -d /run/ps5 ]; then su
 journalctl -b -u ps5-stage-firmware -u ps5-wifi-repair --no-pager -o cat 2>/dev/null | tail -4 | sed 's/^/  /'
 k | grep -i -e moal -e mlan -e wlan -e mt79 -e 'firmware' | grep -i -e fail -e error -e timeout -e 'already running' | last 10
 
+echo; echo "=== Ethernet"
+E=; for n in /sys/class/net/*; do [ "$(basename "$(readlink -f "$n/device/driver")" 2>/dev/null)" = mts ] && E=${n##*/} && break; done
+if [ -n "$E" ]; then
+  echo "  $E: $(ethtool "$E" 2>/dev/null | awk -F': ' '/Speed|Duplex|Link detected/ { printf "%s%s %s", s, $1, $2; s = ", " }' | tr -d '\t')"
+  echo "  failures and recoveries: $(ethtool -S "$E" 2>/dev/null | awk -F': ' '/irq_err|bad_len|timeout|fail|stuck|recover/ && $2 > 0 { printf "%s%s %s", s, $1, $2; s = ", " } END { if (!s) printf "none" }' | tr -s ' ')"
+else
+  echo "  no PS5 Ethernet interface"
+fi
+k | grep -E ' mts |mts: ' | grep -i -e fail -e error -e 'timed out' -e busy -e recover -e restarted -e stopped | last 10
+
+echo; echo "=== Disc drive and SATA"
+k | grep -E 'ahci_salina|SATA link|ata[0-9]+(\.00)?: .*(ATAPI|SATA)' | last 8
+
 echo; echo "=== USB"
 grep -v 'root hub' <<< "$USB" | sed 's/^/  /'
 k | grep -E 'usb [0-9]+-[0-9.]+:' | grep -i -E 'error|reset|disconnect|-71|descriptor read|over-current' | last 10

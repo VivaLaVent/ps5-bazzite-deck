@@ -100,3 +100,6 @@
 40-mp1/ps5-mp1-gfx-clock.patch                         # GFX clock readings apart from the clock policy: a bad sample is no fault, sample age, requested against measured (WP-T2B, CLK-02)
 40-mp1/ps5-umc-clock.patch                             # measured memory clock from the running UMC counter as amdgpu freq2_input; ps5_umc.enable=0 off (WP-CAL, CLK-03)
 50-gpu/ps5-gpu-busy.patch                              # gpu_busy_percent from the ring accounting the clock governor uses: compute work counts too (WP-CAL, TEL-05)
+30-salina/ps5-ethernet-recovery.patch                  # Ethernet resets and restarts itself after a DMA or PHY failure, never blocks sleep, ethtool link and counters; mts.recovery=0 off (WP-SAL)
+30-salina/ps5-sata-link-status.patch                   # Salina SATA: PHY not ready is judged by the link: absent drive, failed drive or attach (WP-SAL)
+30-salina/ps5-salina-usb-errors.patch                  # Salina xHCI: SPCIE link before the HCD, all-ones calibration rejected, whole event bursts without the poller (WP-SAL)
