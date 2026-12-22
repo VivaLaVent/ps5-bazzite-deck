@@ -60,7 +60,9 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
 - **The kernel package's firmware staging**, without `ps5-stage-gpu-firmware` (it writes to `/usr`; the loader
   brings the Pro's GPU firmware in the initrd).
 - **Steam's automount** leaves a mounted partition alone (`automount-skip-mounted.sh`, #126).
-- **Tools**: `ps5-report`, `ps5-m2-install`.
+- **MangoHud** shows the fan's duty in percent: the PS5 has no fan speed sensor that we know of, and it read 0%
+  (`image/mangohud/README.md`).
+- **Tools**: `ps5-report`, `ps5-harvest`, `ps5-m2-install`.
 
 ### Optimizations for games
 
@@ -93,6 +95,7 @@ doesn't match its checksum.
 |---|---|
 | bootc-image-builder digest, kernel RPMs for Stable and Beta | `image/pins.env` |
 | Mesa version and commit, DirectMesh | `image/mesa/pins.env` |
+| MangoHud version and commit | `image/mangohud/pins.env` |
 | Out-of-tree drivers | `image/kmods/modules.list` |
 | Pairing importer | `image/build_files/fetch-bt-sync.sh` |
 | Loader commit and payload SDK | `loader/pins.env` |

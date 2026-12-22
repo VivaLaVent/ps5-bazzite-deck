@@ -22,7 +22,7 @@ Not affiliated with Bazzite, Universal Blue or Sony. Ask here or on Discord, not
 |---|---|
 | `kernel/` | the PS5 kernel: Linux and `kernel/patches/series` (rmux's PS5 patch set first), built by `kernel/build.sh` in `kernel/builder` |
 | `loader/` | bazzite-bootc-loader: the official ps5-linux-loader with `loader/patches` |
-| `image/` | the image: `Containerfile`, the PS5 files, one folder per feature (`features/`), RADV and DirectMesh (`mesa/`), drivers (`kmods/`), the disk image (`disk/`) |
+| `image/` | the image: `Containerfile`, the PS5 files, one folder per feature (`features/`), RADV and DirectMesh (`mesa/`), MangoHud (`mangohud/`), drivers (`kmods/`), the disk image (`disk/`) |
 | `tools/` | what you run yourself (`ps5-report.sh`, `ps5-m2-install.sh`, `gpt-first-lba.py`) and the release scripts |
 | `tests/` | script tests and property tests (`bash tests/props/run.sh`) |
 | `docs/` | [where things are](docs/layout.md), [how it's built](docs/building.md) and what it changes in Bazzite Deck, [releasing](docs/releasing.md), [testing](docs/testing.md), release notes |
@@ -33,4 +33,4 @@ Not affiliated with Bazzite, Universal Blue or Sony. Ask here or on Discord, not
 
 ## License
 
-The project's own scripts and tooling are under the [BSD Zero Clause License](LICENSE), the most permissive terms, no attribution required. The patches under `loader/`, `kernel/` and `image/mesa/` are modifications of their upstream projects (the ps5-linux loader, the Linux kernel, Mesa) and stay under those projects' licenses: the kernel patches are GPL-2.0-only, see [kernel/LICENSE.md](kernel/LICENSE.md).
+The project's own scripts and tooling are under the [BSD Zero Clause License](LICENSE), the most permissive terms, no attribution required. The patches under `loader/`, `kernel/`, `image/mesa/` and `image/mangohud/` are modifications of their upstream projects (the ps5-linux loader, the Linux kernel, Mesa, MangoHud) and stay under those projects' licenses: the kernel patches are GPL-2.0-only, see [kernel/LICENSE.md](kernel/LICENSE.md).

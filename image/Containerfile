@@ -6,6 +6,10 @@ FROM ${BASE_IMAGE}:${BASE_TAG} AS radv
 COPY image/mesa/ /mesa/
 RUN --mount=type=tmpfs,dst=/tmp bash /mesa/build-radv.sh /out
 
+FROM ${BASE_IMAGE}:${BASE_TAG} AS mangohud
+COPY image/mangohud/ /mangohud/
+RUN --mount=type=tmpfs,dst=/tmp bash /mangohud/build-mangohud.sh /out
+
 FROM ${BASE_IMAGE}:${BASE_TAG} AS kmods
 COPY image/kmods/ /kmods/
 COPY image/rpm/ /kernel/
@@ -13,6 +17,7 @@ RUN --mount=type=tmpfs,dst=/tmp bash /kmods/build-kmods.sh /out
 
 FROM scratch AS ctx
 COPY --from=radv /out/ /radv/
+COPY --from=mangohud /out/ /mangohud/
 COPY --from=kmods /out/ /kmods/
 COPY image/build_files/ /build_files/
 COPY image/rpm/ /kernel/

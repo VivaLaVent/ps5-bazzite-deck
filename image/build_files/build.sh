@@ -84,6 +84,14 @@ if [ -f "$CTX/radv/directmesh/libvulkan_radeon.so" ]; then
     ! ldd -r /usr/lib64/directmesh/libvulkan_radeon.so 2>&1 | grep -E "not found|undefined symbol" ||
         { echo "the DirectMesh driver doesn't load against this image"; exit 1; }
 fi
+# --- MangoHud that shows the fan's duty (mangohud/), unless Bazzite has moved to a version we have no build of
+if [ -f "$CTX/mangohud/mangoapp" ]; then
+    install -m755 "$CTX/mangohud/mangoapp" /usr/bin/mangoapp
+    install -m755 -t /usr/lib64/mangohud "$CTX"/mangohud/libMangoHud{,_opengl}.so
+    for f in /usr/bin/mangoapp /usr/lib64/mangohud/libMangoHud{,_opengl}.so; do
+        ! ldd -r "$f" 2>&1 | grep -E "not found|undefined symbol" || { echo "$f doesn't load against this image"; exit 1; }
+    done
+fi
 
 if [ ! -e /usr/sbin/kexec ]; then
     install -Dm755 "$CTX/build_files/kexec-shim" /usr/bin/kexec
