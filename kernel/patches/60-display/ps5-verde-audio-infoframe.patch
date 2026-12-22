@@ -14,7 +14,7 @@ the checksum. With two channels, the default, the bytes are the same as
 before. Not tried on a console; the bridge may need more than the InfoFrame.
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 9c0c86b91..da9687386 100755
+index 9c0c86b91..c46983a40 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -2088,18 +2088,18 @@ static void setHdmiAudioConfigBasic(int channels)
@@ -45,7 +45,7 @@ index 9c0c86b91..da9687386 100755
  	i2c_init(2);
  	i2c_mask(0x70b0, 0x00, 0xff);
  	i2c_mask(0x70b1, 0x79, 0xff);
-@@ -2205,6 +2205,27 @@ static int configDpLinkTrainingVerde(bool vrr)
+@@ -2205,6 +2205,28 @@ static int configDpLinkTrainingVerde(bool vrr)
  	return i2c_exec();
  }
  
@@ -58,9 +58,10 @@ index 9c0c86b91..da9687386 100755
 +module_param(audio_channels, uint, 0644);
 +MODULE_PARM_DESC(audio_channels, "PS5: audio channels the HDMI chip is set up for (default 2; 0 = the most the sink advertises, for 5.1/7.1 PCM)");
 +
-+static int verde_channels = 2;	/* of the last audio setup, for the video setups that send the InfoFrame too */
++/* of the last audio setup; the video setups send the InfoFrame too */
++static int verde_channels = 2;
 +
-+/* Audio InfoFrame: version, length, checksum over the whole frame, channel count, ..., channel allocation */
++/* Audio InfoFrame: version, length, checksum, channel count, two unused, channel allocation */
 +static void queueVerdeAudioInfoframe(void)
 +{
 +	u8 frame[8] = { 0x01, 0x0a, 0x00, verde_channels - 1, 0x00, 0x00,
@@ -73,7 +74,7 @@ index 9c0c86b91..da9687386 100755
  /* the audio clock block of the TMDS setup and of the FRL output sequence, queued into the running message */
  static void queueVerdeAudio(void)
  {
-@@ -2434,7 +2455,7 @@ static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, uns
+@@ -2434,7 +2456,7 @@ static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, uns
  	i2c_end_block();
  	i2c_begin_block();
  	i2c_write_data(0x3033, depth, sizeof(depth));
@@ -82,7 +83,7 @@ index 9c0c86b91..da9687386 100755
  	if (vrr)
  		queueVerdeVrr(min(drm_mode_vrefresh(mode), 255), false);
  	i2c_write_data(0x3000, packets, sizeof(packets));
-@@ -2522,7 +2543,7 @@ static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 ran
+@@ -2522,7 +2544,7 @@ static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 ran
  	i2c_end_block();
  	i2c_begin_block();
  	i2c_write_data(0x3033, depth, sizeof(depth));
@@ -91,7 +92,7 @@ index 9c0c86b91..da9687386 100755
  	if (vrr)
  		queueVerdeVrr(0, true);
  	i2c_write_data(0x3000, packets, sizeof(packets));
-@@ -2678,6 +2699,7 @@ static void setHdmiVideoConfigVerde(const struct drm_display_mode *mode, unsigne
+@@ -2678,6 +2700,7 @@ static void setHdmiVideoConfigVerde(const struct drm_display_mode *mode, unsigne
  
  static void setAudioConfigForVerde(int channels)
  {
@@ -99,7 +100,7 @@ index 9c0c86b91..da9687386 100755
  	i2c_init(2);
  	i2c_waitclear(0x102, 0x80);
  	i2c_cmd_2_1(0xf1, 0x01);
-@@ -2698,7 +2720,7 @@ static void setAudioConfigForVerde(int channels)
+@@ -2698,7 +2721,7 @@ static void setAudioConfigForVerde(int channels)
  	i2c_waitclear(0x108, 0x10);
  	i2c_mask(0x108, 0x10, 0x10);
  	i2c_waitclear(0x108, 0x10);
@@ -108,7 +109,7 @@ index 9c0c86b91..da9687386 100755
  	i2c_mask(0x3000, 0x40, 0xc0);
  	i2c_mask(0x3005, 0x80, 0xc0);
  	i2c_cmd_2_1(0x300a, 0x01);
-@@ -2787,19 +2809,11 @@ void ps5_hdmi_set_video_mute(int mute)
+@@ -2787,19 +2810,11 @@ void ps5_hdmi_set_video_mute(int mute)
  }
  EXPORT_SYMBOL_GPL(ps5_hdmi_set_video_mute);
  
