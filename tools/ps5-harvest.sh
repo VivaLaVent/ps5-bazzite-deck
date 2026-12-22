@@ -137,6 +137,18 @@ gpu_clock() {
     grep -E '^(owner|faulted|gpu_requested_mhz|gfx_clock_)' /sys/kernel/debug/ps5_mp1/clock_policy 2>/dev/null || echo "(no MP1 clock record)"
 }
 
+mem_counters() {
+    # every memory channel's performance monitor registers, twice, 2 s apart: GameOS puts the memory clock counter at
+    # another offset on the Slim and the Pro (F-051); the word that gains about 1.75 billion a second is it
+    local r=/sys/kernel/debug/ps5_umc/registers h
+    for h in /sys/class/hwmon/hwmon*; do
+        [ "$(cat "$h/name" 2>/dev/null)" = amdgpu ] && echo "freq2_input $(cat "$h/freq2_input" 2>&1 | tail -1)"
+    done
+    [ -r $r ] || { echo "(no memory controller registers)"; return; }
+    cat $r > "$D/umc-registers-1.txt"; sleep 2; cat $r > "$D/umc-registers-2.txt"
+    echo "umc-registers-1.txt and -2.txt: umc, channel, time in ns, then the words from 0xd00 up"
+}
+
 rtc() {
     echo "system time (UTC): $(date -u '+%F %T')"
     timedatectl show -p NTPSynchronized 2>/dev/null
@@ -155,6 +167,7 @@ rtc() {
     section "GPU"
     klog | grep -E "CG harvest|PS5 GFX CG|CG profile|Viola|PS5 Pro|WGPs|RLC reinit|SMU is initialized" | head -40
     section "GPU clock"; gpu_clock
+    section "Memory clock and counters"; mem_counters
     section "PCI host bridge windows and BARs"
     klog | grep -E "host bridge window|PS5: .*window|BAR [0-9]+: (no space|failed)|can't claim|resource .* conflict" | head -60
     section "Wi-Fi and Bluetooth"

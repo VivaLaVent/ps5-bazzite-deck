@@ -1,0 +1,556 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:50:15 +0000
+Subject: [PATCH] PS5: memory clock sensor
+
+The memory controllers' performance monitor counts memory clocks.
+GameOS starts it and it keeps running under Linux, across suspend and
+kexec: 1743.7 MHz on all 16 channels of the original console, against
+1750 nominal (WP-T2B, DEC-CLK).
+
+Add ps5_umc, which reads that counter twice and gives amdgpu's hwmon a
+measured freq2_input ("mclk"), the attribute overlays read for the
+memory clock. The DF profile's UCLK stays a separate, nominal value.
+
+It only reads. A counter that is not running gives no reading and is
+never started. The counter layout is known below CPUID 0x840f80 only;
+the Slim and the Pro use other offsets (F-051), so they have no sensor
+yet. debugfs ps5_umc/registers shows the raw monitor registers of every
+channel, for calibrating the traffic counters and for those layouts.
+
+The time between readings is the raw monotonic clock: NTP slews the
+others by up to 8% after a wake, which read as 1902 MHz (cal-r01).
+
+ps5_umc.enable=0 turns it off. The register map goes in
+<linux/ps5/soc.h>.
+
+diff --git a/Documentation/ABI/testing/sysfs-module-ps5 b/Documentation/ABI/testing/sysfs-module-ps5
+index 05761e5fa..cfa052af6 100644
+--- a/Documentation/ABI/testing/sysfs-module-ps5
++++ b/Documentation/ABI/testing/sysfs-module-ps5
+@@ -83,6 +83,9 @@ Description:
+ 		usbc_dp.probe_without_hpd
+ 		  USB-C DisplayPort bring-up settings, to be settled by
+ 		  WP-USBC. pdcon_mode is retired (always NORMAL).
++		ps5_umc.enable
++		  N turns the memory clock sensor (freq2_input on amdgpu's
++		  hwmon) and debugfs ps5_umc off. It only reads. Default Y.
+ 		mp1.hang_latch (0644)
+ 		  N retries every MP1 request after a 2 s timeout instead of
+ 		  stopping (default Y).
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 2ab7027ca..d9edebca2 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -96,6 +96,7 @@
+ #include <asm/amd/node.h>
+ #include <linux/ps5.h>
+ #include <linux/ps5/mp1_client.h>
++#include <linux/ps5/umc.h>
+ #endif
+ 
+ #include <drm/drm_privacy_screen_consumer.h>
+@@ -851,14 +852,43 @@ static struct device_attribute ps5_freq1_input =
+ 	__ATTR(freq1_input, 0444, ps5_freq1_input_show, NULL);
+ static struct device_attribute ps5_freq1_label =
+ 	__ATTR(freq1_label, 0444, ps5_freq1_label_show, NULL);
++
++/* The measured GDDR6 clock (1750 MHz nominal at 14 Gbps), not the DF profile's UCLK. */
++static ssize_t ps5_freq2_input_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	u32 khz;
++	int ret;
++
++	ret = ps5_umc_read_clock(&khz);
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "%llu\n", khz * 1000ULL);
++}
++
++static ssize_t ps5_freq2_label_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "mclk\n");
++}
++
++static struct device_attribute ps5_freq2_input =
++	__ATTR(freq2_input, 0444, ps5_freq2_input_show, NULL);
++static struct device_attribute ps5_freq2_label =
++	__ATTR(freq2_label, 0444, ps5_freq2_label_show, NULL);
++
+ static struct attribute *ps5_clock_attrs[] = {
+ 	&ps5_freq1_input.attr,
+ 	&ps5_freq1_label.attr,
++	&ps5_freq2_input.attr,
++	&ps5_freq2_label.attr,
+ 	NULL,
+ };
+ static umode_t ps5_clock_visible(struct kobject *kobj, struct attribute *attr,
+ 				int index)
+ {
++	if (attr == &ps5_freq2_input.attr || attr == &ps5_freq2_label.attr)
++		return ps5_umc_clock_supported() ? attr->mode : 0;
+ 	return ps5_gfx_clock_supported(dev_get_drvdata(kobj_to_dev(kobj))) ?
+ 		attr->mode : 0;
+ }
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+index 00345d53e..8dd84a385 100644
+--- a/drivers/ps5/.kunitconfig
++++ b/drivers/ps5/.kunitconfig
+@@ -4,6 +4,7 @@ CONFIG_X86_EXTENDED_PLATFORM=y
+ CONFIG_X86_PS5=y
+ CONFIG_PS5_SPCIE=y
+ CONFIG_PS5_MP1=y
++CONFIG_PS5_UMC=y
+ CONFIG_PS5_KUNIT_TEST=y
+ CONFIG_HWMON=y
+ CONFIG_PS5_FAN=y
+diff --git a/drivers/ps5/Kconfig b/drivers/ps5/Kconfig
+index e4c1da78d..582445a18 100644
+--- a/drivers/ps5/Kconfig
++++ b/drivers/ps5/Kconfig
+@@ -44,6 +44,19 @@ config PS5_GPUFREQ
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called ps5_gpufreq.
+ 
++config PS5_UMC
++	tristate "PS5 memory clock sensor"
++	depends on AMD_NODE
++	default y
++	help
++	  Reads the measured GDDR6 clock from the memory controllers'
++	  running performance counter, for amdgpu's hwmon (freq2_input,
++	  "mclk"). Read-only: the counter is never started, stopped or
++	  changed.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_umc.
++
+ config PS5_HDMI
+ 	tristate "PS5 HDMI chip"
+ 	depends on PS5_SPCIE && DRM
+@@ -131,9 +144,10 @@ config PS5_KUNIT_TEST
+ 	  Unit tests for the PS5 code that needs no console: the TMR
+ 	  memory map, console identity, the ICC message codec, and the
+ 	  MP1 message classes, mailbox budget, telemetry decoding, DF
+-	  profiles and BAPM tables. Each test is built into the file it
+-	  tests and runs at boot with the other KUnit tests; drivers
+-	  built as modules run theirs when loaded. Run them all with
++	  profiles, BAPM tables and memory clock. Each test is built
++	  into the file it tests and runs at boot with the other KUnit
++	  tests; drivers built as modules run theirs when loaded. Run
++	  them all with
+ 	  tools/testing/kunit/kunit.py and drivers/ps5/.kunitconfig.
+ 
+ 	  If unsure, say N.
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index f3721d148..cbaaf00b7 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -6,6 +6,8 @@ ps5_spcie-y := spcie.o
+ obj-$(CONFIG_PS5_MP1) += mp1/
+ obj-$(CONFIG_PS5_GPUFREQ) += ps5_gpufreq.o
+ ps5_gpufreq-y := gpufreq.o
++obj-$(CONFIG_PS5_UMC) += ps5_umc.o
++ps5_umc-y := umc.o
+ obj-$(CONFIG_PS5_HDMI) += ps5_hdmi.o
+ ps5_hdmi-y := hdmi.o
+ obj-$(CONFIG_PS5_USBC_DP) += ps5_usbc_dp.o
+diff --git a/drivers/ps5/umc.c b/drivers/ps5/umc.c
+new file mode 100644
+index 000000000..e971175c3
+--- /dev/null
++++ b/drivers/ps5/umc.c
+@@ -0,0 +1,225 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PS5 memory clock sensor. Each memory channel's controller (UMC) has a
++ * performance monitor whose first counter counts memory clocks. GameOS
++ * starts it and it keeps running under Linux, across suspend and kexec too
++ * (WP-T2B, DEC-CLK). Two readings and the time between them give the clock.
++ *
++ * Strictly read-only: a console whose counter is not running has no reading,
++ * and Linux never starts it. The other counters, two of which count the data
++ * read and written, are in debugfs only, raw.
++ */
++
++#define pr_fmt(fmt) "ps5_umc: " fmt
++
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/export.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/seq_file.h>
++#include <linux/time64.h>
++#include <linux/ps5/ids.h>
++#include <linux/ps5/model.h>
++#include <linux/ps5/soc.h>
++#include <linux/ps5/umc.h>
++#include <asm/amd/node.h>
++
++static bool enable = true;
++module_param(enable, bool, 0444);
++MODULE_PARM_DESC(enable, "Read the memory clock counter (default Y)");
++
++/* A clock is worked out over at least this long, and at most this long. */
++#define UMC_WINDOW_MIN_NS	(50 * NSEC_PER_MSEC)
++#define UMC_WINDOW_MAX_NS	(5 * NSEC_PER_SEC)
++/* Give up on a time stamp less exact than this: 0.1% of the shortest window. */
++#define UMC_STAMP_SLACK_NS	(50 * NSEC_PER_USEC)
++#define UMC_STAMP_TRIES		5
++/* Outside this a reading is no GDDR6 clock; DF2 runs at about half of 1750 MHz. */
++#define UMC_CLOCK_MIN_KHZ	100000
++#define UMC_CLOCK_MAX_KHZ	3000000
++/* The registers debugfs shows: the monitor's page and what follows it. */
++#define UMC_REGS_FIRST		PS5_UMC_PERFMON_CTL
++#define UMC_REGS_LAST		0xdfc
++
++/*
++ * Raw monotonic time, as NTP slews the other clocks, by up to 8% after a wake.
++ * It leaves out time suspended, which the counter does not, so that is kept
++ * to tell samples on either side of a suspend.
++ */
++struct umc_sample {
++	u64 clocks;
++	u64 ns;
++	ktime_t asleep;
++};
++
++static DEFINE_MUTEX(umc_lock);	/* the sample and the last clock */
++static struct umc_sample umc_last;
++static bool umc_last_valid;
++static u32 umc_last_khz;
++static struct dentry *umc_debugfs;
++
++static bool umc_layout_known(u32 cpuid)
++{
++	return cpuid >= PS5_CPUID_OBERON_FIRST && cpuid < PS5_CPUID_UMC_SPLIT;
++}
++
++/* The clock between two samples; -EAGAIN if they cannot be compared. */
++static int umc_clock_khz(const struct umc_sample *a, const struct umc_sample *b, u32 *khz)
++{
++	u64 ns, rate;
++
++	if (b->ns <= a->ns || b->clocks < a->clocks || b->asleep != a->asleep)
++		return -EAGAIN;
++	ns = b->ns - a->ns;
++	if (ns < UMC_WINDOW_MIN_NS || ns > UMC_WINDOW_MAX_NS)
++		return -EAGAIN;
++	rate = mul_u64_u64_div_u64(b->clocks - a->clocks, USEC_PER_SEC, ns);
++	if (rate < UMC_CLOCK_MIN_KHZ || rate > UMC_CLOCK_MAX_KHZ)
++		return -ERANGE;
++	*khz = rate;
++	return 0;
++}
++
++static int umc_read(unsigned int umc, unsigned int ch, u32 offset, u32 *val)
++{
++	return amd_smn_read(0, PS5_SMN_UMC(umc, ch, offset), val);
++}
++
++/* Channel 0 of the first controller: all channels run on one clock. */
++static int umc_sample_clock(struct umc_sample *s)
++{
++	u32 ctl, hi, lo, again;
++	int i, ret;
++
++	ret = umc_read(0, 0, PS5_UMC_PERFMON_CTL, &ctl);
++	if (ret)
++		return ret;
++	if (ctl != PS5_UMC_PERFMON_CTL_RUNNING)
++		return -ENODATA;
++
++	for (i = 0; i < UMC_STAMP_TRIES; i++) {
++		u64 start, end;
++
++		ret = umc_read(0, 0, PS5_UMC_PERFMON_CLK_HI, &hi);
++		if (ret)
++			return ret;
++		start = ktime_get_raw_ns();
++		ret = umc_read(0, 0, PS5_UMC_PERFMON_CLK_LO, &lo);
++		end = ktime_get_raw_ns();
++		if (ret)
++			return ret;
++		ret = umc_read(0, 0, PS5_UMC_PERFMON_CLK_HI, &again);
++		if (ret)
++			return ret;
++		if (hi != again || end - start > UMC_STAMP_SLACK_NS)
++			continue;
++		s->clocks = (u64)hi << 32 | lo;
++		s->ns = start + (end - start) / 2;
++		s->asleep = ktime_mono_to_any(0, TK_OFFS_BOOT);
++		return 0;
++	}
++	return -EAGAIN;
++}
++
++bool ps5_umc_clock_supported(void)
++{
++	return enable && umc_layout_known(ps5_identity()->cpuid);
++}
++EXPORT_SYMBOL_GPL(ps5_umc_clock_supported);
++
++int ps5_umc_read_clock(u32 *khz)
++{
++	struct umc_sample now;
++	int ret;
++
++	if (!ps5_umc_clock_supported())
++		return -EOPNOTSUPP;
++
++	guard(mutex)(&umc_lock);
++	/* Several readers at once share a clock rather than shorten its window. */
++	if (umc_last_valid && umc_last_khz &&
++	    ktime_get_raw_ns() - umc_last.ns < UMC_WINDOW_MIN_NS) {
++		*khz = umc_last_khz;
++		return 0;
++	}
++
++	ret = umc_sample_clock(&now);
++	if (ret)
++		goto none;
++	if (umc_last_valid)
++		ret = umc_clock_khz(&umc_last, &now, khz);
++	if (!umc_last_valid || ret == -EAGAIN) {
++		/* No sample to compare with, or one from long ago. */
++		umc_last = now;
++		usleep_range(UMC_WINDOW_MIN_NS / NSEC_PER_USEC + 1000,
++			     UMC_WINDOW_MIN_NS / NSEC_PER_USEC + 3000);
++		ret = umc_sample_clock(&now);
++		if (!ret)
++			ret = umc_clock_khz(&umc_last, &now, khz);
++	}
++	if (ret)
++		goto none;
++	umc_last = now;
++	umc_last_khz = *khz;
++	umc_last_valid = true;
++	return 0;
++none:
++	umc_last_valid = false;
++	return ret == -EAGAIN ? ret : -ENODATA;
++}
++EXPORT_SYMBOL_GPL(ps5_umc_read_clock);
++
++/*
++ * Every register of every channel's monitor page, for calibration and for the
++ * layouts of the Slim and the Pro: "umc channel raw-monotonic-ns", then the words
++ * from 0xd00 up. A word that reads all ones or fails is "-".
++ */
++static int registers_show(struct seq_file *m, void *unused)
++{
++	unsigned int umc, ch;
++	u32 offset, val;
++
++	for (umc = 0; umc < PS5_UMC_MAX; umc++) {
++		for (ch = 0; ch < PS5_UMC_CHANNELS; ch++) {
++			seq_printf(m, "%u %u %llu", umc, ch, ktime_get_raw_ns());
++			for (offset = UMC_REGS_FIRST; offset <= UMC_REGS_LAST; offset += 4) {
++				if (umc_read(umc, ch, offset, &val))
++					seq_puts(m, " -");
++				else
++					seq_printf(m, " %x", val);
++			}
++			seq_putc(m, '\n');
++		}
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(registers);
++
++static int __init ps5_umc_init(void)
++{
++	if (!ps5_is_ps5() || !enable)
++		return 0;
++	if (!ps5_umc_clock_supported())
++		pr_info("memory clock counter layout not known for CPUID 0x%06x: no sensor\n",
++			ps5_identity()->cpuid);
++	umc_debugfs = debugfs_create_dir("ps5_umc", NULL);
++	debugfs_create_file("registers", 0400, umc_debugfs, NULL, &registers_fops);
++	return 0;
++}
++module_init(ps5_umc_init);
++
++static void __exit ps5_umc_exit(void)
++{
++	debugfs_remove(umc_debugfs);
++}
++module_exit(ps5_umc_exit);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("PS5 memory clock sensor");
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "umc_test.c"
++#endif
+diff --git a/drivers/ps5/umc_test.c b/drivers/ps5/umc_test.c
+new file mode 100644
+index 000000000..4dcc391fd
+--- /dev/null
++++ b/drivers/ps5/umc_test.c
+@@ -0,0 +1,82 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the memory clock sensor: the clock between two samples,
++ * which pairs of samples give none, and which consoles have a known counter
++ * layout. Built into umc.c for its static helpers.
++ */
++
++#include <kunit/test.h>
++
++static void umc_test_clock(struct kunit *test)
++{
++	/* the counter as t2b-r01 read it: 392 s in, 1743.73 million/s */
++	struct umc_sample a = { .clocks = 0x9f56428e10, .ns = 400 * NSEC_PER_SEC };
++	struct umc_sample b = { .clocks = a.clocks + 1743730000, .ns = 401 * NSEC_PER_SEC };
++	u32 khz = 0;
++
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), 0);
++	KUNIT_EXPECT_EQ(test, khz, 1743730);
++
++	/* DF2: half the clock, over the shortest window */
++	b.clocks = a.clocks + 42500000;
++	b.ns = a.ns + UMC_WINDOW_MIN_NS;
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), 0);
++	KUNIT_EXPECT_EQ(test, khz, 850000);
++}
++
++static void umc_test_no_clock(struct kunit *test)
++{
++	struct umc_sample a = { .clocks = 5000000000, .ns = 100 * NSEC_PER_SEC };
++	struct umc_sample b = a;
++	u32 khz = 7;
++
++	/* the same moment, too close, too far apart, time or counter backwards */
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), -EAGAIN);
++	b.clocks += 1743730;
++	b.ns = a.ns + NSEC_PER_MSEC;
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), -EAGAIN);
++	b.ns = a.ns + UMC_WINDOW_MAX_NS + 1;
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), -EAGAIN);
++	b.ns = a.ns - NSEC_PER_SEC;
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), -EAGAIN);
++	b.ns = a.ns + NSEC_PER_SEC;
++	b.clocks = a.clocks - 1;
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), -EAGAIN);
++	/* a suspend in between */
++	b.clocks = a.clocks + 1743730000;
++	b.asleep = a.asleep + NSEC_PER_SEC;
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), -EAGAIN);
++	b.asleep = a.asleep;
++	/* a stopped counter, and one that counts something else */
++	b.clocks = a.clocks;
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), -ERANGE);
++	b.clocks = a.clocks + 3500000000ULL;
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), -ERANGE);
++	KUNIT_EXPECT_EQ(test, khz, 7);
++}
++
++static void umc_test_layout(struct kunit *test)
++{
++	KUNIT_EXPECT_TRUE(test, umc_layout_known(PS5_CPUID_OBERON_REF));
++	/* the Slim and the Pro (WP-VAR reports), and no PS5 at all */
++	KUNIT_EXPECT_FALSE(test, umc_layout_known(0x840f80));
++	KUNIT_EXPECT_FALSE(test, umc_layout_known(0x840fd0));
++	KUNIT_EXPECT_FALSE(test, umc_layout_known(0));
++	/* the addresses t2b-r01 read: first and last channel */
++	KUNIT_EXPECT_EQ(test, PS5_SMN_UMC(0, 0, PS5_UMC_PERFMON_CLK_LO), 0x50d20);
++	KUNIT_EXPECT_EQ(test, PS5_SMN_UMC(7, 1, PS5_UMC_PERFMON_CTR_LO(1)), 0x752d30);
++}
++
++static struct kunit_case umc_test_cases[] = {
++	KUNIT_CASE(umc_test_clock),
++	KUNIT_CASE(umc_test_no_clock),
++	KUNIT_CASE(umc_test_layout),
++	{}
++};
++
++static struct kunit_suite umc_test_suite = {
++	.name = "ps5_umc",
++	.test_cases = umc_test_cases,
++};
++
++kunit_test_suite(umc_test_suite);
+diff --git a/include/linux/ps5/soc.h b/include/linux/ps5/soc.h
+index e025d78c3..66c7bfc42 100644
+--- a/include/linux/ps5/soc.h
++++ b/include/linux/ps5/soc.h
+@@ -36,18 +36,39 @@
+ 
+ /*
+  * UMC over SMN (F-072, F-088): (umc << 20) | 0x50000 | channel * 0x2000 |
+- * offset, two channels per UMC, up to 8 UMCs. PerfMon control at 0xd00,
+- * counters at 0xd04-0xd44, offsets chosen by CPUID (see ids.h).
++ * offset, two channels per UMC, up to 8 UMCs (all active on the original).
++ *
++ * Its performance monitor, as read on the original console (WP-T2B): a
++ * control word, five event selectors from 0xd04, and 64-bit counters, low
++ * word first: the memory clock at 0xd20, then one per selector from 0xd28.
++ * The fifth pair is 0xd14 and 0xd48 (it counts, cal-r01). GameOS starts
++ * it and it keeps running under Linux; nothing in Linux writes it. The
++ * layout holds for CPUIDs below PS5_CPUID_UMC_SPLIT. GameOS uses other
++ * offsets from there and from PS5_CPUID_VIOLA_FIRST (F-051), not decoded.
+  */
+ #define PS5_SMN_UMC(umc, ch, off)	(((umc) << 20) | 0x50000 | ((ch) * 0x2000) | (off))
+ #define PS5_UMC_MAX			8
+ #define PS5_UMC_CHANNELS		2
+ #define PS5_UMC_PERFMON_CTL		0xd00
+-#define PS5_UMC_PERFMON_FIRST		0xd04
+-#define PS5_UMC_PERFMON_LAST		0xd44
+-#define PS5_UMC_PERFMON_EVENT_A		0x80000126
+-#define PS5_UMC_PERFMON_EVENT_B		0x80000226
++#define PS5_UMC_PERFMON_CTL_RUNNING	0x82000000	/* as GameOS leaves it */
++#define PS5_UMC_PERFMON_SEL(n)		(0xd04 + (n) * 4)
++#define PS5_UMC_PERFMON_SELECTORS	5
++#define PS5_UMC_PERFMON_CLK_LO		0xd20
++#define PS5_UMC_PERFMON_CLK_HI		0xd24
++#define PS5_UMC_PERFMON_CTR_LO(n)	(0xd28 + (n) * 8)
++#define PS5_UMC_PERFMON_CTR_HI(n)	(0xd2c + (n) * 8)
++/*
++ * Selector values found, in order. The first two count 32-byte bursts read and
++ * written: GPU fills and copies of a known size at 500 MHz and in boost, and
++ * CPU copies, agree within 0.3% (cal-r02). The next two stayed at 0 under all
++ * of these loads. The last rises with any traffic, but not in step with bytes.
++ */
++#define PS5_UMC_PERFMON_EVENT_READ	0x80000126
++#define PS5_UMC_PERFMON_EVENT_WRITE	0x80000226
+ #define PS5_UMC_PERFMON_EVENT_C		0x80000127
++#define PS5_UMC_PERFMON_EVENT_D		0x80000227
++#define PS5_UMC_PERFMON_EVENT_E		0x80000025
++#define PS5_UMC_PERFMON_BURST_BYTES	32
+ /* UMC init picks memory P-states by comparing the memory clock to these. */
+ #define PS5_UMC_MCLK_LOW_MHZ		1750
+ #define PS5_UMC_MCLK_HIGH_MHZ		2250
+diff --git a/include/linux/ps5/umc.h b/include/linux/ps5/umc.h
+new file mode 100644
+index 000000000..eac53d82e
+--- /dev/null
++++ b/include/linux/ps5/umc.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* The PS5's memory controllers (UMC): the measured memory clock. */
++#ifndef _LINUX_PS5_UMC_H
++#define _LINUX_PS5_UMC_H
++
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++#if IS_REACHABLE(CONFIG_PS5_UMC)
++/* The counter layout is known for this console and the sensor is not off. */
++bool ps5_umc_clock_supported(void);
++/*
++ * The memory clock in kHz, averaged since the last sample. May sleep for
++ * about 50 ms. -ENODATA when the counter is not running.
++ */
++int ps5_umc_read_clock(u32 *khz);
++#else
++static inline bool ps5_umc_clock_supported(void) { return false; }
++static inline int ps5_umc_read_clock(u32 *khz) { return -EOPNOTSUPP; }
++#endif
++
++#endif /* _LINUX_PS5_UMC_H */
