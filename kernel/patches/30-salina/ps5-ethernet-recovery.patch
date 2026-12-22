@@ -1,0 +1,749 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:18:33 +0000
+Subject: [PATCH] ps5: Ethernet recovers from DMA and PHY failures without a
+ reboot
+
+A DMA engine that did not acknowledge a stop, or a single failed PHY
+access, latched the interface off until a reboot, left the carrier on in
+the first case, and made every later suspend fail with -EIO. GameOS
+treats neither as fatal: it ignores the stop timeout, always finishes
+its suspend and resets the MAC at the next start.
+
+Do the same without waiting for the next start: drop the carrier, take
+the MAC off the bus, reset it and bring MAC, PHY and rings up again from
+a work item, at once and then after 5 and 30 seconds; a minute without a
+failure starts the count again. A second TX timeout with nothing sent in
+between also gets the full reset, since a new ring alone did not help.
+PHY setup is tried up to 3 times. Suspend never fails for the network. A
+failed start when the interface is set up or at resume leaves it up
+without a carrier and is retried by the same work, since network managers
+do not set an interface up again after an error. mts.recovery=0 turns the
+automatic recovery off; down and up then does it.
+
+ethtool shows speed and duplex and, with -S, the driver's counters
+including failures and recoveries. The PHY suspend value GameOS writes is
+added to <linux/ps5/salina.h>, not used yet.
+
+diff --git a/drivers/net/ethernet/sony/mts.h b/drivers/net/ethernet/sony/mts.h
+index 46297ec13..8516f7906 100644
+--- a/drivers/net/ethernet/sony/mts.h
++++ b/drivers/net/ethernet/sony/mts.h
+@@ -47,6 +47,11 @@ struct sk_buff;
+ #define GBE_REG_MIB_RX_DROP	0x110
+ #define GBE_REG_MIB_RX_CRC	0x114
+ 
++/* Link register, as GameOS decodes it; the speed order is inferred (10, 100, 1000). */
++#define GBE_LINK_UP		BIT(0)
++#define GBE_LINK_SPEED		GENMASK(3, 2)
++#define GBE_LINK_FULL		BIT(4)
++
+ #define GBE_PCS_BASE		0x4000
+ 
+ #define GBE_CLK_ENABLE		0x7597c00
+@@ -65,7 +70,7 @@ struct sk_buff;
+ 
+ #define GBE_ST_LSO_RECOVER	0
+ #define GBE_ST_RX_RESTART	1
+-#define GBE_ST_DMA_FAILED	2
++#define GBE_ST_DMA_FAILED	2	/* needs a MAC reset; TX stays stopped */
+ 
+ #define GBE_ERR_LSO_FIFO	0x200000
+ #define GBE_ERR_LSO_PROTO	0x80000
+@@ -155,9 +160,12 @@ struct gbe_priv {
+ 	spinlock_t		irq_lock;
+ 	bool			active;
+ 	bool			dma_uncertain; /* Full DMA stop not acknowledged. */
+-	bool			phy_failed; /* PHY transaction state uncertain. */
++	struct delayed_work	recovery_work;
++	unsigned int		recovery_tries;
++	unsigned long		last_recovery;
++	u32			timeout_tx_completed;
+ 
+-	/* debug counters, dumped every now and then by the link poll work */
++	/* counters for ethtool -S, also dumped by the link poll work */
+ 	u32			cnt_irq;
+ 	u32			cnt_irq_link;
+ 	u32			cnt_irq_tx;
+@@ -176,6 +184,12 @@ struct gbe_priv {
+ 	u32			cnt_lso_recover;
+ 	u32			cnt_link_up;
+ 	u32			cnt_link_down;
++	u32			cnt_tx_timeout;
++	u32			cnt_dma_stop_fail;
++	u32			cnt_phy_fail;
++	u32			cnt_stuck_dma_reset;
++	u32			cnt_recovered;
++	u32			cnt_recovery_fail;
+ 	unsigned int		poll_tick;
+ 	u32			irq_watchdog;
+ };
+@@ -201,5 +215,6 @@ static inline void gbe_clr(struct gbe_priv *p, u32 reg, u32 bits)
+ }
+ 
+ int gbe_phy_init(struct gbe_priv *p);
++void gbe_phy_select_page0(struct gbe_priv *p);
+ 
+ #endif /* _MTS_H */
+diff --git a/drivers/net/ethernet/sony/mts_main.c b/drivers/net/ethernet/sony/mts_main.c
+index fe9a757c5..cb5ec2124 100644
+--- a/drivers/net/ethernet/sony/mts_main.c
++++ b/drivers/net/ethernet/sony/mts_main.c
+@@ -17,12 +17,47 @@
+ #include <linux/interrupt.h>
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
++#include <linux/linkmode.h>
+ #include <linux/crc32.h>
++#include <linux/bitfield.h>
+ #include <linux/bitrev.h>
+ #include <linux/ps5.h>
+ 
+ #include "mts.h"
+ 
++/*
++ * GameOS never treats a DMA stop timeout as fatal: it ignores it and resets
++ * the MAC at the next start. The recovery does the same without waiting for
++ * a reboot, a few times and further apart each time.
++ */
++static bool recovery = true;
++module_param(recovery, bool, 0644);
++MODULE_PARM_DESC(recovery, "Reset and restart the MAC after a DMA or PHY failure (default: Y; N leaves the link down until the interface is set down and up)");
++
++#define GBE_START_TRIES		3
++#define GBE_RECOVERY_QUIET	(60 * HZ)
++
++/* Seconds before recovery attempt n (from 0), negative when it gives up. */
++static int gbe_recovery_delay(unsigned int n)
++{
++	static const u8 delay[] = { 0, 5, 30 };
++
++	return n < ARRAY_SIZE(delay) ? delay[n] : -1;
++}
++
++static int gbe_link_speed(u32 link_reg)
++{
++	switch (FIELD_GET(GBE_LINK_SPEED, link_reg)) {
++	case 0:
++		return SPEED_10;
++	case 1:
++		return SPEED_100;
++	case 2:
++		return SPEED_1000;
++	default:
++		return SPEED_UNKNOWN;
++	}
++}
+ 
+ static void gbe_write_mac(struct gbe_priv *p, const u8 *addr)
+ {
+@@ -140,29 +175,50 @@ static void gbe_init_rings_hw(struct gbe_priv *p)
+ 	gbe_wr(p, GBE_REG_ISR, gbe_rd(p, GBE_REG_ISR));
+ }
+ 
++/*
++ * Reset a MAC whose DMA engines did not acknowledge a stop. Bus mastering
++ * stays off, so nothing reaches memory, until gbe_start() turns it on.
++ */
++static int gbe_reset_stuck_dma(struct gbe_priv *p)
++{
++	u32 val;
++	int ret;
++
++	pci_clear_master(p->pdev);
++	gbe_reset(p);
++	p->cnt_stuck_dma_reset++;
++	ret = readl_poll_timeout(p->base + GBE_REG_TX_DMA_CTRL, val,
++				 !(val & GBE_DMA_STOP), 10, 10000);
++	if (!ret)
++		ret = readl_poll_timeout(p->base + GBE_REG_RX_DMA_CTRL, val,
++					 !(val & GBE_DMA_STOP), 10, 10000);
++	p->dma_uncertain = ret;
++	return ret;
++}
++
+ /* Process context only, after software producers have been quiesced. */
+-static int gbe_stop_dma(struct gbe_priv *p)
++static void gbe_stop_dma(struct gbe_priv *p)
+ {
++	int tx, rx, ret;
+ 	u32 val;
+-	int tx, rx;
+ 
+ 	gbe_set(p, GBE_REG_TX_DMA_CTRL, GBE_DMA_STOP);
+ 	tx = readl_poll_timeout(p->base + GBE_REG_TX_DMA_CTRL, val,
+-			       !(val & GBE_DMA_STOP), 10, 1000000);
++				!(val & GBE_DMA_STOP), 10, 1000000);
+ 	gbe_set(p, GBE_REG_RX_DMA_CTRL, GBE_DMA_STOP);
+ 	rx = readl_poll_timeout(p->base + GBE_REG_RX_DMA_CTRL, val,
+-			       !(val & GBE_DMA_STOP), 10, 1000000);
+-	if (tx || rx) {
+-		set_bit(GBE_ST_DMA_FAILED, &p->state);
+-		p->dma_uncertain = true;
+-		/* Limit further DMA; this does not prove pending writes drained. */
+-		pci_clear_master(p->pdev);
+-		netdev_err(p->netdev, "DMA stop failed (TX %d RX %d); device disabled until reboot\n",
+-			   tx, rx);
+-		return tx ? tx : rx;
+-	}
++				!(val & GBE_DMA_STOP), 10, 1000000);
++	if (!tx && !rx)
++		return;
+ 
+-	return 0;
++	p->cnt_dma_stop_fail++;
++	ret = gbe_reset_stuck_dma(p);
++	if (ret)
++		netdev_err(p->netdev, "DMA stop failed (TX %d RX %d) and a MAC reset did not clear it; bus mastering off\n",
++			   tx, rx);
++	else
++		netdev_warn(p->netdev, "DMA stop failed (TX %d RX %d), MAC reset\n",
++			    tx, rx);
+ }
+ 
+ /* full bringup: reset, clocks, phy, then the magic mode/serdes vaules */
+@@ -492,18 +548,107 @@ static void gbe_get_drvinfo(struct net_device *dev, struct ethtool_drvinfo *info
+ 	strscpy(info->driver, KBUILD_MODNAME, sizeof(info->driver));
+ }
+ 
++static int gbe_get_link_ksettings(struct net_device *dev,
++				  struct ethtool_link_ksettings *cmd)
++{
++	struct gbe_priv *p = netdev_priv(dev);
++	u32 link_reg;
++
++	ethtool_convert_legacy_u32_to_link_mode(cmd->link_modes.supported,
++						SUPPORTED_10baseT_Half |
++						SUPPORTED_10baseT_Full |
++						SUPPORTED_100baseT_Half |
++						SUPPORTED_100baseT_Full |
++						SUPPORTED_1000baseT_Full |
++						SUPPORTED_Autoneg | SUPPORTED_TP);
++	/* gbe_phy_init() advertises all of them. */
++	linkmode_copy(cmd->link_modes.advertising, cmd->link_modes.supported);
++
++	cmd->base.port = PORT_TP;
++	cmd->base.autoneg = AUTONEG_ENABLE;
++	cmd->base.speed = SPEED_UNKNOWN;
++	cmd->base.duplex = DUPLEX_UNKNOWN;
++	if (!netif_carrier_ok(dev))
++		return 0;
++
++	link_reg = gbe_rd(p, GBE_REG_LINK);
++	cmd->base.speed = gbe_link_speed(link_reg);
++	cmd->base.duplex = link_reg & GBE_LINK_FULL ? DUPLEX_FULL : DUPLEX_HALF;
++	return 0;
++}
++
++static const struct {
++	char name[ETH_GSTRING_LEN];
++	size_t offset;
++} gbe_stats[] = {
++#define GBE_STAT(n)	{ #n, offsetof(struct gbe_priv, cnt_##n) }
++	GBE_STAT(irq),
++	GBE_STAT(irq_link),
++	GBE_STAT(irq_tx),
++	GBE_STAT(irq_rx),
++	GBE_STAT(irq_err),
++	GBE_STAT(irq_lso),
++	GBE_STAT(tx_busy),
++	GBE_STAT(tx_drop_big),
++	GBE_STAT(tx_completed),
++	GBE_STAT(rx_bcast),
++	GBE_STAT(rx_mcast),
++	GBE_STAT(rx_bad_len),
++	GBE_STAT(rx_nomem),
++	GBE_STAT(link_up),
++	GBE_STAT(link_down),
++	GBE_STAT(lso_recover),
++	GBE_STAT(tx_timeout),
++	GBE_STAT(dma_stop_fail),
++	GBE_STAT(phy_fail),
++	GBE_STAT(stuck_dma_reset),
++	GBE_STAT(recovered),
++	GBE_STAT(recovery_fail),
++#undef GBE_STAT
++};
++
++static int gbe_get_sset_count(struct net_device *dev, int sset)
++{
++	return sset == ETH_SS_STATS ? ARRAY_SIZE(gbe_stats) : -EOPNOTSUPP;
++}
++
++static void gbe_get_strings(struct net_device *dev, u32 sset, u8 *data)
++{
++	int i;
++
++	if (sset != ETH_SS_STATS)
++		return;
++	for (i = 0; i < ARRAY_SIZE(gbe_stats); i++)
++		ethtool_puts(&data, gbe_stats[i].name);
++}
++
++static void gbe_get_ethtool_stats(struct net_device *dev,
++				  struct ethtool_stats *stats, u64 *data)
++{
++	void *p = netdev_priv(dev);
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(gbe_stats); i++)
++		data[i] = READ_ONCE(*(u32 *)(p + gbe_stats[i].offset));
++}
++
+ static const struct ethtool_ops gbe_ethtool_ops = {
+-	.get_drvinfo	= gbe_get_drvinfo,
+-	.get_link	= ethtool_op_get_link,
++	.get_drvinfo		= gbe_get_drvinfo,
++	.get_link		= ethtool_op_get_link,
++	.get_link_ksettings	= gbe_get_link_ksettings,
++	.get_sset_count		= gbe_get_sset_count,
++	.get_strings		= gbe_get_strings,
++	.get_ethtool_stats	= gbe_get_ethtool_stats,
+ };
+ 
+ /* bit0 of the link reg is carrier, just mirror it into netdev */
+ static void gbe_link_change(struct gbe_priv *p)
+ {
+ 	u32 link_reg = gbe_rd(p, GBE_REG_LINK);
+-	int up = link_reg & BIT(0);
++	int up = link_reg & GBE_LINK_UP;
+ 
+-	if (up == p->link_up)
++	/* No carrier until the recovery has restarted the MAC. */
++	if (up == p->link_up || test_bit(GBE_ST_DMA_FAILED, &p->state))
+ 		return;
+ 
+ 	p->link_up = up;
+@@ -565,6 +710,29 @@ static void gbe_link_poll_work(struct work_struct *work)
+ 		schedule_delayed_work(&p->link_poll, HZ);
+ }
+ 
++/*
++ * Take the link down and queue a full reset, or give up after the last
++ * attempt. Attempts count from the start of a run of failures: a minute of
++ * working network ends it.
++ */
++static void gbe_schedule_recovery(struct gbe_priv *p)
++{
++	int delay;
++
++	netif_carrier_off(p->netdev);
++	if (time_after(jiffies, p->last_recovery + GBE_RECOVERY_QUIET))
++		p->recovery_tries = 0;
++	delay = recovery ? gbe_recovery_delay(p->recovery_tries) : -1;
++	if (delay < 0) {
++		netdev_err(p->netdev, "Ethernet stopped after %u recovery attempts; set the interface down and up to try again\n",
++			   p->recovery_tries);
++		return;
++	}
++	p->recovery_tries++;
++	p->last_recovery = jiffies + delay * HZ;
++	mod_delayed_work(system_wq, &p->recovery_work, delay * HZ);
++}
++
+ /* Called with p->lock held; keep all TX producers stopped on failure. */
+ static bool gbe_tx_stop_for_recovery(struct gbe_priv *p)
+ {
+@@ -581,7 +749,9 @@ static bool gbe_tx_stop_for_recovery(struct gbe_priv *p)
+ 				       !(val & GBE_DMA_STOP), 1, 1000);
+ 	if (ret) {
+ 		set_bit(GBE_ST_DMA_FAILED, &p->state);
+-		netdev_err(p->netdev, "TX DMA stop timed out; TX disabled until reboot\n");
++		p->cnt_dma_stop_fail++;
++		netdev_warn(p->netdev, "TX DMA stop timed out\n");
++		gbe_schedule_recovery(p);
+ 		return false;
+ 	}
+ 
+@@ -755,28 +925,45 @@ static irqreturn_t gbe_isr(int irq, void *data)
+ 	return ret;
+ }
+ 
+-/* Start only with a fresh allocation or a previously acknowledged stop. */
++/*
++ * Bring the MAC and PHY up from any state: the reset in gbe_init_hw() makes
++ * an earlier failure harmless, and a PHY access that fails is tried again
++ * after another reset.
++ */
+ static int gbe_start(struct gbe_priv *p, bool restore_rx_mode)
+ {
+ 	unsigned long flags;
+-	int ret;
+-
+-	if (p->phy_failed)
+-		return -EIO;
++	int ret, i;
+ 
+ 	p->link_up = 0;
+ 	netif_carrier_off(p->netdev);
+-	ret = gbe_init_hw(p);
+-	gbe_wr(p, GBE_REG_IMR, GBE_IMR_ALL);
++	if (p->dma_uncertain) {
++		ret = gbe_reset_stuck_dma(p);
++		if (ret) {
++			netdev_err(p->netdev, "DMA still busy after a MAC reset: %d\n",
++				   ret);
++			return ret;
++		}
++	}
++	for (i = 0; i < GBE_START_TRIES; i++) {
++		if (i) {
++			msleep(20);
++			gbe_phy_select_page0(p);
++		}
++		ret = gbe_init_hw(p);
++		gbe_wr(p, GBE_REG_IMR, GBE_IMR_ALL);
++		if (!ret)
++			break;
++		p->cnt_phy_fail++;
++		netdev_warn(p->netdev, "PHY initialization failed: %d (try %d of %d)\n",
++			    ret, i + 1, GBE_START_TRIES);
++	}
+ 	if (ret) {
+-		/* A failed SMI transaction may leave the PHY page unknown. */
+-		p->phy_failed = true;
+ 		pci_clear_master(p->pdev);
+-		netdev_err(p->netdev,
+-			   "PHY initialization failed: %d; reopen blocked until reboot\n",
+-			   ret);
+ 		return ret;
+ 	}
++	clear_bit(GBE_ST_DMA_FAILED, &p->state);
++	pci_set_master(p->pdev);
+ 	gbe_rx_fill(p);
+ 	gbe_init_rings_hw(p);
+ 	if (restore_rx_mode) {
+@@ -794,12 +981,12 @@ static int gbe_start(struct gbe_priv *p, bool restore_rx_mode)
+ }
+ 
+ /* Stop software producers before requesting hardware DMA quiescence. */
+-static int gbe_quiesce(struct gbe_priv *p)
++static void gbe_quiesce(struct gbe_priv *p)
+ {
+ 	unsigned long flags;
+ 
+ 	if (!READ_ONCE(p->active))
+-		return p->dma_uncertain ? -EIO : 0;
++		return;
+ 
+ 	spin_lock_bh(&p->lock);
+ 	WRITE_ONCE(p->active, false);
+@@ -824,7 +1011,51 @@ static int gbe_quiesce(struct gbe_priv *p)
+ 	clear_bit(GBE_ST_RX_RESTART, &p->state);
+ 	netif_carrier_off(p->netdev);
+ 
+-	return gbe_stop_dma(p);
++	gbe_stop_dma(p);
++}
++
++/* Restart the interface after gbe_quiesce(), or queue another attempt. */
++static int gbe_restart(struct gbe_priv *p)
++{
++	int ret;
++
++	ret = gbe_start(p, true);
++	if (ret) {
++		gbe_schedule_recovery(p);
++		return ret;
++	}
++	netif_wake_queue(p->netdev);
++	gbe_link_change(p);
++	schedule_delayed_work(&p->link_poll, HZ);
++	return 0;
++}
++
++/*
++ * Stop, reset and restart the whole MAC. Down or asleep there is nothing to
++ * do: open and resume start it from a reset anyway.
++ */
++static void gbe_recovery_work(struct work_struct *work)
++{
++	struct gbe_priv *p = container_of(to_delayed_work(work),
++					  struct gbe_priv, recovery_work);
++
++	rtnl_lock();
++	if (!netif_running(p->netdev) || !netif_device_present(p->netdev))
++		goto out;
++	/* Already restarted by a down and up or a sleep in the meantime. */
++	if (READ_ONCE(p->active) && !test_bit(GBE_ST_DMA_FAILED, &p->state))
++		goto out;
++
++	gbe_quiesce(p);
++	if (gbe_restart(p)) {
++		p->cnt_recovery_fail++;
++	} else {
++		p->cnt_recovered++;
++		netdev_info(p->netdev, "restarted after a MAC reset (attempt %u)\n",
++			    p->recovery_tries);
++	}
++out:
++	rtnl_unlock();
+ }
+ 
+ static int gbe_open(struct net_device *dev)
+@@ -832,19 +1063,26 @@ static int gbe_open(struct net_device *dev)
+ 	struct gbe_priv *p = netdev_priv(dev);
+ 	int ret;
+ 
+-	if (p->phy_failed || test_bit(GBE_ST_DMA_FAILED, &p->state))
+-		return -EIO;
+-
++	p->recovery_tries = 0;
+ 	ret = request_irq(p->irq, gbe_isr, IRQF_SHARED, dev->name, p);
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = gbe_start(p, false);
+-	if (ret) {
++	if (ret && !recovery) {
+ 		free_irq(p->irq, p);
+ 		return ret;
+ 	}
+ 	netif_start_queue(dev);
++	if (ret) {
++		/*
++		 * Up without a carrier until the recovery succeeds: network
++		 * managers set the interface up once, also after sleep, and
++		 * do not try again after an error.
++		 */
++		gbe_schedule_recovery(p);
++		return 0;
++	}
+ 
+ 	gbe_link_change(p);
+ 	schedule_delayed_work(&p->link_poll, HZ);
+@@ -856,7 +1094,7 @@ static int gbe_stop(struct net_device *dev)
+ {
+ 	struct gbe_priv *p = netdev_priv(dev);
+ 
+-	/* ndo_stop cannot veto close; retain the failure latch on timeout. */
++	/* A failed stop is logged; the next start resets the MAC first. */
+ 	gbe_quiesce(p);
+ 
+ 	free_irq(p->irq, p);
+@@ -867,12 +1105,23 @@ static int gbe_stop(struct net_device *dev)
+ static void gbe_tx_timeout(struct net_device *dev, unsigned int txqueue)
+ {
+ 	struct gbe_priv *p = netdev_priv(dev);
++	bool stuck;
+ 
+ 	spin_lock_bh(&p->lock);
++	/* Nothing sent since the last time: a new ring alone did not help. */
++	stuck = p->cnt_tx_timeout++ &&
++		p->timeout_tx_completed == p->cnt_tx_completed;
++	p->timeout_tx_completed = p->cnt_tx_completed;
+ 	if (!gbe_tx_stop_for_recovery(p)) {
+ 		spin_unlock_bh(&p->lock);
+ 		return;
+ 	}
++	if (stuck && recovery) {
++		set_bit(GBE_ST_DMA_FAILED, &p->state);
++		gbe_schedule_recovery(p);
++		spin_unlock_bh(&p->lock);
++		return;
++	}
+ 
+ 	gbe_init_tx_ring(p);
+ 	dma_wmb();
+@@ -968,6 +1217,8 @@ static int gbe_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	netdev->threaded = true;
+ 	netif_napi_add(netdev, &p->napi, gbe_poll);
+ 	INIT_DELAYED_WORK(&p->link_poll, gbe_link_poll_work);
++	INIT_DELAYED_WORK(&p->recovery_work, gbe_recovery_work);
++	p->last_recovery = jiffies;
+ 
+ 	/* device has no intx pin so msi is the only optoin here */
+ 	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX);
+@@ -1004,6 +1255,7 @@ static void gbe_remove(struct pci_dev *pdev)
+ 	struct gbe_priv *p = netdev_priv(netdev);
+ 
+ 	unregister_netdev(netdev);
++	cancel_delayed_work_sync(&p->recovery_work);
+ 	netif_napi_del(&p->napi);
+ 	pci_set_drvdata(pdev, NULL);
+ 	gbe_glue_unmap(p);
+@@ -1018,51 +1270,31 @@ static int gbe_suspend(struct device *dev)
+ {
+ 	struct net_device *netdev = dev_get_drvdata(dev);
+ 	struct gbe_priv *p = netdev_priv(netdev);
+-	int ret = 0;
+ 
+ 	rtnl_lock();
+-	if (p->dma_uncertain || test_bit(GBE_ST_DMA_FAILED, &p->state)) {
+-		ret = -EIO;
+-		goto out;
++	if (netif_running(netdev)) {
++		netif_device_detach(netdev);
++		/* Never holds up sleep: a MAC that would not stop is off the bus. */
++		gbe_quiesce(p);
+ 	}
+-	if (!netif_running(netdev))
+-		goto out;
+-
+-	netif_device_detach(netdev);
+-	/* Failure leaves the interface detached and prohibits ring reuse. */
+-	ret = gbe_quiesce(p);
+-	if (!ret && test_bit(GBE_ST_DMA_FAILED, &p->state))
+-		ret = -EIO;
+-out:
+ 	rtnl_unlock();
+-	return ret;
++	return 0;
+ }
+ 
+ static int gbe_resume(struct device *dev)
+ {
+ 	struct net_device *netdev = dev_get_drvdata(dev);
+ 	struct gbe_priv *p = netdev_priv(netdev);
+-	int ret = 0;
+ 
+ 	rtnl_lock();
+-	if (!netif_running(netdev))
+-		goto out;
+-	if (p->dma_uncertain || test_bit(GBE_ST_DMA_FAILED, &p->state)) {
+-		ret = -EIO;
+-		goto out;
++	if (netif_running(netdev)) {
++		p->recovery_tries = 0;
++		/* A failed start is retried by the recovery work. */
++		gbe_restart(p);
++		netif_device_attach(netdev);
+ 	}
+-	if (READ_ONCE(p->active))
+-		goto out;
+-
+-	ret = gbe_start(p, true);
+-	if (ret)
+-		goto out;
+-	netif_device_attach(netdev);
+-	gbe_link_change(p);
+-	schedule_delayed_work(&p->link_poll, HZ);
+-out:
+ 	rtnl_unlock();
+-	return ret;
++	return 0;
+ }
+ 
+ static void gbe_shutdown(struct pci_dev *pdev)
+@@ -1100,3 +1332,7 @@ module_pci_driver(gbe_driver);
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("Armandas Kvietkus");
+ MODULE_DESCRIPTION("PlayStation 5 Gigabit Ethernet driver");
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "mts_test.c"
++#endif
+diff --git a/drivers/net/ethernet/sony/mts_phy.c b/drivers/net/ethernet/sony/mts_phy.c
+index b61ef83b4..910efb355 100644
+--- a/drivers/net/ethernet/sony/mts_phy.c
++++ b/drivers/net/ethernet/sony/mts_phy.c
+@@ -595,6 +595,12 @@ static int gbe_phy_static_init(struct gbe_priv *p)
+ 	return 0;
+ }
+ 
++/* A PHY access that failed half way may have left another page selected. */
++void gbe_phy_select_page0(struct gbe_priv *p)
++{
++	gbe_smi_write(p, 0x1f, 0);
++}
++
+ int gbe_phy_init(struct gbe_priv *p)
+ {
+ 	int bmcr, ret;
+diff --git a/drivers/net/ethernet/sony/mts_test.c b/drivers/net/ethernet/sony/mts_test.c
+new file mode 100644
+index 000000000..302b9497e
+--- /dev/null
++++ b/drivers/net/ethernet/sony/mts_test.c
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the Ethernet driver's recovery schedule, link register
++ * decoding and ethtool counter table. Built into mts_main.c for the static
++ * helpers.
++ */
++
++#include <kunit/test.h>
++
++static void gbe_test_recovery_delay(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, gbe_recovery_delay(0), 0);
++	KUNIT_EXPECT_EQ(test, gbe_recovery_delay(1), 5);
++	KUNIT_EXPECT_EQ(test, gbe_recovery_delay(2), 30);
++	KUNIT_EXPECT_LT(test, gbe_recovery_delay(3), 0);
++	KUNIT_EXPECT_LT(test, gbe_recovery_delay(UINT_MAX), 0);
++}
++
++static void gbe_test_link(struct kunit *test)
++{
++	/* 0xb19 is the original PS5 on a gigabit switch */
++	KUNIT_EXPECT_TRUE(test, 0xb19 & GBE_LINK_UP);
++	KUNIT_EXPECT_TRUE(test, 0xb19 & GBE_LINK_FULL);
++	KUNIT_EXPECT_EQ(test, gbe_link_speed(0xb19), SPEED_1000);
++	KUNIT_EXPECT_EQ(test, gbe_link_speed(0xb15), SPEED_100);
++	KUNIT_EXPECT_EQ(test, gbe_link_speed(0xb11), SPEED_10);
++	KUNIT_EXPECT_EQ(test, gbe_link_speed(0xb1d), SPEED_UNKNOWN);
++}
++
++static void gbe_test_stats(struct kunit *test)
++{
++	int i, j;
++
++	for (i = 0; i < ARRAY_SIZE(gbe_stats); i++) {
++		KUNIT_EXPECT_LT(test, strnlen(gbe_stats[i].name, ETH_GSTRING_LEN),
++				ETH_GSTRING_LEN);
++		KUNIT_EXPECT_GE(test, gbe_stats[i].offset,
++				offsetof(struct gbe_priv, cnt_irq));
++		KUNIT_EXPECT_LE(test, gbe_stats[i].offset,
++				offsetof(struct gbe_priv, cnt_recovery_fail));
++		for (j = 0; j < i; j++)
++			KUNIT_EXPECT_NE(test, gbe_stats[i].offset,
++					gbe_stats[j].offset);
++	}
++}
++
++static struct kunit_case gbe_test_cases[] = {
++	KUNIT_CASE(gbe_test_recovery_delay),
++	KUNIT_CASE(gbe_test_link),
++	KUNIT_CASE(gbe_test_stats),
++	{}
++};
++
++static struct kunit_suite gbe_test_suite = {
++	.name = "ps5-ethernet",
++	.test_cases = gbe_test_cases,
++};
++
++kunit_test_suite(gbe_test_suite);
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+index 00345d53e..981e5bb28 100644
+--- a/drivers/ps5/.kunitconfig
++++ b/drivers/ps5/.kunitconfig
+@@ -7,3 +7,8 @@ CONFIG_PS5_MP1=y
+ CONFIG_PS5_KUNIT_TEST=y
+ CONFIG_HWMON=y
+ CONFIG_PS5_FAN=y
++CONFIG_NET=y
++CONFIG_NETDEVICES=y
++CONFIG_ETHERNET=y
++CONFIG_NET_VENDOR_SONY=y
++CONFIG_MTS=y
+diff --git a/include/linux/ps5/salina.h b/include/linux/ps5/salina.h
+index 5d2cbb429..9faa6ca69 100644
+--- a/include/linux/ps5/salina.h
++++ b/include/linux/ps5/salina.h
+@@ -94,9 +94,14 @@ enum salina_unit {
+ #define SALINA_TIMER_CTRL_START		0x32
+ #define SALINA_TIMER_SETTLE_US		300
+ 
+-/* GbE PHY: GameOS appears to write vendor MMD 0x1e register 0x147 on suspend (F-079, inferred). */
++/*
++ * GbE PHY: at suspend and shutdown GameOS stops the MAC, writes this value
++ * to vendor MMD 0x1e register 0x147 and waits 1 ms (F-079, decoded from
++ * 13.60). Linux does not write it yet.
++ */
+ #define SALINA_GBE_PHY_SUSPEND_MMD	0x1e
+ #define SALINA_GBE_PHY_SUSPEND_REG	0x147
++#define SALINA_GBE_PHY_SUSPEND_VAL	0x10
+ 
+ /*
+  * Other users of the pervasive window on GameOS (F-036): scratch pad (MAC

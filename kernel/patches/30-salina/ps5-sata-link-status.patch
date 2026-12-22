@@ -1,0 +1,273 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:18:33 +0000
+Subject: [PATCH] ps5: Salina SATA: tell an empty port from a failed drive
+
+A SATA PHY that did not report ready was taken as "no drive on this
+port?" on both functions, which also hid a broken disc drive, and made
+the resume fail with the disk left suspended.
+
+GameOS goes on after that timeout and lets the link decide. So finish
+the port setup, reset the link with GameOS's limits (1 ms reset, 100 ms
+for a link, 10 ms if nothing is detected) and read SStatus: nothing
+there is an absent drive, a drive without a link or an offline PHY is an
+error, and a link that is up is attached. At resume libata's own link
+reset finds out.
+
+diff --git a/drivers/ata/ahci_salina.c b/drivers/ata/ahci_salina.c
+index 42128c8a2..8d2a2a926 100644
+--- a/drivers/ata/ahci_salina.c
++++ b/drivers/ata/ahci_salina.c
+@@ -111,6 +111,40 @@ static const struct scsi_host_template salina_ahci_sht = {
+ 	AHCI_SHT(KBUILD_MODNAME),
+ };
+ 
++/*
++ * The PHY did not report ready: on the original PS5's first function because
++ * nothing is connected there, on the disc drive's function because there is
++ * no drive (digital consoles) or it is broken. The link tells which; attach
++ * only if it is up in spite of the PHY.
++ */
++static int salina_ahci_check_port(struct device *dev, struct salina_ahci *sa,
++				  u16 devid)
++{
++	enum salina_sata_link link;
++	u32 sstatus;
++
++	link = salina_sata_probe_link(&sa->phy, &sstatus);
++	switch (link) {
++	case SALINA_SATA_UP:
++		dev_warn(dev, "Salina SATA PHY not ready, but the link is up (SStatus %#x)\n",
++			 sstatus);
++		return 0;
++	case SALINA_SATA_NO_DEVICE:
++		if (devid == PCI_DEVICE_ID_SONY_PS5_AHCI_B)
++			dev_notice(dev, "no disc drive answers (SStatus %#x): none fitted, or it has failed\n",
++				   sstatus);
++		else
++			dev_info(dev, "no drive on this port\n");
++		return -ENODEV;
++	default:
++		dev_err(dev, "Salina SATA link failed: %s (SStatus %#x)\n",
++			link == SALINA_SATA_NO_LINK ? "drive detected, no link" :
++			link == SALINA_SATA_OFFLINE ? "PHY offline" :
++			"registers not accessible", sstatus);
++		return -EIO;
++	}
++}
++
+ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -185,15 +219,10 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	}
+ 
+ 	rc = salina_sata_phy_init(&sa->phy);
+-	if (rc == -ETIMEDOUT) {
+-		/* Seen on the function with no drive behind it: not attached, quietly. */
+-		dev_info(dev, "Salina SATA PHY not ready, no drive on this port?\n");
+-		return -ENODEV;
+-	}
+-	if (rc) {
+-		dev_err(dev, "Salina SATA PHY init failed: %d\n", rc);
++	if (rc == -ETIMEDOUT)
++		rc = salina_ahci_check_port(dev, sa, pdev->device);
++	if (rc)
+ 		return rc;
+-	}
+ 
+ 	hpriv = devm_kzalloc(dev, sizeof(*hpriv), GFP_KERNEL);
+ 	if (!hpriv)
+@@ -312,11 +341,10 @@ static int salina_ahci_resume(struct device *dev)
+ 	pci_restore_state(pdev);
+ 	pci_set_master(pdev);
+ 
++	/* Carry on, as GameOS does: libata's link reset finds out what is there. */
+ 	rc = salina_sata_phy_init(&sa->phy);
+-	if (rc) {
+-		dev_err(dev, "PHY re-init on resume failed: %d\n", rc);
+-		return rc;
+-	}
++	if (rc)
++		dev_warn(dev, "PHY not ready after resume: %d\n", rc);
+ 
+ 	rc = ahci_reset_controller(host);
+ 	if (rc)
+diff --git a/drivers/ata/ahci_salina_phy.c b/drivers/ata/ahci_salina_phy.c
+index 7eb7c5762..d052f8f27 100644
+--- a/drivers/ata/ahci_salina_phy.c
++++ b/drivers/ata/ahci_salina_phy.c
+@@ -3,6 +3,8 @@
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/iopoll.h>
++#include <linux/libata.h>
++#include "ahci.h"
+ #include "ahci_salina_phy.h"
+ 
+ static inline u32 phy_rd(struct salina_sata_phy *p, u32 off)
+@@ -49,6 +51,11 @@ static u32 trace_len(struct salina_sata_phy *p, u32 raw)
+ 	return (raw >> 5 & 7) + (raw & 0x1f);
+ }
+ 
++/*
++ * Returns -ETIMEDOUT when the PHY does not report ready within 1 ms. The
++ * port is then set up all the same, as GameOS does: whether there is a drive
++ * is for the link to say.
++ */
+ int salina_sata_phy_init(struct salina_sata_phy *p)
+ {
+ 	u32 trim[6];
+@@ -56,6 +63,7 @@ int salina_sata_phy_init(struct salina_sata_phy *p)
+ 	u32 rx, tx;
+ 	u32 a, b, c, d, e, f, rc, rdy;
+ 	bool tx_hi;
++	int ret;
+ 
+ 	sel = (p->devid != SALINA_DEVID_A) ? SALINA_PHY_SATA1 : SALINA_PHY_SATA0;
+ 	lane_sel(p, sel, 2);
+@@ -163,14 +171,66 @@ int salina_sata_phy_init(struct salina_sata_phy *p)
+ 
+ 	lane_sel(p, sel, 0);
+ 
+-	if (readl_poll_timeout_atomic(p->ctrl + p->port_off + SALINA_PHY_RDY_REG,
+-				      rdy, rdy & SALINA_PHY_RDY, 10, 1000))
+-		return -ETIMEDOUT;
++	ret = readl_poll_timeout_atomic(p->ctrl + p->port_off + SALINA_PHY_RDY_REG,
++					rdy, rdy & SALINA_PHY_RDY, 10, 1000);
+ 
+ 	port_wr(p, 0, port_rd(p, 0) & 0xe7ffffff);
+ 	port_wr(p, 0xc, 1);
+ 	port_wr(p, 0xb8, port_rd(p, 0xb8) | 0x20000);
+ 	port_wr(p, 0x118, (port_rd(p, 0x118) & 0xffe3ffff) | 0x40000);
+ 
+-	return 0;
++	return ret;
+ }
++
++/* @seen: a drive was detected at any time since the link reset. */
++static enum salina_sata_link salina_sata_link_state(u32 sstatus, bool seen)
++{
++	if (sstatus == U32_MAX)
++		return SALINA_SATA_NO_ACCESS;
++	switch (sstatus & 0xf) {
++	case 3:
++		/* a speed and the active state too, or it is still coming up */
++		return (sstatus & 0xf0) && (sstatus & 0xf00) == 0x100 ?
++			SALINA_SATA_UP : SALINA_SATA_NO_LINK;
++	case 4:
++		return SALINA_SATA_OFFLINE;
++	default:
++		return seen ? SALINA_SATA_NO_LINK : SALINA_SATA_NO_DEVICE;
++	}
++}
++
++/*
++ * Reset the link of port 0 and see what answers, with GameOS's limits: reset
++ * for 1 ms, then up to 100 ms for a link, or 10 ms if no drive is detected.
++ */
++enum salina_sata_link salina_sata_probe_link(struct salina_sata_phy *p,
++					     u32 *sstatus)
++{
++	void __iomem *port = p->ctrl + p->port_off + 0x100;
++	enum salina_sata_link link;
++	bool seen = false;
++	int i;
++
++	writel(readl(port + PORT_CMD) | PORT_CMD_SPIN_UP, port + PORT_CMD);
++	writel(0x301, port + PORT_SCR_CTL);
++	readl(port + PORT_SCR_CTL);
++	usleep_range(1000, 1500);
++	writel(0x300, port + PORT_SCR_CTL);
++
++	for (i = 0; i < 1000; i++) {
++		*sstatus = readl(port + PORT_SCR_STAT);
++		if (*sstatus & 0xf)
++			seen = true;
++		link = salina_sata_link_state(*sstatus, seen);
++		if (link != SALINA_SATA_NO_LINK && link != SALINA_SATA_NO_DEVICE)
++			break;
++		if (!seen && i >= 100)
++			break;
++		usleep_range(100, 200);
++	}
++	return link;
++}
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "ahci_salina_test.c"
++#endif
+diff --git a/drivers/ata/ahci_salina_phy.h b/drivers/ata/ahci_salina_phy.h
+index 3fe7ffc3f..43c41d303 100644
+--- a/drivers/ata/ahci_salina_phy.h
++++ b/drivers/ata/ahci_salina_phy.h
+@@ -25,6 +25,17 @@ struct salina_sata_phy {
+ 	bool		is_bd;
+ };
+ 
++/* What a link reset found on a port whose PHY did not report ready. */
++enum salina_sata_link {
++	SALINA_SATA_NO_DEVICE,	/* nothing answered */
++	SALINA_SATA_UP,		/* drive there, link running */
++	SALINA_SATA_NO_LINK,	/* drive detected, no link */
++	SALINA_SATA_OFFLINE,	/* PHY offline */
++	SALINA_SATA_NO_ACCESS,	/* registers read as all ones */
++};
++
+ int salina_sata_phy_init(struct salina_sata_phy *p);
++enum salina_sata_link salina_sata_probe_link(struct salina_sata_phy *p,
++					     u32 *sstatus);
+ 
+ #endif
+diff --git a/drivers/ata/ahci_salina_test.c b/drivers/ata/ahci_salina_test.c
+new file mode 100644
+index 000000000..1636a4444
+--- /dev/null
++++ b/drivers/ata/ahci_salina_test.c
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for what the Salina SATA driver makes of SStatus when the PHY
++ * does not report ready. Built into ahci_salina_phy.c for the static helper.
++ */
++
++#include <kunit/test.h>
++
++static void salina_sata_test_link(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, salina_sata_link_state(0x0, false), SALINA_SATA_NO_DEVICE);
++	/* link up at 1.5 and 6 Gbit/s */
++	KUNIT_EXPECT_EQ(test, salina_sata_link_state(0x113, true), SALINA_SATA_UP);
++	KUNIT_EXPECT_EQ(test, salina_sata_link_state(0x133, true), SALINA_SATA_UP);
++	/* detected, but no communication, no speed, or not active */
++	KUNIT_EXPECT_EQ(test, salina_sata_link_state(0x1, true), SALINA_SATA_NO_LINK);
++	KUNIT_EXPECT_EQ(test, salina_sata_link_state(0x103, true), SALINA_SATA_NO_LINK);
++	KUNIT_EXPECT_EQ(test, salina_sata_link_state(0x233, true), SALINA_SATA_NO_LINK);
++	/* detected once, then gone */
++	KUNIT_EXPECT_EQ(test, salina_sata_link_state(0x0, true), SALINA_SATA_NO_LINK);
++	KUNIT_EXPECT_EQ(test, salina_sata_link_state(0x4, true), SALINA_SATA_OFFLINE);
++	KUNIT_EXPECT_EQ(test, salina_sata_link_state(U32_MAX, true), SALINA_SATA_NO_ACCESS);
++}
++
++static struct kunit_case salina_sata_test_cases[] = {
++	KUNIT_CASE(salina_sata_test_link),
++	{}
++};
++
++static struct kunit_suite salina_sata_test_suite = {
++	.name = "ps5-sata",
++	.test_cases = salina_sata_test_cases,
++};
++
++kunit_test_suite(salina_sata_test_suite);
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+index 981e5bb28..a981f419b 100644
+--- a/drivers/ps5/.kunitconfig
++++ b/drivers/ps5/.kunitconfig
+@@ -12,3 +12,7 @@ CONFIG_NETDEVICES=y
+ CONFIG_ETHERNET=y
+ CONFIG_NET_VENDOR_SONY=y
+ CONFIG_MTS=y
++CONFIG_BLOCK=y
++CONFIG_SCSI=y
++CONFIG_ATA=y
++CONFIG_AHCI_SALINA=y

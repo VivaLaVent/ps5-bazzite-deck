@@ -1,0 +1,255 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:18:33 +0000
+Subject: [PATCH] ps5: Salina xHCI: quiet probe order, calibration check, whole
+ event bursts
+
+Take the device link to SPCIE before the HCD is created. Waiting for
+SPCIE is normal at boot, but from inside the HCD setup the USB core logs
+the deferral as "can't setup: -517" and "init fail".
+
+A PHY calibration count that reads as all ones means the PHY is not on
+the bus; it passed as valid and gave a calibration of 0. Fail the probe
+instead, and wait for the count up to 1 ms as GameOS does.
+
+The event handler left the rest of a burst longer than the event ring to
+the next poll of the 1 ms poller. Without the poller (the default since
+it became a fallback) nothing is guaranteed to come back for it, so
+handle all of it as on any other controller.
+
+Write the trim for a console without a USB eFuse as GameOS does. Its
+default, 0x98, is wider than the 5-bit field and also sets bit 26, which
+an earlier cleanup masked off as an error before the GameOS code was
+decoded. Consoles with a blown eFuse get the same value as before.
+
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+index a981f419b..8ff84d83d 100644
+--- a/drivers/ps5/.kunitconfig
++++ b/drivers/ps5/.kunitconfig
+@@ -16,3 +16,6 @@ CONFIG_BLOCK=y
+ CONFIG_SCSI=y
+ CONFIG_ATA=y
+ CONFIG_AHCI_SALINA=y
++CONFIG_USB_SUPPORT=y
++CONFIG_USB=y
++CONFIG_USB_XHCI_HCD=y
+diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
+index 188713d8e..7453d17ec 100644
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -656,6 +656,13 @@ int xhci_pci_common_probe(struct pci_dev *dev, const struct pci_device_id *id)
+ 	struct usb_hcd *hcd, *usb3_hcd;
+ 	struct reset_control *reset;
+ 
++	if (dev->vendor == PCI_VENDOR_ID_SONY &&
++	    dev->device == PCI_DEVICE_ID_SONY_PS5_XHCI) {
++		retval = xhci_salina_link(dev);
++		if (retval)
++			return retval;
++	}
++
+ 	reset = devm_reset_control_get_optional_exclusive(&dev->dev, NULL);
+ 	if (IS_ERR(reset))
+ 		return PTR_ERR(reset);
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index 9ec88a8a3..a08ad70dc 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -260,7 +260,9 @@ static int salina_usb_phy_config_step_1(u8 usb_n)
+ 	salina_bit_unset(offset, SALINA_USB2PHY_868, 18);
+ 
+ 	salina_and(offset, SALINA_USB2PHY_804, ~SALINA_USB2PHY_804_EFUSE);
+-	salina_or(offset, SALINA_USB2PHY_804, FIELD_PREP(SALINA_USB2PHY_804_EFUSE, usb_efuse));
++	/* The default is wider than the field; GameOS writes all of it. */
++	salina_or(offset, SALINA_USB2PHY_804,
++		  usb_efuse << __ffs(SALINA_USB2PHY_804_EFUSE));
+ 
+ 	usb_length = usb_trace_trim(usb_n, usb_get_length(usb_n));
+ 
+@@ -271,11 +273,25 @@ static int salina_usb_phy_config_step_1(u8 usb_n)
+ 	return 0;
+ }
+ 
++/*
++ * The calibration field for a reference count, or a negative errno: 0 means
++ * the count never finished (GameOS panics there), all ones that the PHY is
++ * not on the bus.
++ */
++static int salina_usb_calibration(u32 measure)
++{
++	if (!measure)
++		return -ETIMEDOUT;
++	if (measure == U32_MAX)
++		return -ENODEV;
++	return 0xb9000 / measure / 1000;
++}
++
+ /* Measure the port's reference count and set its calibration from it. */
+ static int salina_usb_phy_config_step_2(u8 usb_n)
+ {
+ 	u64 offset = usb_phy_offset(usb_n);
+-	u32 calibration;
++	int calibration;
+ 	u32 measure;
+ 
+ 	salina_bit_set(offset, SALINA_USB2PHY_814, 15);
+@@ -285,21 +301,22 @@ static int salina_usb_phy_config_step_2(u8 usb_n)
+ 	salina_or(offset, SALINA_USB2PHY_CAL_CTRL, 0x400);
+ 	salina_bit_set(offset, SALINA_USB2PHY_CAL_CTRL, 24);
+ 
+-	/* Reads 2 us apart until the count is nonzero; at least the old 100 x 2 us. */
+-	read_poll_timeout_atomic(salina_rd, measure, measure, 2, 400, false,
++	/* GameOS waits up to 1000 x 1 us for a nonzero count. */
++	read_poll_timeout_atomic(salina_rd, measure, measure, 2, 1000, false,
+ 				 offset, SALINA_USB2PHY_CAL_COUNT);
+ 
+ 	salina_bit_unset(offset, SALINA_USB2PHY_CAL_CTRL, 24);
+ 	salina_bit_unset(offset, SALINA_USB2PHY_CAL_CLK, 8);
+ 
+-	if (!measure) {
+-		pr_err("USB%u: PHY calibration count stayed 0\n", usb_n);
+-		return -ETIMEDOUT;
++	calibration = salina_usb_calibration(measure);
++	if (calibration < 0) {
++		pr_err("USB%u: PHY calibration failed, count %#x\n", usb_n, measure);
++		return calibration;
+ 	}
+ 
+-	calibration = (u32)((0xb9000 / (u64)measure) / 1000);
+ 	salina_and(offset, SALINA_USB2PHY_814, ~SALINA_USB2PHY_814_CAL);
+-	salina_or(offset, SALINA_USB2PHY_814, calibration << 12);
++	salina_or(offset, SALINA_USB2PHY_814,
++		  FIELD_PREP(SALINA_USB2PHY_814_CAL, calibration));
+ 	salina_bit_unset(offset, SALINA_USB2PHY_814, 15);
+ 	return 0;
+ }
+@@ -382,7 +399,11 @@ static int xhci_salina_phy_init(void)
+ 	return 0;
+ }
+ 
+-int xhci_salina_init(struct pci_dev *pdev)
++/*
++ * Before the HCD exists: waiting for the SPCIE driver is normal at boot, and
++ * a deferral from inside the HCD setup is logged by the USB core as an error.
++ */
++int xhci_salina_link(struct pci_dev *pdev)
+ {
+ 	int ret;
+ 
+@@ -390,6 +411,13 @@ int xhci_salina_init(struct pci_dev *pdev)
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret,
+ 				     "SPCIE supplier dependency unavailable\n");
++	return 0;
++}
++
++int xhci_salina_init(struct pci_dev *pdev)
++{
++	int ret;
++
+ 	if (salina_xhci.revision != PS5_SALINA_CHIP_SALINA &&
+ 	    salina_xhci.revision != PS5_SALINA_CHIP_SALINA2) {
+ 		dev_warn(&pdev->dev, "PS5 Salina revision unknown %08x\n",
+@@ -414,6 +442,12 @@ int xhci_salina_init(struct pci_dev *pdev)
+ }
+ EXPORT_SYMBOL_GPL(xhci_salina_init);
+ 
++/* Is the fallback poller there to pick up what an event burst leaves over? */
++bool xhci_salina_polling(void)
++{
++	return READ_ONCE(salina_poll.running);
++}
++
+ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us)
+ {
+ 	u32 state;
+@@ -696,3 +730,7 @@ bool xhci_salina_resume(struct xhci_hcd *xhci)
+ 	return true;
+ }
+ EXPORT_SYMBOL_GPL(xhci_salina_resume);
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "xhci-ps5_test.c"
++#endif
+diff --git a/drivers/usb/host/xhci-ps5.h b/drivers/usb/host/xhci-ps5.h
+index 18931aad3..a37fbcbff 100644
+--- a/drivers/usb/host/xhci-ps5.h
++++ b/drivers/usb/host/xhci-ps5.h
+@@ -6,7 +6,9 @@
+ #include "xhci.h"
+ 
+ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us);
++int xhci_salina_link(struct pci_dev *pdev);
+ int xhci_salina_init(struct pci_dev *pdev);
++bool xhci_salina_polling(void);
+ int xhci_salina_suspend(struct xhci_hcd *xhci, bool do_wakeup);
+ bool xhci_salina_resume(struct xhci_hcd *xhci);
+ 
+diff --git a/drivers/usb/host/xhci-ps5_test.c b/drivers/usb/host/xhci-ps5_test.c
+new file mode 100644
+index 000000000..337ad5640
+--- /dev/null
++++ b/drivers/usb/host/xhci-ps5_test.c
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the Salina USB2 PHY calibration value. Built into
++ * xhci-ps5.c for the static helper.
++ */
++
++#include <kunit/test.h>
++
++static void salina_usb_test_calibration(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, salina_usb_calibration(0), -ETIMEDOUT);
++	KUNIT_EXPECT_EQ(test, salina_usb_calibration(U32_MAX), -ENODEV);
++	/* 0xb9000 / count / 1000, the 3-bit field's range */
++	KUNIT_EXPECT_EQ(test, salina_usb_calibration(0xb9000 / 7000), 7);
++	KUNIT_EXPECT_EQ(test, salina_usb_calibration(0xb9000 / 4000), 4);
++	KUNIT_EXPECT_EQ(test, salina_usb_calibration(0xb9000), 0);
++}
++
++static struct kunit_case salina_usb_test_cases[] = {
++	KUNIT_CASE(salina_usb_test_calibration),
++	{}
++};
++
++static struct kunit_suite salina_usb_test_suite = {
++	.name = "ps5-usb",
++	.test_cases = salina_usb_test_cases,
++};
++
++kunit_test_suite(salina_usb_test_suite);
+diff --git a/drivers/usb/host/xhci-ring.c b/drivers/usb/host/xhci-ring.c
+index ef5875ce2..a9c66b96c 100644
+--- a/drivers/usb/host/xhci-ring.c
++++ b/drivers/usb/host/xhci-ring.c
+@@ -3192,8 +3192,12 @@ int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir,
+ 		if (err)
+ 			break;
+ 
+-		/* Salina: leave the rest of a long burst to the next poll. */
++		/*
++		 * Salina: leave the rest of a long burst to the next poll.
++		 * On the MSI alone there is none, so handle all of it.
++		 */
+ 		if ((xhci->quirks & XHCI_PS5_SALINA_PHY) &&
++		    xhci_salina_polling() &&
+ 		    ++iters >= ir->event_ring->num_segs * TRBS_PER_SEGMENT)
+ 			break;
+ 	}
+diff --git a/include/linux/ps5/salina.h b/include/linux/ps5/salina.h
+index 9faa6ca69..76584cb54 100644
+--- a/include/linux/ps5/salina.h
++++ b/include/linux/ps5/salina.h
+@@ -67,8 +67,9 @@ enum salina_unit {
+ #define SALINA_EFUSE_SATA_DEFAULT0	0x28
+ #define SALINA_EFUSE_SATA_DEFAULT	0x10
+ /*
+- * rmux's USB trim for an unblown eFuse. Only its low 5 bits fit the PHY's
+- * trim field (0x18); GameOS's own default is not decoded.
++ * USB trim for an unblown eFuse, from GameOS 13.60. It is wider than the
++ * PHY's 5-bit trim field: shifted into place it also sets bit 26, which has
++ * no known meaning.
+  */
+ #define SALINA_EFUSE_USB_DEFAULT	0x98
+ 
