@@ -114,5 +114,5 @@
 60-display/ps5-verde-audio-infoframe.patch              # VERDE: hdmi.audio_channels reaches the audio InfoFrame, for 5.1 and 7.1 LPCM (#132)
 60-display/ps5-flava3-frl-audio.patch                   # FLAVA3: 5.1 and 7.1 LPCM at 4K120, the audio setup again once the FRL link is up
 60-display/ps5-stale-cursor.patch                       # the desktop's cursor no longer stays on as a coloured block in Game Mode (#201)
-30-salina/ps5-salina-poll-models.patch                  # the Salina xHCI poller stays on, except on the original PS5: Bluetooth on the Pro
 60-display/ps5-flava3-vrr-after-link.patch              # VRR at 4K120 switched on once the FRL link is up (#147); hdmi.vrr_after_link=0: 250 ms after the setup
+70-connectivity/ps5-pro-bluetooth.patch                 # the Pro starts its Bluetooth module as in v3.5.16: poller on, default page scan; an all-ones USB calibration is no longer fatal
