@@ -2,6 +2,10 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.19] – unreleased
+Pre-release on top of v3.5.18.
+- `60-display/ps5-flava3-vrr-after-link.patch` (#147): on by default. At 2160p100/120 the switch to VRR waits for the FRL link, confirmed by wixxzblu on an original PS5 (LG G2) with v3.5.18; `hdmi.vrr_after_link=0` brings the fixed 250 ms back
+
 ## [v3.5.18] – 2026-12-22
 Pre-release on top of v3.5.17. Reuses v3.5.10's loader. #252 to #254.
 - `60-display/ps5-edid-extension-count.patch` (#226): `edid_ext_blocks()` follows the HF-EEODB, for all seven EDID parsers in `hdmi.c`
