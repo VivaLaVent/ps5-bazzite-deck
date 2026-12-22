@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 13:31:56 +0100
+Date: Tue, 22 Dec 2026 16:36:50 +0100
 Subject: [PATCH] hdmi: FLAVA3: 2160p120 as YCbCr 4:2:0 on FRL rate 3 displays,
  on request
 
@@ -14,11 +14,16 @@ hdmi.frl_yuv420 in ps5-linux-patches, which itself stays at rate 4 and up.
 Whether the chip trains at rate 3 is not known, so it is off by default; if
 the link does not come up the driver goes back to another mode.
 
+The M28U has 2160p120 in its YCbCr 4:2:0 Video Data Block, so DRM counts it
+as 4:2:0 only, and amdgpu drops such modes for the bridge. Let these two
+through with the option on. DC also wants the bridge's DP side to list VSC
+colorimetry for 4:2:0; say so in the log where it does not.
+
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
-index fa2a054ee..8eb615cf6 100644
+index fa2a054ee..5eb9badf8 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
-@@ -2540,6 +2540,15 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
+@@ -2540,6 +2540,20 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
  	/* VERDE with verde_deep_colour or verde_frl: a depth the HDMI side cannot carry gives a black screen. */
  	if (ps5_hdmi_verde_bpc_limited() && dm_ps5_is_hdmi_connector(connector))
  		requested_bpc = ps5_hdmi_bpc_limit(drm_mode, info, requested_bpc);
@@ -28,17 +33,39 @@ index fa2a054ee..8eb615cf6 100644
 +	    (drm_match_cea_mode(drm_mode) == 118 || drm_match_cea_mode(drm_mode) == 117)) {
 +		if (!drm_mode_is_420(info, drm_mode))
 +			return NULL;
++		if (!aconnector->dc_link->dpcd_caps.dprx_feature.bits.VSC_SDP_COLORIMETRY_SUPPORTED)
++			drm_info_once(connector->dev,
++				      "PS5: 4K120 as 4:2:0 refused, the HDMI chip's DP side does not list it (DPCD rev %02x, features %02x)\n",
++				      aconnector->dc_link->dpcd_caps.dpcd_rev.raw,
++				      aconnector->dc_link->dpcd_caps.dprx_feature.raw);
 +		encoding_mask = BIT(PIXEL_ENCODING_YCBCR420);
 +		requested_bpc = 8;
 +	}
  #endif
  
  	/*
+@@ -2665,9 +2679,14 @@ enum drm_mode_status amdgpu_dm_connector_mode_valid(struct drm_connector *connec
+ 	    !ps5_hdmi_mode_valid(mode, amdgpu_force_1080p))
+ 		return MODE_ERROR;
+ 
+-	/* The bridge sends RGB, so a 4:2:0-only mode (4K60 on HDMI 1.4 ports) comes out garbled: drop it. */
++	/*
++	 * The bridge sends RGB, so a 4:2:0-only mode (4K60 on HDMI 1.4 ports) comes out garbled:
++	 * drop it. Not 2160p100/120 with hdmi.frl_yuv420, which goes out as 4:2:0.
++	 */
+ 	if (!aconnector->dc_link->ps5_usbc &&
+-	    drm_mode_is_420_only(&connector->display_info, mode))
++	    drm_mode_is_420_only(&connector->display_info, mode) &&
++	    !(ps5_hdmi_frl_420() &&
++	      (drm_match_cea_mode(mode) == 118 || drm_match_cea_mode(mode) == 117)))
+ 		return MODE_ERROR;
+ #endif
+ 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index a359c26e2..9c0c86b91 100755
+index 5c7e4600a..99c383b6a 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
-@@ -1081,6 +1081,16 @@ static bool frl_4k120 = true;
+@@ -1094,6 +1094,16 @@ static bool frl_4k120 = true;
  module_param(frl_4k120, bool, 0644);
  MODULE_PARM_DESC(frl_4k120, "Offer 3840x2160 at 120 Hz over HDMI 2.1 FRL on FLAVA3 consoles (default on; 0 never offers it)");
  
@@ -55,7 +82,7 @@ index a359c26e2..9c0c86b91 100755
  /* 2160p100/120: FLAVA3 unless hdmi.frl_4k120=0, VERDE only with hdmi.verde_frl */
  static bool ps5_mode_frl(u8 vic)
  {
-@@ -1130,8 +1140,16 @@ static bool frl_offer_ok(void)
+@@ -1143,8 +1153,16 @@ static bool frl_offer_ok(void)
  {
  	u8 rate = READ_ONCE(frl_ic_rate);
  
@@ -73,7 +100,7 @@ index a359c26e2..9c0c86b91 100755
  
  static void edid_frl_caps(const u8 *e, int len, u8 *max_frl, bool *y422)
  {
-@@ -1170,7 +1188,8 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
+@@ -1183,7 +1201,8 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
  	bool changed = crc != frl_edid_crc;
  
  	edid_frl_caps(e, len, &max_frl, &y422);
@@ -83,7 +110,7 @@ index a359c26e2..9c0c86b91 100755
  	if (changed) {
  		frl_edid_crc = crc;
  		WRITE_ONCE(frl_failed, false);	/* another display, or the same one changed */
-@@ -1178,7 +1197,8 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
+@@ -1191,7 +1210,8 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
  	}
  	if (changed || ok != READ_ONCE(frl_edid_ok) || rate != READ_ONCE(frl_ic_rate))
  		pr_info("hdmi: 4K120 %s (EDID FRL rate %u, YCbCr 4:2:2 %s, chip reports %u%s)\n",
@@ -93,7 +120,7 @@ index a359c26e2..9c0c86b91 100755
  			max_frl, y422 ? "yes" : "no", rate,
  			READ_ONCE(frl_failed) ? ", failed before with this display" : "");
  	WRITE_ONCE(frl_ic_rate, rate);
-@@ -1414,6 +1434,7 @@ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+@@ -1427,6 +1447,7 @@ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
  {
  	u8 vic = drm_match_cea_mode(mode);
  	bool manual = !hdmi_mode_is_preset(mode);
@@ -101,7 +128,7 @@ index a359c26e2..9c0c86b91 100755
  
  	i2c_init(1);
  	i2c_mask(0x7021, 0x00, 0xf0);
-@@ -1450,17 +1471,16 @@ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+@@ -1463,17 +1484,16 @@ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
  		i2c_write_data(0x7227, (u8[]){idx, 0x00}, 2);
  		i2c_write_data(0x7070, (u8[]){idx, idx, 0x00, 0x00, 0x00, 0x00}, 6);
  	}
