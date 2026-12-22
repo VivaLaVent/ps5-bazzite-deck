@@ -1,0 +1,40 @@
+name: Disk image check
+on:
+  push:
+    branches: [disk-image-check]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [v3.5.19, v3.5.16]
+    steps:
+      - name: Look at the owners in the published image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          sudo docker image prune -af >/dev/null
+          df -h / /mnt
+          W=/mnt/w; [ "$(df --output=avail / | tail -1)" -gt "$(df --output=avail /mnt | tail -1)" ] && W=/w
+          sudo mkdir -p $W && sudo chown "$USER" $W && cd $W
+          gh release download "${{ matrix.release }}" --repo "$GITHUB_REPOSITORY" --pattern '*.img.7z.*'
+          ls -l
+          7z x -y "$(ls *.7z.001)" >/dev/null && rm -f *.7z.*
+          L=$(sudo losetup -rfP --show *.img); lsblk -f "$L"
+          sudo mkdir -p /m
+          for p in "$L"p*; do
+            sudo mount -o ro,noload "$p" /m 2>/dev/null || continue
+            if sudo test -d /m/ostree/deploy; then
+              for d in /m/ostree/deploy/default/deploy/*.0; do
+                echo "== $d"; sudo stat -c '%A %u:%g %y %n' "$d" "$d/etc" "$d/etc/passwd" "$d/etc/sudoers" "$d/etc/sudo.conf" "$d/etc/shadow" "$d/etc/fstab"
+                echo "not root in etc: $(sudo find "$d/etc" -uid 1000 | wc -l) of $(sudo find "$d/etc" | wc -l)"
+                sudo cat "$d/etc/passwd"
+              done
+              sudo find /m/ostree/deploy/default/var -maxdepth 3 -printf '%M %U:%G %p\n' | head -40
+            fi
+            sudo umount /m
+          done
