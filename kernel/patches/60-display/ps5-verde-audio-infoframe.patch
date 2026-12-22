@@ -62,7 +62,7 @@ index 9c0c86b91..c46983a40 100755
 +static int verde_channels = 2;
 +
 +/* Audio InfoFrame: version, length, checksum, channel count, two unused, channel allocation */
-+static void queueVerdeAudioInfoframe(void)
++static void verde_queue_audio_infoframe(void)
 +{
 +	u8 frame[8] = { 0x01, 0x0a, 0x00, verde_channels - 1, 0x00, 0x00,
 +			hdmi_channel_allocation(verde_channels), 0x00 };
@@ -79,7 +79,7 @@ index 9c0c86b91..c46983a40 100755
  	i2c_begin_block();
  	i2c_write_data(0x3033, depth, sizeof(depth));
 -	i2c_write_data(0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
-+	queueVerdeAudioInfoframe();
++	verde_queue_audio_infoframe();
  	if (vrr)
  		queueVerdeVrr(min(drm_mode_vrefresh(mode), 255), false);
  	i2c_write_data(0x3000, packets, sizeof(packets));
@@ -88,7 +88,7 @@ index 9c0c86b91..c46983a40 100755
  	i2c_begin_block();
  	i2c_write_data(0x3033, depth, sizeof(depth));
 -	i2c_write_data(0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
-+	queueVerdeAudioInfoframe();
++	verde_queue_audio_infoframe();
  	if (vrr)
  		queueVerdeVrr(0, true);
  	i2c_write_data(0x3000, packets, sizeof(packets));
@@ -105,7 +105,7 @@ index 9c0c86b91..c46983a40 100755
  	i2c_mask(0x108, 0x10, 0x10);
  	i2c_waitclear(0x108, 0x10);
 -	i2c_write_data(0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
-+	queueVerdeAudioInfoframe();
++	verde_queue_audio_infoframe();
  	i2c_mask(0x3000, 0x40, 0xc0);
  	i2c_mask(0x3005, 0x80, 0xc0);
  	i2c_cmd_2_1(0x300a, 0x01);

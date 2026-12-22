@@ -2,6 +2,18 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.18] – unreleased
+Pre-release on top of v3.5.17. Reuses v3.5.10's loader. #252.
+- `60-display/ps5-edid-extension-count.patch` (#226): `edid_ext_blocks()` follows the HF-EEODB, for all seven EDID parsers in `hdmi.c`
+- `60-display/ps5-flava3-hdcp-auto.patch` (#189): `hdmi.flava3_hdcp` defaults to -2: mode 2 when the SMU firmware is below `0x00335a00`, 3 otherwise. MP1 records the SMU version as soon as it is read. Known versions: 4.50 `0x00335900`, other original PS5s `0x00335a00`, Slim `0x004a1400`
+- `60-display/ps5-usbc-dp-devices.patch` (#251, from ps5-linux-patches #72): `usbc_dp.extra_device=`, default VIA, Realtek, Cypress, TI and ITE; Sony's table alone if the controller refuses it. Not taken: starting by itself, the vendor search, hiding the HDMI output
+- `60-display/ps5-no-rgba8888.patch` (same source): no plane lists RGBA8888, which always failed
+- `60-display/ps5-flava3-frl-yuv420.patch` (#238): `hdmi.frl_yuv420=1` (default off): 2160p100/120 as 4:2:0 at 8 bpc at Max_FRL_Rate 3, with the bridge values of ps5-linux-patches
+- `60-display/ps5-verde-audio-infoframe.patch` (#132): channel count, allocation and checksum in VERDE's audio InfoFrame; with two channels the same bytes as before
+- `60-display/ps5-flava3-frl-audio.patch`: with more than two channels, the audio setup is sent again once the FRL link is up
+- `60-ps5-boot.rules` (#121): `link_priority=10` for the partition labelled `boot`
+- Checked here: all 111 patches apply on 7.3.9 (`d88db0afb`); every object the patches touch and amdgpu build with W=1 and no warnings, KUnit passes (CI on #252); the EDID count against seven made-up EDIDs and the audio InfoFrame checksum for 2 to 8 channels; `udevadm verify`; property and script tests. Not run on any console
+
 ## [v3.5.17] – 2026-12-22
 Pre-release on top of v3.5.16. Reuses v3.5.10's loader. Delta's #229 to #237, #239, #241 to #247 and #249.
 - #230 `40-mp1/ps5-core-pstate-query.patch`: `/sys/kernel/debug/ps5_mp1/core_pstate`, the SMU's P-state per core. `LEGACY_ETC` dropped from the kernel build
