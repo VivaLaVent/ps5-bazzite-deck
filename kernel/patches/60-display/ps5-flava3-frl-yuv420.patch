@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:31:56 +0100
+Subject: [PATCH] hdmi: FLAVA3: 2160p120 as YCbCr 4:2:0 on FRL rate 3 displays,
+ on request
+
+2160p100/120 is only offered at Max_FRL_Rate 4 or higher, where 4:2:2 fits.
+A display that stops at rate 3 (Gigabyte M28U, #238) lists 4K120 as 4:2:0,
+which needs about 14 of the rate's 21 Gbit/s at 8 bpc.
+
+hdmi.frl_yuv420=1 offers those modes on such a display and sends them as
+4:2:0 at 8 bpc, without HDR. The bridge's 4:2:0 values are those of
+hdmi.frl_yuv420 in ps5-linux-patches, which itself stays at rate 4 and up.
+Whether the chip trains at rate 3 is not known, so it is off by default; if
+the link does not come up the driver goes back to another mode.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index fa2a054ee..8eb615cf6 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -2540,6 +2540,15 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
+ 	/* VERDE with verde_deep_colour or verde_frl: a depth the HDMI side cannot carry gives a black screen. */
+ 	if (ps5_hdmi_verde_bpc_limited() && dm_ps5_is_hdmi_connector(connector))
+ 		requested_bpc = ps5_hdmi_bpc_limit(drm_mode, info, requested_bpc);
++
++	/* 2160p100/120 on an FRL rate 3 display (hdmi.frl_yuv420): 4:2:0 at 8 bpc or not at all */
++	if (ps5_hdmi_frl_420() && dm_ps5_is_hdmi_connector(connector) &&
++	    (drm_match_cea_mode(drm_mode) == 118 || drm_match_cea_mode(drm_mode) == 117)) {
++		if (!drm_mode_is_420(info, drm_mode))
++			return NULL;
++		encoding_mask = BIT(PIXEL_ENCODING_YCBCR420);
++		requested_bpc = 8;
++	}
+ #endif
+ 
+ 	/*
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index a359c26e2..9c0c86b91 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -1081,6 +1081,16 @@ static bool frl_4k120 = true;
+ module_param(frl_4k120, bool, 0644);
+ MODULE_PARM_DESC(frl_4k120, "Offer 3840x2160 at 120 Hz over HDMI 2.1 FRL on FLAVA3 consoles (default on; 0 never offers it)");
+ 
++/*
++ * Below Max_FRL_Rate 4 the 4:2:2 setup does not fit; 4:2:0 at 8 bpc fits in rate 3. Nobody has
++ * seen the chip train at rate 3, so only on request. The link check withdraws the mode when the
++ * link does not come up.
++ */
++static bool frl_yuv420;
++module_param(frl_yuv420, bool, 0444);
++MODULE_PARM_DESC(frl_yuv420, "FLAVA3: try 2160p100/120 as YCbCr 4:2:0 on displays with FRL rate 3 (default off)");
++static bool frl_420;	/* 2160p100/120 goes out as 4:2:0 on this display */
++
+ /* 2160p100/120: FLAVA3 unless hdmi.frl_4k120=0, VERDE only with hdmi.verde_frl */
+ static bool ps5_mode_frl(u8 vic)
+ {
+@@ -1130,8 +1140,16 @@ static bool frl_offer_ok(void)
+ {
+ 	u8 rate = READ_ONCE(frl_ic_rate);
+ 
+-	return READ_ONCE(frl_edid_ok) && !READ_ONCE(frl_failed) && !(rate && rate < 4);
++	return READ_ONCE(frl_edid_ok) && !READ_ONCE(frl_failed) &&
++	       !(rate && rate < (READ_ONCE(frl_420) ? 3 : 4));
++}
++
++/* True where 2160p100/120 must be YCbCr 4:2:0, 8 bpc */
++bool ps5_hdmi_frl_420(void)
++{
++	return READ_ONCE(frl_420);
+ }
++EXPORT_SYMBOL_GPL(ps5_hdmi_frl_420);
+ 
+ static void edid_frl_caps(const u8 *e, int len, u8 *max_frl, bool *y422)
+ {
+@@ -1170,7 +1188,8 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
+ 	bool changed = crc != frl_edid_crc;
+ 
+ 	edid_frl_caps(e, len, &max_frl, &y422);
+-	ok = max_frl >= 4 && y422;
++	WRITE_ONCE(frl_420, frl_yuv420 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 && max_frl == 3);
++	ok = (max_frl >= 4 && y422) || frl_420;
+ 	if (changed) {
+ 		frl_edid_crc = crc;
+ 		WRITE_ONCE(frl_failed, false);	/* another display, or the same one changed */
+@@ -1178,7 +1197,8 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
+ 	}
+ 	if (changed || ok != READ_ONCE(frl_edid_ok) || rate != READ_ONCE(frl_ic_rate))
+ 		pr_info("hdmi: 4K120 %s (EDID FRL rate %u, YCbCr 4:2:2 %s, chip reports %u%s)\n",
+-			ok && !READ_ONCE(frl_failed) && !(rate && rate < 4) ? "possible" : "not offered",
++			ok && !READ_ONCE(frl_failed) && !(rate && rate < (frl_420 ? 3 : 4)) ?
++			(frl_420 ? "possible as 4:2:0" : "possible") : "not offered",
+ 			max_frl, y422 ? "yes" : "no", rate,
+ 			READ_ONCE(frl_failed) ? ", failed before with this display" : "");
+ 	WRITE_ONCE(frl_ic_rate, rate);
+@@ -1414,6 +1434,7 @@ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+ {
+ 	u8 vic = drm_match_cea_mode(mode);
+ 	bool manual = !hdmi_mode_is_preset(mode);
++	bool yuv420 = ps5_mode_frl(vic) && READ_ONCE(frl_420);
+ 
+ 	i2c_init(1);
+ 	i2c_mask(0x7021, 0x00, 0xf0);
+@@ -1450,17 +1471,16 @@ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+ 		i2c_write_data(0x7227, (u8[]){idx, 0x00}, 2);
+ 		i2c_write_data(0x7070, (u8[]){idx, idx, 0x00, 0x00, 0x00, 0x00}, 6);
+ 	}
+-	i2c_write(0x70c0, 0xdc);
+-	i2c_write(0x621b, 0x00);
+-	i2c_write(0x629a, 0x00);
+-	avi_rgb = !yuv422;
++	i2c_write(0x70c0, yuv420 ? 0xc0 : 0xdc);
++	i2c_write(0x621b, yuv420 ? 0x01 : 0x00);
++	i2c_write(0x629a, yuv420 ? 0x08 : 0x00);
++	avi_rgb = !yuv422 && !yuv420;
+ 	/* Set color format */
+-	if (yuv422) {
++	if (yuv422 || yuv420)
+ 		i2c_write_data(0x70c4, (u8[]){0x04, 0x04}, 2);
+-	} else {
++	else
+ 		i2c_write_data(0x70c4, (u8[]){0x08, 0x08}, 2);
+-	}
+-	i2c_write(0x70c2, 0x00);
++	i2c_write(0x70c2, yuv420 ? 0x03 : 0x00);
+ 	i2c_write(0x70fe, 0x02);
+ 	/* Set color depth */
+ 	i2c_write(0x70c3, yuv422 && bpc == 12 ? 0x02 : 0x00);
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 8e8a33fac..59fdedd6d 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -57,6 +57,7 @@ bool ps5_hdmi_mode_valid(const struct drm_display_mode *mode, int force_1080p);
+ bool ps5_hdmi_hdr_supported(void);
+ bool ps5_hdmi_verde_deep_colour(void);
+ bool ps5_hdmi_verde_frl(void);
++bool ps5_hdmi_frl_420(void);
+ bool ps5_hdmi_verde_bpc_limited(void);
+ struct drm_display_info;
+ bool ps5_hdmi_verde_frl_deep(const struct drm_display_mode *mode);
