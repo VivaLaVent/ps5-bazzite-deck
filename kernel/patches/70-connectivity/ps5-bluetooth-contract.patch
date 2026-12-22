@@ -1,0 +1,83 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:00:00 +0000
+Subject: [PATCH] PS5: Bluetooth module values decoded from GameOS
+
+New header <linux/ps5/bluetooth.h>: how GameOS 13.60 starts, runs and
+suspends the internal Bluetooth module (DEC-BT). It holds the loader USB
+ID and firmware size of the Marvell module, the order of Bluetooth and
+Wi-Fi, the vendor commands, and the page scan and link settings. Values
+whose meaning is not known are labelled.
+
+Read from the GameOS kernel code only; no bus capture. Nothing includes
+the header yet, so no code changes.
+
+diff --git a/include/linux/ps5/bluetooth.h b/include/linux/ps5/bluetooth.h
+new file mode 100644
+index 0000000..1ce7aec
+--- /dev/null
++++ b/include/linux/ps5/bluetooth.h
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * PS5 internal Bluetooth: how GameOS 13.60 runs the module.
++ *
++ * Decoded from the kernel code only, never captured on the bus. Values marked
++ * "unknown" are sent by GameOS, but what they do in the chip is not known.
++ *
++ * Marvell module (USB 1286, original console):
++ *  - The chip starts as USB device 2058, a loader. GameOS sends it the
++ *    Bluetooth firmware over USB and it comes back as 2059, the HCI device.
++ *  - Wi-Fi has its own firmware, loaded over PCIe. GameOS starts Wi-Fi 100 ms
++ *    after the HCI device is attached and gives up after 30 s without it.
++ *  - The file Linux loads as pcieuartiw620_combo_v1.bin has the size of that
++ *    Wi-Fi image, so Linux very likely runs the Bluetooth firmware GameOS left
++ *    in the chip.
++ *  - Going to sleep, GameOS resets the module through the ICC, loads the
++ *    Bluetooth firmware again and leaves only the wake filter armed.
++ */
++#ifndef _LINUX_PS5_BLUETOOTH_H
++#define _LINUX_PS5_BLUETOOTH_H
++
++/* USB IDs beside the HCI devices in <linux/ps5/ids.h> */
++#define PS5_BT_USB_DEVICE_IW620_LOADER	0x2058	/* before its firmware is loaded */
++#define PS5_BT_USB_DEVICE_MT7923	0x7923	/* 0e8d; GameOS accepts it, not seen */
++
++/* Marvell firmware download to the loader, asked for in pieces */
++#define PS5_BT_IW620_FW_SIZE		0x29e94	/* GameOS 13.60 */
++#define PS5_BT_IW620_FW_CHUNK_MAX	0x200
++#define PS5_WLAN_IW620_FW_SIZE		0x7a248	/* GameOS 13.60, over PCIe */
++
++/* Order of the two halves of the module */
++#define PS5_BT_READY_TIMEOUT_MS		30000	/* Wi-Fi start abandoned after this */
++#define PS5_BT_READY_TO_WLAN_MS		100
++
++/* Marvell vendor commands (the named ones are the same as in btmrvl_drv.h) */
++#define PS5_BT_MRVL_ROUTE_SCO		0xfc1d	/* 0: to the host */
++#define PS5_BT_MRVL_AUTO_SLEEP		0xfc23	/* mode, idle time */
++#define   PS5_BT_MRVL_AUTO_SLEEP_ON		0x02
++#define   PS5_BT_MRVL_AUTO_SLEEP_IDLE		0x2710	/* running; 0 before sleep */
++#define PS5_BT_MRVL_HOST_SLEEP_CFG	0xfc59	/* GPIO, gap: GameOS sends fc 01 */
++#define PS5_BT_MRVL_HOST_SLEEP_EN	0xfc5a	/* done on vendor event 5a */
++#define PS5_BT_MRVL_MODULE_CFG		0xfc5b
++#define   PS5_BT_MRVL_MODULE_BRINGUP		0xf1	/* first command after attach */
++#define PS5_BT_MRVL_PAGE_POLICY		0xfc2e	/* unknown; goes with page scan */
++#define PS5_BT_MRVL_LINK_MODE		0xfc24	/* unknown; handle, 1 or 2 */
++#define PS5_BT_MRVL_UNKNOWN_1E		0xfc1e	/* unknown; around paging */
++#define PS5_BT_MRVL_UNKNOWN_27		0xfc27	/* unknown; 7, 7 at start */
++#define PS5_BT_MRVL_UNKNOWN_47		0xfc47	/* unknown; start and sleep */
++
++/* Page scan on the Marvell module, in 0.625 ms slots, always interlaced */
++#define PS5_BT_PSCAN_IDLE_INTERVAL	0x0044	/* no controller connected: 42.5 ms */
++#define PS5_BT_PSCAN_IDLE_WINDOW	0x0022
++#define PS5_BT_PSCAN_ACTIVE_INTERVAL	0x0168	/* controller connected, or asleep */
++#define PS5_BT_PSCAN_ACTIVE_WINDOW	0x0012
++
++/* Other HCI settings, in 0.625 ms slots where they are times */
++#define PS5_BT_PAGE_TIMEOUT		0x5dc0	/* 15 s */
++#define PS5_BT_ACCEPT_TIMEOUT		0xb540	/* 29 s */
++#define PS5_BT_SUPERVISION_TIMEOUT	0x1f40	/* 5 s */
++#define PS5_BT_LINK_POLICY		0x0004	/* sniff only */
++#define PS5_BT_ACL_PACKET_TYPES		0x3318
++#define PS5_BT_WAKE_AUTO_ACCEPT		0x03	/* event filter, per wake address */
++
++#endif /* _LINUX_PS5_BLUETOOTH_H */

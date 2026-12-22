@@ -96,3 +96,5 @@
 30-salina/ps5-icc-transport.patch                      # ICC replies matched on service, command and ID; lost doorbell interrupt found while waiting; GameOS mailbox reset and resend; timeout history and debugfs ps5_icc; notifications held while asleep (WP-P4F)
 30-salina/ps5-icc-result.patch                         # ICC requests fail on a non-zero result; every client but HDMI on the shared helper; USB-C busy resend (WP-P4F)
 20-platform/ps5-ras-umc.patch                          # corrected memory-controller machine checks at info level; ps5.ras=0 off (DEC-RAS)
+70-connectivity/ps5-bluetooth-contract.patch           # GameOS Bluetooth module values in <linux/ps5/bluetooth.h>, no code change (DEC-BT)
+70-connectivity/ps5-bluetooth-page-scan.patch          # the adapter always listens for a controller, as GameOS does (ps5_page_scan=0 off)

@@ -1,0 +1,119 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:26:19 +0000
+Subject: [PATCH] Bluetooth: btusb: PS5: always listen for the controller
+
+A press of the PS button on a paired DualSense often did nothing, and
+connecting could take three presses. The HCI trace shows why: the adapter
+reports nothing at all for a missed press, and once it does report the
+controller, the connection is up in 0.4 s without errors.
+
+The default page scan listens for 11.25 ms every 1.28 s, and a press pages
+for about 8 s. GameOS listens all the time while no controller is
+connected: 21.25 ms every 42.5 ms, interlaced, on the Marvell module.
+Presses that connected at once on the original console:
+
+  default page scan             3 of 6
+  FastConnectable (160 ms)     16 of 21
+  GameOS page scan             20 of 20
+
+Make the GameOS values the adapter's defaults, for the Marvell module and,
+with GameOS's own values for them, the MediaTek ones (0e8d:3603, 0e8d:3605;
+not tested on those). GameOS slows down once a controller is connected; this
+does not, so that a second controller connects as fast as the first.
+Controller report timing was the same at both rates.
+
+BlueZ's [BR] PageScan options can't do this: its policy plugin powers the
+adapter on before the options are sent to the kernel.
+
+btusb.ps5_page_scan=0 brings the old behaviour back.
+
+diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
+index f51e52c2b..9769b8903 100644
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
+@@ -27,6 +27,7 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/jiffies.h>
++#include <linux/ps5/bluetooth.h>
+ #include <linux/ps5/ids.h>
+ #include "btintel.h"
+ #include "btbcm.h"
+@@ -39,6 +40,7 @@ static bool disable_scofix;
+ static bool force_scofix;
+ static bool enable_autosuspend = IS_ENABLED(CONFIG_BT_HCIBTUSB_AUTOSUSPEND);
+ static int ps5_tx_ep = 0x02;
++static bool ps5_page_scan = true;
+ static bool enable_poll_sync = IS_ENABLED(CONFIG_BT_HCIBTUSB_POLL_SYNC);
+ static bool reset = true;
+ 
+@@ -72,6 +74,34 @@ static bool btusb_is_ps5_mt7921(struct usb_device *udev)
+ 	       le16_to_cpu(udev->descriptor.idProduct) == PS5_BT_USB_DEVICE_MT7921;
+ }
+ 
++/*
++ * Always listen for a paired controller, as GameOS does. A press of the PS
++ * button pages for about 8 s; with the default page scan (11.25 ms every
++ * 1.28 s) whole presses go unheard. Set here and not in BlueZ's main.conf:
++ * BlueZ powers the adapter on before it loads its page scan settings, so they
++ * miss the first power on. Call before hci_register_dev().
++ */
++static void btusb_ps5_set_page_scan(struct hci_dev *hdev,
++				    struct usb_device *udev)
++{
++	u16 vid = le16_to_cpu(udev->descriptor.idVendor);
++	u16 pid = le16_to_cpu(udev->descriptor.idProduct);
++
++	if (!ps5_page_scan)
++		return;
++
++	if (vid == PS5_BT_USB_VENDOR_MARVELL && pid == PS5_BT_USB_DEVICE_IW620) {
++		hdev->def_page_scan_int = PS5_BT_PSCAN_IDLE_INTERVAL;
++		hdev->def_page_scan_window = PS5_BT_PSCAN_IDLE_WINDOW;
++	} else if (btusb_is_ps5_viola(udev) || btusb_is_ps5_mt7921(udev)) {
++		hdev->def_page_scan_int = PS5_BT_MTK_PSCAN_IDLE_INTERVAL;
++		hdev->def_page_scan_window = PS5_BT_MTK_PSCAN_IDLE_WINDOW;
++	} else {
++		return;
++	}
++	hdev->def_page_scan_type = PAGE_SCAN_TYPE_INTERLACED;
++}
++
+ static int btusb_ps5_viola_wait_ready(struct hci_dev *hdev)
+ {
+ 	struct sk_buff *skb;
+@@ -4928,6 +4958,8 @@ static int btusb_probe(struct usb_interface *intf,
+ 
+ 	data->poll_sync = enable_poll_sync;
+ 
++	btusb_ps5_set_page_scan(hdev, data->udev);
++
+ 	err = hci_register_dev(hdev);
+ 	if (err < 0)
+ 		goto err_release_siblings;
+@@ -5261,6 +5293,8 @@ MODULE_PARM_DESC(enable_autosuspend, "Enable USB autosuspend by default");
+ 
+ module_param(ps5_tx_ep, int, 0644);
+ MODULE_PARM_DESC(ps5_tx_ep, "PS5 MediaTek BT: bulk OUT endpoint for ACL (0 = default)");
++module_param(ps5_page_scan, bool, 0444);
++MODULE_PARM_DESC(ps5_page_scan, "PS5: always listen for a controller, as GameOS does (default: Y)");
+ 
+ module_param(reset, bool, 0644);
+ MODULE_PARM_DESC(reset, "Send HCI reset command on initialization");
+diff --git a/include/linux/ps5/bluetooth.h b/include/linux/ps5/bluetooth.h
+index 1ce7aec4b..90ffd9b85 100644
+--- a/include/linux/ps5/bluetooth.h
++++ b/include/linux/ps5/bluetooth.h
+@@ -53,6 +53,12 @@
+ #define PS5_BT_PSCAN_ACTIVE_INTERVAL	0x0168	/* controller connected, or asleep */
+ #define PS5_BT_PSCAN_ACTIVE_WINDOW	0x0012
+ 
++/* Page scan on the MediaTek modules, same units */
++#define PS5_BT_MTK_PSCAN_IDLE_INTERVAL	0x029c	/* 417.5 ms */
++#define PS5_BT_MTK_PSCAN_IDLE_WINDOW	0x014e	/* half of it: interlaced, always on */
++#define PS5_BT_MTK_PSCAN_ACTIVE_INTERVAL	0x0870	/* 1.35 s */
++#define PS5_BT_MTK_PSCAN_ACTIVE_WINDOW	0x0012
++
+ /* Other HCI settings, in 0.625 ms slots where they are times */
+ #define PS5_BT_PAGE_TIMEOUT		0x5dc0	/* 15 s */
+ #define PS5_BT_ACCEPT_TIMEOUT		0xb540	/* 29 s */
