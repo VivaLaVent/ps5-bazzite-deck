@@ -14,7 +14,7 @@ whether this helps can only be told on a console. Writable at runtime, so
 both can be compared without a restart.
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 287d02b1f..bfad09d7d 100755
+index 287d02b1f..6e4e88c95 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -1239,6 +1239,7 @@ static struct {
@@ -39,7 +39,7 @@ index 287d02b1f..bfad09d7d 100755
  
 +/*
 + * At 4K120 the switch to VRR runs while the FRL link may still be coming up. On one console VRR
-+ * works after about half of the starts only (#147); this waits for the link, to tell if that is why.
++ * works after about half of the starts only (#147): wait for the link, to tell if that is why.
 + */
 +static bool vrr_after_link;
 +module_param(vrr_after_link, bool, 0644);
