@@ -13,7 +13,7 @@ enabled and active, with the range) while VRR runs. Off by default, and
 without it every byte sent is the same as before. Not tried on a console.
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index a63ee920a..2c57c37a1 100755
+index a63ee920a..8186121c7 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -1141,6 +1141,9 @@ static bool verde_vrr = true;
@@ -49,7 +49,7 @@ index a63ee920a..2c57c37a1 100755
  };
  
 +/* The SPD InfoFrame: Sony's, or AMD's FreeSync one while VRR runs on a sink without HDMI VRR. */
-+static void queueVerdeSpd(bool vrr)
++static void verde_queue_spd(bool vrr)
 +{
 +	u8 spd[sizeof(verde_spd)] = { 0x01, 0x08, 0x00, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x07 };
 +	const char *src;
@@ -73,7 +73,7 @@ index a63ee920a..2c57c37a1 100755
  	i2c_begin_block();
  	i2c_write_data(0x3058, avi, sizeof(avi));
 -	i2c_write_data(0x31d0, (u8 *)verde_spd, sizeof(verde_spd));
-+	queueVerdeSpd(vrr);
++	verde_queue_spd(vrr);
  	i2c_end_block();
  	i2c_begin_block();
  	i2c_write_data(0x3033, depth, sizeof(depth));
@@ -82,7 +82,7 @@ index a63ee920a..2c57c37a1 100755
  	i2c_begin_block();
  	i2c_write_data(0x3058, avi, sizeof(avi));
 -	i2c_write_data(0x31d0, (u8 *)verde_spd, sizeof(verde_spd));
-+	queueVerdeSpd(vrr);
++	verde_queue_spd(vrr);
  	i2c_end_block();
  	i2c_begin_block();
  	i2c_write_data(0x3033, depth, sizeof(depth));

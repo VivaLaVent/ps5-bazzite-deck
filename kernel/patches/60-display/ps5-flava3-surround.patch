@@ -18,7 +18,7 @@ same writes as before. VERDE stays at two channels by default: more than two is
 not confirmed there. Not tried on a console.
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 2c57c37a1..8b2dfefbf 100755
+index 8186121c7..1fbf78d4c 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -1253,9 +1253,11 @@ static struct {
