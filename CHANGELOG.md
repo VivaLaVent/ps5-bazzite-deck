@@ -3,12 +3,13 @@
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.5.19] – unreleased
-Pre-release on top of v3.5.18.
+Pre-release on top of v3.5.18. Reuses v3.5.10's loader. #255, #257, #258.
 - `60-display/ps5-flava3-vrr-after-link.patch` (#147): on by default. At 2160p100/120 the switch to VRR waits for the FRL link, confirmed by wixxzblu on an original PS5 (LG G2) with v3.5.18; `hdmi.vrr_after_link=0` brings the fixed 250 ms back
 - `60-display/ps5-flava3-hdcp-auto.patch` (#189): in v3.5.18 the HDMI driver's probe sent mode 3 before MP1 had read the SMU version. On an original PS5 the probe now sends nothing; amdgpu sends the right mode before each output start. The mode is logged on every change
 - `60-display/ps5-flava3-frl-yuv420.patch` (#238): modes that the EDID lists as 4:2:0 only are no longer dropped with `hdmi.frl_yuv420=1` (Gigabyte M28U). A log line when the bridge's DP side does not list 4:2:0
 - `70-connectivity/ps5-pro-bluetooth.patch` (#255): the Pro starts its Bluetooth module as in v3.5.16. The Salina xHCI poller runs there again (`xhci_hcd.salina_poll` is now -1 automatic, 0 or 1), the default page scan is back for `0e8d:3605`, and on every model a USB calibration count that reads all ones is a warning, not a probe failure
 - `ps5-report` shows every HDCP mode that was sent
+- Checked here: all 114 patches apply on 7.3.9 (`d88db0afb`); the objects they touch and amdgpu build with W=1 and no warnings, KUnit passes (CI). Not run on a console
 
 ## [v3.5.18] – 2026-12-22
 Pre-release on top of v3.5.17. Reuses v3.5.10's loader. #252 to #254.
