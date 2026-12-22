@@ -111,3 +111,4 @@
 60-display/ps5-usbc-dp-devices.patch                   # five more PD vendors and usbc_dp.extra_device= for the USB-C display output (#251)
 60-display/ps5-no-rgba8888.patch                       # no plane offers a format amdgpu_dm cannot scan out
 60-display/ps5-flava3-frl-yuv420.patch                 # hdmi.frl_yuv420=1: 4K120 as YCbCr 4:2:0 on FRL rate 3 displays, off by default (#238)
+60-display/ps5-verde-audio-infoframe.patch              # VERDE: hdmi.audio_channels reaches the audio InfoFrame, for 5.1 and 7.1 LPCM (#132)
