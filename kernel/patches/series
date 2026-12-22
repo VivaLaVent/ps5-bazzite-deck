@@ -105,3 +105,4 @@
 30-salina/ps5-salina-usb-errors.patch                  # Salina xHCI: SPCIE link before the HCD, all-ones calibration rejected, whole event bursts without the poller (WP-SAL)
 70-connectivity/ps5-bluetooth-contract.patch           # GameOS Bluetooth module values in <linux/ps5/bluetooth.h>, no code change (DEC-BT)
 70-connectivity/ps5-bluetooth-page-scan.patch          # the adapter always listens for a controller, as GameOS does (ps5_page_scan=0 off)
+70-connectivity/ps5-bluetooth-start.patch              # an event that arrives while btusb opens no longer ends reception: no more HCI Reset timeout at boot (WP-BT-CORE stage 1)

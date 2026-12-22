@@ -1,0 +1,98 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:21:55 +0000
+Subject: [PATCH] Bluetooth: btusb: keep receiving when an event arrives during
+ open
+
+The internal Bluetooth module of the PS5 now and then fails to start at
+boot: HCI Reset times out ("Opcode 0x0c03 failed: -110") and there is no
+adapter until btusb is loaded again.
+
+btusb_open() submits the interrupt URB, but hci_dev_open_sync() sets
+HCI_RUNNING only after btusb_open() has returned. If the controller sends
+an event in between, btusb_intr_complete() sees HCI_RUNNING clear and
+returns without submitting the URB again. No later event is received, so
+the first command times out although the controller answers it.
+
+The PS5's Marvell module always has events waiting at the first open after
+a boot (Command Complete for opcode 0x0000). A waiting event completes the
+URB 46 to 178 us after it is submitted, close behind HCI_RUNNING being set.
+
+Drop an event that arrives this early, as before, but submit the URB again.
+Do the same for the bulk URB, and set BTUSB_BULK_RUNNING before that URB is
+submitted, as BTUSB_INTR_RUNNING already is.
+
+When the device is closed, HCI_RUNNING is cleared before btusb_close() stops
+the URBs. A URB that is resubmitted in that time is killed with the others.
+
+diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
+index f51e52c2b..4e59206a4 100644
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
+@@ -1741,8 +1741,17 @@ static void btusb_intr_complete(struct urb *urb)
+ 	BT_DBG("%s urb %p status %d count %d", hdev->name, urb, urb->status,
+ 	       urb->actual_length);
+ 
+-	if (!test_bit(HCI_RUNNING, &hdev->flags))
+-		return;
++	if (!test_bit(HCI_RUNNING, &hdev->flags)) {
++		/* The core sets HCI_RUNNING only after btusb_open() has
++		 * returned. An event that is already waiting in the controller
++		 * can complete the URB before that. Drop the event, but keep
++		 * the URB going: without it no later event is received and
++		 * the first command, HCI Reset, times out.
++		 */
++		if (urb->status)
++			return;
++		goto resubmit;
++	}
+ 
+ 	if (urb->status == 0) {
+ 		hdev->stat.byte_rx += urb->actual_length;
+@@ -1763,6 +1772,7 @@ static void btusb_intr_complete(struct urb *urb)
+ 		return;
+ 	}
+ 
++resubmit:
+ 	if (!test_bit(BTUSB_INTR_RUNNING, &data->flags))
+ 		return;
+ 
+@@ -1871,8 +1881,12 @@ static void btusb_bulk_complete(struct urb *urb)
+ 	BT_DBG("%s urb %p status %d count %d", hdev->name, urb, urb->status,
+ 	       urb->actual_length);
+ 
+-	if (!test_bit(HCI_RUNNING, &hdev->flags))
+-		return;
++	if (!test_bit(HCI_RUNNING, &hdev->flags)) {
++		/* Still opening, see btusb_intr_complete() */
++		if (urb->status)
++			return;
++		goto resubmit;
++	}
+ 
+ 	if (urb->status == 0) {
+ 		hdev->stat.byte_rx += urb->actual_length;
+@@ -1887,6 +1901,7 @@ static void btusb_bulk_complete(struct urb *urb)
+ 		return;
+ 	}
+ 
++resubmit:
+ 	if (!test_bit(BTUSB_BULK_RUNNING, &data->flags))
+ 		return;
+ 
+@@ -2285,13 +2300,15 @@ static int btusb_open(struct hci_dev *hdev)
+ 	if (err < 0)
+ 		goto failed;
+ 
++	/* Set before submitting: the URB may complete at once */
++	set_bit(BTUSB_BULK_RUNNING, &data->flags);
+ 	err = btusb_submit_bulk_urb(hdev, GFP_KERNEL);
+ 	if (err < 0) {
++		clear_bit(BTUSB_BULK_RUNNING, &data->flags);
+ 		usb_kill_anchored_urbs(&data->intr_anchor);
+ 		goto failed;
+ 	}
+ 
+-	set_bit(BTUSB_BULK_RUNNING, &data->flags);
+ 	btusb_submit_bulk_urb(hdev, GFP_KERNEL);
+ 
+ 	if (data->diag) {
