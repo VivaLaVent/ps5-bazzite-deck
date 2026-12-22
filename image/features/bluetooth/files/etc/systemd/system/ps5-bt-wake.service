@@ -1,5 +1,5 @@
 [Unit]
-Description=Reconnect a controller that Bluetooth refused while the console woke up
+Description=Disconnect a controller that sends nothing after a wake
 After=suspend.target
 
 [Service]
