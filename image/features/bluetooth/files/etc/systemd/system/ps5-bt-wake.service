@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconnect a controller that Bluetooth refused while the console woke up
+After=suspend.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ps5-bt-wake
+
+[Install]
+WantedBy=suspend.target

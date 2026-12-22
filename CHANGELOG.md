@@ -2,6 +2,10 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.20] – unreleased
+Pre-release on top of v3.5.19.
+- `ps5-bt-wake` (dirtymisfit, v3.5.19): after a wake, a controller that is connected but has no input device is connected again; if that doesn't help it is disconnected, so the next press of PS brings it back. BlueZ refused it with `Refusing input device connect: Operation already in progress`: it takes the new control channel before it has let go of the old one
+
 ## [v3.5.19] – 2026-12-22
 Pre-release on top of v3.5.18. Reuses v3.5.10's loader. #255, #257, #258.
 - `60-display/ps5-flava3-vrr-after-link.patch` (#147): on by default. At 2160p100/120 the switch to VRR waits for the FRL link, confirmed by wixxzblu on an original PS5 (LG G2) with v3.5.18; `hdmi.vrr_after_link=0` brings the fixed 250 ms back
