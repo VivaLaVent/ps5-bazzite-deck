@@ -1,6 +1,6 @@
-From 20744a16cf71f9c12c0a132ee40611d254efbe54 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 13:27:52 +0100
+Date: Tue, 22 Dec 2026 16:36:49 +0100
 Subject: [PATCH] hdmi: FLAVA3: pick the HDCP mode by the SMU firmware
 
 Original PS5s on system software 4.03 and 4.50 stay black after the logo
@@ -12,14 +12,21 @@ work with 3.
 
 Use 2 up to 0x00335900 and 3 otherwise, or when the version is unknown (the
 Pro). A console on 5.50 has a picture with 3 and its version is not known,
-so anything newer than 4.50's stays on 3. If the display fails HDCP with mode 2, flava3_hdcp_failed() stops it
-and unmutes, as before. hdmi.flava3_hdcp= still sets any mode by hand.
+so anything newer than 4.50's stays on 3. If the display fails HDCP with
+mode 2, flava3_hdcp_failed() stops it and unmutes, as before.
+hdmi.flava3_hdcp= still sets any mode by hand.
 
 Record the SMU version as soon as MP1 answers, not only once telemetry has
-started.
+started. That is still after this driver's probe, which sent mode 3 to
+every console in v3.5.18 (a report shows "SMU firmware 0x00000000"). On an
+original PS5 the probe now leaves HDCP as the loader left it, which gives a
+picture on 4.50 too (flava3_hdcp=-1). amdgpu sends the right mode before
+each output start.
+
+Log the mode whenever it or the version changes, not only the first time.
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 4492aed41..a359c26e2 100755
+index 4492aed41..5c7e4600a 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -20,6 +20,7 @@
@@ -30,7 +37,7 @@ index 4492aed41..a359c26e2 100755
  #include <drm/drm_edid.h>
  #include <linux/unaligned.h>
  #include <linux/console.h>
-@@ -575,14 +576,32 @@ static void verde_send_hdcp_mode(void)
+@@ -575,24 +576,58 @@ static void verde_send_hdcp_mode(void)
   * mode change after boot ended in a black screen (#97). As rmux's base driver does: HDCP off before
   * each start, and if it fails all the same, stopped and the output unmuted (flava3_hdcp_failed()).
   * -1 sends nothing and recovers nothing.
@@ -62,21 +69,38 @@ index 4492aed41..a359c26e2 100755
 +
 +static void flava3_send_hdcp_mode(void)
 +{
++	u32 smu = READ_ONCE(ps5_identity()->smu_version);
++	static int logged_mode = -1;
 +	int mode = flava3_hdcp_mode();
++	static u32 logged_smu;
  	int ret;
  
  	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || mode < 0 || mode > 3)
-@@ -593,6 +612,9 @@ static void flava3_send_hdcp_mode(void)
+ 		return;
++	/*
++	 * This driver probes before MP1, which reads the SMU version. No output
++	 * starts before amdgpu's first mode set, where the version is known.
++	 */
++	if (READ_ONCE(flava3_hdcp) == FLAVA3_HDCP_AUTO && !READ_ONCE(hdmi_dev) &&
++	    ps5_model() == PS5_MODEL_ORIGINAL && !smu)
++		return;
+ 	i2c_init(4);
+ 	i2c_cmd_5_1(mode);
+ 	i2c_mask(0x7021, 0x00, 0xf0);
  	ret = i2c_exec();
- 	if (ret)
+-	if (ret)
++	if (ret) {
  		pr_warn("flava3: HDCP mode %d not sent: %d\n", mode, ret);
-+	else
-+		pr_info_once("flava3: HDCP mode %d (SMU firmware 0x%08x)\n", mode,
-+			     READ_ONCE(ps5_identity()->smu_version));
++		return;
++	}
++	if (mode != logged_mode || smu != logged_smu)
++		pr_info("flava3: HDCP mode %d (SMU firmware 0x%08x)\n", mode, smu);
++	logged_mode = mode;
++	logged_smu = smu;
  }
  
  static void i2c_cmd_5_3(u8 unk)
-@@ -2797,7 +2819,7 @@ static void flava3_hdcp_failed(void)
+@@ -2797,7 +2832,7 @@ static void flava3_hdcp_failed(void)
  	bool follow = READ_ONCE(vrr_follow_pending);
  	int ret, video = 0, audio;
  
