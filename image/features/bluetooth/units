@@ -3,3 +3,4 @@ ps5-bt-pro-addr.service
 ps5-bt-revive.service
 ps5-bt-import.service
 ps5-bt-quiet.service
+ps5-bt-wake.service

@@ -24,7 +24,7 @@ kernel's `/sys/firmware/ps5` (the GPU's PCI ID on older kernels), through `/usr/
 | `power` | `ps5-perf` and the Oberon power settings, clock-gating check, USB runtime power policy | Oberon (original, revised); Pro boost only on the Pro |
 | `graphics` | DirectMesh, the mesh-shader RADV, as the session's Vulkan driver | Oberon |
 | `session` | Game Mode session hooks, autologin clock fix | all |
-| `bluetooth` | IW620, MediaTek and Pro Bluetooth: controller import, connectable mode, revive, the Pro's own address | all (Pro address only on the Pro) |
+| `bluetooth` | IW620, MediaTek and Pro Bluetooth: controller import, connectable mode, revive, reconnect after a wake, the Pro's own address | all (Pro address only on the Pro) |
 | `wifi` | IW620 Wi-Fi driver options, NetworkManager settings, repair service | all |
 
 A new feature is a new folder with `files/` and, if it has units to enable, a `units` file: `build.sh` needs no change.
