@@ -1,20 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 14:21:28 +0100
-Subject: [PATCH] hdmi: FLAVA3: hdmi.vrr_after_link, a test switch for VRR at
- 2160p120
+Date: Tue, 22 Dec 2026 15:45:17 +0100
+Subject: [PATCH] hdmi: FLAVA3: switch to VRR once the 2160p120 link is up
 
-At 2160p120 the switch to follow mode starts 250 ms after the video setup,
-while the FRL link may still be training. On one console VRR works after
-about half of the starts only, and the TV reports a fixed 120 Hz (#147).
+At 2160p120 the switch to follow mode started 250 ms after the video setup,
+while the FRL link may still be training. On an original PS5 with an LG G2
+going from a fixed refresh rate to VRR, for example with a game's own
+profile, failed at times: the TV kept reporting a fixed 120 Hz, or the
+picture went wrong (#147).
 
-With vrr_after_link=1 the switch waits until the link check sees the link
-up. Off by default: other consoles have VRR at 2160p120 as it is, and
-whether this helps can only be told on a console. Writable at runtime, so
-both can be compared without a restart.
+Wait until the link check sees the link up. The same console confirms that
+this cures it; the switch takes 1 to 2 s longer. If the link does not come
+up, the existing fallback sets up another mode, which has its own switch.
+
+hdmi.vrr_after_link=0, writable at runtime, brings the fixed delay back for
+displays that did better with it.
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 287d02b1f..6e4e88c95 100755
+index 287d02b1f..acabaaec1 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -1239,6 +1239,7 @@ static struct {
@@ -38,12 +41,12 @@ index 287d02b1f..6e4e88c95 100755
  MODULE_PARM_DESC(vrr, "VRR on FLAVA3 consoles: offer the TV's VRR range, switched with Steam's VRR setting (default on; 0 never offers it)");
  
 +/*
-+ * At 4K120 the switch to VRR runs while the FRL link may still be coming up. On one console VRR
-+ * works after about half of the starts only (#147): wait for the link, to tell if that is why.
++ * At 4K120 the FRL link comes up seconds after the setup. A switch to VRR before that went wrong at
++ * times: no VRR on the TV, a black or blinking picture (#147, gone with the wait on that console).
 + */
-+static bool vrr_after_link;
++static bool vrr_after_link = true;
 +module_param(vrr_after_link, bool, 0644);
-+MODULE_PARM_DESC(vrr_after_link, "FLAVA3: at 4K120, switch to VRR once the link is up (default off, for testing)");
++MODULE_PARM_DESC(vrr_after_link, "FLAVA3: at 4K120, switch to VRR once the link is up (default on; 0: 250 ms after the setup)");
 +
  #define VRR_FOLLOW_STEP_MS	250	/* between the follow steps (tested up to 1000) */
  /* Never below 48 Hz, the PS5 system's floor: lower, OLEDs flicker visibly. */
