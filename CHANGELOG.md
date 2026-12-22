@@ -4,7 +4,8 @@ Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/
 
 ## [v3.5.20] – unreleased
 Pre-release on top of v3.5.19.
-- `ps5-bt-wake` (dirtymisfit, v3.5.19): after a wake, a controller that is connected but has no input device is connected again; if that doesn't help it is disconnected, so the next press of PS brings it back. BlueZ refused it with `Refusing input device connect: Operation already in progress`: it takes the new control channel before it has let go of the old one
+- KDE no longer connects Bluetooth devices by itself after a wake and at login (`/etc/xdg/bluedevilglobalrc`, dirtymisfit): its connection crossed the controller's own, which BlueZ then refused (`Refusing input device connect: Operation already in progress`), and the controller stayed connected without sending anything
+- `ps5-bt-wake`: a DualSense that is connected after a wake but sends no reports is disconnected, so the next press of PS brings it back
 
 ## [v3.5.19] – 2026-12-22
 Pre-release on top of v3.5.18. Reuses v3.5.10's loader. #255, #257, #258.
