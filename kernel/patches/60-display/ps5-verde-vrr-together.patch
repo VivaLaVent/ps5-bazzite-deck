@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:56:04 +0100
+Subject: [PATCH] drm/amd/display: PS5: VERDE ignores the fixed timing only
+ while VRR is on
+
+On VERDE the stream had ignore_msa_timing_param set and the timing packet
+sent whenever the display supports VRR, but the chip is set up for VRR only
+while VRR is on. With VRR off the source then tells the chip to ignore the
+MSA timing that its fixed refresh setup works from. FLAVA3 loses its input
+that way.
+
+The official driver sets all three together, whenever VRR is allowed on the
+mode. Do it together here as well, but only while VRR is on, as on FLAVA3:
+with VRR off the output is then the one of a display without VRR.
+
+Affects displays with HDMI VRR and a FreeSync range (hdmi.verde_vrr, on by
+default), and with hdmi.verde_freesync=1 those with FreeSync only. The LG
+HDR 4K stayed black with the latter on a Slim (mihirishere6, v3.5.20);
+whether this is why is not known. Not tried on a console.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
+index eb4d33346..b191e7526 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
+@@ -142,12 +142,11 @@ void amdgpu_dm_get_freesync_config_for_crtc(
+ 	if (new_crtc_state->vrr_supported) {
+ #ifdef CONFIG_X86_PS5
+ 		/*
+-		 * the HDMI chip: ignore the MSA (DRR) only while VRR is on; the DPCD bit stays clear. VERDE with
+-		 * hdmi.verde_vrr follows the official policy: whenever VRR is supported on the mode.
++		 * the HDMI chip: ignore the MSA (DRR) only while VRR is on, as the chip is set up for VRR
++		 * only then. The DPCD bit follows on VERDE and stays clear on FLAVA3.
+ 		 */
+ 		new_crtc_state->stream->ignore_msa_timing_param =
+-			ps5_dm_is_hdmi_bridge(aconnector) && !ps5_hdmi_verde_vrr() ?
+-			new_crtc_state->base.vrr_enabled : true;
++			!ps5_dm_is_hdmi_bridge(aconnector) || new_crtc_state->base.vrr_enabled;
+ #else
+ 		new_crtc_state->stream->ignore_msa_timing_param = true;
+ #endif
+@@ -312,9 +311,7 @@ void amdgpu_dm_update_freesync_state_on_stream(
+ 	/* the HDMI chip gets the timing packet instead of the FreeSync one, and only while VRR is on */
+ 	if (ps5_bridge) {
+ 		vrr_infopacket.valid = false;
+-		/* VERDE with hdmi.verde_vrr keeps the timing packet whenever VRR is supported, as official */
+-		if (!amdgpu_dm_crtc_vrr_active(new_crtc_state) &&
+-		    !(ps5_hdmi_verde_vrr() && new_crtc_state->vrr_supported))
++		if (!amdgpu_dm_crtc_vrr_active(new_crtc_state))
+ 			new_stream->adaptive_sync_infopacket.valid = false;
+ 	}
+ #endif
