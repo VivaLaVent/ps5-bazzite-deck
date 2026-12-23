@@ -4,45 +4,31 @@ on:
     branches: [disk-image-check]
 permissions:
   contents: read
+  packages: read
 jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - name: Reproduce take ownership on a drive mounted like ours
+      - name: Look for the adopt switch and who may take ownership
         run: |
-          sudo apt-get install -y -qq udisks2 polkitd >/dev/null 2>&1; dpkg -l udisks2 polkitd | tail -2
-          sudo systemctl start polkit udisks2
-          truncate -s 300M /tmp/d.img; sfdisk -q /tmp/d.img <<< $'label: gpt\n,200M,4f68bce3-e8cd-4db1-96e7-fbcaf984b709\n,50M,0fc63daf-8483-4772-8e79-3d69d8477de4'
-          L=$(sudo losetup -fP --show /tmp/d.img); B=$(basename $L)
-          sudo mkfs.ext4 -q -L root ${L}p1; sudo mkfs.ext4 -q -L games ${L}p2
-          sudo mkdir -p /sysroot /r/etc /r/var /r/games
-          sudo mount ${L}p1 /sysroot; sudo mkdir -p /sysroot/deploy/etc/sub /sysroot/deploy/var; sudo touch /sysroot/deploy/etc/{passwd,sudoers,sub/x} /sysroot/deploy/var/v
-          sudo mount --bind /sysroot/deploy/etc /r/etc; sudo mount --bind /sysroot/deploy/var /r/var; sudo umount /sysroot; sudo mount ${L}p1 /sysroot
-          sudo mount ${L}p2 /r/games; sudo touch /r/games/g
-          sudo udevadm trigger; sudo udevadm settle; sleep 2
-          grep "${B}p" /proc/self/mountinfo
-          show() { sudo find /r/etc /r/var /sysroot /r/games -maxdepth 2 -printf '%M %U:%G %p\n' | grep -v lost; }
-          call() { busctl call org.freedesktop.UDisks2 /org/freedesktop/UDisks2/block_devices/$1 org.freedesktop.UDisks2.Filesystem TakeOwnership 'a{sv}' 2 recursive b true auth.no_user_interaction b true; echo "rc=$?"; }
-          sudo mkdir -p /etc/polkit-1/rules.d
-          sudo tee /etc/polkit-1/rules.d/90-allow.rules >/dev/null <<'R'
-          polkit.addRule(function(action, subject) {
-              if (action.id == "org.freedesktop.udisks2.filesystem-take-ownership") {
-                  polkit.log("details device=" + action.lookup("device") + " type=" + action.lookup("partition.type") + " label=" + action.lookup("id.label"));
-                  return polkit.Result.YES;
-              }
-          });
-          R
-          sudo systemctl restart polkit; sleep 1
-          echo "=== before"; show
-          echo "=== with the rule: root partition"
-          sudo tee /etc/polkit-1/rules.d/10-ps5.rules >/dev/null <<'R'
-          polkit.addRule(function(action, subject) {
-              if (action.id == "org.freedesktop.udisks2.filesystem-take-ownership" &&
-                  polkit.spawn(["/usr/bin/findmnt", "-nvo", "SOURCE", "/sysroot"]).trim() == action.lookup("device"))
-                  return polkit.Result.NO;
-          });
-          R
-          sudo systemctl restart polkit; sleep 1; call ${B}p1 || true; show
-          echo "=== with the rule: another drive"; call ${B}p2 || true; show
-          echo "=== without the rule: root partition"; sudo rm /etc/polkit-1/rules.d/10-ps5.rules; sudo systemctl restart polkit; sleep 1; call ${B}p1 || true; show
-          echo "=== journal"; sudo journalctl -b --no-pager | grep -E "polkitd|udisksd" | cut -c1-300 | tail -30; systemctl cat polkit | grep -iE "Protect|Private|User="
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          sudo podman pull -q ghcr.io/vivalavent/ps5-bazzite-bootc:stable
+          cat > /tmp/look.sh <<'S'
+          echo "=== adopt switch"; grep -rnI "DRIVE_ADOPT" /usr/bin /usr/share /usr/lib/environment.d /usr/libexec /usr/lib/systemd /etc 2>/dev/null | cut -c1-240
+          echo "=== STEAM_ switches in the session"; grep -rhoIE "STEAM_[A-Z0-9_]*(DRIVE|STORAGE|FORMAT|UDISKS|DISK)[A-Z0-9_]*(=[^ ]*)?" /usr/bin /usr/share/gamescope-session-plus /usr/lib/environment.d /etc 2>/dev/null | sort | uniq -c
+          echo "=== polkit rules that name udisks"; grep -rlI "udisks" /usr/share/polkit-1/rules.d /etc/polkit-1/rules.d 2>/dev/null
+          ls /usr/share/polkit-1/rules.d /etc/polkit-1/rules.d
+          echo "=== localauthority / admin"; grep -rn "addAdminRule" -A3 /usr/share/polkit-1/rules.d /etc/polkit-1/rules.d | head -20
+          echo "=== findmnt, polkit user"; ls -l /usr/bin/findmnt; rpm -q polkit udisks2 selinux-policy-targeted; systemctl cat polkit 2>/dev/null | grep -E "User=|Protect|Private|NoNew"
+          echo "=== selinux"; dnf -q -y install setools-console >/dev/null 2>&1; P=$(ls /etc/selinux/targeted/policy/policy.* | tail -1); echo $P; ls -Z /usr/bin/findmnt 2>/dev/null; matchpathcon /usr/bin/findmnt
+          sesearch -A -s policykit_t -t bin_t -c file $P | head; sesearch -A -s policykit_t -t mount_exec_t -c file $P | head; seinfo -t $P 2>/dev/null | grep -c policykit; sesearch -A -s policykit_t -c process -p "transition" $P | head; seinfo --permissive $P | grep -i policykit
+          S
+          sudo podman run --rm -v /tmp/look.sh:/look.sh:ro ghcr.io/vivalavent/ps5-bazzite-bootc:stable bash /look.sh
+      - name: Strings around adopting in the Steam client
+        run: |
+          mkdir -p /tmp/steam && cd /tmp/steam
+          c=steam_client_steamdeck_stable_ubuntu12; curl -fsS "https://client-update.steamstatic.com/$c" -o $c
+          for f in $(grep -oE '"bins[a-z_0-9]*\.zip\.[0-9a-f]+"' $c | tr -d '"' | sort -u); do
+            curl -fsS "https://client-update.steamstatic.com/$f" -o f.zip || continue; rm -rf x; mkdir x; unzip -q -o f.zip -d x 2>/dev/null
+            for b in $(grep -rlaE "STEAM_ALLOW_DRIVE_ADOPT" x); do echo "== $b"; strings -n 5 $b | grep -n -B12 -A12 -E "STEAM_ALLOW_DRIVE_ADOPT|ThreadedAdopt|drive adopt" | cut -c1-160; strings -n 5 $b | grep -iE "pkexec|steamos-format|polkit-helpers|TakeOwnership|take-ownership" | sort -u | head; done
+          done
