@@ -9,23 +9,9 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - name: The helpers Steam calls, and who owns /etc after each
+      - name: The disc drive's udev rules
         run: |
           set +e
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
           I=ghcr.io/vivalavent/ps5-bazzite-bootc:stable; sudo podman pull -q $I
-          sudo podman run -d --name t --privileged --systemd=always $I /sbin/init; sleep 40
-          cat > /tmp/a.sh <<'S'
-          ls -l /usr/bin/steamos-polkit-helpers
-          for f in steamos-set-hostname steamos-set-timezone steamos-reboot-other steamos-factory-reset-config; do echo "--- $f"; cat /usr/bin/steamos-polkit-helpers/$f; done
-          for f in /usr/bin/steamos-factory-reset-config /usr/bin/steamos-reboot /usr/bin/jupiter-biosupdate /usr/bin/steamos-update; do echo "--- $f"; head -60 $f; done
-          rpm -qf /usr/bin/steamos-polkit-helpers/steamos-set-hostname
-          echo "=== hostname users"; grep -rlI "hostnamectl\|/etc/hostname\|set-hostname" /usr/bin /usr/libexec /usr/lib/systemd /usr/share/ublue-os /usr/share/polkit-1 /usr/share/gamescope-session-plus /etc 2>/dev/null
-          echo "=== chown of a variable, run by root"; grep -rnIE "chown +(-[A-Za-z]+ +)*[^ ]*(1000|USER|UID|user|owner)" /usr/bin /usr/libexec /usr/lib/systemd /usr/share/ublue-os /etc 2>/dev/null | cut -c1-220 | head -60
-          echo "=== chmod/mkdir/install 700"; grep -rnIE "(chmod|mkdir|install)[^#]* 0?700" /usr/bin /usr/libexec /usr/lib/systemd /usr/share/ublue-os /etc 2>/dev/null | cut -c1-200 | head -30
-          id 1000 >/dev/null 2>&1 || useradd -u 1000 -G wheel ps5
-          printf 'polkit.addRule(function(a, s) { return polkit.Result.YES; });\n' > /etc/polkit-1/rules.d/00-all.rules; systemctl restart polkit; sleep 1
-          own() { stat -c '%A %u:%g %z %n' /etc /etc/hostname /etc/sudoers; }
-          echo "=== before"; own; runuser -u ps5 -- /usr/bin/steamos-polkit-helpers/steamos-set-hostname Fitzy; echo "rc=$?"; own; cat /etc/hostname
-          S
-          sudo podman exec -i t bash -s < /tmp/a.sh
+          sudo podman run --rm $I bash -c 'grep -rln pktsetup /usr/lib/udev /etc/udev; for f in $(grep -rl pktsetup /usr/lib/udev/rules.d); do echo "--- $f"; cat $f; rpm -qf $f; done; echo "=== watch"; grep -rn "watch" /usr/lib/udev/rules.d | cut -c1-220; echo "=== cdrom"; cat /usr/lib/udev/rules.d/60-cdrom_id.rules; echo "=== settle"; grep -rln "udevadm settle\|udev-settle" /usr/bin /usr/libexec /usr/lib/systemd /usr/share/gamescope-session-plus /etc 2>/dev/null; ls -l /usr/sbin/pktsetup; rpm -q --whatrequires udftools; strings /usr/sbin/pktsetup | grep -iE "O_|/dev|ioctl|Usage" | head'
