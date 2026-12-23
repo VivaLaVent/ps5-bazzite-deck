@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.20] – unreleased
+## [v3.5.20] – 2026-12-23
 Pre-release on top of v3.5.19.
 - `70-connectivity/ps5-mediatek-page-scan.patch` (#265): the permanent page scan of v3.5.17 (#246) is off on the MediaTek module of the Slim (`0e8d:3603`). GameOS's idle values listen for 209 ms at a stretch there, and without its slower ones for a connected controller that controller stopped answering within seconds (`HIDP GET_REPORT request timed out`). stem_97: `btusb.ps5_page_scan=0` cured it on v3.5.19. The Marvell module of the original PS5 is unchanged
 - KDE no longer connects Bluetooth devices by itself after a wake and at login (`/etc/xdg/bluedevilglobalrc`, dirtymisfit): its connection crossed the controller's own, which BlueZ then refused (`Refusing input device connect: Operation already in progress`), and the controller stayed connected without sending anything
