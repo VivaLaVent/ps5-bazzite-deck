@@ -9,43 +9,31 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - name: Take ownership inside the real image
+      - name: Repair /etc as the user, then restart
         run: |
           set +e
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
           I=ghcr.io/vivalavent/ps5-bazzite-bootc:stable; sudo podman pull -q $I
-          truncate -s 300M /tmp/d.img; printf 'label: gpt\n,200M\n,50M\n' | sfdisk -q /tmp/d.img
-          L=$(sudo losetup -fP --show /tmp/d.img); B=$(basename $L); sudo mkfs.ext4 -q ${L}p1; sudo mkfs.ext4 -q ${L}p2; sudo udevadm settle
-          mkdir /tmp/t; cat > /tmp/t/50-ps5-system-drive.rules <<'R'
-          polkit.addRule(function(action, subject) {
-              if (action.id == "org.freedesktop.udisks2.filesystem-take-ownership" &&
-                  polkit.spawn(["/usr/bin/findmnt", "-nvo", "SOURCE", "/sysroot"]).trim() == action.lookup("device"))
-                  return polkit.Result.NO;
-          });
-          R
-          cat > /tmp/t/90-allow.rules <<'R'
-          polkit.addRule(function(action, subject) {
-              if (action.id == "org.freedesktop.udisks2.filesystem-take-ownership") return polkit.Result.YES;
-          });
-          R
-          cat > /tmp/t/run.sh <<'S'
-          B=$1
-          id 1000 >/dev/null 2>&1 || useradd -u 1000 -G wheel ps5
-          mkdir -p /sysroot /var/games; mount /dev/${B}p1 /sysroot; mkdir -p /sysroot/deploy/etc /sysroot/deploy/var; cp -a /etc/. /sysroot/deploy/etc/
-          mount --bind /sysroot/deploy/etc /etc; mount /dev/${B}p2 /var/games; touch /var/games/g
-          cp /t/90-allow.rules /etc/polkit-1/rules.d/
-          systemctl unmask polkit udisks2 2>/dev/null; systemctl restart polkit udisks2; sleep 3; systemctl is-active polkit udisks2
-          rpm -q polkit udisks2; grep "${B}p" /proc/self/mountinfo
-          show() { stat -c '%A %u:%g %n' /etc /etc/sudoers /etc/fstab /etc/passwd /sysroot /var/games /var/games/g; }
-          call() { runuser -u ps5 -- busctl call org.freedesktop.UDisks2 /org/freedesktop/UDisks2/block_devices/$1 org.freedesktop.UDisks2.Filesystem TakeOwnership 'a{sv}' 1 recursive b true; echo "rc=$?"; }
-          echo "=== before"; show
-          cp /t/50-ps5-system-drive.rules /usr/share/polkit-1/rules.d/; systemctl restart polkit; sleep 1
-          echo "=== with the rule: system drive"; call ${B}p1; show
-          echo "=== with the rule: other drive"; call ${B}p2; show
-          rm /usr/share/polkit-1/rules.d/50-ps5-system-drive.rules; systemctl restart polkit; sleep 1
-          echo "=== without the rule: system drive"; call ${B}p1; show
-          echo "=== sudo afterwards"; runuser -u ps5 -- sudo -n true
-          journalctl -b --no-pager -u polkit -u udisks2 | tail -25 | cut -c1-220
-          S
-          sudo podman run -d --name t --privileged --systemd=always -v /dev:/dev -v /run/udev:/run/udev -v /tmp/t:/t:ro $I /sbin/init
-          sleep 45; sudo podman exec t bash /t/run.sh $B
+          mkdir /tmp/t; cat > /tmp/t/repair.sh <<'EOS'
+          cat > /etc/systemd/system/repair-etc.service <<'U'
+          [Unit]
+          Description=Give /etc back to root
+          
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/bin/chown -R root:root /etc
+          ExecStart=/usr/bin/chmod 755 /etc
+          ExecStart=-/usr/bin/bash -c 'cd /usr/etc && find . -exec chown -h --reference={} /etc/{} \\;'
+          ExecStart=/usr/bin/rm -f /etc/systemd/system/multi-user.target.wants/repair-etc.service /etc/systemd/system/repair-etc.service
+          U
+          ln -s ../repair-etc.service /etc/systemd/system/multi-user.target.wants/
+          EOS
+          own() { sudo podman exec t bash -c "cd /etc && find . -printf '%U:%G %m %p\n' | grep -vE 'hostname|hosts|resolv.conf|repair-etc|mtab' | sort -k3"; }
+          sudo podman run -d --name t --privileged --systemd=always -v /tmp/t:/t:ro $I /sbin/init; sleep 40
+          sudo podman exec t bash -c 'id 1000 >/dev/null 2>&1 || useradd -u 1000 -G wheel ps5; rm -rf /usr/etc; cp -a /etc /usr/etc; echo "ps5 ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/t; chmod 440 /etc/sudoers.d/t'
+          own > /tmp/before.txt; awk '{print $1}' /tmp/before.txt | sort | uniq -c
+          sudo podman exec t bash -c 'chown -R 1000:1000 /etc; chmod 700 /etc; runuser -u ps5 -- sudo -n id'
+          echo "=== repair as the user"; sudo podman exec -u 1000 t bash /t/repair.sh; echo "rc=$?"
+          sudo podman restart t; sleep 60
+          own > /tmp/after.txt; echo "=== different after the repair"; diff /tmp/before.txt /tmp/after.txt | head -40; echo "lines: $(wc -l < /tmp/before.txt) $(wc -l < /tmp/after.txt)"
+          sudo podman exec t bash -c 'runuser -u ps5 -- sudo -n id; ls -ld /etc; ls /etc/systemd/system/repair-etc.service; journalctl -b -u repair-etc --no-pager | tail -12; systemctl show repair-etc -p ExecMainStartTimestamp -p ExecMainExitTimestamp'
