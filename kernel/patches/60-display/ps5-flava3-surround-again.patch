@@ -19,7 +19,7 @@ count anyway.
 Not tried on a console.
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 763202898..eb8287ad6 100755
+index a02e67f67..9a5cf8678 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -902,6 +902,7 @@ static int hdmi_reg_read(u16 reg, u8 *val)
@@ -30,15 +30,28 @@ index 763202898..eb8287ad6 100755
  static int stream_channels = 2;		/* of the last PCM stream, ps5_hdmi_set_stream_channels() */
  static DEFINE_MUTEX(flava3_audio_lock);
  static void vrr_follow_after_link(void);
-@@ -1835,6 +1836,7 @@ static void setAudioConfigAdditional(int channels)
- static void sceHdmiSetAudioConfigFlava3(int channels)
+@@ -1832,9 +1833,10 @@ static void setAudioConfigAdditional(int channels)
+ 	hdmi_send(p);
+ }
+ 
+-static void sceHdmiSetAudioConfigFlava3(int channels)
++static void flava3_setup_audio(int channels)
  {
  	flava3_surround = channels > 2;
 +	flava3_stereo_setup = channels == 2;
  	setHdmiAudioConfigBasic(channels);
  	setAudioConfigAdditional(channels);
  }
-@@ -2577,6 +2579,16 @@ void ps5_hdmi_set_stream_channels(int channels)
+@@ -2551,7 +2553,7 @@ void ps5_hdmi_set_audio_config(int channels)
+ 		channels = audio_channels;
+ 	channels = clamp(channels, 2, 8);
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+-		sceHdmiSetAudioConfigFlava3(channels);
++		flava3_setup_audio(channels);
+ 	} else {
+ 		sceHdmiSetAudioConfigVerde(channels);
+ 	}
+@@ -2580,6 +2582,16 @@ void ps5_hdmi_set_stream_channels(int channels)
  	stream_channels = channels;
  	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || audio_channels >= 0)
  		return;
@@ -48,7 +61,7 @@ index 763202898..eb8287ad6 100755
 +	 * setup does it.
 +	 */
 +	if (channels > 2 && flava3_stereo_setup && READ_ONCE(flava3_started)) {
-+		sceHdmiSetAudioConfigFlava3(channels);
++		flava3_setup_audio(channels);
 +		pr_info("hdmi: audio set up again for %d channels\n", channels);
 +		return;
 +	}
