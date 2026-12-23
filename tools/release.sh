@@ -34,5 +34,5 @@ for _ in $(seq 1 30); do ID=$(gh run list --repo "$R" --workflow release.yml --b
 echo "kernel building on this PC (run $ID); the runner stops when that job is done"
 until [ "$(gh run view "$ID" --repo "$R" --json jobs -q '.jobs[] | select(.name=="kernel") | .status' 2>/dev/null)" = completed ]; do sleep 30; done
 echo "kernel job: $(gh run view "$ID" --repo "$R" --json jobs -q '.jobs[] | select(.name=="kernel") | .conclusion')"
-pkill -f "Runner.Listener"; pkill -f "actions-runner/run.sh" 2>/dev/null || true
+pkill -f "Runner.Listener" || true; pkill -f "actions-runner/run.sh" 2>/dev/null || true
 echo "runner stopped; the rest of the release continues on GitHub"
