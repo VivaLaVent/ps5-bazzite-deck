@@ -11,7 +11,7 @@ Pre-release on top of v3.5.19.
 - `60-display/ps5-verde-freesync.patch`: `hdmi.verde_freesync=1` (default off) offers VRR on VERDE to displays that have a FreeSync range but no HDMI VRR, with AMD's FreeSync packet in the SPD InfoFrame (mihirishere6, LG HDR 4K)
 - `60-display/ps5-hdmi-commands.patch` (#266, Delta): the programs for the HDMI chip are built per caller instead of in one shared buffer without a lock, so a mode change and a display announcing itself can no longer mix two of them. Every answer from the console's controller is checked and a refused program is logged by name (`program ... refused`). The bytes sent are the same. VERDE no longer gets an empty program at each announcement. Run on an original PS5 (FLAVA3)
 - `60-display/ps5-hdmi-config-reply.patch`: a short answer to the question which HDMI chip is fitted is logged and used, as before #266, so a Slim or Pro can't lose its picture over it
-- Checked here: all 119 patches apply on 7.3.9 (`d88db0afb`), the objects they touch build with W=1 and no warnings. Delta's original PS5 ran #263, #264 and #266 together; the MediaTek change and the KDE setting were tried on v3.5.19 as an option and as a file (stem_97, dirtymisfit). The whole build has not run on a Slim or Pro
+- Checked here: all 119 patches apply on 7.3.9 (`d88db0afb`), the objects they touch build with W=1 and no warnings. Delta's original PS5 ran a kernel with #264 and #266; the MediaTek change and the KDE setting were tried on v3.5.19 as an option and as a file (stem_97, dirtymisfit). The whole build has not run on a Slim or Pro
 
 ## [v3.5.19] – 2026-12-22
 Pre-release on top of v3.5.18. Reuses v3.5.10's loader. #255, #257, #258.
