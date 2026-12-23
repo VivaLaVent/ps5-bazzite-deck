@@ -1,0 +1,5 @@
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.udisks2.filesystem-take-ownership" &&
+        polkit.spawn(["/usr/bin/findmnt", "-nvo", "SOURCE", "/sysroot"]).trim() == action.lookup("device"))
+        return polkit.Result.NO;
+});
