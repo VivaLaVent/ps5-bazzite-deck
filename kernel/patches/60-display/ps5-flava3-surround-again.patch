@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:22:21 +0100
+Subject: [PATCH] hdmi: FLAVA3: surround after a mode change made in stereo
+
+After a mode change while stereo plays, a switch to 7.1 is only heard on
+front left and right, until the next mode change (fitamix, original PS5,
+LG OLED and soundbar). The mode change sets the chip up for the two
+channels of the stream, and the switch then only changes the count and
+the channel allocation. A chip set up for eight channels follows both
+ways.
+
+Send the whole audio setup again when more than two channels follow a
+setup for two, as flava3_audio_again() does at 2160p120. Its waits never
+end while the chip has no output, so only between a video setup and the
+next mute or unplug; without an output the next video setup uses the new
+count anyway.
+
+Not tried on a console.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index a02e67f67..9a5cf8678 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -902,6 +902,7 @@ static int hdmi_reg_read(u16 reg, u8 *val)
+  */
+ static struct hdmi_prog flava3_audio[2];
+ static bool flava3_surround;
++static bool flava3_stereo_setup;	/* that setup was for two channels */
+ static int stream_channels = 2;		/* of the last PCM stream, ps5_hdmi_set_stream_channels() */
+ static DEFINE_MUTEX(flava3_audio_lock);
+ static void vrr_follow_after_link(void);
+@@ -1832,9 +1833,10 @@ static void setAudioConfigAdditional(int channels)
+ 	hdmi_send(p);
+ }
+ 
+-static void sceHdmiSetAudioConfigFlava3(int channels)
++static void flava3_setup_audio(int channels)
+ {
+ 	flava3_surround = channels > 2;
++	flava3_stereo_setup = channels == 2;
+ 	setHdmiAudioConfigBasic(channels);
+ 	setAudioConfigAdditional(channels);
+ }
+@@ -2551,7 +2553,7 @@ void ps5_hdmi_set_audio_config(int channels)
+ 		channels = audio_channels;
+ 	channels = clamp(channels, 2, 8);
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+-		sceHdmiSetAudioConfigFlava3(channels);
++		flava3_setup_audio(channels);
+ 	} else {
+ 		sceHdmiSetAudioConfigVerde(channels);
+ 	}
+@@ -2580,6 +2582,16 @@ void ps5_hdmi_set_stream_channels(int channels)
+ 	stream_channels = channels;
+ 	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || audio_channels >= 0)
+ 		return;
++	/*
++	 * Set up for two channels, the chip plays no more than those: the whole setup again.
++	 * Only with a running output, its waits would hang the console; else the next video
++	 * setup does it.
++	 */
++	if (channels > 2 && flava3_stereo_setup && READ_ONCE(flava3_started)) {
++		flava3_setup_audio(channels);
++		pr_info("hdmi: audio set up again for %d channels\n", channels);
++		return;
++	}
+ 	flava3_surround = channels > 2;
+ 	ret = flava3_send_channels();
+ 	pr_info("hdmi: audio set up for %d channels (%d)\n", channels, ret);

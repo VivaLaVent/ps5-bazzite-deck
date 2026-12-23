@@ -14,7 +14,7 @@ away. hdmi.verde_vrr=1 brings it back for tests, and hdmi.verde_freesync
 now needs that as well.
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 55c932f3f..763202898 100755
+index 55c932f3f..a02e67f67 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -796,13 +796,13 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_frl_fallback);
@@ -34,3 +34,15 @@ index 55c932f3f..763202898 100755
  /* amdgpu's last ps5_hdmi_set_vrr_mode(), VERDE with verde_vrr */
  static bool verde_vrr_want;
  static bool verde_vrr_bad;			/* a VRR setup failed ... */
+@@ -2140,7 +2140,10 @@ static void verde_queue_spd(struct hdmi_prog *p, bool vrr)
+ 	hdmi_prog_write_data(p, 0x31d0, spd, sizeof(spd));
+ }
+ 
+-/* VRR registers of the TMDS setup (frl false, refresh from the mode) and of the FRL packet sequence (frl true). */
++/*
++ * VRR registers of the TMDS setup (frl false, refresh from the mode) and of the FRL packet
++ * sequence (frl true).
++ */
+ static void verde_queue_vrr(struct hdmi_prog *p, unsigned int refresh, bool frl)
+ {
+ 	hdmi_prog_write(p, 0x326a, 0x84);
