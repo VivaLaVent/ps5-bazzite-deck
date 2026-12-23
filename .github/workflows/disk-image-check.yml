@@ -8,6 +8,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: SDDM and the dates of its settings
         run: |
@@ -20,10 +21,11 @@ jobs:
           systemctl restart bazzite-autologin
           L="/etc/sddm.conf /etc/sddm.conf.d /usr/lib/sddm/sddm.conf.d"
           show() { find $L -printf '%TY-%Tm-%Td %TH:%TM %p\n' 2>&1; }
-          run() { systemctl stop sddm; timeout 8 strace -f -e trace=openat -o /tmp/s sddm >/tmp/o 2>&1; echo "settings files read: $(grep -E 'sddm\.conf' /tmp/s | grep -v O_DIRECTORY | grep -v ENOENT | grep -oE '"[^"]+"' | sort -u | tr '\n' ' ')"; tail -5 /tmp/o; }
+          run() { systemctl stop sddm; pkill -9 -x sddm; timeout -k 2 8 strace -f -e trace=openat -o /tmp/s sddm >/tmp/o 2>&1; echo "settings files read: $(grep -E 'sddm\.conf' /tmp/s | grep -v O_DIRECTORY | grep -v ENOENT | grep -oE '"[^"]+"' | sort -u | tr '\n' ' ')"; tail -5 /tmp/o; }
           echo "=== 1. as in the container"; show; run
           echo "=== 2. everything 1970, as on the console"; find $L -exec touch -h -m -d @0 {} + 2>/dev/null; show; run
           echo "=== 3. the drop-in with one second later"; touch -c -h -m -d @1 /etc/sddm.conf.d /etc/sddm.conf.d/zz-bazzite-autologin.conf /etc/sddm.conf.d/zz-holo-autologin.conf; show; run
-          echo "=== clock behind: what bazzite-autologin does"; find $L -exec touch -h -m -d '2026-12-20' {} + ; date -s '2020-01-01' && /usr/libexec/bazzite-autologin; show
+          echo "=== files newer than the clock: what bazzite-autologin and the drop-in do"; find $L -exec touch -h -m -d 2027-06-01 {} + 2>/dev/null; systemctl restart bazzite-autologin; show; run
+          echo "=== login decision"; journalctl -b -u sddm --no-pager -o cat | head -20; rpm -q qt6-qtbase
           S
-          sudo podman run -d --name t --privileged --systemd=always $I /sbin/init; sleep 40; sudo podman exec -i t bash -s < /tmp/a.sh
+          sudo podman run -d --name t --privileged --systemd=always $I /sbin/init; sleep 40; sudo timeout 240 podman exec -i t bash -s < /tmp/a.sh
