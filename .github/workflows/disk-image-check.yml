@@ -15,13 +15,13 @@ jobs:
           truncate -s 300M /tmp/d.img; sfdisk -q /tmp/d.img <<< $'label: gpt\n,200M,4f68bce3-e8cd-4db1-96e7-fbcaf984b709\n,50M,0fc63daf-8483-4772-8e79-3d69d8477de4'
           L=$(sudo losetup -fP --show /tmp/d.img); B=$(basename $L)
           sudo mkfs.ext4 -q -L root ${L}p1; sudo mkfs.ext4 -q -L games ${L}p2
-          sudo mkdir -p /r/sysroot /r/etc /r/var /r/games
-          sudo mount ${L}p1 /r/sysroot; sudo mkdir -p /r/sysroot/deploy/etc/sub /r/sysroot/deploy/var; sudo touch /r/sysroot/deploy/etc/{passwd,sudoers,sub/x} /r/sysroot/deploy/var/v
-          sudo mount --bind /r/sysroot/deploy/etc /r/etc; sudo mount --bind /r/sysroot/deploy/var /r/var; sudo umount /r/sysroot; sudo mount ${L}p1 /r/sysroot
+          sudo mkdir -p /sysroot /r/etc /r/var /r/games
+          sudo mount ${L}p1 /sysroot; sudo mkdir -p /sysroot/deploy/etc/sub /sysroot/deploy/var; sudo touch /sysroot/deploy/etc/{passwd,sudoers,sub/x} /sysroot/deploy/var/v
+          sudo mount --bind /sysroot/deploy/etc /r/etc; sudo mount --bind /sysroot/deploy/var /r/var; sudo umount /sysroot; sudo mount ${L}p1 /sysroot
           sudo mount ${L}p2 /r/games; sudo touch /r/games/g
           sudo udevadm trigger; sudo udevadm settle; sleep 2
           grep "${B}p" /proc/self/mountinfo
-          show() { sudo find /r/etc /r/var /r/sysroot /r/games -maxdepth 2 -printf '%M %U:%G %p\n' | grep -v lost; }
+          show() { sudo find /r/etc /r/var /sysroot /r/games -maxdepth 2 -printf '%M %U:%G %p\n' | grep -v lost; }
           call() { busctl call org.freedesktop.UDisks2 /org/freedesktop/UDisks2/block_devices/$1 org.freedesktop.UDisks2.Filesystem TakeOwnership 'a{sv}' 2 recursive b true auth.no_user_interaction b true; echo "rc=$?"; }
           sudo mkdir -p /etc/polkit-1/rules.d
           sudo tee /etc/polkit-1/rules.d/90-allow.rules >/dev/null <<'R'
@@ -38,11 +38,11 @@ jobs:
           sudo tee /etc/polkit-1/rules.d/10-ps5.rules >/dev/null <<'R'
           polkit.addRule(function(action, subject) {
               if (action.id == "org.freedesktop.udisks2.filesystem-take-ownership" &&
-                  action.lookup("partition.type") == "4f68bce3-e8cd-4db1-96e7-fbcaf984b709")
+                  polkit.spawn(["/usr/bin/findmnt", "-nvo", "SOURCE", "/sysroot"]).trim() == action.lookup("device"))
                   return polkit.Result.NO;
           });
           R
           sudo systemctl restart polkit; sleep 1; call ${B}p1 || true; show
           echo "=== with the rule: another drive"; call ${B}p2 || true; show
           echo "=== without the rule: root partition"; sudo rm /etc/polkit-1/rules.d/10-ps5.rules; sudo systemctl restart polkit; sleep 1; call ${B}p1 || true; show
-          echo "=== journal"; sudo journalctl -b --no-pager | grep -iE "ownership|udisksd|details device" | tail -20
+          echo "=== journal"; sudo journalctl -b --no-pager | grep -E "polkitd|udisksd" | cut -c1-300 | tail -30; systemctl cat polkit | grep -iE "Protect|Private|User="
