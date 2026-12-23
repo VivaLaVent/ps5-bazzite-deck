@@ -9,7 +9,9 @@ Pre-release on top of v3.5.19.
 - `ps5-bt-wake`: a DualSense that is connected after a wake but sends no reports is disconnected, so the next press of PS brings it back
 - `60-display/ps5-flava3-surround.patch` (#132): on FLAVA3, 5.1 and 7.1 LPCM work without `hdmi.audio_channels`. The HDA driver passes on the channel count of the stream it prepares, and the chip's count and allocation follow. `hdmi.audio_channels` is -1 by default; 2 to 8 still fix the count. VERDE stays at two channels unless the option is set
 - `60-display/ps5-verde-freesync.patch`: `hdmi.verde_freesync=1` (default off) offers VRR on VERDE to displays that have a FreeSync range but no HDMI VRR, with AMD's FreeSync packet in the SPD InfoFrame (mihirishere6, LG HDR 4K)
-- Checked here: all 117 patches apply on 7.3.9 (`d88db0afb`), the objects they touch build with W=1 and no warnings. The build has not run on a console; the MediaTek change and the KDE setting have been tried on v3.5.19 as an option and as a file (stem_97, dirtymisfit)
+- `60-display/ps5-hdmi-commands.patch` (#266, Delta): the programs for the HDMI chip are built per caller instead of in one shared buffer without a lock, so a mode change and a display announcing itself can no longer mix two of them. Every answer from the console's controller is checked and a refused program is logged by name (`program ... refused`). The bytes sent are the same. VERDE no longer gets an empty program at each announcement. Run on an original PS5 (FLAVA3)
+- `60-display/ps5-hdmi-config-reply.patch`: a short answer to the question which HDMI chip is fitted is logged and used, as before #266, so a Slim or Pro can't lose its picture over it
+- Checked here: all 119 patches apply on 7.3.9 (`d88db0afb`), the objects they touch build with W=1 and no warnings. Delta's original PS5 ran a kernel with #264 and #266; the MediaTek change and the KDE setting were tried on v3.5.19 as an option and as a file (stem_97, dirtymisfit). The whole build has not run on a Slim or Pro
 
 ## [v3.5.19] – 2026-12-22
 Pre-release on top of v3.5.18. Reuses v3.5.10's loader. #255, #257, #258.

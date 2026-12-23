@@ -1,0 +1,3003 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:16:45 +0000
+Subject: [PATCH] ps5: HDMI: each program in its own buffer, every answer
+ checked
+
+The HDMI bridge is driven by register programs that the EMC runs. They were
+all built in one global buffer without a lock. A mode set on the DRM side and
+an EDID announcement on the ICC notification side could fill it at the same
+time and send a cut or mixed program.
+
+Build each program in the caller's own struct hdmi_prog instead. The builder
+moves to hdmi-prog.c. It refuses a program that does not fit, where the old
+one wrote on past the end. The places that put bytes together by hand to stay
+clear of the global buffer use it too.
+
+The EMC answers each program with a result, which only register reads, the
+VRR switch and the audio setup after a 4K120 link looked at. GameOS checks
+all of them. Send programs through ps5_icc_request() and log a refused one by
+name. The setup programs still return success then, as they always did. An
+original PS5 (FLAVA3) refused none in 504 programs of mode sets, replugs,
+sleep and VRR, but VERDE has not been tried, and a harmless refusal there must
+not take VRR or 4K120 away.
+
+VERDE no longer gets a program without commands on every EDID announcement.
+
+The bytes of every program are unchanged. Turn on the module's dynamic debug
+messages to see each program and its result.
+
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+index a1fd2be7c..c470db0a7 100644
+--- a/drivers/ps5/.kunitconfig
++++ b/drivers/ps5/.kunitconfig
+@@ -20,3 +20,6 @@ CONFIG_AHCI_SALINA=y
+ CONFIG_USB_SUPPORT=y
+ CONFIG_USB=y
+ CONFIG_USB_XHCI_HCD=y
++CONFIG_DRM=y
++CONFIG_PS5_HDMI=y
++CONFIG_FB=y
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index cbaaf00b7..3a5795335 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -9,7 +9,7 @@ ps5_gpufreq-y := gpufreq.o
+ obj-$(CONFIG_PS5_UMC) += ps5_umc.o
+ ps5_umc-y := umc.o
+ obj-$(CONFIG_PS5_HDMI) += ps5_hdmi.o
+-ps5_hdmi-y := hdmi.o
++ps5_hdmi-y := hdmi.o hdmi-prog.o
+ obj-$(CONFIG_PS5_USBC_DP) += ps5_usbc_dp.o
+ ps5_usbc_dp-y := usbc_dp.o
+ obj-$(CONFIG_PS5_SVM) += ps5_svm.o
+diff --git a/drivers/ps5/hdmi-prog.c b/drivers/ps5/hdmi-prog.c
+new file mode 100644
+index 000000000..d68aa8d5e
+--- /dev/null
++++ b/drivers/ps5/hdmi-prog.c
+@@ -0,0 +1,223 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Builds the register programs the EMC runs on the PS5's HDMI bridge. The bytes
++ * only: hdmi.c sends them.
++ */
++
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/ps5/hdmi.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#include "hdmi-prog.h"
++
++/* Program header: class, length (little endian), command count. */
++#define PROG_LENGTH	1
++#define PROG_COUNT	3
++#define PROG_HDR_SIZE	4
++
++/* Command header: group, length, operation, item count. */
++#define CMD_LENGTH	1
++#define CMD_COUNT	3
++#define CMD_HDR_SIZE	4
++
++/* A stored sequence: id, length, command count, 0, then its commands. */
++#define SEQ_HDR_SIZE	4
++
++static void prog_put(struct hdmi_prog *p, const u8 *data, size_t len)
++{
++	if (p->overflow || len > sizeof(p->buf) - p->len) {
++		p->overflow = true;
++		return;
++	}
++	memcpy(p->buf + p->len, data, len);
++	p->len += len;
++}
++
++static void cmd_open(struct hdmi_prog *p, u16 op)
++{
++	const u8 hdr[CMD_HDR_SIZE] = { op >> 8, 0, op & 0xff, 0 };
++
++	p->cmd = p->len;
++	prog_put(p, hdr, sizeof(hdr));
++	p->buf[PROG_COUNT]++;
++}
++
++/* Both header fields are one byte: a command that needs more must not go out. */
++static void cmd_close(struct hdmi_prog *p, unsigned int count)
++{
++	size_t len = p->len - p->cmd;
++
++	if (len > U8_MAX || count > U8_MAX)
++		p->overflow = true;
++	if (!p->overflow) {
++		p->buf[p->cmd + CMD_LENGTH] = len;
++		p->buf[p->cmd + CMD_COUNT] = count;
++	}
++	p->cmd = 0;
++}
++
++static void cmd_add(struct hdmi_prog *p, u16 op, const u8 *items, size_t len, unsigned int count)
++{
++	cmd_open(p, op);
++	prog_put(p, items, len);
++	cmd_close(p, count);
++}
++
++void hdmi_prog_init(struct hdmi_prog *p, u8 class)
++{
++	memset(p, 0, sizeof(*p));
++	p->buf[0] = class;
++	p->len = PROG_HDR_SIZE;
++}
++
++/* Fill in the length. -E2BIG if the program is not whole. */
++int hdmi_prog_finish(struct hdmi_prog *p)
++{
++	if (p->overflow)
++		return -E2BIG;
++	put_unaligned_le16(p->len, p->buf + PROG_LENGTH);
++	return 0;
++}
++
++/*
++ * Turn the commands so far into one that has the EMC store them as sequence @id
++ * and run them later by itself.
++ */
++int hdmi_prog_to_sequence(struct hdmi_prog *p, u8 id)
++{
++	u8 seq[U8_MAX];
++	size_t len = p->len;
++
++	BUILD_BUG_ON(SEQ_HDR_SIZE != PROG_HDR_SIZE);
++	if (p->overflow || len > sizeof(seq) - CMD_HDR_SIZE)
++		return -E2BIG;
++	seq[0] = id;
++	seq[1] = len;
++	seq[2] = p->buf[PROG_COUNT];
++	seq[3] = 0;
++	memcpy(seq + SEQ_HDR_SIZE, p->buf + PROG_HDR_SIZE, len - PROG_HDR_SIZE);
++	hdmi_prog_init(p, p->buf[0]);
++	hdmi_prog_store_sequence(p, seq, len);
++	return 0;
++}
++
++void hdmi_prog_begin_block(struct hdmi_prog *p)
++{
++	p->block = true;
++}
++
++void hdmi_prog_end_block(struct hdmi_prog *p)
++{
++	if (p->cmd && !p->overflow)
++		cmd_close(p, p->buf[p->cmd + CMD_COUNT]);
++	p->cmd = 0;
++	p->block = false;
++}
++
++void hdmi_prog_write_data(struct hdmi_prog *p, u16 reg, const u8 *data, size_t len)
++{
++	const u8 hdr[] = { len, reg >> 8, reg & 0xff };
++
++	if (!p->cmd)
++		cmd_open(p, HDMI_OP_WRITE);
++	prog_put(p, hdr, sizeof(hdr));
++	prog_put(p, data, len);
++	if (len > U8_MAX)
++		p->overflow = true;
++	if (!p->overflow)
++		p->buf[p->cmd + CMD_COUNT]++;
++	if (!p->block)
++		hdmi_prog_end_block(p);
++}
++
++void hdmi_prog_write(struct hdmi_prog *p, u16 reg, u8 value)
++{
++	hdmi_prog_write_data(p, reg, &value, 1);
++}
++
++/* The reply carries the value. */
++void hdmi_prog_read(struct hdmi_prog *p, u16 reg)
++{
++	const u8 item[] = { 1, reg >> 8, reg & 0xff, 0 };
++
++	cmd_add(p, HDMI_OP_READ, item, sizeof(item), 1);
++}
++
++void hdmi_prog_write_2_1(struct hdmi_prog *p, u16 reg, u8 value)
++{
++	const u8 item[] = { 1, reg >> 8, reg & 0xff, value };
++
++	cmd_add(p, HDMI_OP_WRITE_BLOCK, item, sizeof(item), 1);
++}
++
++void hdmi_prog_mask(struct hdmi_prog *p, u16 reg, u8 value, u8 mask)
++{
++	const u8 item[] = { 1, reg >> 8, reg & 0xff, value, mask };
++
++	cmd_add(p, HDMI_OP_MASK, item, sizeof(item), 1);
++}
++
++void hdmi_prog_delay(struct hdmi_prog *p, u16 ms)
++{
++	const u8 item[] = { 0, ms & 0xff, ms >> 8, 0 };
++
++	cmd_add(p, HDMI_OP_DELAY_MS, item, sizeof(item), 1);
++}
++
++static void prog_reg_op(struct hdmi_prog *p, u16 op, u16 reg, u8 value)
++{
++	const u8 item[] = { 0, reg >> 8, reg & 0xff, value };
++
++	cmd_add(p, op, item, sizeof(item), 1);
++}
++
++void hdmi_prog_wait_set(struct hdmi_prog *p, u16 reg, u8 bits)
++{
++	prog_reg_op(p, HDMI_OP_WAIT_SET, reg, bits);
++}
++
++void hdmi_prog_wait_clear(struct hdmi_prog *p, u16 reg, u8 bits)
++{
++	prog_reg_op(p, HDMI_OP_WAIT_CLEAR, reg, bits);
++}
++
++void hdmi_prog_op_3_5(struct hdmi_prog *p, u16 reg, u8 value)
++{
++	prog_reg_op(p, HDMI_OP_UNKNOWN_3_5, reg, value);
++}
++
++void hdmi_prog_ddc_table(struct hdmi_prog *p, const u8 *items, size_t len, u8 count)
++{
++	cmd_add(p, HDMI_OP_DDC_TABLE, items, len, count);
++}
++
++void hdmi_prog_store_sequence(struct hdmi_prog *p, const u8 *seq, size_t len)
++{
++	cmd_add(p, HDMI_OP_STORE_SEQUENCE, seq, len, 1);
++}
++
++void hdmi_prog_hdcp_mode(struct hdmi_prog *p, u8 mode)
++{
++	cmd_add(p, HDMI_OP_HDCP_MODE, &mode, 1, 1);
++}
++
++void hdmi_prog_output(struct hdmi_prog *p, u8 output)
++{
++	cmd_add(p, HDMI_OP_OUTPUT, &output, 1, 1);
++}
++
++void hdmi_prog_events(struct hdmi_prog *p, u8 enable)
++{
++	cmd_add(p, HDMI_OP_EVENTS, &enable, 1, 1);
++}
++
++void hdmi_prog_audio_mute(struct hdmi_prog *p, u8 mute)
++{
++	cmd_add(p, HDMI_OP_AUDIO_MUTE, &mute, 1, 1);
++}
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "hdmi-prog_test.c"
++#endif
+diff --git a/drivers/ps5/hdmi-prog.h b/drivers/ps5/hdmi-prog.h
+new file mode 100644
+index 000000000..b24f2a176
+--- /dev/null
++++ b/drivers/ps5/hdmi-prog.h
+@@ -0,0 +1,55 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Register programs for the PS5's HDMI bridge: a class, a length and a command
++ * count, then the commands (<linux/ps5/hdmi.h>). Each caller builds its own, so
++ * a mode set and a notification can do so at the same time.
++ */
++#ifndef _PS5_HDMI_PROG_H
++#define _PS5_HDMI_PROG_H
++
++#include <linux/types.h>
++
++/* The longest program Linux sends is under half of this. */
++#define HDMI_PROG_MAX	512
++
++/**
++ * struct hdmi_prog - a register program being built
++ * @len: bytes used in @buf
++ * @cmd: offset of the open command, 0 without one
++ * @block: writes are collected into one command
++ * @overflow: a command did not fit: the program must not be sent
++ * @buf: the program as the EMC takes it, once hdmi_prog_finish() has run
++ */
++struct hdmi_prog {
++	u16 len;
++	u16 cmd;
++	bool block;
++	bool overflow;
++	u8 buf[HDMI_PROG_MAX];
++};
++
++void hdmi_prog_init(struct hdmi_prog *p, u8 class);
++int hdmi_prog_finish(struct hdmi_prog *p);
++int hdmi_prog_to_sequence(struct hdmi_prog *p, u8 id);
++
++/* The writes between begin and end go out as one command. */
++void hdmi_prog_begin_block(struct hdmi_prog *p);
++void hdmi_prog_end_block(struct hdmi_prog *p);
++void hdmi_prog_write_data(struct hdmi_prog *p, u16 reg, const u8 *data, size_t len);
++void hdmi_prog_write(struct hdmi_prog *p, u16 reg, u8 value);
++
++void hdmi_prog_read(struct hdmi_prog *p, u16 reg);
++void hdmi_prog_write_2_1(struct hdmi_prog *p, u16 reg, u8 value);
++void hdmi_prog_mask(struct hdmi_prog *p, u16 reg, u8 value, u8 mask);
++void hdmi_prog_delay(struct hdmi_prog *p, u16 ms);
++void hdmi_prog_wait_set(struct hdmi_prog *p, u16 reg, u8 bits);
++void hdmi_prog_wait_clear(struct hdmi_prog *p, u16 reg, u8 bits);
++void hdmi_prog_op_3_5(struct hdmi_prog *p, u16 reg, u8 value);
++void hdmi_prog_ddc_table(struct hdmi_prog *p, const u8 *items, size_t len, u8 count);
++void hdmi_prog_store_sequence(struct hdmi_prog *p, const u8 *seq, size_t len);
++void hdmi_prog_hdcp_mode(struct hdmi_prog *p, u8 mode);
++void hdmi_prog_output(struct hdmi_prog *p, u8 output);
++void hdmi_prog_events(struct hdmi_prog *p, u8 enable);
++void hdmi_prog_audio_mute(struct hdmi_prog *p, u8 mute);
++
++#endif /* _PS5_HDMI_PROG_H */
+diff --git a/drivers/ps5/hdmi-prog_test.c b/drivers/ps5/hdmi-prog_test.c
+new file mode 100644
+index 000000000..bd61c225c
+--- /dev/null
++++ b/drivers/ps5/hdmi-prog_test.c
+@@ -0,0 +1,195 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the HDMI bridge's register programs: programs GameOS sent
++ * (G-HDMI1, FLAVA3) built again command by command, the commands those do not
++ * use, stored sequences, and programs that do not fit. Built into hdmi-prog.c.
++ */
++
++#include <kunit/test.h>
++
++static void hdmi_prog_expect(struct kunit *test, struct hdmi_prog *p, const u8 *want, size_t len)
++{
++	KUNIT_ASSERT_EQ(test, hdmi_prog_finish(p), 0);
++	KUNIT_ASSERT_EQ(test, p->len, len);
++	KUNIT_EXPECT_MEMEQ(test, p->buf, want, len);
++}
++
++/* GameOS stopping the output: masks, single writes, waits and a delay */
++static void hdmi_prog_test_stop(struct kunit *test)
++{
++	static const u8 want[] = {
++		0x04, 0x55, 0x00, 0x0a,
++		0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0x5f, 0x80, 0x80,
++		0x05, 0x05, 0x03, 0x01, 0x00,
++		0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0x21, 0x00, 0xf0,
++		0x02, 0x08, 0x01, 0x01, 0x01, 0x7a, 0x88, 0xff,
++		0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01,
++		0x02, 0x08, 0x01, 0x01, 0x01, 0x74, 0x0a, 0xff,
++		0x03, 0x08, 0x03, 0x01, 0x00, 0x74, 0x0a, 0xff,
++		0x02, 0x09, 0x03, 0x01, 0x01, 0x74, 0x19, 0x05, 0x07,
++		0x02, 0x09, 0x03, 0x01, 0x01, 0x7a, 0x8b, 0x00, 0x07,
++		0x03, 0x08, 0x01, 0x01, 0x00, 0x64, 0x00, 0x00,
++	};
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 4);
++	hdmi_prog_mask(&p, 0x705f, 0x80, 0x80);
++	hdmi_prog_output(&p, HDMI_OUTPUT_STOP);
++	hdmi_prog_mask(&p, 0x7021, 0x00, 0xf0);
++	hdmi_prog_write_2_1(&p, 0x7a88, 0xff);
++	hdmi_prog_wait_clear(&p, 0x7a84, 0x01);
++	hdmi_prog_write_2_1(&p, 0x740a, 0xff);
++	hdmi_prog_wait_clear(&p, 0x740a, 0xff);
++	hdmi_prog_mask(&p, 0x7419, 0x05, 0x07);
++	hdmi_prog_mask(&p, 0x7a8b, 0x00, 0x07);
++	hdmi_prog_delay(&p, 100);
++	hdmi_prog_expect(test, &p, want, sizeof(want));
++}
++
++/* GameOS's VSync settings: five writes in one command */
++static void hdmi_prog_test_block(struct kunit *test)
++{
++	static const u8 want[] = {
++		0x01, 0x1e, 0x00, 0x01,
++		0x02, 0x1a, 0x02, 0x05,
++		0x01, 0x10, 0x47, 0x00,
++		0x01, 0x60, 0x64, 0x01,
++		0x02, 0x60, 0x0c, 0x01, 0x00,
++		0x01, 0x6c, 0x07, 0x00,
++		0x02, 0x72, 0x14, 0x00, 0x00,
++	};
++	static const u8 other[] = {
++		0x04, 0x0c, 0x00, 0x01, 0x02, 0x08, 0x02, 0x01,
++		0x01, 0x70, 0x05, 0x80,
++	};
++	static const u8 single[] = {
++		0x00, 0x14, 0x00, 0x02,
++		0x02, 0x08, 0x02, 0x01, 0x01, 0x00, 0x11, 0x03,
++		0x02, 0x08, 0x02, 0x01, 0x01, 0x00, 0x13, 0xff,
++	};
++	struct hdmi_prog p, q;
++
++	hdmi_prog_init(&p, 1);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x1047, 0x00);
++	/* another program built in the middle, as a notification does during a mode set */
++	hdmi_prog_init(&q, 4);
++	hdmi_prog_write(&q, 0x7005, 0x80);
++	hdmi_prog_write(&p, 0x6064, 0x01);
++	hdmi_prog_write_data(&p, 0x600c, (u8[]){ 0x01, 0x00 }, 2);
++	hdmi_prog_write(&p, 0x6c07, 0x00);
++	hdmi_prog_write_data(&p, 0x7214, (u8[]){ 0x00, 0x00 }, 2);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_expect(test, &p, want, sizeof(want));
++	hdmi_prog_expect(test, &q, other, sizeof(other));
++
++	/* outside a block each write is a command, and an empty block is none */
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_write(&p, 0x0011, 0x03);
++	hdmi_prog_write(&p, 0x0013, 0xff);
++	hdmi_prog_expect(test, &p, single, sizeof(single));
++}
++
++static void hdmi_prog_test_commands(struct kunit *test)
++{
++	static const u8 want[] = {
++		0x00, 0x3f, 0x00, 0x08,
++		0x01, 0x08, 0x01, 0x01, 0x01, 0x70, 0x19, 0x00,
++		0x03, 0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0,
++		0x03, 0x08, 0x05, 0x01, 0x00, 0x40, 0x01, 0x03,
++		0x03, 0x08, 0x01, 0x01, 0x00, 0xf4, 0x01, 0x00,
++		0x04, 0x0c, 0x02, 0x02, 0x31, 0x7a, 0xb8, 0x08, 0x32, 0x7a, 0xb0, 0x05,
++		0x05, 0x05, 0x01, 0x01, 0x03,
++		0x05, 0x05, 0x04, 0x01, 0x01,
++		0x05, 0x05, 0x05, 0x01, 0x01,
++	};
++	static const u8 table[] = { 0x31, 0x7a, 0xb8, 0x08, 0x32, 0x7a, 0xb0, 0x05 };
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_read(&p, 0x7019);
++	hdmi_prog_wait_set(&p, 0x7a84, 0xa0);
++	hdmi_prog_op_3_5(&p, 0x4001, 0x03);
++	hdmi_prog_delay(&p, 500);
++	hdmi_prog_ddc_table(&p, table, sizeof(table), 2);
++	hdmi_prog_hdcp_mode(&p, 3);
++	hdmi_prog_events(&p, 1);
++	hdmi_prog_audio_mute(&p, 1);
++	hdmi_prog_expect(test, &p, want, sizeof(want));
++}
++
++static void hdmi_prog_test_sequence(struct kunit *test)
++{
++	static const u8 seq[] = {
++		0x00, 0x1c, 0x00, 0x01,
++		0x04, 0x18, 0x10, 0x01,
++		0x84, 0x14, 0x02, 0x00,
++		0x03, 0x08, 0x02, 0x01, 0x00, 0x01, 0x02, 0x01,
++		0x02, 0x08, 0x01, 0x01, 0x01, 0x00, 0x13, 0x10,
++	};
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_wait_set(&p, 0x0102, 0x01);
++	hdmi_prog_write_2_1(&p, 0x0013, 0x10);
++	KUNIT_ASSERT_EQ(test, hdmi_prog_to_sequence(&p, 0x84), 0);
++	hdmi_prog_expect(test, &p, seq, sizeof(seq));
++}
++
++/* What does not fit is refused as a whole, and nothing is written past the buffer. */
++static void hdmi_prog_test_overflow(struct kunit *test)
++{
++	struct {
++		struct hdmi_prog p;
++		u8 guard[16];
++	} s;
++	static const u8 none[16];
++	int i;
++
++	/* the whole program */
++	memset(&s, 0, sizeof(s));
++	hdmi_prog_init(&s.p, 0);
++	for (i = 0; i < 200; i++)
++		hdmi_prog_mask(&s.p, 0x7021, 0x00, 0xf0);
++	KUNIT_EXPECT_EQ(test, hdmi_prog_finish(&s.p), -E2BIG);
++	KUNIT_EXPECT_LE(test, s.p.len, HDMI_PROG_MAX);
++	hdmi_prog_begin_block(&s.p);
++	hdmi_prog_write(&s.p, 0x7005, 0x80);
++	hdmi_prog_end_block(&s.p);
++	KUNIT_EXPECT_EQ(test, hdmi_prog_finish(&s.p), -E2BIG);
++	KUNIT_EXPECT_MEMEQ(test, s.guard, none, sizeof(none));
++
++	/* one command: its length is a byte */
++	hdmi_prog_init(&s.p, 0);
++	hdmi_prog_begin_block(&s.p);
++	for (i = 0; i < 62; i++)
++		hdmi_prog_write(&s.p, 0x7030, i);
++	hdmi_prog_end_block(&s.p);
++	KUNIT_EXPECT_EQ(test, hdmi_prog_finish(&s.p), 0);
++	KUNIT_EXPECT_EQ(test, hdmi_prog_to_sequence(&s.p, 0x84), -E2BIG);
++
++	hdmi_prog_init(&s.p, 0);
++	hdmi_prog_begin_block(&s.p);
++	for (i = 0; i < 63; i++)
++		hdmi_prog_write(&s.p, 0x7030, i);
++	hdmi_prog_end_block(&s.p);
++	KUNIT_EXPECT_EQ(test, hdmi_prog_finish(&s.p), -E2BIG);
++}
++
++static struct kunit_case hdmi_prog_test_cases[] = {
++	KUNIT_CASE(hdmi_prog_test_stop),
++	KUNIT_CASE(hdmi_prog_test_block),
++	KUNIT_CASE(hdmi_prog_test_commands),
++	KUNIT_CASE(hdmi_prog_test_sequence),
++	KUNIT_CASE(hdmi_prog_test_overflow),
++	{}
++};
++
++static struct kunit_suite hdmi_prog_test_suite = {
++	.name = "ps5_hdmi_prog",
++	.test_cases = hdmi_prog_test_cases,
++};
++
++kunit_test_suite(hdmi_prog_test_suite);
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 1fbf78d4c..a505a2534 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -36,108 +36,13 @@
+ #include <drm/drm_fb_helper.h>
+ #include <drm/drm_modeset_lock.h>
+ 
++#include "hdmi-prog.h"
++
+ /* The HDMI child: its ICC handle, and the device consumers link to once the chip is set up. */
+ static struct ps5_icc_client *hdmi_icc;
+ static DEFINE_MUTEX(hdmi_dev_lock);
+ static struct device *hdmi_dev;
+ 
+-struct icc_i2c_msg {
+-	u8 code;
+-	u16 length;
+-	u8 count;
+-	u8 data[];
+-} __packed;
+-
+-struct i2c_cmd_hdr {
+-	u8 major;
+-	u8 length;
+-	u8 minor;
+-	u8 count;
+-	u8 data[];
+-} __packed;
+-
+-struct i2c_cmd_2_1 {
+-	u8 length;
+-	u8 reg_high;
+-	u8 reg_low;
+-	u8 data[];
+-} __packed;
+-
+-struct i2c_cmd_write {
+-	u8 length;
+-	u8 reg_high;
+-	u8 reg_low;
+-	u8 data[];
+-} __packed;
+-
+-struct i2c_cmd_mask {
+-	u8 length;
+-	u8 reg_high;
+-	u8 reg_low;
+-	u8 value;
+-	u8 mask[];
+-} __packed;
+-
+-struct i2c_cmd_delay {
+-	u8 length;
+-	u8 time_low;
+-	u8 time_high;
+-	u8 unk_03;
+-} __packed;
+-
+-struct i2c_cmd_waitset {
+-	u8 length;
+-	u8 reg_high;
+-	u8 reg_low;
+-	u8 value;
+-} __packed;
+-
+-struct i2c_cmd_waitclear {
+-	u8 length;
+-	u8 reg_high;
+-	u8 reg_low;
+-	u8 value;
+-} __packed;
+-
+-struct i2c_cmd_3_5 {
+-	u8 length;
+-	u8 reg_high;
+-	u8 reg_low;
+-	u8 value;
+-} __packed;
+-
+-struct i2c_cmd_5_1 {
+-	u8 value;
+-} __packed;
+-
+-struct i2c_cmd_5_3 {
+-	u8 value;
+-} __packed;
+-
+-struct i2c_cmd_5_4 {
+-	u8 value;
+-} __packed;
+-
+-struct i2c_cmd_5_5 {
+-	u8 value;
+-} __packed;
+-
+-struct i2c_block {
+-	u8 length;
+-	u16 reg;
+-	u8 data[32];
+-};
+-
+-struct i2c_context {
+-	struct i2c_block blocks[128];
+-	int block_index;
+-	u8 msg_buf[ICC_MSG_MAX_SIZE - sizeof(struct icc_msg)];
+-	u8 *msg_cur;
+-	struct icc_i2c_msg *msg_hdr;
+-};
+-
+-static struct i2c_context i2c_ctx;
+-
+ static u8 hdmi_ic_type;
+ static u8 tmds_polarity;
+ static u8 tmds_ch_swap;
+@@ -291,261 +196,58 @@ static bool bt2020_enabled;
+  * dyndbg="file drivers/ps5/hdmi.c +p" (boot) or via /sys/kernel/debug/dynamic_debug/control.
+  */
+ 
+-static void i2c_init(u8 code)
+-{
+-	i2c_ctx.msg_cur = i2c_ctx.msg_buf;
+-	i2c_ctx.msg_hdr = (struct icc_i2c_msg *)i2c_ctx.msg_cur;
+-
+-	i2c_ctx.msg_hdr->code = code;
+-	i2c_ctx.msg_hdr->length = 0;
+-	i2c_ctx.msg_hdr->count = 0;
+-	i2c_ctx.block_index = -1;
+-
+-	i2c_ctx.msg_cur += sizeof(*i2c_ctx.msg_hdr);
+-}
+-
+-static int i2c_exec(void)
++/* The message is large: it stays out of every other stack frame. */
++static noinline_for_stack int hdmi_prog_exchange(const struct hdmi_prog *p, u8 *reply,
++						 size_t payload, u16 *result)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 	struct icc_msg *msg;
++	int ret;
+ 
+-	i2c_ctx.msg_hdr->length = i2c_ctx.msg_cur - i2c_ctx.msg_buf;
+-
+-	msg = icc_msg_init(buf, ICC_SERVICE_ID_HDMI, ICC_CMD_HDMI_I2C_EXEC,
+-			   i2c_ctx.msg_hdr->length);
+-	memcpy(msg->data, i2c_ctx.msg_hdr, i2c_ctx.msg_hdr->length);
+-
+-	return ps5_icc_exchange(READ_ONCE(hdmi_icc), buf);
+-}
+-
+-static void i2c_write_block(struct i2c_block *block, size_t count)
+-{
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-	int i;
+-
+-	hdr->major = 2;
+-	hdr->minor = 2;
+-	hdr->count = count;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	for (i = 0; i < count; i++) {
+-		struct i2c_cmd_write *cmd = (struct i2c_cmd_write *)i2c_ctx.msg_cur;
+-
+-		cmd->length = block[i].length;
+-		cmd->reg_low = block[i].reg & 0xff;
+-		cmd->reg_high = block[i].reg >> 8;
+-		memcpy(cmd->data, block[i].data, block[i].length);
+-
+-		i2c_ctx.msg_cur += sizeof(*cmd) + cmd->length;
+-		hdr->length += sizeof(*cmd) + cmd->length;
+-	}
+-
+-	i2c_ctx.msg_hdr->count++;
+-}
+-
+-static void i2c_begin_block(void)
+-{
+-	i2c_ctx.block_index = 0;
+-}
+-
+-static void i2c_end_block(void)
+-{
+-	if (i2c_ctx.block_index > 0)
+-		i2c_write_block(i2c_ctx.blocks, i2c_ctx.block_index);
+-	i2c_ctx.block_index = -1;
+-}
+-
+-static void i2c_write_data(u16 reg, u8 value[], size_t count)
+-{
+-	struct i2c_block *block;
+-	bool new_block = i2c_ctx.block_index == -1;
+-
+-	if (new_block)
+-		i2c_begin_block();
+-
+-	block = &i2c_ctx.blocks[i2c_ctx.block_index++];
+-	block->reg = reg;
+-	block->length = count;
+-	memcpy(block->data, value, count);
+-
+-	if (new_block)
+-		i2c_end_block();
+-}
+-
+-static void i2c_write(u16 reg, u8 value)
+-{
+-	i2c_write_data(reg, &value, 1);
+-}
+-
+-static void i2c_cmd_2_1(u16 reg, u8 unk)
+-{
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 2;
+-	hdr->minor = 1;
+-	hdr->count = 1;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	struct i2c_cmd_2_1 *cmd = (struct i2c_cmd_2_1 *)i2c_ctx.msg_cur;
+-
+-	cmd->length = 1;
+-	cmd->reg_low = reg & 0xff;
+-	cmd->reg_high = reg >> 8;
+-	cmd->data[0] = unk;
+-	i2c_ctx.msg_cur += sizeof(*cmd) + cmd->length;
+-	hdr->length += sizeof(*cmd) + cmd->length;
+-
+-	i2c_ctx.msg_hdr->count++;
+-}
+-
+-static void i2c_delay(u16 time)
+-{
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 3;
+-	hdr->minor = 1;
+-	hdr->count = 1;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	struct i2c_cmd_delay *cmd = (struct i2c_cmd_delay *)i2c_ctx.msg_cur;
+-
+-	cmd->length = 0;
+-	cmd->time_low = time & 0xff;
+-	cmd->time_high = time >> 8;
+-	cmd->unk_03 = 0;
+-	i2c_ctx.msg_cur += sizeof(*cmd) + cmd->length;
+-	hdr->length += sizeof(*cmd) + cmd->length;
+-
+-	i2c_ctx.msg_hdr->count++;
+-}
+-
+-static void i2c_mask(u16 reg, u8 value, u8 mask)
+-{
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 2;
+-	hdr->minor = 3;
+-	hdr->count = 1;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	struct i2c_cmd_mask *cmd = (struct i2c_cmd_mask *)i2c_ctx.msg_cur;
+-
+-	cmd->length = 1;
+-	cmd->reg_low = reg & 0xff;
+-	cmd->reg_high = reg >> 8;
+-	cmd->value = value;
+-	cmd->mask[0] = mask;
+-	i2c_ctx.msg_cur += sizeof(*cmd) + cmd->length;
+-	hdr->length += sizeof(*cmd) + cmd->length;
+-
+-	i2c_ctx.msg_hdr->count++;
+-}
+-
+-static void i2c_waitset(u16 reg, u8 value)
+-{
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 3;
+-	hdr->minor = 2;
+-	hdr->count = 1;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	struct i2c_cmd_waitset *cmd = (struct i2c_cmd_waitset *)i2c_ctx.msg_cur;
+-
+-	cmd->length = 0;
+-	cmd->reg_low = reg & 0xff;
+-	cmd->reg_high = reg >> 8;
+-	cmd->value = value;
+-	i2c_ctx.msg_cur += sizeof(*cmd) + cmd->length;
+-	hdr->length += sizeof(*cmd) + cmd->length;
+-
+-	i2c_ctx.msg_hdr->count++;
+-}
+-
+-static void i2c_waitclear(u16 reg, u8 value)
+-{
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 3;
+-	hdr->minor = 3;
+-	hdr->count = 1;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	struct i2c_cmd_waitclear *cmd = (struct i2c_cmd_waitclear *)i2c_ctx.msg_cur;
+-
+-	cmd->length = 0;
+-	cmd->reg_low = reg & 0xff;
+-	cmd->reg_high = reg >> 8;
+-	cmd->value = value;
+-	i2c_ctx.msg_cur += sizeof(*cmd) + cmd->length;
+-	hdr->length += sizeof(*cmd) + cmd->length;
+-
+-	i2c_ctx.msg_hdr->count++;
++	msg = icc_msg_init(buf, ICC_SERVICE_ID_HDMI, ICC_CMD_HDMI_I2C_EXEC, p->len);
++	memcpy(msg->data, p->buf, p->len);
++	ret = ps5_icc_request(READ_ONCE(hdmi_icc), buf, payload);
++	if (ret == -EREMOTEIO)
++		*result = icc_reply_result(msg);
++	else if (!ret && payload)
++		memcpy(reply, icc_reply_payload(msg), payload);
++	return ret;
+ }
+ 
+-static void i2c_cmd_3_5(u16 reg, u8 value)
++/*
++ * Run a program and check the EMC's answer, as GameOS does. @reply takes the
++ * @payload bytes after the result.
++ */
++static int hdmi_prog_run(struct hdmi_prog *p, u8 *reply, size_t payload, const char *name)
+ {
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 3;
+-	hdr->minor = 5;
+-	hdr->count = 1;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	struct i2c_cmd_3_5 *cmd = (struct i2c_cmd_3_5 *)i2c_ctx.msg_cur;
++	u16 result = 0;
++	int ret;
+ 
+-	cmd->length = 0;
+-	cmd->reg_low = reg & 0xff;
+-	cmd->reg_high = reg >> 8;
+-	cmd->value = value;
+-	i2c_ctx.msg_cur += sizeof(*cmd) + cmd->length;
+-	hdr->length += sizeof(*cmd) + cmd->length;
++	ret = hdmi_prog_finish(p);
++	if (WARN_ONCE(ret, "hdmi: program %s is too long\n", name))
++		return ret;
+ 
+-	i2c_ctx.msg_hdr->count++;
++	ret = hdmi_prog_exchange(p, reply, payload, &result);
++	if (ret == -EREMOTEIO)
++		pr_warn_ratelimited("program %s refused: result %#06x\n", name, result);
++	pr_debug("program %s: %u bytes, %d\n", name, p->len, ret);
++	return ret;
+ }
+ 
+-static void i2c_cmd_4_16(void *data, size_t size)
++/*
++ * For the setup programs: a refusal is logged, not returned. Nobody looked at
++ * these answers before, so a program that is refused without harm may exist, and
++ * a setup must not fail over it.
++ */
++static int hdmi_send_from(struct hdmi_prog *p, const char *name)
+ {
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 4;
+-	hdr->minor = 16;
+-	hdr->count = 1;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
++	int ret = hdmi_prog_run(p, NULL, 0, name);
+ 
+-	memcpy(i2c_ctx.msg_cur, data, size);
+-	i2c_ctx.msg_cur += size;
+-	hdr->length += size;
+-
+-	i2c_ctx.msg_hdr->count++;
++	return ret == -EREMOTEIO ? 0 : ret;
+ }
+ 
+-static void i2c_cmd_5_1(u8 value)
+-{
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 5;
+-	hdr->minor = 1;
+-	hdr->count = 1;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	struct i2c_cmd_5_1 *cmd = (struct i2c_cmd_5_1 *)i2c_ctx.msg_cur;
+-
+-	cmd->value = value;
+-	i2c_ctx.msg_cur += sizeof(*cmd);
+-	hdr->length += sizeof(*cmd);
+-
+-	i2c_ctx.msg_hdr->count++;
+-}
++#define hdmi_send(p)		hdmi_send_from(p, __func__)
++#define hdmi_send_checked(p)	hdmi_prog_run(p, NULL, 0, __func__)
+ 
+ /*
+  * From the official driver (Slip, ps5-linux-patches c8fe83a): the PS5 OS sends the HDCP mode (5/1)
+@@ -559,14 +261,15 @@ MODULE_PARM_DESC(verde_hdcp, "VERDE: HDCP mode sent at the next HDMI init or res
+ 
+ static void verde_send_hdcp_mode(void)
+ {
++	struct hdmi_prog p;
+ 	int mode = READ_ONCE(verde_hdcp);
+ 	int ret;
+ 
+ 	if (hdmi_ic_type != HDMI_IC_TYPE_VERDE || mode < 0 || mode > 3)
+ 		return;
+-	i2c_init(0);
+-	i2c_cmd_5_1(mode);
+-	ret = i2c_exec();
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_hdcp_mode(&p, mode);
++	ret = hdmi_send(&p);
+ 	pr_info("verde: HDCP mode %d sent: %d\n", mode, ret);
+ }
+ 
+@@ -605,6 +308,7 @@ static void flava3_send_hdcp_mode(void)
+ 	static int logged_mode = -1;
+ 	int mode = flava3_hdcp_mode();
+ 	static u32 logged_smu;
++	struct hdmi_prog p;
+ 	int ret;
+ 
+ 	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || mode < 0 || mode > 3)
+@@ -616,10 +320,10 @@ static void flava3_send_hdcp_mode(void)
+ 	if (READ_ONCE(flava3_hdcp) == FLAVA3_HDCP_AUTO && !READ_ONCE(hdmi_dev) &&
+ 	    ps5_model() == PS5_MODEL_ORIGINAL && !smu)
+ 		return;
+-	i2c_init(4);
+-	i2c_cmd_5_1(mode);
+-	i2c_mask(0x7021, 0x00, 0xf0);
+-	ret = i2c_exec();
++	hdmi_prog_init(&p, 4);
++	hdmi_prog_hdcp_mode(&p, mode);
++	hdmi_prog_mask(&p, 0x7021, 0x00, 0xf0);
++	ret = hdmi_send(&p);
+ 	if (ret) {
+ 		pr_warn("flava3: HDCP mode %d not sent: %d\n", mode, ret);
+ 		return;
+@@ -630,149 +334,85 @@ static void flava3_send_hdcp_mode(void)
+ 	logged_smu = smu;
+ }
+ 
+-static void i2c_cmd_5_3(u8 unk)
+-{
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 5;
+-	hdr->minor = 3;
+-	hdr->count = 1;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	struct i2c_cmd_5_3 *cmd = (struct i2c_cmd_5_3 *)i2c_ctx.msg_cur;
+-
+-	cmd->value = unk;
+-	i2c_ctx.msg_cur += sizeof(*cmd);
+-	hdr->length += sizeof(*cmd);
+-
+-	i2c_ctx.msg_hdr->count++;
+-}
+-
+-static void i2c_cmd_5_4(u8 event)
+-{
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 5;
+-	hdr->minor = 4;
+-	hdr->count = 1;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	struct i2c_cmd_5_4 *cmd = (struct i2c_cmd_5_4 *)i2c_ctx.msg_cur;
+-
+-	cmd->value = event;
+-	i2c_ctx.msg_cur += sizeof(*cmd);
+-	hdr->length += sizeof(*cmd);
+-
+-	i2c_ctx.msg_hdr->count++;
+-}
+-
+-static void i2c_cmd_5_5(u8 event)
+-{
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 5;
+-	hdr->minor = 5;
+-	hdr->count = 1;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	struct i2c_cmd_5_5 *cmd = (struct i2c_cmd_5_5 *)i2c_ctx.msg_cur;
+-
+-	cmd->value = event;
+-	i2c_ctx.msg_cur += sizeof(*cmd);
+-	hdr->length += sizeof(*cmd);
+-
+-	i2c_ctx.msg_hdr->count++;
+-}
+-
+ static int stopHdcpHw(void)
+ {
+ 	u8 buf[ICC_MSG_MAX_SIZE];
+ 
+ 	icc_msg_init(buf, ICC_SERVICE_ID_GENERAL, ICC_CMD_GENERAL_HDCP_STOP, 0);
+-	return ps5_icc_exchange(READ_ONCE(hdmi_icc), buf);
++	return ps5_icc_request(READ_ONCE(hdmi_icc), buf, 0);
+ }
+ 
+-static void i2c_cmd_4_2(void)
++static void flava3_set_ddc_table(void)
+ {
++	struct hdmi_prog p;
+ 	static u8 data[] = {0x31, 0x7a, 0xb8, 0x08, 0x32, 0x7a, 0xb0, 0x05, 0x33, 0x7a, 0xa0, 0x05, 0x34, 0x7a, 0xe1, 0x01, 0x35, 0x7a, 0xe2, 0x01, 0x36, 0x7a, 0xe0, 0x01, 0x37, 0x7c, 0x00, 0x05};
+ 
+-	i2c_init(0);
+-
+-	struct i2c_cmd_hdr *hdr = (struct i2c_cmd_hdr *)i2c_ctx.msg_cur;
+-
+-	hdr->major = 4;
+-	hdr->minor = 2;
+-	hdr->count = 7;
+-	hdr->length = sizeof(*hdr);
+-	i2c_ctx.msg_cur += sizeof(*hdr);
+-
+-	memcpy(i2c_ctx.msg_cur, data, sizeof(data));
+-	i2c_ctx.msg_cur += sizeof(data);
+-	hdr->length += sizeof(data);
+-
+-	i2c_ctx.msg_hdr->count++;
+-
+-	i2c_exec();
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_ddc_table(&p, data, sizeof(data), 7);
++	hdmi_send(&p);
+ }
+ 
+ static void sceSetEdidSequence(int sequence)
+ {
++	struct hdmi_prog p;
+ 	static u8 seq_0[] = {0x04, 0x3f, 0x06, 0x00, 0x02, 0x0c, 0x02, 0x02, 0x01, 0x7a, 0x88, 0xff, 0x01, 0x7a, 0x83, 0x88, 0x03, 0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01, 0x02, 0x0f, 0x02, 0x02, 0x01, 0x7a, 0x9c, 0x0e, 0x04, 0x7a, 0x80, 0x00, 0x00, 0x7f, 0x82, 0x03, 0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01};
+ 	static u8 seq_1[] = {0x05, 0x3f, 0x06, 0x00, 0x02, 0x0c, 0x02, 0x02, 0x01, 0x7a, 0x88, 0xff, 0x01, 0x7a, 0x83, 0x88, 0x03, 0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01, 0x02, 0x0f, 0x02, 0x02, 0x01, 0x7a, 0x9c, 0x0e, 0x04, 0x7a, 0x80, 0x00, 0x80, 0x7f, 0x82, 0x03, 0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01};
+ 	static u8 seq_2[] = {0x06, 0x3f, 0x06, 0x00, 0x02, 0x0c, 0x02, 0x02, 0x01, 0x7a, 0x88, 0xff, 0x01, 0x7a, 0x83, 0x88, 0x03, 0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01, 0x02, 0x0f, 0x02, 0x02, 0x01, 0x7a, 0x9c, 0x0e, 0x04, 0x7a, 0x80, 0x01, 0x00, 0x7f, 0x82, 0x03, 0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01};
+ 	static u8 seq_3[] = {0x07, 0x3f, 0x06, 0x00, 0x02, 0x0c, 0x02, 0x02, 0x01, 0x7a, 0x88, 0xff, 0x01, 0x7a, 0x83, 0x88, 0x03, 0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01, 0x02, 0x0f, 0x02, 0x02, 0x01, 0x7a, 0x9c, 0x0e, 0x04, 0x7a, 0x80, 0x01, 0x80, 0x7f, 0x82, 0x03, 0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01};
+ 
+-	i2c_init(0);
++	hdmi_prog_init(&p, 0);
+ 	if (sequence == 0) {
+-		i2c_cmd_4_16(seq_0, sizeof(seq_0));
++		hdmi_prog_store_sequence(&p, seq_0, sizeof(seq_0));
+ 	} else if (sequence == 1) {
+-		i2c_cmd_4_16(seq_1, sizeof(seq_1));
++		hdmi_prog_store_sequence(&p, seq_1, sizeof(seq_1));
+ 	} else if (sequence == 2) {
+-		i2c_cmd_4_16(seq_2, sizeof(seq_2));
++		hdmi_prog_store_sequence(&p, seq_2, sizeof(seq_2));
+ 	} else if (sequence == 3) {
+-		i2c_cmd_4_16(seq_3, sizeof(seq_3));
++		hdmi_prog_store_sequence(&p, seq_3, sizeof(seq_3));
+ 	}
+-	i2c_exec();
++	hdmi_send(&p);
+ }
+ 
+ static void sceSetWaitPllSequence(void)
+ {
++	struct hdmi_prog p;
+ 	static u8 data[] = {0x0a, 0x15, 0x02, 0x00, 0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0x21, 0xff, 0xff, 0x03, 0x08, 0x01, 0x01, 0x00, 0x64, 0x00, 0x00};
+ 
+-	i2c_init(0);
+-	i2c_cmd_4_16(data, sizeof(data));
+-	i2c_exec();
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_store_sequence(&p, data, sizeof(data));
++	hdmi_send(&p);
+ }
+ 
+ static void unk_akv(void)
+ {
+-	i2c_init(4);
+-	i2c_begin_block();
+-	i2c_write(0x7006, 0x12);
+-	i2c_write(0x7a88, 0xff);
+-	i2c_end_block();
+-	i2c_waitclear(0x7a84, 0x01);
+-	i2c_cmd_2_1(0x7a83, 0x88);
+-	i2c_waitset(0x7a84, 0xa0);
+-	i2c_waitclear(0x7a84, 0x01);
+-	i2c_begin_block();
+-	i2c_write(0x7a8b, 0x05);
+-	i2c_write(0x7a89, 0x01);
+-	i2c_end_block();
+-	i2c_delay(20);
+-	i2c_cmd_2_1(0x7a83, 0x0e);
+-	i2c_waitset(0x7a84, 0xa0);
+-	i2c_exec();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 4);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x7006, 0x12);
++	hdmi_prog_write(&p, 0x7a88, 0xff);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_wait_clear(&p, 0x7a84, 0x01);
++	hdmi_prog_write_2_1(&p, 0x7a83, 0x88);
++	hdmi_prog_wait_set(&p, 0x7a84, 0xa0);
++	hdmi_prog_wait_clear(&p, 0x7a84, 0x01);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x7a8b, 0x05);
++	hdmi_prog_write(&p, 0x7a89, 0x01);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_delay(&p, 20);
++	hdmi_prog_write_2_1(&p, 0x7a83, 0x0e);
++	hdmi_prog_wait_set(&p, 0x7a84, 0xa0);
++	hdmi_send(&p);
+ }
+ 
+ static void sceControlHdmiEvent(u8 enable)
+ {
+-	i2c_init(4);
+-	i2c_cmd_5_4(enable);
+-	i2c_exec();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 4);
++	hdmi_prog_events(&p, enable);
++	hdmi_send(&p);
+ }
+ 
+ void ps5_hdmi_system_resume(void)
+@@ -780,7 +420,7 @@ void ps5_hdmi_system_resume(void)
+ 	verde_send_hdcp_mode();
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+ 		/* Not programmed: on some TVs these make the bridge re-announce during the first modeset and lose video. */
+-		i2c_cmd_4_2();
++		flava3_set_ddc_table();
+ 		// sceSetHdcpSequence1st();
+ 		// sceSetHdcpSequence2nd();
+ 		// sceSetHdcpSequence3rd();
+@@ -798,78 +438,85 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_system_resume);
+ 
+ static void sceDisableEncode(void)
+ {
+-	i2c_init(4);
+-	i2c_mask(0x705f, 0x80, 0x80);
+-	i2c_cmd_5_3(0x00);
+-	i2c_mask(0x7021, 0x00, 0xf0);
+-	i2c_cmd_2_1(0x7a88, 0xff);
+-	i2c_waitclear(0x7a84, 0x01);
+-	i2c_cmd_2_1(0x740a, 0xff);
+-	i2c_waitclear(0x740a, 0xff);
+-	i2c_mask(0x7419, 0x05, 0x07);
+-	i2c_mask(0x7a8b, 0x00, 0x07);
+-	i2c_delay(100);
+-	i2c_exec();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 4);
++	hdmi_prog_mask(&p, 0x705f, 0x80, 0x80);
++	hdmi_prog_output(&p, 0x00);
++	hdmi_prog_mask(&p, 0x7021, 0x00, 0xf0);
++	hdmi_prog_write_2_1(&p, 0x7a88, 0xff);
++	hdmi_prog_wait_clear(&p, 0x7a84, 0x01);
++	hdmi_prog_write_2_1(&p, 0x740a, 0xff);
++	hdmi_prog_wait_clear(&p, 0x740a, 0xff);
++	hdmi_prog_mask(&p, 0x7419, 0x05, 0x07);
++	hdmi_prog_mask(&p, 0x7a8b, 0x00, 0x07);
++	hdmi_prog_delay(&p, 100);
++	hdmi_send(&p);
+ }
+ 
+ static void initIsrForFlava3(void)
+ {
+-	i2c_init(0);
+-	i2c_begin_block();
+-	i2c_write(0x705f, 0x12);
+-	i2c_write(0x6004, 0x80);
+-	i2c_write(0x6020, 0x00);
+-	i2c_write(0x7007, 0xff);
+-	i2c_write(0x100c, 0x01);
+-	i2c_write(0x6008, 0xc0);
+-	i2c_write(0x6207, 0x00);
+-	i2c_write(0x621b, 0x00);
+-	i2c_write_data(0x6080, (u8[]){0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 6);
+-	i2c_write_data(0x6090, (u8[]){0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 8);
+-	i2c_write_data(0x10e7, (u8[]){0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 8);
+-	i2c_write_data(0x10e9, (u8[]){0xff, 0xff}, 2);
+-	i2c_write_data(0x10f0, (u8[]){0xff, 0x07, 0x00, 0x0f, 0x00, 0x56, 0x00, 0x00, 0xd0, 0x00}, 10);
+-	i2c_write(0x7018, (tmds_polarity == 1) << 1);
+-	i2c_end_block();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x705f, 0x12);
++	hdmi_prog_write(&p, 0x6004, 0x80);
++	hdmi_prog_write(&p, 0x6020, 0x00);
++	hdmi_prog_write(&p, 0x7007, 0xff);
++	hdmi_prog_write(&p, 0x100c, 0x01);
++	hdmi_prog_write(&p, 0x6008, 0xc0);
++	hdmi_prog_write(&p, 0x6207, 0x00);
++	hdmi_prog_write(&p, 0x621b, 0x00);
++	hdmi_prog_write_data(&p, 0x6080, (u8[]){0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 6);
++	hdmi_prog_write_data(&p, 0x6090, (u8[]){0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 8);
++	hdmi_prog_write_data(&p, 0x10e7, (u8[]){0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 8);
++	hdmi_prog_write_data(&p, 0x10e9, (u8[]){0xff, 0xff}, 2);
++	hdmi_prog_write_data(&p, 0x10f0, (u8[]){0xff, 0x07, 0x00, 0x0f, 0x00,
++			     0x56, 0x00, 0x00, 0xd0, 0x00}, 10);
++	hdmi_prog_write(&p, 0x7018, (tmds_polarity == 1) << 1);
++	hdmi_prog_end_block(&p);
+ 	if (tmds_ch_swap == 1) {
+-		i2c_mask(0x701a, 0xb1, 0xff);
++		hdmi_prog_mask(&p, 0x701a, 0xb1, 0xff);
+ 	}
+-	i2c_exec();
++	hdmi_send(&p);
+ }
+ 
+ static void initDpForFlava3(void)
+ {
+-	i2c_init(0);
+-	i2c_begin_block();
+-	i2c_write(0x6a03, 0x04);
+-	i2c_write(0x60a2, 0xf1);
+-	i2c_write(0x60bf, 0x03);
+-	i2c_write(0x60c0, 0xef);
+-	i2c_write(0x60c3, 0x4d);
+-	i2c_write(0x60c7, 0x85);
+-	i2c_write(0x60bf, 0x04);
+-	i2c_write(0x60c7, 0x84);
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x6a03, 0x04);
++	hdmi_prog_write(&p, 0x60a2, 0xf1);
++	hdmi_prog_write(&p, 0x60bf, 0x03);
++	hdmi_prog_write(&p, 0x60c0, 0xef);
++	hdmi_prog_write(&p, 0x60c3, 0x4d);
++	hdmi_prog_write(&p, 0x60c7, 0x85);
++	hdmi_prog_write(&p, 0x60bf, 0x04);
++	hdmi_prog_write(&p, 0x60c7, 0x84);
+ 	if (dp_polarity != 0xff) {
+-		i2c_write(0x600e, dp_polarity << 4);
++		hdmi_prog_write(&p, 0x600e, dp_polarity << 4);
+ 	}
+ 	if (dp_ch_swap != 0xff) {
+-		i2c_write(0x600b, dp_ch_swap);
+-	}
+-	i2c_write_data(0x6220, (u8[]){0x40, 0x00, 0x80, 0x00, 0x00, 0x01, 0x02}, 7);
+-	i2c_write_data(0x6028, (u8[]){0x01, 0x02}, 2);
+-	i2c_write_data(0x6058, (u8[]){0x01, 0x02, 0x03, 0x04}, 4);
+-	i2c_write(0x62af, 0x01);
+-	i2c_write(0x6207, 0x00);
+-	i2c_write(0x621b, 0x00);
+-	i2c_write(0x60e0, 0x1e);
+-	i2c_write(0x603c, 0x04);
+-	i2c_write(0x100e, 0x10);
+-	i2c_end_block();
+-	i2c_delay(2);
+-	i2c_write(0x6005, 0x01);
+-	i2c_delay(2);
+-	i2c_write(0x6008, 0x00);
+-	i2c_exec();
++		hdmi_prog_write(&p, 0x600b, dp_ch_swap);
++	}
++	hdmi_prog_write_data(&p, 0x6220, (u8[]){0x40, 0x00, 0x80, 0x00, 0x00, 0x01, 0x02}, 7);
++	hdmi_prog_write_data(&p, 0x6028, (u8[]){0x01, 0x02}, 2);
++	hdmi_prog_write_data(&p, 0x6058, (u8[]){0x01, 0x02, 0x03, 0x04}, 4);
++	hdmi_prog_write(&p, 0x62af, 0x01);
++	hdmi_prog_write(&p, 0x6207, 0x00);
++	hdmi_prog_write(&p, 0x621b, 0x00);
++	hdmi_prog_write(&p, 0x60e0, 0x1e);
++	hdmi_prog_write(&p, 0x603c, 0x04);
++	hdmi_prog_write(&p, 0x100e, 0x10);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_delay(&p, 2);
++	hdmi_prog_write(&p, 0x6005, 0x01);
++	hdmi_prog_delay(&p, 2);
++	hdmi_prog_write(&p, 0x6008, 0x00);
++	hdmi_send(&p);
+ }
+ 
+ static bool vrr_stock_setup(void);
+@@ -877,89 +524,97 @@ static bool setup_frl;		/* the running setup is the 4K120 FRL one */
+ 
+ static void configVSyncSettingFlava3(void)
+ {
+-	i2c_init(1);
+-	i2c_begin_block();
+-	i2c_write(0x1047, 0x00);
+-	i2c_write(0x6064, 0x01);
+-	i2c_write_data(0x600c, (u8[]){0x01, 0x00}, 2);
+-	i2c_write(0x6c07, 0x00);
+-	i2c_write_data(0x7214, (u8[]){0x00, 0x00}, 2);
+-	i2c_end_block();
+-	i2c_exec();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 1);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x1047, 0x00);
++	hdmi_prog_write(&p, 0x6064, 0x01);
++	hdmi_prog_write_data(&p, 0x600c, (u8[]){0x01, 0x00}, 2);
++	hdmi_prog_write(&p, 0x6c07, 0x00);
++	hdmi_prog_write_data(&p, 0x7214, (u8[]){0x00, 0x00}, 2);
++	hdmi_prog_end_block(&p);
++	hdmi_send(&p);
+ }
+ 
+ static void configParamFlava3Pre(void)
+ {
+-	i2c_init(1);
+-	i2c_begin_block();
+-	i2c_write_data(0x6224, (u8[]){0x00, 0x01}, 2);
+-	i2c_write_data(0x1047, (u8[]){0x00}, 1);
+-	i2c_write_data(0x1050, (u8[]){0x00, 0x00, 0x00, 0x00}, 4);
+-	i2c_write(0x7215, 0x00);
+-	i2c_write(0x7077, 0x00);
+-	i2c_write(0x7079, 0x80);
+-	i2c_end_block();
+-	i2c_exec();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 1);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write_data(&p, 0x6224, (u8[]){0x00, 0x01}, 2);
++	hdmi_prog_write_data(&p, 0x1047, (u8[]){0x00}, 1);
++	hdmi_prog_write_data(&p, 0x1050, (u8[]){0x00, 0x00, 0x00, 0x00}, 4);
++	hdmi_prog_write(&p, 0x7215, 0x00);
++	hdmi_prog_write(&p, 0x7077, 0x00);
++	hdmi_prog_write(&p, 0x7079, 0x80);
++	hdmi_prog_end_block(&p);
++	hdmi_send(&p);
+ }
+ 
+ static void configLinkTrainingFlava3(void)
+ {
+-	i2c_init(1);
+-	i2c_begin_block();
+-	i2c_write_data(0x600c, (u8[]){0x01, 0x00}, 2);
+-	i2c_write_data(0x6c00, (u8[]){0x1e, 0x84, 0x00}, 3);
+-	i2c_end_block();
+-	i2c_mask(0x6005, 0x01, 0x01);
+-	i2c_delay(2);
+-	i2c_mask(0x6006, 0x04, 0x04);
+-	i2c_delay(2);
+-	i2c_write(0x6a03, 0x47);
+-	i2c_delay(10);
+-	i2c_waitset(0x60f8, 0xff);
+-	i2c_waitset(0x60f9, 0x01);
+-	i2c_write(0x6a01, 0x4d);
+-	i2c_waitset(0x60f9, 0x1a);
+-	i2c_waitset(0x6083, 0x02);
+-	i2c_exec();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 1);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write_data(&p, 0x600c, (u8[]){0x01, 0x00}, 2);
++	hdmi_prog_write_data(&p, 0x6c00, (u8[]){0x1e, 0x84, 0x00}, 3);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_mask(&p, 0x6005, 0x01, 0x01);
++	hdmi_prog_delay(&p, 2);
++	hdmi_prog_mask(&p, 0x6006, 0x04, 0x04);
++	hdmi_prog_delay(&p, 2);
++	hdmi_prog_write(&p, 0x6a03, 0x47);
++	hdmi_prog_delay(&p, 10);
++	hdmi_prog_wait_set(&p, 0x60f8, 0xff);
++	hdmi_prog_wait_set(&p, 0x60f9, 0x01);
++	hdmi_prog_write(&p, 0x6a01, 0x4d);
++	hdmi_prog_wait_set(&p, 0x60f9, 0x1a);
++	hdmi_prog_wait_set(&p, 0x6083, 0x02);
++	hdmi_send(&p);
+ }
+ 
+ static void initHdmiPhyForFlava3_1st(void)
+ {
+-	i2c_init(0);
+-	i2c_begin_block();
+-	i2c_write(0x7022, 0x03);
+-	i2c_write(0x7030, 0x40);
+-	i2c_write_data(0x7024, (u8[]){0x04, 0x54}, 2);
+-	i2c_write(0x7030, 0x41);
+-	i2c_write_data(0x7024, (u8[]){0x04, 0x54}, 2);
+-	i2c_write(0x7030, 0x42);
+-	i2c_write_data(0x7024, (u8[]){0x04, 0x34}, 2);
+-	i2c_write(0x7030, 0x43);
+-	i2c_write_data(0x7024, (u8[]){0x04, 0x34}, 2);
+-	i2c_write(0x7030, 0x04);
+-	i2c_write_data(0x7024, (u8[]){0x04, 0x71}, 2);
+-	i2c_write(0x7030, 0x14);
+-	i2c_write(0x7025, 0x71);
+-	i2c_write(0x7030, 0x24);
+-	i2c_write(0x7025, 0x70);
+-	i2c_write(0x7030, 0x34);
+-	i2c_write(0x7025, 0x77);
+-	i2c_write(0x7030, 0x05);
+-	i2c_write_data(0x7024, (u8[]){0x04, 0x71}, 2);
+-	i2c_write(0x7030, 0x15);
+-	i2c_write(0x7025, 0x71);
+-	i2c_write(0x7030, 0x25);
+-	i2c_write(0x7025, 0x70);
+-	i2c_write(0x7030, 0x35);
+-	i2c_write(0x7025, 0x77);
+-	i2c_write(0x7030, 0x06);
+-	i2c_write_data(0x7024, (u8[]){0x04, 0x71}, 2);
+-	i2c_write(0x7030, 0x16);
+-	i2c_write(0x7025, 0x70);
+-	i2c_write(0x7030, 0x26);
+-	i2c_write(0x7025, 0x70);
+-	i2c_write(0x7030, 0x36);
+-	i2c_write(0x7025, 0x77);
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x7022, 0x03);
++	hdmi_prog_write(&p, 0x7030, 0x40);
++	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x54}, 2);
++	hdmi_prog_write(&p, 0x7030, 0x41);
++	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x54}, 2);
++	hdmi_prog_write(&p, 0x7030, 0x42);
++	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x34}, 2);
++	hdmi_prog_write(&p, 0x7030, 0x43);
++	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x34}, 2);
++	hdmi_prog_write(&p, 0x7030, 0x04);
++	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x71}, 2);
++	hdmi_prog_write(&p, 0x7030, 0x14);
++	hdmi_prog_write(&p, 0x7025, 0x71);
++	hdmi_prog_write(&p, 0x7030, 0x24);
++	hdmi_prog_write(&p, 0x7025, 0x70);
++	hdmi_prog_write(&p, 0x7030, 0x34);
++	hdmi_prog_write(&p, 0x7025, 0x77);
++	hdmi_prog_write(&p, 0x7030, 0x05);
++	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x71}, 2);
++	hdmi_prog_write(&p, 0x7030, 0x15);
++	hdmi_prog_write(&p, 0x7025, 0x71);
++	hdmi_prog_write(&p, 0x7030, 0x25);
++	hdmi_prog_write(&p, 0x7025, 0x70);
++	hdmi_prog_write(&p, 0x7030, 0x35);
++	hdmi_prog_write(&p, 0x7025, 0x77);
++	hdmi_prog_write(&p, 0x7030, 0x06);
++	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x71}, 2);
++	hdmi_prog_write(&p, 0x7030, 0x16);
++	hdmi_prog_write(&p, 0x7025, 0x70);
++	hdmi_prog_write(&p, 0x7030, 0x26);
++	hdmi_prog_write(&p, 0x7025, 0x70);
++	hdmi_prog_write(&p, 0x7030, 0x36);
++	hdmi_prog_write(&p, 0x7025, 0x77);
+ 	if (vrr_stock_setup()) {
+ 		/* VRR: stock's full PHY tail (lane selectors), part of every setup VRR worked with */
+ 		static const u8 tail[][2] = {
+@@ -968,81 +623,85 @@ static void initHdmiPhyForFlava3_1st(void)
+ 		int i;
+ 
+ 		for (i = 0; i < ARRAY_SIZE(tail); i++) {
+-			i2c_write(0x7030, tail[i][0]);
+-			i2c_write(0x7026, tail[i][1]);
++			hdmi_prog_write(&p, 0x7030, tail[i][0]);
++			hdmi_prog_write(&p, 0x7026, tail[i][1]);
+ 		}
+-		i2c_write(0x7030, 0x4a);
+-		i2c_write(0x7024, 0x24);
+-		i2c_write(0x7030, 0x1a);
+-		i2c_write(0x7026, 0xcc);
+-		i2c_write(0x7030, 0x2a);
+-		i2c_write(0x7026, 0xdd);
+-		i2c_write(0x7030, 0x3a);
+-		i2c_write(0x7026, 0xef);
+-		i2c_write(0x7030, 0x4b);
+-		i2c_write(0x7024, 0x24);
+-		i2c_write(0x7030, 0x1b);
+-		i2c_write(0x7026, 0xcc);
+-		i2c_write(0x7030, 0x2b);
+-		i2c_write(0x7026, 0xdd);
+-		i2c_write(0x7030, 0x3b);
+-		i2c_write(0x7026, 0xef);
+-	}
+-	i2c_end_block();
+-	i2c_exec();
++		hdmi_prog_write(&p, 0x7030, 0x4a);
++		hdmi_prog_write(&p, 0x7024, 0x24);
++		hdmi_prog_write(&p, 0x7030, 0x1a);
++		hdmi_prog_write(&p, 0x7026, 0xcc);
++		hdmi_prog_write(&p, 0x7030, 0x2a);
++		hdmi_prog_write(&p, 0x7026, 0xdd);
++		hdmi_prog_write(&p, 0x7030, 0x3a);
++		hdmi_prog_write(&p, 0x7026, 0xef);
++		hdmi_prog_write(&p, 0x7030, 0x4b);
++		hdmi_prog_write(&p, 0x7024, 0x24);
++		hdmi_prog_write(&p, 0x7030, 0x1b);
++		hdmi_prog_write(&p, 0x7026, 0xcc);
++		hdmi_prog_write(&p, 0x7030, 0x2b);
++		hdmi_prog_write(&p, 0x7026, 0xdd);
++		hdmi_prog_write(&p, 0x7030, 0x3b);
++		hdmi_prog_write(&p, 0x7026, 0xef);
++	}
++	hdmi_prog_end_block(&p);
++	hdmi_send(&p);
+ }
+ 
+ static void initHdmiPhyForFlava3_2nd(void)
+ {
+-	i2c_init(0);
+-	i2c_begin_block();
+-	i2c_write(0x7030, 0x47);
+-	i2c_write(0x7024, 0x04);
+-	i2c_write(0x7025, 0x37);
+-	i2c_write(0x7027, 0x17);
+-	i2c_write(0x7030, 0x37);
+-	i2c_write(0x7025, 0x71);
+-	i2c_write(0x7027, 0x14);
+-	i2c_write(0x7030, 0x48);
+-	i2c_write(0x7024, 0x04);
+-	i2c_write(0x7025, 0x37);
+-	i2c_write(0x7027, 0x17);
+-	i2c_write(0x7030, 0x38);
+-	i2c_write(0x7025, 0x77);
+-	i2c_write(0x7027, 0x14);
+-	i2c_write(0x7030, 0x49);
+-	i2c_write(0x7024, 0x01);
+-	i2c_write(0x7030, 0x19);
+-	i2c_write(0x7026, 0xcc);
+-	i2c_write(0x7030, 0x29);
+-	i2c_write(0x7026, 0xdd);
+-	i2c_write(0x7030, 0x39);
+-	i2c_write(0x7026, 0xef);
+-	i2c_write(0x7030, 0x4a);
+-	i2c_write(0x7024, 0x01);
+-	i2c_write(0x7030, 0x1a);
+-	i2c_write(0x7026, 0xcc);
+-	i2c_write(0x7030, 0x2a);
+-	i2c_write(0x7026, 0xdd);
+-	i2c_write(0x7030, 0x3a);
+-	i2c_write(0x7026, 0xef);
+-	i2c_write(0x7030, 0x4b);
+-	i2c_write(0x7024, 0x01);
+-	i2c_write(0x7030, 0x1b);
+-	i2c_write(0x7026, 0xcc);
+-	i2c_write(0x7030, 0x2b);
+-	i2c_write(0x7026, 0xdd);
+-	i2c_write(0x7030, 0x3b);
+-	i2c_write(0x7026, 0xef);
+-	i2c_end_block();
+-	i2c_exec();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x7030, 0x47);
++	hdmi_prog_write(&p, 0x7024, 0x04);
++	hdmi_prog_write(&p, 0x7025, 0x37);
++	hdmi_prog_write(&p, 0x7027, 0x17);
++	hdmi_prog_write(&p, 0x7030, 0x37);
++	hdmi_prog_write(&p, 0x7025, 0x71);
++	hdmi_prog_write(&p, 0x7027, 0x14);
++	hdmi_prog_write(&p, 0x7030, 0x48);
++	hdmi_prog_write(&p, 0x7024, 0x04);
++	hdmi_prog_write(&p, 0x7025, 0x37);
++	hdmi_prog_write(&p, 0x7027, 0x17);
++	hdmi_prog_write(&p, 0x7030, 0x38);
++	hdmi_prog_write(&p, 0x7025, 0x77);
++	hdmi_prog_write(&p, 0x7027, 0x14);
++	hdmi_prog_write(&p, 0x7030, 0x49);
++	hdmi_prog_write(&p, 0x7024, 0x01);
++	hdmi_prog_write(&p, 0x7030, 0x19);
++	hdmi_prog_write(&p, 0x7026, 0xcc);
++	hdmi_prog_write(&p, 0x7030, 0x29);
++	hdmi_prog_write(&p, 0x7026, 0xdd);
++	hdmi_prog_write(&p, 0x7030, 0x39);
++	hdmi_prog_write(&p, 0x7026, 0xef);
++	hdmi_prog_write(&p, 0x7030, 0x4a);
++	hdmi_prog_write(&p, 0x7024, 0x01);
++	hdmi_prog_write(&p, 0x7030, 0x1a);
++	hdmi_prog_write(&p, 0x7026, 0xcc);
++	hdmi_prog_write(&p, 0x7030, 0x2a);
++	hdmi_prog_write(&p, 0x7026, 0xdd);
++	hdmi_prog_write(&p, 0x7030, 0x3a);
++	hdmi_prog_write(&p, 0x7026, 0xef);
++	hdmi_prog_write(&p, 0x7030, 0x4b);
++	hdmi_prog_write(&p, 0x7024, 0x01);
++	hdmi_prog_write(&p, 0x7030, 0x1b);
++	hdmi_prog_write(&p, 0x7026, 0xcc);
++	hdmi_prog_write(&p, 0x7030, 0x2b);
++	hdmi_prog_write(&p, 0x7026, 0xdd);
++	hdmi_prog_write(&p, 0x7030, 0x3b);
++	hdmi_prog_write(&p, 0x7026, 0xef);
++	hdmi_prog_end_block(&p);
++	hdmi_send(&p);
+ }
+ 
+ static void mask_7203(void)
+ {
+-	i2c_init(1);
+-	i2c_mask(0x7203, 0x00, 0x80);
+-	i2c_exec();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 1);
++	hdmi_prog_mask(&p, 0x7203, 0x00, 0x80);
++	hdmi_send(&p);
+ }
+ 
+ static bool hdmi_mode_is_hi_rate(const struct drm_display_mode *mode);
+@@ -1224,38 +883,27 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
+ /* one chip register, read through the EMC */
+ static int hdmi_reg_read(u16 reg, u8 *val)
+ {
+-	static u8 buf[ICC_MSG_MAX_SIZE];
+-	static DEFINE_MUTEX(lock);
+-	const u8 body[] = { 0x04, 0x0c, 0x00, 0x01, 0x01, 0x08, 0x01, 0x01, 1, reg >> 8, reg & 0xff, 0x00 };
+-	struct icc_msg *msg;
++	struct hdmi_prog p;
++	u8 reply[7];
+ 	int ret;
+ 
+-	mutex_lock(&lock);
+-	msg = icc_msg_init(buf, ICC_SERVICE_ID_HDMI, ICC_CMD_HDMI_I2C_EXEC, sizeof(body));
+-	memcpy(msg->data, body, sizeof(body));
+-	ret = ps5_icc_exchange(READ_ONCE(hdmi_icc), buf);
+-	if (!ret && (msg->service_id != ICC_SERVICE_ID_HDMI || msg->length < sizeof(*msg) + 9 ||
+-		     msg->data[0] || msg->data[1]))
+-		ret = -EIO;
++	hdmi_prog_init(&p, 4);
++	hdmi_prog_read(&p, reg);
++	ret = hdmi_prog_run(&p, reply, sizeof(reply), __func__);
+ 	if (!ret)
+-		*val = msg->data[8];
+-	mutex_unlock(&lock);
++		*val = reply[6];
+ 	return ret;
+ }
+ 
+ /*
+  * FLAVA3's last audio setup, as sent. Over FRL the link is up only seconds after it, and the chip
+  * latches an InfoFrame only with a running output, so 5.1 and 7.1 stayed stereo at 4K120: the check
+- * sends the same programs again once the link is up, without the shared i2c_ctx.
++ * sends the same programs again once the link is up. Under flava3_audio_lock.
+  */
+-static struct {
+-	u8 buf[ICC_MSG_MAX_SIZE];
+-	int len;
+-} flava3_audio[2];
++static struct hdmi_prog flava3_audio[2];
+ static bool flava3_surround;
+ static int stream_channels = 2;		/* of the last PCM stream, ps5_hdmi_set_stream_channels() */
+ static DEFINE_MUTEX(flava3_audio_lock);
+-static int vrr_icc(const u8 *body, int n);
+ static void vrr_follow_after_link(void);
+ static int flava3_send_channels(void);
+ 
+@@ -1267,7 +915,7 @@ static void flava3_audio_again(void)
+ 	if (!flava3_surround)
+ 		return;
+ 	for (i = 0; i < ARRAY_SIZE(flava3_audio) && !ret; i++)
+-		ret = vrr_icc(flava3_audio[i].buf, flava3_audio[i].len);
++		ret = hdmi_send_checked(&flava3_audio[i]);
+ 	if (!ret)
+ 		ret = flava3_send_channels();
+ 	pr_info("hdmi: audio channels set again after the 4K120 link came up (%d)\n", ret);
+@@ -1387,20 +1035,23 @@ static u8 ps5_frl_index(u8 vic)
+ /* Source Product Description "SCEI" / "PS5", sent by the PS5 OS in FRL modes */
+ static void sendSpdFlava3(void)
+ {
+-	i2c_init(1);
+-	i2c_begin_block();
+-	i2c_write_data(0x7244, (u8[]){'S', 'C', 'E', 'I'}, 4);
+-	i2c_write_data(0x724c, (u8[]){'P', 'S', '5', 0x00, 0x00}, 5);
+-	i2c_write(0x725c, 0x08);
+-	i2c_write(0x7204, 0x20);
+-	i2c_end_block();
+-	i2c_waitclear(0x7204, 0x80);
+-	i2c_exec();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 1);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write_data(&p, 0x7244, (u8[]){'S', 'C', 'E', 'I'}, 4);
++	hdmi_prog_write_data(&p, 0x724c, (u8[]){'P', 'S', '5', 0x00, 0x00}, 5);
++	hdmi_prog_write(&p, 0x725c, 0x08);
++	hdmi_prog_write(&p, 0x7204, 0x20);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_wait_clear(&p, 0x7204, 0x80);
++	hdmi_send(&p);
+ }
+ 
+ /* event sequence 0x30, run by the chip once the FRL link is up: AVI with the VIC, IT content, game */
+ static void sceSetFrlLinkUpSequence(u8 vic)
+ {
++	struct hdmi_prog p;
+ 	u8 data[] = {0x30, 0x5b, 0x09, 0x00,
+ 		     0x02, 0x08, 0x02, 0x01, 0x01, 0x70, 0x11, 0x07,
+ 		     0x03, 0x08, 0x03, 0x01, 0x00, 0x70, 0x11, 0xff,
+@@ -1413,29 +1064,31 @@ static void sceSetFrlLinkUpSequence(u8 vic)
+ 		     0x02, 0x08, 0x02, 0x01, 0x01, 0x72, 0x04, 0x40,
+ 		     0x03, 0x08, 0x03, 0x01, 0x00, 0x72, 0x04, 0x40};
+ 
+-	i2c_init(0);
+-	i2c_cmd_4_16(data, sizeof(data));
+-	i2c_exec();
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_store_sequence(&p, data, sizeof(data));
++	hdmi_send(&p);
+ }
+ 
+ /* FRL replacement for setVideoAdditionalConfigFlava3: no TMDS scrambling/SCDC, start in FRL mode */
+ static void setVideoAdditionalConfigFrlFlava3(void)
+ {
+-	i2c_init(1);
+-	i2c_begin_block();
+-	i2c_write(0x705f, 0x80);
+-	i2c_write(0x7419, 0x05);
+-	i2c_write(0x740a, 0xff);
+-	i2c_end_block();
+-	i2c_waitclear(0x740a, 0xff);
+-	i2c_begin_block();
+-	i2c_write(0x7404, 0x00);
+-	i2c_write(0x7a88, 0xff);
+-	i2c_end_block();
+-	i2c_waitclear(0x7a84, 0x01);
+-	i2c_write(0x7a8b, 0x05);
+-	i2c_cmd_5_3(0x02);
+-	i2c_exec();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 1);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x705f, 0x80);
++	hdmi_prog_write(&p, 0x7419, 0x05);
++	hdmi_prog_write(&p, 0x740a, 0xff);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_wait_clear(&p, 0x740a, 0xff);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x7404, 0x00);
++	hdmi_prog_write(&p, 0x7a88, 0xff);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_wait_clear(&p, 0x7a84, 0x01);
++	hdmi_prog_write(&p, 0x7a8b, 0x05);
++	hdmi_prog_output(&p, 0x02);
++	hdmi_send(&p);
+ 	scrambling = false;
+ }
+ 
+@@ -1456,7 +1109,7 @@ static bool hdmi_mode_is_preset(const struct drm_display_mode *mode)
+ 
+ static bool manual_timing;
+ 
+-static void setManualTimingFlava3(const struct drm_display_mode *mode)
++static void flava3_manual_timing(struct hdmi_prog *p, const struct drm_display_mode *mode)
+ {
+ 	u16 hstart = mode->htotal - mode->hsync_start - 2;
+ 	u16 vstart = mode->vtotal - mode->vsync_start + 1;
+@@ -1468,176 +1121,180 @@ static void setManualTimingFlava3(const struct drm_display_mode *mode)
+ 	u32 vsync = (u32)mode->htotal * (mode->vsync_end - mode->vsync_start) - 1;
+ 	u16 clock = mode->clock / 1000;
+ 
+-	i2c_write_data(0x7042, (u8[]){hstart, hstart >> 8, vstart, vstart >> 8,
+-		       width, width >> 8, height, height >> 8}, 8);
+-	i2c_write(0x704f, 0x12);
+-	i2c_write_data(0x7063, (u8[]){htotal, htotal >> 8, hsync, hsync >> 8,
+-		       frame, frame >> 8, frame >> 16, frame >> 24,
+-		       vsync, vsync >> 8, vsync >> 16}, 11);
+-	i2c_write_data(0x7078, (u8[]){clock, 0x80 | ((clock >> 8) & 0x07)}, 2);
++	hdmi_prog_write_data(p, 0x7042, (u8[]){hstart, hstart >> 8, vstart, vstart >> 8,
++			     width, width >> 8, height, height >> 8}, 8);
++	hdmi_prog_write(p, 0x704f, 0x12);
++	hdmi_prog_write_data(p, 0x7063, (u8[]){htotal, htotal >> 8, hsync, hsync >> 8,
++			     frame, frame >> 8, frame >> 16, frame >> 24,
++			     vsync, vsync >> 8, vsync >> 16}, 11);
++	hdmi_prog_write_data(p, 0x7078, (u8[]){clock, 0x80 | ((clock >> 8) & 0x07)}, 2);
+ }
+ 
+ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+ 					  unsigned int bpc, bool yuv422)
+ {
++	struct hdmi_prog p;
+ 	u8 vic = drm_match_cea_mode(mode);
+ 	bool manual = !hdmi_mode_is_preset(mode);
+ 	bool yuv420 = ps5_mode_frl(vic) && READ_ONCE(frl_420);
+ 
+-	i2c_init(1);
+-	i2c_mask(0x7021, 0x00, 0xf0);
+-	i2c_delay(500);
+-	i2c_begin_block();
+-	i2c_write(0x100c, 0x01);
+-	i2c_write_data(0x68a0, (u8[]){0x96, 0x04}, 2);
+-	i2c_write(0x7005, 0x80);
+-	i2c_write(0x7019, 0x00);
+-	i2c_write(0x100c, 0x01);
+-	i2c_write(0x7005, 0x80);
+-	i2c_write(0x7009, 0x00);
+-	i2c_write(0x7040, 0x42);
+-	i2c_write(0x7225, 0x28);
++	hdmi_prog_init(&p, 1);
++	hdmi_prog_mask(&p, 0x7021, 0x00, 0xf0);
++	hdmi_prog_delay(&p, 500);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x100c, 0x01);
++	hdmi_prog_write_data(&p, 0x68a0, (u8[]){0x96, 0x04}, 2);
++	hdmi_prog_write(&p, 0x7005, 0x80);
++	hdmi_prog_write(&p, 0x7019, 0x00);
++	hdmi_prog_write(&p, 0x100c, 0x01);
++	hdmi_prog_write(&p, 0x7005, 0x80);
++	hdmi_prog_write(&p, 0x7009, 0x00);
++	hdmi_prog_write(&p, 0x7040, 0x42);
++	hdmi_prog_write(&p, 0x7225, 0x28);
+ 	if (manual) {
+-		i2c_write_data(0x7227, (u8[]){0x05, 0x00}, 2);
+-		i2c_write_data(0x7070, (u8[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 6);
++		hdmi_prog_write_data(&p, 0x7227, (u8[]){0x05, 0x00}, 2);
++		hdmi_prog_write_data(&p, 0x7070, (u8[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 6);
+ 	} else if (vic == 16 || vic == 63 || vic == 64) {
+ 		/* Set VIC and content type */
+-		i2c_write_data(0x7227, (u8[]){vic, 0x00}, 2);
+-		i2c_write_data(0x7070, (u8[]){vic, vic, 0x00, 0x00, 0x00, 0x00}, 6);
++		hdmi_prog_write_data(&p, 0x7227, (u8[]){vic, 0x00}, 2);
++		hdmi_prog_write_data(&p, 0x7070, (u8[]){vic, vic, 0x00, 0x00, 0x00, 0x00}, 6);
+ 	} else if (mode->hdisplay == 2560 && mode->vdisplay == 1440) {
+ 		/* Set VIC and content type */
+-		i2c_write_data(0x7227, (u8[]){0x04, 0x00}, 2);
+-		i2c_write_data(0x7070, (u8[]){0x00, 0x00, 0x00, 0x00, 0x00, 0xfb}, 6);
++		hdmi_prog_write_data(&p, 0x7227, (u8[]){0x04, 0x00}, 2);
++		hdmi_prog_write_data(&p, 0x7070, (u8[]){0x00, 0x00, 0x00, 0x00, 0x00, 0xfb}, 6);
+ 	} else if (vic == 97) {
+ 		/* Set VIC and content type */
+-		i2c_write_data(0x7227, (u8[]){0x06, 0x00}, 2);
+-		i2c_write_data(0x7070, (u8[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 6);
++		hdmi_prog_write_data(&p, 0x7227, (u8[]){0x06, 0x00}, 2);
++		hdmi_prog_write_data(&p, 0x7070, (u8[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 6);
+ 	} else if (ps5_mode_frl(vic)) {
+ 		/* 4K120 over FRL: Sony's mode index */
+ 		u8 idx = ps5_frl_index(vic);
+ 
+-		i2c_write_data(0x7227, (u8[]){idx, 0x00}, 2);
+-		i2c_write_data(0x7070, (u8[]){idx, idx, 0x00, 0x00, 0x00, 0x00}, 6);
++		hdmi_prog_write_data(&p, 0x7227, (u8[]){idx, 0x00}, 2);
++		hdmi_prog_write_data(&p, 0x7070, (u8[]){idx, idx, 0x00, 0x00, 0x00, 0x00}, 6);
+ 	}
+-	i2c_write(0x70c0, yuv420 ? 0xc0 : 0xdc);
+-	i2c_write(0x621b, yuv420 ? 0x01 : 0x00);
+-	i2c_write(0x629a, yuv420 ? 0x08 : 0x00);
++	hdmi_prog_write(&p, 0x70c0, yuv420 ? 0xc0 : 0xdc);
++	hdmi_prog_write(&p, 0x621b, yuv420 ? 0x01 : 0x00);
++	hdmi_prog_write(&p, 0x629a, yuv420 ? 0x08 : 0x00);
+ 	avi_rgb = !yuv422 && !yuv420;
+ 	/* Set color format */
+ 	if (yuv422 || yuv420)
+-		i2c_write_data(0x70c4, (u8[]){0x04, 0x04}, 2);
++		hdmi_prog_write_data(&p, 0x70c4, (u8[]){0x04, 0x04}, 2);
+ 	else
+-		i2c_write_data(0x70c4, (u8[]){0x08, 0x08}, 2);
+-	i2c_write(0x70c2, yuv420 ? 0x03 : 0x00);
+-	i2c_write(0x70fe, 0x02);
++		hdmi_prog_write_data(&p, 0x70c4, (u8[]){0x08, 0x08}, 2);
++	hdmi_prog_write(&p, 0x70c2, yuv420 ? 0x03 : 0x00);
++	hdmi_prog_write(&p, 0x70fe, 0x02);
+ 	/* Set color depth */
+-	i2c_write(0x70c3, yuv422 && bpc == 12 ? 0x02 : 0x00);
+-	i2c_write(0x7018, (tmds_polarity == 1) << 1);
++	hdmi_prog_write(&p, 0x70c3, yuv422 && bpc == 12 ? 0x02 : 0x00);
++	hdmi_prog_write(&p, 0x7018, (tmds_polarity == 1) << 1);
+ 	if (tmds_ch_swap == 1) {
+-		i2c_end_block();
+-		i2c_mask(0x701a, 0xb1, 0xff);
+-		i2c_begin_block();
++		hdmi_prog_end_block(&p);
++		hdmi_prog_mask(&p, 0x701a, 0xb1, 0xff);
++		hdmi_prog_begin_block(&p);
+ 	}
+-	i2c_write(0x10e7, 0xff);
+-	i2c_write(0x7202, 0x20);
++	hdmi_prog_write(&p, 0x10e7, 0xff);
++	hdmi_prog_write(&p, 0x7202, 0x20);
+ 	/* the 1440p setup needs its counters again after a manual timing */
+ 	if (manual || (manual_timing && mode->hdisplay == 2560 && mode->vdisplay == 1440))
+-		setManualTimingFlava3(mode);
++		flava3_manual_timing(&p, mode);
+ 	if (ps5_mode_frl(vic)) {
+-		i2c_write_data(0x7070, (u8[]){vic, vic, 0x00}, 3);
+-		i2c_write(0x7074, 0x00);
+-		i2c_write(0x7203, 0x60);
+-		i2c_write(0x7011, 0xd5);
++		hdmi_prog_write_data(&p, 0x7070, (u8[]){vic, vic, 0x00}, 3);
++		hdmi_prog_write(&p, 0x7074, 0x00);
++		hdmi_prog_write(&p, 0x7203, 0x60);
++		hdmi_prog_write(&p, 0x7011, 0xd5);
+ 	} else if (vic == 97 || hdmi_mode_is_hi_rate(mode)) {
+-		i2c_write(0x7072, 0x01);
+-		i2c_write(0x7074, 0x07);
+-		i2c_write(0x7206, 0x80);
+-		i2c_write(0x7203, 0x60);
+-		i2c_write(0x7011, 0xff);
++		hdmi_prog_write(&p, 0x7072, 0x01);
++		hdmi_prog_write(&p, 0x7074, 0x07);
++		hdmi_prog_write(&p, 0x7206, 0x80);
++		hdmi_prog_write(&p, 0x7203, 0x60);
++		hdmi_prog_write(&p, 0x7011, 0xff);
+ 	} else {
+-		i2c_write(0x7203, 0x60);
+-		i2c_write(0x7011, 0xd5);
++		hdmi_prog_write(&p, 0x7203, 0x60);
++		hdmi_prog_write(&p, 0x7011, 0xd5);
+ 	}
+-	i2c_end_block();
+-	i2c_waitclear(0x7011, 0xff);
+-	i2c_exec();
++	hdmi_prog_end_block(&p);
++	hdmi_prog_wait_clear(&p, 0x7011, 0xff);
++	hdmi_send(&p);
+ 	manual_timing |= manual;
+ }
+ 
+ 
+ static void setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+ {
++	struct hdmi_prog p;
+ 	u8 vic = drm_match_cea_mode(mode);
+ 
+-	i2c_init(1);
+-	i2c_waitset(0x10e7, 0x80);
++	hdmi_prog_init(&p, 1);
++	hdmi_prog_wait_set(&p, 0x10e7, 0x80);
+ 	if (vic == 97) {
+ 		/* Set VIC */
+-		i2c_mask(0x7227, vic, 0xff);
++		hdmi_prog_mask(&p, 0x7227, vic, 0xff);
+ 	}
+ 	/* Enable IT content */
+-	i2c_mask(0x7226, 1 << 7, 0x80);
++	hdmi_prog_mask(&p, 0x7226, 1 << 7, 0x80);
+ 	/* Q1:Q0 for RGB output, CTA-861 codes 0 default, 1 limited, 2 full (the parameter order differs). */
+ 	{
+ 		static const u8 q_code[] = { 0, 2, 1 };	/* rgb_range 0 default, 1 full, 2 limited */
+ 
+-		i2c_mask(0x7226, avi_rgb && rgb_range < ARRAY_SIZE(q_code) ? q_code[rgb_range] << 2 : 0x00, 0x0c);
++		hdmi_prog_mask(&p, 0x7226, avi_rgb && rgb_range < ARRAY_SIZE(q_code) ?
++			       q_code[rgb_range] << 2 : 0x00, 0x0c);
+ 	}
+ 	/* Set content type (game) */
+-	i2c_mask(0x7228, 3 << 4, 0x30);
+-	i2c_write(0x7204, 0x40);
+-	i2c_waitclear(0x7204, 0x40);
+-	i2c_delay(10);
+-	i2c_begin_block();
++	hdmi_prog_mask(&p, 0x7228, 3 << 4, 0x30);
++	hdmi_prog_write(&p, 0x7204, 0x40);
++	hdmi_prog_wait_clear(&p, 0x7204, 0x40);
++	hdmi_prog_delay(&p, 10);
++	hdmi_prog_begin_block(&p);
+ 	if (vic == 97 || hdmi_mode_is_hi_rate(mode)) {
+-		i2c_write(0x7019, 0x01);
++		hdmi_prog_write(&p, 0x7019, 0x01);
+ 	} else {
+-		i2c_write(0x7019, 0x00);
+-	}
+-	i2c_write(0x7419, 0x05);
+-	i2c_write(0x740a, 0xff);
+-	i2c_end_block();
+-	i2c_waitclear(0x740a, 0xff);
+-	i2c_begin_block();
+-	i2c_write(0x7404, 0x00);
+-	i2c_write(0x7a88, 0xff);
+-	i2c_end_block();
+-	i2c_waitclear(0x7a84, 0x01);
+-	i2c_begin_block();
+-	i2c_write(0x7a8b, 0x05);
+-	i2c_end_block();
++		hdmi_prog_write(&p, 0x7019, 0x00);
++	}
++	hdmi_prog_write(&p, 0x7419, 0x05);
++	hdmi_prog_write(&p, 0x740a, 0xff);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_wait_clear(&p, 0x740a, 0xff);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x7404, 0x00);
++	hdmi_prog_write(&p, 0x7a88, 0xff);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_wait_clear(&p, 0x7a84, 0x01);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x7a8b, 0x05);
++	hdmi_prog_end_block(&p);
+ 	if (sink_scdc) {
+ 		/*
+ 		 * Source Version 1, as HDMI 2.x sources write it: some TVs only show their HDMI 2.x
+ 		 * EDID then. 0x7a80 is the bridge's DDC write: SCDC address, register, length-1,
+ 		 * start.
+ 		 */
+-		i2c_begin_block();
+-		i2c_write(0x7c00, 0x01);
+-		i2c_write_data(0x7a80, (u8[]){0xa8, 0x02, 0x00, 0x80}, 4);
+-		i2c_end_block();
+-		i2c_waitclear(0x7a84, 0x01);
++		hdmi_prog_begin_block(&p);
++		hdmi_prog_write(&p, 0x7c00, 0x01);
++		hdmi_prog_write_data(&p, 0x7a80, (u8[]){0xa8, 0x02, 0x00, 0x80}, 4);
++		hdmi_prog_end_block(&p);
++		hdmi_prog_wait_clear(&p, 0x7a84, 0x01);
+ 	}
+ 	/* TMDS_Config for every SCDC sink, 0x00 at low rates too, as a PC does: some TVs fall back to HDMI 1.4 otherwise. */
+-	i2c_begin_block();
++	hdmi_prog_begin_block(&p);
+ 	if (vic == 97 || hdmi_mode_is_hi_rate(mode) || scrambling || sink_scdc) {
+-		i2c_write(0x7c00, (vic == 97 || hdmi_mode_is_hi_rate(mode)) ? 0x03 : 0x00);
+-		i2c_write_data(0x7a80, (u8[]){0xa8, 0x20, 0x00, 0x80}, 4);
++		hdmi_prog_write(&p, 0x7c00,
++				(vic == 97 || hdmi_mode_is_hi_rate(mode)) ? 0x03 : 0x00);
++		hdmi_prog_write_data(&p, 0x7a80, (u8[]){0xa8, 0x20, 0x00, 0x80}, 4);
+ 	}
+-	i2c_end_block();
++	hdmi_prog_end_block(&p);
+ 	if (vic == 97 || hdmi_mode_is_hi_rate(mode) || scrambling || sink_scdc) {
+-		i2c_waitclear(0x7a84, 0x01);
++		hdmi_prog_wait_clear(&p, 0x7a84, 0x01);
+ 	}
+ 	scrambling = vic == 97 || hdmi_mode_is_hi_rate(mode);
+-	i2c_begin_block();
+-	i2c_write(0x7021, 0xff);
+-	i2c_write(0x700a, 0x02);
+-	i2c_write(0x705f, 0x80);
+-	i2c_end_block();
+-	i2c_delay(700);
+-	i2c_write(0x7a8b, 0x00);
+-	i2c_cmd_5_3(0x01);
+-	i2c_exec();
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x7021, 0xff);
++	hdmi_prog_write(&p, 0x700a, 0x02);
++	hdmi_prog_write(&p, 0x705f, 0x80);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_delay(&p, 700);
++	hdmi_prog_write(&p, 0x7a8b, 0x00);
++	hdmi_prog_output(&p, 0x01);
++	hdmi_send(&p);
+ }
+ 
+ /*
+@@ -1937,54 +1594,31 @@ static bool vrr_stock_setup(void)
+ 	return vrr_flava3() && !setup_frl && !ps5_hdmi_vrr_range(&lo, &hi, &src);
+ }
+ 
+-/* one I2C program to the chip, without the shared i2c_ctx (runs from a work item) */
+-static int vrr_icc(const u8 *body, int n)
+-{
+-	static u8 buf[ICC_MSG_MAX_SIZE];
+-	static DEFINE_MUTEX(lock);
+-	struct icc_msg *msg;
+-	int ret;
+-
+-	mutex_lock(&lock);
+-	msg = icc_msg_init(buf, ICC_SERVICE_ID_HDMI, ICC_CMD_HDMI_I2C_EXEC, n);
+-	memcpy(msg->data, body, n);
+-	ret = ps5_icc_exchange(READ_ONCE(hdmi_icc), buf);
+-	if (!ret)
+-		ret = icc_reply_check(msg, 1);
+-	if (!ret && msg->data[0])
+-		ret = -EIO;
+-	mutex_unlock(&lock);
+-	return ret;
+-}
+-
+-/* one block write of one register (code, then a 2/2 command) */
+-static int vrr_icc_write(u8 code, u16 reg, const u8 *data, int len)
++/* a program that is one write */
++static int hdmi_write_reg(u8 class, u16 reg, const u8 *data, int len)
+ {
+-	u8 b[48];
+-	int n = 0;
++	struct hdmi_prog p;
+ 
+-	b[n++] = code; b[n++] = 0; b[n++] = 0; b[n++] = 1;
+-	b[n++] = 0x02; b[n++] = 4 + 3 + len; b[n++] = 0x02; b[n++] = 1;
+-	b[n++] = len; b[n++] = reg >> 8; b[n++] = reg & 0xff;
+-	memcpy(b + n, data, len);
+-	n += len;
+-	b[1] = n & 0xff; b[2] = n >> 8;
+-	return vrr_icc(b, n);
++	hdmi_prog_init(&p, class);
++	hdmi_prog_write_data(&p, reg, data, len);
++	return hdmi_send_checked(&p);
+ }
+ 
+-/* one mask write of one register (code, then a 2/3 command), as vrr_icc_write() */
+-static int vrr_icc_mask(u8 code, u16 reg, u8 value, u8 mask)
++/* a program that is one masked write */
++static int hdmi_mask_reg(u8 class, u16 reg, u8 value, u8 mask)
+ {
+-	const u8 b[] = { code, 13, 0, 1, 0x02, 9, 0x03, 1, 1, reg >> 8, reg & 0xff, value, mask };
++	struct hdmi_prog p;
+ 
+-	return vrr_icc(b, sizeof(b));
++	hdmi_prog_init(&p, class);
++	hdmi_prog_mask(&p, reg, value, mask);
++	return hdmi_send_checked(&p);
+ }
+ 
+ /* the unmute the setup left to the follow block (same code as ps5_hdmi_set_video_mute) */
+ static void vrr_follow_unmute(void)
+ {
+ 	if (xchg(&vrr_follow_pending, false))
+-		vrr_icc_write(0x04, 0x705f, (u8[]){ 0x00 }, 1);
++		hdmi_write_reg(0x04, 0x705f, (u8[]){ 0x00 }, 1);
+ }
+ 
+ static void vrr_follow_fn(struct work_struct *work)
+@@ -1994,8 +1628,8 @@ static void vrr_follow_fn(struct work_struct *work)
+ 		{ 0x6224, 2, { 0x40, 0x0f } }, { 0x6c07, 1, { 0x80 } },
+ 	};
+ 	u8 spd[30] = { 0x83, 0x01, 0x08, 0, 0x1a, 0, 0, 0, 0, 0x07 };
+-	u8 b[64];
+-	int i, n = 0, ret, sum = 0;
++	struct hdmi_prog p;
++	int i, ret, sum = 0;
+ 	int gen = atomic_read(&vrr_follow_gen);
+ 
+ 	if (!READ_ONCE(vrr_follow))
+@@ -2006,24 +1640,19 @@ static void vrr_follow_fn(struct work_struct *work)
+ 	for (i = 0; i < 12; i++)
+ 		sum += spd[i];
+ 	spd[3] = (256 - (sum & 0xff)) & 0xff;
+-	b[n++] = 0x01; b[n++] = 0; b[n++] = 0; b[n++] = 3;
+-	b[n++] = 0x02; b[n++] = 4 + 3 + 30; b[n++] = 0x02; b[n++] = 1;	/* 0x7240 = SPD */
+-	b[n++] = 30; b[n++] = 0x72; b[n++] = 0x40;
+-	memcpy(b + n, spd, 30); n += 30;
+-	b[n++] = 0x02; b[n++] = 9; b[n++] = 0x03; b[n++] = 1;		/* 0x7203 |= 0x20 */
+-	b[n++] = 1; b[n++] = 0x72; b[n++] = 0x03; b[n++] = 0x20; b[n++] = 0x20;
+-	b[n++] = 0x02; b[n++] = 8; b[n++] = 0x02; b[n++] = 1;		/* 0x7204 = 0x20 */
+-	b[n++] = 1; b[n++] = 0x72; b[n++] = 0x04; b[n++] = 0x20;
++	hdmi_prog_init(&p, 1);
++	hdmi_prog_write_data(&p, FLAVA3_REG_SPD, spd, sizeof(spd));
++	hdmi_prog_mask(&p, FLAVA3_REG_PACKET_ENABLE, FLAVA3_PACKET_SPD, FLAVA3_PACKET_SPD);
++	hdmi_prog_write(&p, FLAVA3_REG_PACKET_SEND, FLAVA3_PACKET_SPD);
+ 	/* No wait-until-clear: when the chip isn't outputting it never clears and the console hangs. */
+-	b[1] = n & 0xff; b[2] = n >> 8;
+-	ret = vrr_icc(b, n);
++	ret = hdmi_send_checked(&p);
+ 	msleep(20);
+ 	for (i = 0; i < ARRAY_SIZE(steps) && !ret; i++) {
+ 		msleep(VRR_FOLLOW_STEP_MS);
+ 		/* VRR switched off, or a newer setup started: that one runs its own follow block */
+ 		if (!READ_ONCE(vrr_follow) || atomic_read(&vrr_follow_gen) != gen)
+ 			goto out;
+-		ret = vrr_icc_write(0x01, steps[i].reg, steps[i].v, steps[i].len);
++		ret = hdmi_write_reg(0x01, steps[i].reg, steps[i].v, steps[i].len);
+ 	}
+ 	if (ret)
+ 		pr_warn("VRR: switching the HDMI chip over failed (%d)\n", ret);
+@@ -2106,6 +1735,7 @@ static void setHdmiVideoConfigFlava3(const struct drm_display_mode *mode,
+ 
+ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ {
++	struct hdmi_prog p;
+ 	struct hdmi_drm_infoframe sdr;
+ 	u8 data[HDMI_INFOFRAME_SIZE(DRM)];
+ 	bool hdr = frame != NULL;
+@@ -2120,55 +1750,50 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
+ 	if (frame && hdmi_drm_infoframe_pack_only(frame, data, sizeof(data)) != sizeof(data))
+ 		return;
+ 
+-	i2c_init(1);
++	hdmi_prog_init(&p, 1);
+ 	if (frame) {
+ 		/* Send DRM InfoFrame */
+-		i2c_write_data(0x7e40, data, sizeof(data));
+-		i2c_mask(0x7203, 0x01, 0x01);
+-		i2c_write(0x7204, 0x01);
+-		i2c_waitclear(0x7204, 0x01);
++		hdmi_prog_write_data(&p, 0x7e40, data, sizeof(data));
++		hdmi_prog_mask(&p, 0x7203, 0x01, 0x01);
++		hdmi_prog_write(&p, 0x7204, 0x01);
++		hdmi_prog_wait_clear(&p, 0x7204, 0x01);
+ 	}
+ 	if (bt2020 || bt2020_enabled) {
+ 		/* Set colorimetry */
+-		i2c_mask(0x7225, bt2020 ? 0xc0 : 0x00, 0xc0);
+-		i2c_mask(0x7226, bt2020 ? 0x60 : 0x00, 0x70);
+-		i2c_write(0x7204, 0x40);
+-		i2c_waitclear(0x7204, 0x40);
++		hdmi_prog_mask(&p, 0x7225, bt2020 ? 0xc0 : 0x00, 0xc0);
++		hdmi_prog_mask(&p, 0x7226, bt2020 ? 0x60 : 0x00, 0x70);
++		hdmi_prog_write(&p, 0x7204, 0x40);
++		hdmi_prog_wait_clear(&p, 0x7204, 0x40);
+ 	}
+-	i2c_exec();
++	hdmi_send(&p);
+ 	hdr_enabled = hdr;
+ 	bt2020_enabled = bt2020;
+ }
+ 
+-static void flava3_audio_exec(int n)
+-{
+-	i2c_exec();
+-	flava3_audio[n].len = i2c_ctx.msg_hdr->length;
+-	memcpy(flava3_audio[n].buf, i2c_ctx.msg_buf, flava3_audio[n].len);
+-}
+-
+ static void setHdmiAudioConfigBasic(int channels)
+ {
+-	i2c_init(2);
+-	i2c_begin_block();
+-	i2c_write(0x62a0, 0x06);
+-	i2c_write(0x62a7, 0x13);
+-	i2c_write(0x62ac, 0x82);
+-	i2c_write(0x62cb, 0x02);
+-	i2c_write(0x62cb, 0x03);
+-	i2c_write(0x62cb, 0x00);
+-	i2c_write(0x70ad, 0x00);
+-	i2c_write(0x70af, 0x07);
+-	i2c_write(0x70a9, 0x5e);
+-	i2c_end_block();
+-	i2c_mask(0x70af, 0x06, 0x06);
+-	i2c_mask(0x70b3, 0x02, 0x0f);
+-	i2c_mask(0x70ae, 0x80, 0xe0);
+-	i2c_mask(0x70ae, max(1, channels - 1), 0x07);
+-	i2c_mask(0x70ac, 0x01, 0x21);
+-	i2c_mask(0x70ab, 0x81, 0x89);
+-	i2c_mask(0x70a9, 0x08, 0x08);
+-	flava3_audio_exec(0);
++	struct hdmi_prog *p = &flava3_audio[0];
++
++	hdmi_prog_init(p, 2);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write(p, 0x62a0, 0x06);
++	hdmi_prog_write(p, 0x62a7, 0x13);
++	hdmi_prog_write(p, 0x62ac, 0x82);
++	hdmi_prog_write(p, 0x62cb, 0x02);
++	hdmi_prog_write(p, 0x62cb, 0x03);
++	hdmi_prog_write(p, 0x62cb, 0x00);
++	hdmi_prog_write(p, 0x70ad, 0x00);
++	hdmi_prog_write(p, 0x70af, 0x07);
++	hdmi_prog_write(p, 0x70a9, 0x5e);
++	hdmi_prog_end_block(p);
++	hdmi_prog_mask(p, 0x70af, 0x06, 0x06);
++	hdmi_prog_mask(p, 0x70b3, 0x02, 0x0f);
++	hdmi_prog_mask(p, 0x70ae, 0x80, 0xe0);
++	hdmi_prog_mask(p, 0x70ae, max(1, channels - 1), 0x07);
++	hdmi_prog_mask(p, 0x70ac, 0x01, 0x21);
++	hdmi_prog_mask(p, 0x70ab, 0x81, 0x89);
++	hdmi_prog_mask(p, 0x70a9, 0x08, 0x08);
++	hdmi_send(p);
+ }
+ 
+ /* CTA-861 channel allocation of the audio InfoFrame */
+@@ -2181,29 +1806,30 @@ static u8 hdmi_channel_allocation(int channels)
+ 
+ static void setAudioConfigAdditional(int channels)
+ {
++	struct hdmi_prog *p = &flava3_audio[1];
+ 	u8 val = hdmi_channel_allocation(channels);
+ 
+-	i2c_init(2);
+-	i2c_mask(0x70b0, 0x00, 0xff);
+-	i2c_mask(0x70b1, 0x79, 0xff);
+-	i2c_mask(0x70b2, 0x00, 0xff);
+-	i2c_mask(0x70b3, 0x02, 0xff);
+-	i2c_mask(0x70b4, 0x0b, 0x0f);
+-	i2c_mask(0x70b5, 0x00, 0xff);
+-	i2c_mask(0x70b6, 0x00, 0xff);
+-	i2c_begin_block();
+-	i2c_write(0x10e7, 0xff);
+-	i2c_write(0x7011, 0xa2);
+-	i2c_end_block();
+-	i2c_waitset(0x10e7, 0xa2);
+-	i2c_mask(0x7267, val, 0xff);
+-	i2c_write(0x7204, 0x10);
+-	i2c_waitclear(0x7204, 0x10);
+-	i2c_write(0x10e7, 0xff);
+-	i2c_mask(0x7203, 0x10, 0x10);
+-	i2c_delay(30);
+-	i2c_write(0x70a8, 0xc0);
+-	flava3_audio_exec(1);
++	hdmi_prog_init(p, 2);
++	hdmi_prog_mask(p, 0x70b0, 0x00, 0xff);
++	hdmi_prog_mask(p, 0x70b1, 0x79, 0xff);
++	hdmi_prog_mask(p, 0x70b2, 0x00, 0xff);
++	hdmi_prog_mask(p, 0x70b3, 0x02, 0xff);
++	hdmi_prog_mask(p, 0x70b4, 0x0b, 0x0f);
++	hdmi_prog_mask(p, 0x70b5, 0x00, 0xff);
++	hdmi_prog_mask(p, 0x70b6, 0x00, 0xff);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write(p, 0x10e7, 0xff);
++	hdmi_prog_write(p, 0x7011, 0xa2);
++	hdmi_prog_end_block(p);
++	hdmi_prog_wait_set(p, 0x10e7, 0xa2);
++	hdmi_prog_mask(p, 0x7267, val, 0xff);
++	hdmi_prog_write(p, 0x7204, 0x10);
++	hdmi_prog_wait_clear(p, 0x7204, 0x10);
++	hdmi_prog_write(p, 0x10e7, 0xff);
++	hdmi_prog_mask(p, 0x7203, 0x10, 0x10);
++	hdmi_prog_delay(p, 30);
++	hdmi_prog_write(p, 0x70a8, 0xc0);
++	hdmi_send(p);
+ }
+ 
+ static void sceHdmiSetAudioConfigFlava3(int channels)
+@@ -2216,32 +1842,34 @@ static void sceHdmiSetAudioConfigFlava3(int channels)
+ /* Status bits 4 and 6 of 0x00f3 each ask for a reset, as the PS5 OS does it. */
+ static void initVerdeStatus(u8 status)
+ {
+-	i2c_init(0);
+-	i2c_mask(0x105, 0x00, 0x03);
+-	i2c_mask(0x104, 0x00, 0x02);
+-	i2c_cmd_2_1(0x400, 0x00);
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_mask(&p, 0x105, 0x00, 0x03);
++	hdmi_prog_mask(&p, 0x104, 0x00, 0x02);
++	hdmi_prog_write_2_1(&p, 0x400, 0x00);
+ 	if (status & 0x10) {
+-		i2c_cmd_2_1(0xf1, 0x10);
+-		i2c_waitset(0xf2, 0x10);
+-		i2c_waitset(0x16, 0x08);
+-		i2c_cmd_2_1(0x16, 0x08);
++		hdmi_prog_write_2_1(&p, 0xf1, 0x10);
++		hdmi_prog_wait_set(&p, 0xf2, 0x10);
++		hdmi_prog_wait_set(&p, 0x16, 0x08);
++		hdmi_prog_write_2_1(&p, 0x16, 0x08);
+ 	}
+ 	if (status & 0x40) {
+-		i2c_cmd_2_1(0xf1, 0x40);
+-		i2c_waitset(0xf2, 0x40);
+-		i2c_waitset(0x16, 0x08);
+-		i2c_cmd_2_1(0x16, 0x08);
+-	}
+-	i2c_cmd_2_1(0x3261, 0x02);
+-	i2c_begin_block();
+-	i2c_write(0x11, 0x03);
+-	i2c_write(0x13, 0xff);
+-	i2c_write_data(0x8000, (u8[]){0x00, 0x01, 0x07, 0x00}, 4);
+-	i2c_write(0x108, 0x80);
+-	i2c_write(0x9000, 0x01);
+-	i2c_end_block();
+-	i2c_cmd_5_3(0x00);
+-	i2c_exec();
++		hdmi_prog_write_2_1(&p, 0xf1, 0x40);
++		hdmi_prog_wait_set(&p, 0xf2, 0x40);
++		hdmi_prog_wait_set(&p, 0x16, 0x08);
++		hdmi_prog_write_2_1(&p, 0x16, 0x08);
++	}
++	hdmi_prog_write_2_1(&p, 0x3261, 0x02);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x11, 0x03);
++	hdmi_prog_write(&p, 0x13, 0xff);
++	hdmi_prog_write_data(&p, 0x8000, (u8[]){0x00, 0x01, 0x07, 0x00}, 4);
++	hdmi_prog_write(&p, 0x108, 0x80);
++	hdmi_prog_write(&p, 0x9000, 0x01);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_output(&p, 0x00);
++	hdmi_send(&p);
+ }
+ 
+ /* The base block's range limits descriptor: its max pixel clock in kHz, 0 without one */
+@@ -2265,28 +1893,32 @@ static void initVerde(void)
+ 
+ static void linkConfigVerde(const struct drm_display_mode *mode)
+ {
+-	i2c_init(0);
+-	i2c_mask(0x105, 0x00, 0x40);
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_mask(&p, 0x105, 0x00, 0x40);
+ 	if (mode->hdisplay == 2560 && mode->vdisplay == 1440) {
+-		i2c_cmd_2_1(0x400, 0x03);
++		hdmi_prog_write_2_1(&p, 0x400, 0x03);
+ 	}
+-	i2c_begin_block();
+-	i2c_write_data(0x9003, (u8[]){0x1e, 0x04, 0x01, 0x01, 0x00, 0x00, 0x00}, 7);
+-	i2c_write(0x4002, 0x03);
+-	i2c_end_block();
+-	i2c_exec();
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write_data(&p, 0x9003, (u8[]){0x1e, 0x04, 0x01, 0x01, 0x00, 0x00, 0x00}, 7);
++	hdmi_prog_write(&p, 0x4002, 0x03);
++	hdmi_prog_end_block(&p);
++	hdmi_send(&p);
+ }
+ 
+ /* VRR sets bit 7 of 0x8003 for the DP input. */
+ static int configDpLinkTrainingVerde(bool vrr)
+ {
+-	i2c_init(0);
+-	i2c_cmd_2_1(0x9002, 0x01);
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_write_2_1(&p, 0x9002, 0x01);
+ 	if (vrr)
+-		i2c_write_data(0x8000, (u8[]){0x00, 0x01, 0x07, 0x80}, 4);
+-	i2c_waitset(0x4001, 0x02);
+-	i2c_cmd_2_1(0x11, 0x01);
+-	return i2c_exec();
++		hdmi_prog_write_data(&p, 0x8000, (u8[]){0x00, 0x01, 0x07, 0x80}, 4);
++	hdmi_prog_wait_set(&p, 0x4001, 0x02);
++	hdmi_prog_write_2_1(&p, 0x11, 0x01);
++	return hdmi_send(&p);
+ }
+ 
+ /*
+@@ -2301,43 +1933,45 @@ MODULE_PARM_DESC(audio_channels, "PS5: audio channels the HDMI chip is set up fo
+ static int verde_channels = 2;
+ 
+ /* Audio InfoFrame: version, length, checksum, channel count, two unused, channel allocation */
+-static void verde_queue_audio_infoframe(void)
++static void verde_queue_audio_infoframe(struct hdmi_prog *p)
+ {
+ 	u8 frame[8] = { 0x01, 0x0a, 0x00, verde_channels - 1, 0x00, 0x00,
+ 			hdmi_channel_allocation(verde_channels), 0x00 };
+ 
+ 	frame[2] = -(HDMI_INFOFRAME_TYPE_AUDIO + frame[0] + frame[1] + frame[3] + frame[6]);
+-	i2c_write_data(0x307a, frame, sizeof(frame));
++	hdmi_prog_write_data(p, 0x307a, frame, sizeof(frame));
+ }
+ 
+ /* the audio clock block of the TMDS setup and of the FRL output sequence, queued into the running message */
+-static void queueVerdeAudio(void)
++static void verde_queue_audio(struct hdmi_prog *p)
+ {
+-	i2c_begin_block();
+-	i2c_write(0x9800, 0x00);
+-	i2c_write(0x33b3, 0x1a);
+-	i2c_write(0x9831, 0x80);
+-	i2c_write_data(0x9810, (u8[]){0x00, 0x79, 0x00, 0x02, 0x0b, 0x00, 0x00}, 7);
+-	i2c_end_block();
+-	i2c_waitclear(0x9830, 0x80);
+-	i2c_cmd_2_1(0x9830, 0x80);
+-	i2c_waitclear(0x9830, 0x80);
+-	i2c_cmd_2_1(0x9830, 0x81);
+-	i2c_waitclear(0x9830, 0x80);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write(p, 0x9800, 0x00);
++	hdmi_prog_write(p, 0x33b3, 0x1a);
++	hdmi_prog_write(p, 0x9831, 0x80);
++	hdmi_prog_write_data(p, 0x9810, (u8[]){0x00, 0x79, 0x00, 0x02, 0x0b, 0x00, 0x00}, 7);
++	hdmi_prog_end_block(p);
++	hdmi_prog_wait_clear(p, 0x9830, 0x80);
++	hdmi_prog_write_2_1(p, 0x9830, 0x80);
++	hdmi_prog_wait_clear(p, 0x9830, 0x80);
++	hdmi_prog_write_2_1(p, 0x9830, 0x81);
++	hdmi_prog_wait_clear(p, 0x9830, 0x80);
+ }
+ 
+ static int setTmdsConfigVerde(bool vrr)
+ {
+-	i2c_init(0);
+-	i2c_cmd_2_1(0x9200, vrr);
+-	queueVerdeAudio();
+-	i2c_waitclear(0x108, 0x10);
+-	i2c_mask(0x108, 0x11, 0x17);
+-	i2c_waitset(0x13, 0x40);
+-	i2c_cmd_2_1(0x13, 0x40);
+-	i2c_cmd_3_5(0x4001, 0x03);
+-	i2c_cmd_2_1(0x11, 0x01);
+-	return i2c_exec();
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_write_2_1(&p, 0x9200, vrr);
++	verde_queue_audio(&p);
++	hdmi_prog_wait_clear(&p, 0x108, 0x10);
++	hdmi_prog_mask(&p, 0x108, 0x11, 0x17);
++	hdmi_prog_wait_set(&p, 0x13, 0x40);
++	hdmi_prog_write_2_1(&p, 0x13, 0x40);
++	hdmi_prog_op_3_5(&p, 0x4001, 0x03);
++	hdmi_prog_write_2_1(&p, 0x11, 0x01);
++	return hdmi_send(&p);
+ }
+ 
+ /*
+@@ -2419,6 +2053,7 @@ static void verde_depth(u8 out[9], unsigned int bpc, u8 format, bool frl)
+  */
+ static void verde_if_update(void)
+ {
++	struct hdmi_prog p;
+ 	const struct hdmi_drm_infoframe *frame = NULL;
+ 	struct hdmi_drm_infoframe sdr;
+ 	u8 drm[HDMI_INFOFRAME_SIZE(DRM)];
+@@ -2444,18 +2079,18 @@ static void verde_if_update(void)
+ 	    (!send_drm || !memcmp(drm, verde_if.drm, sizeof(drm))))
+ 		return;
+ 
+-	i2c_init(2);
+-	i2c_begin_block();
+-	i2c_write_data(0x3058, avi, sizeof(avi));
++	hdmi_prog_init(&p, 2);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write_data(&p, 0x3058, avi, sizeof(avi));
+ 	if (send_drm)
+-		i2c_write_data(0x3102, drm + 1, sizeof(drm) - 1);
+-	i2c_end_block();
+-	i2c_mask(0x3001, send_drm ? 0x40 : 0x80, 0xc0);
+-	i2c_mask(0x3006, send_drm ? 0x80 : 0x00, 0xc0);
+-	i2c_cmd_2_1(0x300a, 0x01);
+-	i2c_waitset(0x13, 0x80);
+-	i2c_cmd_2_1(0x13, 0x80);
+-	ret = i2c_exec();
++		hdmi_prog_write_data(&p, 0x3102, drm + 1, sizeof(drm) - 1);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_mask(&p, 0x3001, send_drm ? 0x40 : 0x80, 0xc0);
++	hdmi_prog_mask(&p, 0x3006, send_drm ? 0x80 : 0x00, 0xc0);
++	hdmi_prog_write_2_1(&p, 0x300a, 0x01);
++	hdmi_prog_wait_set(&p, 0x13, 0x80);
++	hdmi_prog_write_2_1(&p, 0x13, 0x80);
++	ret = hdmi_send(&p);
+ 
+ 	memcpy(verde_if.avi, avi, sizeof(avi));
+ 	verde_if.drm_sent = send_drm;
+@@ -2489,30 +2124,30 @@ static const u8 verde_spd[28] = {
+ };
+ 
+ /* The SPD InfoFrame: Sony's, or AMD's FreeSync one while VRR runs on a sink without HDMI VRR. */
+-static void verde_queue_spd(bool vrr)
++static void verde_queue_spd(struct hdmi_prog *p, bool vrr)
+ {
+ 	u8 spd[sizeof(verde_spd)] = { 0x01, 0x08, 0x00, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x07 };
+ 	const char *src;
+ 	int lo, hi;
+ 
+ 	if (!vrr || READ_ONCE(sink_hf_vrr) || verde_vrr_range(&lo, &hi, &src)) {
+-		i2c_write_data(0x31d0, (u8 *)verde_spd, sizeof(verde_spd));
++		hdmi_prog_write_data(p, 0x31d0, verde_spd, sizeof(verde_spd));
+ 		return;
+ 	}
+ 	spd[9] = lo;
+ 	spd[10] = hi;
+ 	spd[2] = -(HDMI_INFOFRAME_TYPE_SPD + spd[0] + spd[1] + spd[3] + spd[8] + lo + hi);
+-	i2c_write_data(0x31d0, spd, sizeof(spd));
++	hdmi_prog_write_data(p, 0x31d0, spd, sizeof(spd));
+ }
+ 
+ /* VRR registers of the TMDS setup (frl false, refresh from the mode) and of the FRL packet sequence (frl true). */
+-static void queueVerdeVrr(unsigned int refresh, bool frl)
++static void verde_queue_vrr(struct hdmi_prog *p, unsigned int refresh, bool frl)
+ {
+-	i2c_write(0x326a, 0x84);
++	hdmi_prog_write(p, 0x326a, 0x84);
+ 	if (frl)
+-		i2c_write_data(0x3271, (u8[]){0x01, 0x00, 0x00, 0x00}, 4);
++		hdmi_prog_write_data(p, 0x3271, (u8[]){0x01, 0x00, 0x00, 0x00}, 4);
+ 	else
+-		i2c_write_data(0x3271, (u8[]){0x01, 0x03, 0x00, refresh}, 4);
++		hdmi_prog_write_data(p, 0x3271, (u8[]){0x01, 0x03, 0x00, refresh}, 4);
+ }
+ 
+ /* RGB deeper than 8 bpc goes out only with verde_deep_colour; 4:2:2 has its own depth (0x3033 stays zero). */
+@@ -2528,6 +2163,7 @@ static bool verde_deep(unsigned int bpc, u8 format)
+  */
+ static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, unsigned int bpc, u8 format, bool vrr)
+ {
++	struct hdmi_prog p;
+ 	u8 vic = drm_match_cea_mode(mode);
+ 	bool infoframes = READ_ONCE(verde_infoframes) || format != PS5_HDMI_RGB;
+ 	unsigned int rgb = READ_ONCE(rgb_range);
+@@ -2549,35 +2185,35 @@ static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, uns
+ 	verde_if.drm_sent = false;
+ 	mutex_unlock(&verde_if_lock);
+ 
+-	i2c_init(0);
+-	i2c_begin_block();
+-	i2c_write_data(0x3058, avi, sizeof(avi));
+-	verde_queue_spd(vrr);
+-	i2c_end_block();
+-	i2c_begin_block();
+-	i2c_write_data(0x3033, depth, sizeof(depth));
+-	verde_queue_audio_infoframe();
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write_data(&p, 0x3058, avi, sizeof(avi));
++	verde_queue_spd(&p, vrr);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write_data(&p, 0x3033, depth, sizeof(depth));
++	verde_queue_audio_infoframe(&p);
+ 	if (vrr)
+-		queueVerdeVrr(min(drm_mode_vrefresh(mode), 255), false);
+-	i2c_write_data(0x3000, packets, sizeof(packets));
++		verde_queue_vrr(&p, min(drm_mode_vrefresh(mode), 255), false);
++	hdmi_prog_write_data(&p, 0x3000, packets, sizeof(packets));
+ 	if (vrr) {
+-		i2c_write(0x3261, 0x01);
+-		i2c_write(0x3262, 0x02);
+-	}
+-	i2c_end_block();
+-	i2c_cmd_2_1(0x300a, 0x01);
+-	i2c_waitclear(0x300c, 0xf3);
+-	i2c_waitclear(0x300d, 0xff);
+-	i2c_waitclear(0x300e, 0xff);
+-	i2c_waitclear(0x300f, 0xff);
+-	i2c_waitclear(0x3010, 0xff);
+-	i2c_waitclear(0x3011, 0xff);
+-	i2c_waitset(0x13, 0x80);
+-	i2c_cmd_2_1(0x13, 0x80);
+-	i2c_mask(0x105, 0x01, 0x03);
+-	i2c_delay(700);
+-	i2c_cmd_5_3(0x01);
+-	return i2c_exec();
++		hdmi_prog_write(&p, 0x3261, 0x01);
++		hdmi_prog_write(&p, 0x3262, 0x02);
++	}
++	hdmi_prog_end_block(&p);
++	hdmi_prog_write_2_1(&p, 0x300a, 0x01);
++	hdmi_prog_wait_clear(&p, 0x300c, 0xf3);
++	hdmi_prog_wait_clear(&p, 0x300d, 0xff);
++	hdmi_prog_wait_clear(&p, 0x300e, 0xff);
++	hdmi_prog_wait_clear(&p, 0x300f, 0xff);
++	hdmi_prog_wait_clear(&p, 0x3010, 0xff);
++	hdmi_prog_wait_clear(&p, 0x3011, 0xff);
++	hdmi_prog_wait_set(&p, 0x13, 0x80);
++	hdmi_prog_write_2_1(&p, 0x13, 0x80);
++	hdmi_prog_mask(&p, 0x105, 0x01, 0x03);
++	hdmi_prog_delay(&p, 700);
++	hdmi_prog_output(&p, 0x01);
++	return hdmi_send(&p);
+ }
+ 
+ /*
+@@ -2585,41 +2221,26 @@ static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, uns
+  * sequences are registered with the firmware, which runs them once the link is trained.
+  */
+ 
+-/* Turn the commands queued since i2c_init() into registered sequence @id. */
+-static int verde_register_sequence(u8 id)
+-{
+-	u8 seq[255];
+-	size_t len = i2c_ctx.msg_cur - i2c_ctx.msg_buf;
+-
+-	if (len > sizeof(seq))
+-		return -E2BIG;
+-	seq[0] = id;
+-	seq[1] = len;
+-	seq[2] = i2c_ctx.msg_hdr->count;
+-	seq[3] = 0;
+-	memcpy(seq + 4, i2c_ctx.msg_buf + 4, len - 4);
+-	i2c_ctx.msg_cur = i2c_ctx.msg_buf + sizeof(*i2c_ctx.msg_hdr);
+-	i2c_ctx.msg_hdr->count = 0;
+-	i2c_cmd_4_16(seq, len);
+-	return i2c_exec();
+-}
+-
+ /* Sequence 0x84: the HDMI side, run by the firmware after training. */
+ static int verde_frl_output_sequence(bool vrr)
+ {
+-	i2c_init(0);
+-	i2c_waitset(0x102, 0x01);
+-	i2c_cmd_2_1(0x13, 0x10);
+-	queueVerdeAudio();
+-	i2c_cmd_2_1(0x9200, vrr);
+-	i2c_cmd_2_1(0x109, 0x04);
+-	i2c_waitclear(0x108, 0x10);
+-	i2c_mask(0x108, 0x11, 0x17);
+-	i2c_waitset(0x13, 0x40);
+-	i2c_cmd_2_1(0x13, 0x40);
+-	i2c_cmd_3_5(0x4001, 0x03);
+-	i2c_cmd_2_1(0x11, 0x01);
+-	return verde_register_sequence(0x84);
++	struct hdmi_prog p;
++	int ret;
++
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_wait_set(&p, 0x102, 0x01);
++	hdmi_prog_write_2_1(&p, 0x13, 0x10);
++	verde_queue_audio(&p);
++	hdmi_prog_write_2_1(&p, 0x9200, vrr);
++	hdmi_prog_write_2_1(&p, 0x109, 0x04);
++	hdmi_prog_wait_clear(&p, 0x108, 0x10);
++	hdmi_prog_mask(&p, 0x108, 0x11, 0x17);
++	hdmi_prog_wait_set(&p, 0x13, 0x40);
++	hdmi_prog_write_2_1(&p, 0x13, 0x40);
++	hdmi_prog_op_3_5(&p, 0x4001, 0x03);
++	hdmi_prog_write_2_1(&p, 0x11, 0x01);
++	ret = hdmi_prog_to_sequence(&p, 0x84);
++	return ret ?: hdmi_send(&p);
+ }
+ 
+ /*
+@@ -2630,37 +2251,40 @@ static int verde_frl_output_sequence(bool vrr)
+  */
+ static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 range, bool vrr)
+ {
++	struct hdmi_prog p;
+ 	u8 avi[18], packets[10], depth[9];
+ 	bool rgb = format == PS5_HDMI_RGB;
++	int ret;
+ 
+ 	verde_avi(avi, vic, format, false, range);
+ 	verde_packets(packets, false, false, rgb && bpc > 8);
+ 	verde_depth(depth, bpc, format, true);
+ 
+-	i2c_init(0);
+-	i2c_begin_block();
+-	i2c_write_data(0x3058, avi, sizeof(avi));
+-	verde_queue_spd(vrr);
+-	i2c_end_block();
+-	i2c_begin_block();
+-	i2c_write_data(0x3033, depth, sizeof(depth));
+-	verde_queue_audio_infoframe();
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write_data(&p, 0x3058, avi, sizeof(avi));
++	verde_queue_spd(&p, vrr);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write_data(&p, 0x3033, depth, sizeof(depth));
++	verde_queue_audio_infoframe(&p);
+ 	if (vrr)
+-		queueVerdeVrr(0, true);
+-	i2c_write_data(0x3000, packets, sizeof(packets));
+-	i2c_end_block();
+-	i2c_cmd_2_1(0x300a, 0x01);
+-	i2c_waitset(0x13, 0x80);
+-	i2c_cmd_2_1(0x13, 0x80);
++		verde_queue_vrr(&p, 0, true);
++	hdmi_prog_write_data(&p, 0x3000, packets, sizeof(packets));
++	hdmi_prog_end_block(&p);
++	hdmi_prog_write_2_1(&p, 0x300a, 0x01);
++	hdmi_prog_wait_set(&p, 0x13, 0x80);
++	hdmi_prog_write_2_1(&p, 0x13, 0x80);
+ 	if (vrr) {
+-		i2c_cmd_2_1(0x3261, 0x01);
+-		i2c_cmd_2_1(0x3262, 0x02);
+-		i2c_cmd_2_1(0x300a, 0x01);
+-		i2c_waitset(0x13, 0x80);
+-		i2c_cmd_2_1(0x13, 0x80);
++		hdmi_prog_write_2_1(&p, 0x3261, 0x01);
++		hdmi_prog_write_2_1(&p, 0x3262, 0x02);
++		hdmi_prog_write_2_1(&p, 0x300a, 0x01);
++		hdmi_prog_wait_set(&p, 0x13, 0x80);
++		hdmi_prog_write_2_1(&p, 0x13, 0x80);
+ 	}
+-	i2c_mask(0x105, 0x01, 0x03);
+-	return verde_register_sequence(0x8a);
++	hdmi_prog_mask(&p, 0x105, 0x01, 0x03);
++	ret = hdmi_prog_to_sequence(&p, 0x8a);
++	return ret ?: hdmi_send(&p);
+ }
+ 
+ /*
+@@ -2672,6 +2296,7 @@ static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 ran
+  */
+ static int verde_frl_setup(const struct drm_display_mode *mode, unsigned int bpc, u8 format, bool vrr)
+ {
++	struct hdmi_prog p;
+ 	u8 vic = drm_match_cea_mode(mode), status = 0, avi[18];
+ 	unsigned int rgb = READ_ONCE(rgb_range);
+ 	u8 range = rgb <= 2 ? rgb : 0;	/* as FLAVA3: anything else is default */
+@@ -2695,10 +2320,10 @@ static int verde_frl_setup(const struct drm_display_mode *mode, unsigned int bpc
+ 	ret = configDpLinkTrainingVerde(vrr);
+ 	if (ret)
+ 		goto fail;
+-	i2c_init(0);
+-	i2c_mask(0x104, 0x02, 0x02);
+-	i2c_cmd_5_3(0x02);
+-	ret = i2c_exec();
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_mask(&p, 0x104, 0x02, 0x02);
++	hdmi_prog_output(&p, 0x02);
++	ret = hdmi_send(&p);
+ 	if (ret)
+ 		goto fail;
+ 
+@@ -2800,34 +2425,36 @@ static void setHdmiVideoConfigVerde(const struct drm_display_mode *mode, unsigne
+ 
+ static void setAudioConfigForVerde(int channels)
+ {
++	struct hdmi_prog p;
++
+ 	verde_channels = channels;
+-	i2c_init(2);
+-	i2c_waitclear(0x102, 0x80);
+-	i2c_cmd_2_1(0xf1, 0x01);
+-	i2c_waitset(0xf2, 0x01);
+-	i2c_waitset(0x16, 0x08);
+-	i2c_cmd_2_1(0x16, 0x08);
+-	i2c_begin_block();
+-	i2c_write(0x9800, 0x00);
+-	i2c_write(0x33b3, 0x1a);
+-	i2c_write(0x9831, 0x80);
+-	i2c_write_data(0x9810, (u8[]){0x00, 0x79, 0x00, 0x02, 0x0b, 0x00, 0x00}, 7);
+-	i2c_end_block();
+-	i2c_waitclear(0x9830, 0x80);
+-	i2c_cmd_2_1(0x9830, 0x80);
+-	i2c_waitclear(0x9830, 0x80);
+-	i2c_cmd_2_1(0x9830, 0x81);
+-	i2c_waitclear(0x9830, 0x80);
+-	i2c_waitclear(0x108, 0x10);
+-	i2c_mask(0x108, 0x10, 0x10);
+-	i2c_waitclear(0x108, 0x10);
+-	verde_queue_audio_infoframe();
+-	i2c_mask(0x3000, 0x40, 0xc0);
+-	i2c_mask(0x3005, 0x80, 0xc0);
+-	i2c_cmd_2_1(0x300a, 0x01);
+-	i2c_waitset(0x13, 0x80);
+-	i2c_cmd_2_1(0x13, 0x80);
+-	i2c_exec();
++	hdmi_prog_init(&p, 2);
++	hdmi_prog_wait_clear(&p, 0x102, 0x80);
++	hdmi_prog_write_2_1(&p, 0xf1, 0x01);
++	hdmi_prog_wait_set(&p, 0xf2, 0x01);
++	hdmi_prog_wait_set(&p, 0x16, 0x08);
++	hdmi_prog_write_2_1(&p, 0x16, 0x08);
++	hdmi_prog_begin_block(&p);
++	hdmi_prog_write(&p, 0x9800, 0x00);
++	hdmi_prog_write(&p, 0x33b3, 0x1a);
++	hdmi_prog_write(&p, 0x9831, 0x80);
++	hdmi_prog_write_data(&p, 0x9810, (u8[]){0x00, 0x79, 0x00, 0x02, 0x0b, 0x00, 0x00}, 7);
++	hdmi_prog_end_block(&p);
++	hdmi_prog_wait_clear(&p, 0x9830, 0x80);
++	hdmi_prog_write_2_1(&p, 0x9830, 0x80);
++	hdmi_prog_wait_clear(&p, 0x9830, 0x80);
++	hdmi_prog_write_2_1(&p, 0x9830, 0x81);
++	hdmi_prog_wait_clear(&p, 0x9830, 0x80);
++	hdmi_prog_wait_clear(&p, 0x108, 0x10);
++	hdmi_prog_mask(&p, 0x108, 0x10, 0x10);
++	hdmi_prog_wait_clear(&p, 0x108, 0x10);
++	verde_queue_audio_infoframe(&p);
++	hdmi_prog_mask(&p, 0x3000, 0x40, 0xc0);
++	hdmi_prog_mask(&p, 0x3005, 0x80, 0xc0);
++	hdmi_prog_write_2_1(&p, 0x300a, 0x01);
++	hdmi_prog_wait_set(&p, 0x13, 0x80);
++	hdmi_prog_write_2_1(&p, 0x13, 0x80);
++	hdmi_send(&p);
+ }
+ 
+ static void sceHdmiSetAudioConfigVerde(int channels)
+@@ -2888,6 +2515,8 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_hdr_config);
+ 
+ void ps5_hdmi_set_video_mute(int mute)
+ {
++	struct hdmi_prog p;
++
+ 	/* A modeset begins: the link a 4K120 check was started for is taken down, with or without a setup after it. */
+ 	if (mute == 1) {
+ 		cancel_delayed_work(&frl_check_work);
+@@ -2900,13 +2529,13 @@ void ps5_hdmi_set_video_mute(int mute)
+ 		return;
+ 	if (mute == 1 && hdmi_ic_type != HDMI_IC_TYPE_FLAVA3)
+ 		verde_frl_check_cancel();
+-	i2c_init(4);
++	hdmi_prog_init(&p, 4);
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+-		i2c_write(0x705f, (mute == 1) << 7);
++		hdmi_prog_write(&p, 0x705f, (mute == 1) << 7);
+ 	} else {
+-		i2c_mask(0x105, mute != 1, 0x03);
++		hdmi_prog_mask(&p, 0x105, mute != 1, 0x03);
+ 	}
+-	i2c_exec();
++	hdmi_send(&p);
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_video_mute);
+ 
+@@ -2926,17 +2555,14 @@ void ps5_hdmi_set_audio_config(int channels)
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_audio_config);
+ 
+-/*
+- * The count and allocation alone, for the running output, without the shared i2c_ctx: a mode set on
+- * another thread may be filling it.
+- */
++/* The count and allocation alone, for the running output. */
+ static int flava3_send_channels(void)
+ {
+ 	if (audio_channels >= 0)
+ 		return 0;
+-	return vrr_icc_mask(0x02, 0x70ae, stream_channels - 1, 0x07) ?:
+-	       vrr_icc_mask(0x02, 0x7267, hdmi_channel_allocation(stream_channels), 0xff) ?:
+-	       vrr_icc_write(0x02, 0x7204, (u8[]){ 0x10 }, 1);
++	return hdmi_mask_reg(0x02, 0x70ae, stream_channels - 1, 0x07) ?:
++	       hdmi_mask_reg(0x02, 0x7267, hdmi_channel_allocation(stream_channels), 0xff) ?:
++	       hdmi_write_reg(0x02, 0x7204, (u8[]){ 0x10 }, 1);
+ }
+ 
+ /* From the HDA driver when a stream is prepared. */
+@@ -2959,13 +2585,15 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_stream_channels);
+ 
+ void ps5_hdmi_set_audio_mute(int mute)
+ {
+-	i2c_init(4);
++	struct hdmi_prog p;
++
++	hdmi_prog_init(&p, 4);
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+-		i2c_mask(0x70a8, (mute == 1) << 2, 0x04);
++		hdmi_prog_mask(&p, 0x70a8, (mute == 1) << 2, 0x04);
+ 	} else {
+-		i2c_cmd_5_5(mute == 1);
++		hdmi_prog_audio_mute(&p, mute == 1);
+ 	}
+-	i2c_exec();
++	hdmi_send(&p);
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_audio_mute);
+ 
+@@ -2983,10 +2611,9 @@ static void flava3_hdcp_failed(void)
+ 	if (flava3_hdcp_mode() < 0 || !started || ms >= HDCP_ABORT_MS)
+ 		return;
+ 	ret = stopHdcpHw();
+-	/* not through the shared i2c_ctx: a mode set on another thread may be filling it */
+ 	if (!follow)
+-		video = vrr_icc_write(0x04, 0x705f, (u8[]){ 0x00 }, 1);
+-	audio = vrr_icc_mask(0x04, 0x70a8, 0x00, 0x04);
++		video = hdmi_write_reg(0x04, 0x705f, (u8[]){ 0x00 }, 1);
++	audio = hdmi_mask_reg(0x04, FLAVA3_REG_AUDIO_MUTE, 0x00, 0x04);
+ 	/* each step's result: a console reported this recovery and stayed black (#97) */
+ 	pr_info("flava3: event 0x04 %lld ms after the output start: HDCP stop %d, picture unmute %s%d, sound unmute %d\n",
+ 		ms, ret, follow ? "left to the VRR block, " : "", video, audio);
+@@ -2994,11 +2621,14 @@ static void flava3_hdcp_failed(void)
+ 
+ void ps5_hdmi_output_mode(void)
+ {
+-	i2c_init(4);
+-	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+-		i2c_write(0x7005, 0x80);
+-	}
+-	i2c_exec();
++	struct hdmi_prog p;
++
++	/* VERDE takes nothing here */
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3)
++		return;
++	hdmi_prog_init(&p, 4);
++	hdmi_prog_write(&p, FLAVA3_REG_HOTPLUG_ACK, 0x80);
++	hdmi_send(&p);
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_output_mode);
+ 
+@@ -3011,12 +2641,9 @@ int ps5_hdmi_get_configuration(void)
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_GENERAL, ICC_CMD_GENERAL_HDMI_CONFIG_GET, 1);
+ 	msg->data[0] = 0x10;
+ 
+-	ret = ps5_icc_exchange(READ_ONCE(hdmi_icc), buf);
+-	if (ret)
+-		return ret;
+-
+-	ret = icc_reply_check(msg, 8);
+-	if (ret)
++	/* A refusal is logged; the reply is used all the same, as it always was. */
++	ret = ps5_icc_request(READ_ONCE(hdmi_icc), buf, 6);
++	if (ret && ret != -EREMOTEIO)
+ 		return ret;
+ 
+ 	hdmi_ic_type = (msg->data[0x3] == 1) | 2;
