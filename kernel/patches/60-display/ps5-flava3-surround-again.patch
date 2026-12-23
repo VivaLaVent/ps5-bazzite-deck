@@ -5,7 +5,7 @@ Subject: [PATCH] hdmi: FLAVA3: surround after a mode change made in stereo
 
 After a mode change while stereo plays, a switch to 7.1 is only heard on
 front left and right, until the next mode change (fitamix, original PS5,
-LG C1 and SP11RA). The mode change sets the chip up for the two channels
+LG OLED and soundbar). The mode change sets the chip up for the two channels
 of the stream, and the switch then only changes the count and the channel
 allocation. A chip set up for eight channels follows both ways.
 
@@ -18,7 +18,7 @@ count anyway.
 Not tried on a console.
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 763202898..ad8ca922a 100755
+index 763202898..f4198b2c4 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -902,6 +902,7 @@ static int hdmi_reg_read(u16 reg, u8 *val)
@@ -42,8 +42,8 @@ index 763202898..ad8ca922a 100755
  	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || audio_channels >= 0)
  		return;
 +	/*
-+	 * Set up for two channels, the chip plays no more than those: the whole setup again. Only with
-+	 * a running output, its waits would hang the console; else the next video setup does it.
++	 * Set up for two channels, the chip plays no more than those: the whole setup again. Only
++	 * with a running output, its waits would hang the console; else the next video setup does it.
 +	 */
 +	if (channels > 2 && flava3_stereo_setup && READ_ONCE(flava3_started)) {
 +		sceHdmiSetAudioConfigFlava3(channels);
