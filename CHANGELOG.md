@@ -2,6 +2,11 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.21] – unreleased
+Pre-release on top of v3.5.20.
+- `50-ps5-system-drive.rules` (benzerboy): "Take Ownership" on the drive Linux runs from is refused (polkit, `org.freedesktop.udisks2.filesystem-take-ownership`). udisks gives the first mount point it finds for that partition to the user, files included, so `/etc` could end up owned by UID 1000 with mode 0700, and `sudo` and every password window stopped working. Other drives can still be taken over
+- Checked here: inside the published stable image (polkit 127, udisks 2.12.0) the call breaks `sudo` as on benzerboy's console without the rule, is refused with it, and still works on a second drive. Not run on a console, and not confirmed that this is what happened on his
+
 ## [v3.5.20] – 2026-12-23
 Pre-release on top of v3.5.19.
 - `70-connectivity/ps5-mediatek-page-scan.patch` (#265): the permanent page scan of v3.5.17 (#246) is off on the MediaTek module of the Slim (`0e8d:3603`). GameOS's idle values listen for 209 ms at a stretch there, and without its slower ones for a connected controller that controller stopped answering within seconds (`HIDP GET_REPORT request timed out`). stem_97: `btusb.ps5_page_scan=0` cured it on v3.5.19. The Marvell module of the original PS5 is unchanged
