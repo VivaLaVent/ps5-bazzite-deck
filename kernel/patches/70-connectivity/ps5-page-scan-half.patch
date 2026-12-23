@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:26:11 +0100
+Subject: [PATCH] Bluetooth: btusb: PS5: leave time for searches and LE devices
+
+On v3.5.19 a search in Bluetooth settings finds no device and a Logitech MX
+mouse no longer connects; both work on v3.4.5 (niftyas). benzerboy's search
+stays empty too, his version is not known. Which consoles they have is not
+known yet either.
+
+GameOS's page scan on the Marvell module is 21.25 ms every 42.5 ms,
+interlaced. An interlaced scan takes two windows back to back, so that is all
+of the time. Inquiry, LE scans and pages of the host's own have to share the
+radio with it. The measurements behind it were made with one paired
+controller; searching was never tried.
+
+Double the interval: 42.5 ms of listening, 42.5 ms free. Both windows stay, so
+one stretch still covers both page trains twice. A press pages for about 8 s,
+which leaves 4 s of listening against 0.07 s with the default page scan and
+1.1 s with FastConnectable (16 of 21 presses).
+
+Not tried on a console.
+
+diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
+index 43f007b6f..56beb5ee9 100644
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
+@@ -75,13 +75,15 @@ static bool btusb_is_ps5_mt7921(struct usb_device *udev)
+ }
+ 
+ /*
+- * Always listen for a paired controller, as GameOS does. A press of the PS
++ * Listen for a paired controller often, as GameOS does. A press of the PS
+  * button pages for about 8 s; with the default page scan (11.25 ms every
+  * 1.28 s) whole presses go unheard. Set here and not in BlueZ's main.conf:
+  * BlueZ powers the adapter on before it loads its page scan settings, so they
+  * miss the first power on. Only on the Marvell module: GameOS's values for the
+  * MediaTek ones listen for 209 ms at a stretch, which starves a connected
+- * controller. Call before hci_register_dev().
++ * controller. An interlaced scan takes two windows, so GameOS's interval leaves
++ * no time for anything else; twice that interval leaves half of it to searches
++ * and LE devices. Call before hci_register_dev().
+  */
+ static void btusb_ps5_set_page_scan(struct hci_dev *hdev,
+ 				    struct usb_device *udev)
+@@ -93,7 +95,7 @@ static void btusb_ps5_set_page_scan(struct hci_dev *hdev,
+ 	    pid != PS5_BT_USB_DEVICE_IW620)
+ 		return;
+ 
+-	hdev->def_page_scan_int = PS5_BT_PSCAN_IDLE_INTERVAL;
++	hdev->def_page_scan_int = 2 * PS5_BT_PSCAN_IDLE_INTERVAL;
+ 	hdev->def_page_scan_window = PS5_BT_PSCAN_IDLE_WINDOW;
+ 	hdev->def_page_scan_type = PAGE_SCAN_TYPE_INTERLACED;
+ }
+@@ -5307,7 +5309,7 @@ MODULE_PARM_DESC(enable_autosuspend, "Enable USB autosuspend by default");
+ module_param(ps5_tx_ep, int, 0644);
+ MODULE_PARM_DESC(ps5_tx_ep, "PS5 MediaTek BT: bulk OUT endpoint for ACL (0 = default)");
+ module_param(ps5_page_scan, bool, 0444);
+-MODULE_PARM_DESC(ps5_page_scan, "PS5: always listen for a controller, as GameOS does, on the Marvell module (default: Y)");
++MODULE_PARM_DESC(ps5_page_scan, "PS5: listen for a controller half of the time instead of 1%, on the Marvell module (default: Y)");
+ 
+ module_param(reset, bool, 0644);
+ MODULE_PARM_DESC(reset, "Send HCI reset command on initialization");

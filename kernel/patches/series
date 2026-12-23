@@ -121,3 +121,4 @@
 70-connectivity/ps5-mediatek-page-scan.patch            # Slim: no permanent page scan on the MediaTek Bluetooth module, it starves a connected controller (#265)
 60-display/ps5-hdmi-commands.patch                      # HDMI programs built per caller instead of in one shared buffer, every EMC answer checked and refusals logged, no empty VERDE program (WP-HDMI-CORE stage 1)
 60-display/ps5-hdmi-config-reply.patch                  # a short HDMI configuration reply is logged and used, so a Slim or Pro cannot lose its picture over it
+70-connectivity/ps5-page-scan-half.patch              # original PS5: listen for a controller half of the time, not all of it, so searches and LE devices get a turn
