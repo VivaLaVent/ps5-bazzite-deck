@@ -4,11 +4,12 @@ Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/
 
 ## [v3.5.20] – unreleased
 Pre-release on top of v3.5.19.
+- `70-connectivity/ps5-mediatek-page-scan.patch` (#265): the permanent page scan of v3.5.17 (#246) is off on the MediaTek module of the Slim (`0e8d:3603`). GameOS's idle values listen for 209 ms at a stretch there, and without its slower ones for a connected controller that controller stopped answering within seconds (`HIDP GET_REPORT request timed out`). stem_97: `btusb.ps5_page_scan=0` cured it on v3.5.19. The Marvell module of the original PS5 is unchanged
 - KDE no longer connects Bluetooth devices by itself after a wake and at login (`/etc/xdg/bluedevilglobalrc`, dirtymisfit): its connection crossed the controller's own, which BlueZ then refused (`Refusing input device connect: Operation already in progress`), and the controller stayed connected without sending anything
 - `ps5-bt-wake`: a DualSense that is connected after a wake but sends no reports is disconnected, so the next press of PS brings it back
 - `60-display/ps5-flava3-surround.patch` (#132): on FLAVA3, 5.1 and 7.1 LPCM work without `hdmi.audio_channels`. The HDA driver passes on the channel count of the stream it prepares, and the chip's count and allocation follow. `hdmi.audio_channels` is -1 by default; 2 to 8 still fix the count. VERDE stays at two channels unless the option is set
 - `60-display/ps5-verde-freesync.patch`: `hdmi.verde_freesync=1` (default off) offers VRR on VERDE to displays that have a FreeSync range but no HDMI VRR, with AMD's FreeSync packet in the SPD InfoFrame (mihirishere6, LG HDR 4K)
-- Checked here: all 116 patches apply on 7.3.9 (`d88db0afb`), the objects they touch build with W=1 and no warnings. Not run on a console
+- Checked here: all 117 patches apply on 7.3.9 (`d88db0afb`), the objects they touch build with W=1 and no warnings. The build has not run on a console; the MediaTek change and the KDE setting have been tried on v3.5.19 as an option and as a file (stem_97, dirtymisfit)
 
 ## [v3.5.19] – 2026-12-22
 Pre-release on top of v3.5.18. Reuses v3.5.10's loader. #255, #257, #258.

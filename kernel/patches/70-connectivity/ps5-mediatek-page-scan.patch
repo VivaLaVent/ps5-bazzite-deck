@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:11:37 +0100
+Subject: [PATCH] Bluetooth: btusb: PS5: no permanent page scan on the MediaTek
+ modules
+
+On a Slim (0e8d:3603) the controller connects and stops answering within
+seconds: "HIDP GET_REPORT request timed out", with the light still on.
+btusb.ps5_page_scan=0 brings it back (stem_97, v3.5.19).
+
+GameOS's idle values for this module listen for 209 ms at a stretch, twice per
+417.5 ms, so nearly always. GameOS changes to slower ones once a controller is
+connected and this driver does not, so a connected controller hardly gets any
+air time. The Marvell module's values are 21.25 ms per 42.5 ms and work with
+controllers connected.
+
+Leave the MediaTek modules at the kernel's default, as up to v3.5.16. The Pro's
+had that already. The Marvell module is unchanged.
+
+diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
+index 26853dd3d..43f007b6f 100644
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
+@@ -79,8 +79,9 @@ static bool btusb_is_ps5_mt7921(struct usb_device *udev)
+  * button pages for about 8 s; with the default page scan (11.25 ms every
+  * 1.28 s) whole presses go unheard. Set here and not in BlueZ's main.conf:
+  * BlueZ powers the adapter on before it loads its page scan settings, so they
+- * miss the first power on. Not on the Pro's module, where this has not been
+- * tried. Call before hci_register_dev().
++ * miss the first power on. Only on the Marvell module: GameOS's values for the
++ * MediaTek ones listen for 209 ms at a stretch, which starves a connected
++ * controller. Call before hci_register_dev().
+  */
+ static void btusb_ps5_set_page_scan(struct hci_dev *hdev,
+ 				    struct usb_device *udev)
+@@ -88,18 +89,12 @@ static void btusb_ps5_set_page_scan(struct hci_dev *hdev,
+ 	u16 vid = le16_to_cpu(udev->descriptor.idVendor);
+ 	u16 pid = le16_to_cpu(udev->descriptor.idProduct);
+ 
+-	if (!ps5_page_scan)
++	if (!ps5_page_scan || vid != PS5_BT_USB_VENDOR_MARVELL ||
++	    pid != PS5_BT_USB_DEVICE_IW620)
+ 		return;
+ 
+-	if (vid == PS5_BT_USB_VENDOR_MARVELL && pid == PS5_BT_USB_DEVICE_IW620) {
+-		hdev->def_page_scan_int = PS5_BT_PSCAN_IDLE_INTERVAL;
+-		hdev->def_page_scan_window = PS5_BT_PSCAN_IDLE_WINDOW;
+-	} else if (btusb_is_ps5_mt7921(udev)) {
+-		hdev->def_page_scan_int = PS5_BT_MTK_PSCAN_IDLE_INTERVAL;
+-		hdev->def_page_scan_window = PS5_BT_MTK_PSCAN_IDLE_WINDOW;
+-	} else {
+-		return;
+-	}
++	hdev->def_page_scan_int = PS5_BT_PSCAN_IDLE_INTERVAL;
++	hdev->def_page_scan_window = PS5_BT_PSCAN_IDLE_WINDOW;
+ 	hdev->def_page_scan_type = PAGE_SCAN_TYPE_INTERLACED;
+ }
+ 
+@@ -5312,7 +5307,7 @@ MODULE_PARM_DESC(enable_autosuspend, "Enable USB autosuspend by default");
+ module_param(ps5_tx_ep, int, 0644);
+ MODULE_PARM_DESC(ps5_tx_ep, "PS5 MediaTek BT: bulk OUT endpoint for ACL (0 = default)");
+ module_param(ps5_page_scan, bool, 0444);
+-MODULE_PARM_DESC(ps5_page_scan, "PS5: always listen for a controller, as GameOS does (default: Y)");
++MODULE_PARM_DESC(ps5_page_scan, "PS5: always listen for a controller, as GameOS does, on the Marvell module (default: Y)");
+ 
+ module_param(reset, bool, 0644);
+ MODULE_PARM_DESC(reset, "Send HCI reset command on initialization");
