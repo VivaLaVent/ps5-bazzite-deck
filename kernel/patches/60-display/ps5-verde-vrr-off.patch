@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:07:52 +0100
+Subject: [PATCH] hdmi: VERDE: VRR off by default
+
+Switching VRR on gives no signal on VERDE: every time on a Slim with a TCL
+C61B, HDMI VRR and 48-120 Hz (zero_f23), and with hdmi.verde_freesync=1 the
+picture was gone on another with an LG HDR 4K (mihirishere6). Nobody has
+reported it working. The official driver has the same setup and leaves it
+off.
+
+With it off VRR is not offered, so Steam's switch can't take the picture
+away. hdmi.verde_vrr=1 brings it back for tests, and hdmi.verde_freesync
+now needs that as well.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 55c932f3f..763202898 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -796,13 +796,13 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_frl_fallback);
+  * set up again at fixed refresh once, and VRR stays off for that display until its EDID changes.
+  * Off by default: nothing below runs and every bridge write is the one made without it.
+  */
+-static bool verde_vrr = true;
++static bool verde_vrr;
+ module_param(verde_vrr, bool, 0444);
+-MODULE_PARM_DESC(verde_vrr, "VERDE: HDMI VRR for sinks with HDMI VRR and a FreeSync range (default on)");
++MODULE_PARM_DESC(verde_vrr, "VERDE: HDMI VRR for sinks with HDMI VRR and a FreeSync range (test, default off)");
+ static bool sink_hf_vrr;			/* the sink's EDID has HDMI VRR (edid_hf_vrr()) */
+ static bool verde_freesync;
+ module_param(verde_freesync, bool, 0444);
+-MODULE_PARM_DESC(verde_freesync, "VERDE: VRR for sinks with a FreeSync range but no HDMI VRR (test, default off)");
++MODULE_PARM_DESC(verde_freesync, "VERDE: with verde_vrr, VRR also for sinks with a FreeSync range but no HDMI VRR (test, default off)");
+ /* amdgpu's last ps5_hdmi_set_vrr_mode(), VERDE with verde_vrr */
+ static bool verde_vrr_want;
+ static bool verde_vrr_bad;			/* a VRR setup failed ... */
