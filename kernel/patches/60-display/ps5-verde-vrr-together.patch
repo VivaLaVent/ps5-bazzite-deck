@@ -20,17 +20,18 @@ HDR 4K stayed black with the latter on a Slim (mihirishere6, v3.5.20);
 whether this is why is not known. Not tried on a console.
 
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
-index eb4d33346..b191e7526 100644
+index eb4d33346..4a68b85b5 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
-@@ -142,12 +142,11 @@ void amdgpu_dm_get_freesync_config_for_crtc(
+@@ -142,12 +142,12 @@ void amdgpu_dm_get_freesync_config_for_crtc(
  	if (new_crtc_state->vrr_supported) {
  #ifdef CONFIG_X86_PS5
  		/*
 -		 * the HDMI chip: ignore the MSA (DRR) only while VRR is on; the DPCD bit stays clear. VERDE with
 -		 * hdmi.verde_vrr follows the official policy: whenever VRR is supported on the mode.
-+		 * the HDMI chip: ignore the MSA (DRR) only while VRR is on, as the chip is set up for VRR
-+		 * only then. The DPCD bit follows on VERDE and stays clear on FLAVA3.
++		 * the HDMI chip: ignore the MSA (DRR) only while VRR is on, as the chip is
++		 * set up for VRR only then. The DPCD bit follows on VERDE and stays clear on
++		 * FLAVA3.
  		 */
  		new_crtc_state->stream->ignore_msa_timing_param =
 -			ps5_dm_is_hdmi_bridge(aconnector) && !ps5_hdmi_verde_vrr() ?
@@ -39,7 +40,7 @@ index eb4d33346..b191e7526 100644
  #else
  		new_crtc_state->stream->ignore_msa_timing_param = true;
  #endif
-@@ -312,9 +311,7 @@ void amdgpu_dm_update_freesync_state_on_stream(
+@@ -312,9 +312,7 @@ void amdgpu_dm_update_freesync_state_on_stream(
  	/* the HDMI chip gets the timing packet instead of the FreeSync one, and only while VRR is on */
  	if (ps5_bridge) {
  		vrr_infopacket.valid = false;
