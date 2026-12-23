@@ -9,23 +9,43 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - name: Look for the adopt switch and who may take ownership
+      - name: Take ownership inside the real image
         run: |
+          set +e
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
-          sudo podman pull -q ghcr.io/vivalavent/ps5-bazzite-bootc:stable
-          cat > /tmp/look.sh <<'S'
-          sed -n 60,100p /usr/share/gamescope-session-plus/sessions.d/steam
-          cd /usr/share/polkit-1/rules.d; for f in 10-gamescope-session.rules 11-fedora-kde-policy.rules 20-privileged-ruser.rules empower.rules bazzite-autologin.rules; do echo "--- $f"; cat $f; done
-          rpm -qf 20-privileged-ruser.rules empower.rules /usr/share/gamescope-session-plus/sessions.d/steam
-          for f in /usr/bin/steamos-polkit-helpers/*; do echo "--- $f"; head -c 1500 $f; done
-          grep -rln "steamos-polkit-helpers\|allow_active>yes" /usr/share/polkit-1/actions | head -40
+          I=ghcr.io/vivalavent/ps5-bazzite-bootc:stable; sudo podman pull -q $I
+          truncate -s 300M /tmp/d.img; printf 'label: gpt\n,200M\n,50M\n' | sfdisk -q /tmp/d.img
+          L=$(sudo losetup -fP --show /tmp/d.img); B=$(basename $L); sudo mkfs.ext4 -q ${L}p1; sudo mkfs.ext4 -q ${L}p2; sudo udevadm settle
+          mkdir /tmp/t; cat > /tmp/t/50-ps5-system-drive.rules <<'R'
+          polkit.addRule(function(action, subject) {
+              if (action.id == "org.freedesktop.udisks2.filesystem-take-ownership" &&
+                  polkit.spawn(["/usr/bin/findmnt", "-nvo", "SOURCE", "/sysroot"]).trim() == action.lookup("device"))
+                  return polkit.Result.NO;
+          });
+          R
+          cat > /tmp/t/90-allow.rules <<'R'
+          polkit.addRule(function(action, subject) {
+              if (action.id == "org.freedesktop.udisks2.filesystem-take-ownership") return polkit.Result.YES;
+          });
+          R
+          cat > /tmp/t/run.sh <<'S'
+          B=$1
+          id 1000 >/dev/null 2>&1 || useradd -u 1000 -G wheel ps5
+          mkdir -p /sysroot /var/games; mount /dev/${B}p1 /sysroot; mkdir -p /sysroot/deploy/etc /sysroot/deploy/var; cp -a /etc/. /sysroot/deploy/etc/
+          mount --bind /sysroot/deploy/etc /etc; mount /dev/${B}p2 /var/games; touch /var/games/g
+          cp /t/90-allow.rules /etc/polkit-1/rules.d/
+          systemctl unmask polkit udisks2 2>/dev/null; systemctl restart polkit udisks2; sleep 3; systemctl is-active polkit udisks2
+          rpm -q polkit udisks2; grep "${B}p" /proc/self/mountinfo
+          show() { stat -c '%A %u:%g %n' /etc /etc/sudoers /etc/fstab /etc/passwd /sysroot /var/games /var/games/g; }
+          call() { runuser -u ps5 -- busctl call org.freedesktop.UDisks2 /org/freedesktop/UDisks2/block_devices/$1 org.freedesktop.UDisks2.Filesystem TakeOwnership 'a{sv}' 1 recursive b true; echo "rc=$?"; }
+          echo "=== before"; show
+          cp /t/50-ps5-system-drive.rules /usr/share/polkit-1/rules.d/; systemctl restart polkit; sleep 1
+          echo "=== with the rule: system drive"; call ${B}p1; show
+          echo "=== with the rule: other drive"; call ${B}p2; show
+          rm /usr/share/polkit-1/rules.d/50-ps5-system-drive.rules; systemctl restart polkit; sleep 1
+          echo "=== without the rule: system drive"; call ${B}p1; show
+          echo "=== sudo afterwards"; runuser -u ps5 -- sudo -n true
+          journalctl -b --no-pager -u polkit -u udisks2 | tail -25 | cut -c1-220
           S
-          sudo podman run --rm -v /tmp/look.sh:/look.sh:ro ghcr.io/vivalavent/ps5-bazzite-bootc:stable bash /look.sh
-      - name: Strings around adopting in the Steam client
-        run: |
-          mkdir -p /tmp/steam && cd /tmp/steam
-          c=steam_client_steamdeck_stable_ubuntu12; curl -fsS "https://client-update.steamstatic.com/$c" -o $c
-          set +e; for f in $(grep -oE '"bins[a-z_0-9]*\.zip\.[0-9a-f]+"' $c | tr -d '"' | sort -u); do
-            curl -fsS "https://client-update.steamstatic.com/$f" -o f.zip || continue; rm -rf x; mkdir x; unzip -q -o f.zip -d x 2>/dev/null
-            for b in $(grep -rlaE "STEAM_ALLOW_DRIVE_ADOPT" x); do echo "== $b"; strings -n 5 $b | grep -n -B12 -A12 -E "STEAM_ALLOW_DRIVE_ADOPT|ThreadedAdopt|drive adopt" | cut -c1-160; strings -n 5 $b | grep -iE "pkexec|steamos-format|polkit-helpers|TakeOwnership|take-ownership" | sort -u | head; done
-          done
+          sudo podman run -d --name t --privileged --systemd=always -v /dev:/dev -v /run/udev:/run/udev -v /tmp/t:/t:ro $I /sbin/init
+          sleep 45; sudo podman exec t bash /t/run.sh $B
