@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.21] – unreleased
+## [v3.5.21] – 2026-12-23
 Pre-release on top of v3.5.20.
 - Black screen with a cursor instead of Game Mode, since v3.5.3 (mugtaba0786, original PS5 on 10.01): SDDM read none of its settings, so there was no automatic login, and the login screen it fell back to needs `weston`, which isn't in the image. SDDM reads them only when one of the files is dated after 1970-01-01 00:00:00. The drop-in for `bazzite-autologin.service` dates its two files and the folder to exactly that second, and Bazzite's script does the same to every file that is newer than the clock: on a console whose clock starts before the image's build date, that is all of them. The drop-in now uses one second later
 - Checked for that: with SDDM 0.21.0 of the published image under strace, no settings file is read with every date at 0 and all six are with ours at 1. The same date on `/etc/sddm.conf` by hand brought Game Mode back on his console, also after a restart. Linux has no hardware clock there (`hwclock` finds none), so every start begins with an old date; why the clock driver doesn't register is still open, it does on jerkiz's 10.01 (#111)
