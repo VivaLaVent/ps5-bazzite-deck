@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:36:46 +0100
+Subject: [PATCH] hdmi: use a short HDMI configuration reply, as before
+
+The configuration names the HDMI chip. Since the replies are checked, one that
+is shorter than its six data bytes is an error, the chip type stays unset, and
+a console with FLAVA3 is set up as VERDE: no picture. Only an original PS5 has
+been tried with the check; the length on a Slim or Pro is not known.
+
+Log a short reply and use it, as for a refused one.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index a505a2534..55c932f3f 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -2641,10 +2641,15 @@ int ps5_hdmi_get_configuration(void)
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_GENERAL, ICC_CMD_GENERAL_HDMI_CONFIG_GET, 1);
+ 	msg->data[0] = 0x10;
+ 
+-	/* A refusal is logged; the reply is used all the same, as it always was. */
+-	ret = ps5_icc_request(READ_ONCE(hdmi_icc), buf, 6);
++	/*
++	 * A refused or short reply is logged and used all the same, as it always was: without the
++	 * chip type there is no picture.
++	 */
++	ret = ps5_icc_request(READ_ONCE(hdmi_icc), buf, 0);
+ 	if (ret && ret != -EREMOTEIO)
+ 		return ret;
++	if (icc_reply_check(msg, ICC_RESULT_SIZE + 6))
++		pr_warn("HDMI configuration: short reply of %u bytes\n", msg->length);
+ 
+ 	hdmi_ic_type = (msg->data[0x3] == 1) | 2;
+ 	tmds_polarity = msg->data[0x4] == 1;
