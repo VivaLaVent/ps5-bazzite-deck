@@ -4,40 +4,45 @@ on:
     branches: [disk-image-check]
 permissions:
   contents: read
-  packages: read
 jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - name: Look for what changes owners
+      - name: Reproduce take ownership on a drive mounted like ours
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
-          sudo podman pull -q ghcr.io/vivalavent/ps5-bazzite-bootc:stable
-          cat > /tmp/look.sh <<'S'
-          P=/usr/share/polkit-1/actions/org.freedesktop.UDisks2.policy
-          python3 - <<'PY'
-          import xml.etree.ElementTree as E
-          for a in E.parse("/usr/share/polkit-1/actions/org.freedesktop.UDisks2.policy").getroot().iter("action"):
-              if "ownership" in a.get("id") or "modify" in a.get("id") or "filesystem-mount" in a.get("id"):
-                  print("POLICY", a.get("id"), {c.tag: c.text for c in a.find("defaults")})
-          PY
-          echo "=== NEWS"; head -120 /usr/share/doc/udisks2/NEWS; grep -n -i "ownership" /usr/share/doc/udisks2/NEWS
-          echo "=== format-device"; cat /usr/libexec/hwsupport/format-device.sh; cat /usr/libexec/hwsupport/block-device-event.sh
-          echo "=== users of kpmcore"; rpm -q --whatrequires 'libkpmcore.so.13()(64bit)' kpmcore; grep -rla "libkpmcore" /usr/bin /usr/lib64/qt6 /usr/libexec 2>/dev/null
-          echo "=== steamos-manager strings"; for b in $(rpm -ql steamos-manager-powerstation | grep -E "bin/|libexec|/lib/"); do [ -f $b ] && grep -aoiE "[a-z_./]*(chown|udisks|adopt)[a-z_./]*" $b | sort -u | head -40; done
-          echo "=== steam bootstrap"; rpm -ql steam | grep -iE "bootstrap|tar"
-          S
-          sudo podman run --rm -v /tmp/look.sh:/look.sh:ro ghcr.io/vivalavent/ps5-bazzite-bootc:stable bash /look.sh
-      - name: Look in the Steam client
-        run: |
-          mkdir -p /tmp/steam && cd /tmp/steam
-          for c in steam_client_steamdeck_stable_ubuntu12 steam_client_ubuntu12; do
-            curl -fsS "https://client-update.steamstatic.com/$c" -o $c || { echo "no $c"; continue; }
-            echo "== $c $(grep -m1 -i version $c)"
-            for f in $(grep -oE '"(bins|steamui|public)[a-z_0-9]*\.zip\.[0-9a-f]+"' $c | tr -d '"' | sort -u); do
-              curl -fsS "https://client-update.steamstatic.com/$f" -o f.zip || { echo "no $f"; continue; }
-              rm -rf x; mkdir x; unzip -q -o f.zip -d x 2>/dev/null
-              echo "-- $f"; grep -rlaiE "TakeOwnership" x | head; grep -rlaE "org.freedesktop.UDisks2" x | head
-              for b in $(grep -rlaE "TakeOwnership|org.freedesktop.UDisks2" x | head -5); do strings -n 6 $b | grep -iE "TakeOwnership|UDisks2|adopt|format-device|steamos-format|chown" | sort -u | head -60; done
-            done
-          done
+          sudo apt-get install -y -qq udisks2 polkitd >/dev/null 2>&1; dpkg -l udisks2 polkitd | tail -2
+          sudo systemctl start polkit udisks2
+          truncate -s 300M /tmp/d.img; sfdisk -q /tmp/d.img <<< $'label: gpt\n,200M,4f68bce3-e8cd-4db1-96e7-fbcaf984b709\n,50M,0fc63daf-8483-4772-8e79-3d69d8477de4'
+          L=$(sudo losetup -fP --show /tmp/d.img); B=$(basename $L)
+          sudo mkfs.ext4 -q -L root ${L}p1; sudo mkfs.ext4 -q -L games ${L}p2
+          sudo mkdir -p /r/sysroot /r/etc /r/var /r/games
+          sudo mount ${L}p1 /r/sysroot; sudo mkdir -p /r/sysroot/deploy/etc/sub /r/sysroot/deploy/var; sudo touch /r/sysroot/deploy/etc/{passwd,sudoers,sub/x} /r/sysroot/deploy/var/v
+          sudo mount --bind /r/sysroot/deploy/etc /r/etc; sudo mount --bind /r/sysroot/deploy/var /r/var; sudo umount /r/sysroot; sudo mount ${L}p1 /r/sysroot
+          sudo mount ${L}p2 /r/games; sudo touch /r/games/g
+          sudo udevadm trigger; sudo udevadm settle; sleep 2
+          grep "${B}p" /proc/self/mountinfo
+          show() { sudo find /r/etc /r/var /r/sysroot /r/games -maxdepth 2 -printf '%M %U:%G %p\n' | grep -v lost; }
+          call() { busctl call org.freedesktop.UDisks2 /org/freedesktop/UDisks2/block_devices/$1 org.freedesktop.UDisks2.Filesystem TakeOwnership 'a{sv}' 2 recursive b true auth.no_user_interaction b true; echo "rc=$?"; }
+          sudo mkdir -p /etc/polkit-1/rules.d
+          sudo tee /etc/polkit-1/rules.d/90-allow.rules >/dev/null <<'R'
+          polkit.addRule(function(action, subject) {
+              if (action.id == "org.freedesktop.udisks2.filesystem-take-ownership") {
+                  polkit.log("details device=" + action.lookup("device") + " type=" + action.lookup("partition.type") + " label=" + action.lookup("id.label"));
+                  return polkit.Result.YES;
+              }
+          });
+          R
+          sudo systemctl restart polkit; sleep 1
+          echo "=== before"; show
+          echo "=== with the rule: root partition"
+          sudo tee /etc/polkit-1/rules.d/10-ps5.rules >/dev/null <<'R'
+          polkit.addRule(function(action, subject) {
+              if (action.id == "org.freedesktop.udisks2.filesystem-take-ownership" &&
+                  action.lookup("partition.type") == "4f68bce3-e8cd-4db1-96e7-fbcaf984b709")
+                  return polkit.Result.NO;
+          });
+          R
+          sudo systemctl restart polkit; sleep 1; call ${B}p1 || true; show
+          echo "=== with the rule: another drive"; call ${B}p2 || true; show
+          echo "=== without the rule: root partition"; sudo rm /etc/polkit-1/rules.d/10-ps5.rules; sudo systemctl restart polkit; sleep 1; call ${B}p1 || true; show
+          echo "=== journal"; sudo journalctl -b --no-pager | grep -iE "ownership|udisksd|details device" | tail -20
