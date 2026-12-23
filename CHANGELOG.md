@@ -4,6 +4,8 @@ Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/
 
 ## [v3.5.21] – unreleased
 Pre-release on top of v3.5.20.
+- `60-display/ps5-verde-vrr-off.patch`: `hdmi.verde_vrr` is off by default again, as in the official driver. Switching VRR on gave no signal on a Slim with a TCL C61B (zero_f23), and with `hdmi.verde_freesync=1` a black screen on an LG HDR 4K (mihirishere6). `hdmi.verde_vrr=1` for tests; `hdmi.verde_freesync=1` needs it too
+- `60-display/ps5-verde-vrr-packet.patch`: with `hdmi.verde_vrr=1`, the HDMI VRR packet of 2160p60 and 1080p no longer carries 1440p's front porch and a base refresh rate; those fields are for modes without a VIC. The official driver sends them too. Whether this brings the picture back is not known
 - `50-ps5-system-drive.rules` (benzerboy): "Take Ownership" on the drive Linux runs from is refused (polkit, `org.freedesktop.udisks2.filesystem-take-ownership`). udisks gives the first mount point it finds for that partition to the user, files included, so `/etc` could end up owned by UID 1000 with mode 0700, and `sudo` and every password window stopped working. Other drives can still be taken over
 - Checked here: inside the published stable image (polkit 127, udisks 2.12.0) the call breaks `sudo` as on benzerboy's console without the rule, is refused with it, and still works on a second drive. Not run on a console, and not confirmed that this is what happened on his
 
