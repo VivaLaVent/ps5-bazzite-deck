@@ -8,25 +8,20 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: SDDM and the dates of its settings
+      - name: Dates of SDDM's settings in the flashed image
         run: |
           set +e
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
-          I=ghcr.io/vivalavent/ps5-bazzite-bootc:stable; sudo podman pull -q $I
-          cat > /tmp/a.sh <<'S'
-          rpm -q sddm qt6-qtbase; cat /usr/lib/sddm/sddm.conf.d/plasma-wayland.conf; rpm -i --nodeps /tmp2/strace*.rpm 2>&1 | tail -2 || true; [ -x /usr/bin/strace ] || (cd / && rpm2cpio /tmp2/strace*.rpm | cpio -idm 2>&1 | tail -1); strace -V | head -1
-          id 1000 >/dev/null 2>&1 || useradd -u 1000 -G wheel ps5
-          systemctl restart bazzite-autologin
-          L="/etc/sddm.conf /etc/sddm.conf.d /usr/lib/sddm/sddm.conf.d"
-          show() { find $L -printf '%TY-%Tm-%Td %TH:%TM %p\n' 2>&1; }
-          run() { systemctl stop sddm; pkill -9 -x sddm; timeout -k 2 8 strace -f -e trace=openat -o /tmp/s sddm >/tmp/o 2>&1; echo "settings files read: $(grep -E 'sddm\.conf' /tmp/s | tee /tmp/s2 | grep -v O_DIRECTORY | grep -v ENOENT | grep -oE '"[^"]+"' | sort -u | tr '\n' ' ')"; tail -12 /tmp/o; }
-          echo "=== 1. as in the container"; show; run
-          echo "=== 2. everything 1970, as on the console"; find $L -exec touch -h -m -d @0 {} + 2>/dev/null; show; run
-          echo "=== 3. the drop-in with one second later"; touch -c -h -m -d @1 /etc/sddm.conf.d /etc/sddm.conf.d/zz-bazzite-autologin.conf /etc/sddm.conf.d/zz-holo-autologin.conf; show; run
-          echo "=== files newer than the clock: what bazzite-autologin and the drop-in do"; find $L -exec touch -h -m -d 2027-06-01 {} + 2>/dev/null; systemctl restart bazzite-autologin; show; run
-          echo "=== login decision"; journalctl -b -u sddm --no-pager -o cat | head -20; rpm -q qt6-qtbase
-          S
-          mkdir -p /tmp/rpm; sudo podman run --rm -v /tmp/rpm:/rpm registry.fedoraproject.org/fedora:45 sh -c 'cd /rpm && dnf -y download strace --arch x86_64' | tail -2; ls /tmp/rpm
-          sudo podman run -d --name t -v /tmp/rpm:/tmp2:ro --privileged --systemd=always $I /sbin/init; sleep 40; sudo timeout 240 podman exec -i t bash -s < /tmp/a.sh
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/local/.ghcup /usr/share/swift; sudo docker image prune -af >/dev/null; df -h / /mnt
+          mkdir -p /tmp/i; cd /tmp/i; gh release download v3.5.20 -R VivaLaVent/ps5-bazzite-deck -p '*.img.7z.*'; ls -l
+          7z x -so ps5-bazzite-deck-bootc-v3.5.20.img.7z.001 2>/dev/null | dd of=/tmp/d.img bs=4M conv=sparse status=none; ls -ls /tmp/d.img; rm -f *.7z.*
+          L=$(sudo losetup -rfP --show /tmp/d.img); lsblk -f $L
+          sudo mkdir -p /r; for p in ${L}p*; do sudo mount -o ro,noload $p /r 2>/dev/null || continue; [ -d /r/ostree/deploy ] && break; sudo umount /r; done
+          D=$(ls -d /r/ostree/deploy/*/deploy/*.0); echo "$D"
+          sudo find $D/etc/sddm.conf $D/etc/sddm.conf.d $D/usr/lib/sddm/sddm.conf.d $D/usr/etc/sddm.conf* -printf '%T+ %y %P %p\n'
+          sudo find $D/etc -maxdepth 1 -newermt 1970-01-02 -printf '%T+ %p\n' | head -30
+          cat $D/usr/lib/ostree/prepare-root.conf; ls -la $D/../*.origin $D/.ostree* 2>&1 | head; sudo find /r/ostree -name '*.cfs' | head -3
+          C=$(sudo find $D /r/ostree/deploy -maxdepth 6 -name '.ostree.cfs' 2>/dev/null | head -1); [ -n "$C" ] && sudo mkdir -p /c && sudo mount -t erofs -o ro,loop $C /c && sudo find /c/usr/lib/sddm/sddm.conf.d /c/usr/etc/sddm.conf /c/usr/etc/sddm.conf.d -printf '%T+ %y %p\n'
