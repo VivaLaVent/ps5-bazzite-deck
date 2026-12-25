@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Borchev <4501931+Borchev@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 10:38:41 +0100
+Subject: [PATCH] drm/amd/display: skip the hotplug sources no link owns at
+ suspend
+
+amdgpu_dm_irq_suspend() turns off every HPD and HPD RX source. The PS5's
+display engine (DCN 2.0.1) has two HPD lines, the other sources are dummy
+entries in the DC interrupt table: each suspend logged 16 "called for
+non-implemented irq source" errors, and the first one after boot two WARN
+traces that taint the kernel. A source no link owns has no handler and is
+never enabled, so skip it.
+
+From ps5-linux-patches 88748eb (#102), tested there on a Pro and a base
+model.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
+index ab1e84a1d..77b72e8ff 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
+@@ -507,6 +507,24 @@ void amdgpu_dm_irq_fini(struct amdgpu_device *adev)
+ }
+ EXPORT_IF_KUNIT(amdgpu_dm_irq_fini);
+ 
++/*
++ * True if a link owns @src as its HPD or HPD RX source. The unused slots of
++ * the DC interrupt table hold dummy handlers that assert when touched, and a
++ * source no link owns gets no handler and is never enabled.
++ */
++static bool dm_hpd_source_has_link(const struct dc *dc, enum dc_irq_source src)
++{
++	int i;
++
++	for (i = 0; i < dc->link_count; i++) {
++		if (dc->links[i]->irq_source_hpd == src ||
++		    dc->links[i]->irq_source_hpd_rx == src)
++			return true;
++	}
++
++	return false;
++}
++
+ void amdgpu_dm_irq_suspend(struct amdgpu_device *adev)
+ {
+ 	struct drm_device *dev = adev_to_drm(adev);
+@@ -530,6 +548,9 @@ void amdgpu_dm_irq_suspend(struct amdgpu_device *adev)
+ 	 * in-flight ISR will be flushed below.
+ 	 */
+ 	for (src = DC_IRQ_SOURCE_HPD1; src <= DC_IRQ_SOURCE_HPD6RX; src++) {
++		if (adev->dm.dc && !dm_hpd_source_has_link(adev->dm.dc, src))
++			continue;
++
+ 		hnd_list_l = &adev->dm.irq_handler_list_low_tab[src];
+ 		amdgpu_dm_irq_set(adev, src, false);
+ 

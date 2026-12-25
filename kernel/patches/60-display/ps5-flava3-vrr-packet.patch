@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 10:39:19 +0100
+Subject: [PATCH] hdmi: FLAVA3: hdmi.vrr_ps5=1, VRR with the chip's own packet
+ (test)
+
+Behind a Marantz AV receiver the picture blanks for seconds whenever VRR
+goes to a low rate; without the receiver, and with a PC or the PS5 system
+behind it, VRR is fine (Perayke, #278). The follow steps send AMD's
+FreeSync SPD only. The PS5 system's program, as decoded in
+<linux/ps5/hdmi.h>, also writes 0x7214 = 80 02, the chip's VRR packet, and
+0x6224 by resolution, as the official driver does.
+
+hdmi.vrr_ps5=1 adds both, from the next mode or VRR change on. Off by
+default. configVSyncSettingFlava3() takes the packet away again at every
+setup.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 9a5cf8678..3c4dc2ca6 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -1316,6 +1316,15 @@ static bool vrr_after_link = true;
+ module_param(vrr_after_link, bool, 0644);
+ MODULE_PARM_DESC(vrr_after_link, "FLAVA3: at 4K120, switch to VRR once the link is up (default on; 0: 250 ms after the setup)");
+ 
++/*
++ * The PS5 system's VRR program has two things the follow steps leave out: the chip's own VRR packet
++ * (FLAVA3_REG_VRR_PACKET) and a VSync value per resolution. Without that packet only a display that
++ * knows AMD's FreeSync SPD is told about VRR; an AV receiver blanks at low rates (#278).
++ */
++static bool vrr_ps5;
++module_param(vrr_ps5, bool, 0644);
++MODULE_PARM_DESC(vrr_ps5, "FLAVA3: VRR with the HDMI VRR packet too, as the PS5 system does (test, default off)");
++
+ #define VRR_FOLLOW_STEP_MS	250	/* between the follow steps (tested up to 1000) */
+ /* Never below 48 Hz, the PS5 system's floor: lower, OLEDs flicker visibly. */
+ #define VRR_MIN_HZ		48
+@@ -1326,6 +1335,7 @@ static bool vrr_follow;			/* ... and the chip goes to follow mode */
+ static bool vrr_follow_pending;		/* the setup's unmute waits for the follow block */
+ static bool vrr_follow_waits;		/* ... and that waits for the FRL link (vrr_after_link) */
+ static unsigned int vrr_follow_hz = 60;
++static unsigned int vrr_follow_lines = 2160;
+ static unsigned int vrr_min_hz = VRR_MIN_HZ;	/* the range's low end, also sent in the FreeSync SPD */
+ static atomic_t vrr_follow_gen = ATOMIC_INIT(0);	/* bumped by every setup and VRR switch */
+ 
+@@ -1622,11 +1632,21 @@ static void vrr_follow_unmute(void)
+ 		hdmi_write_reg(0x04, 0x705f, (u8[]){ 0x00 }, 1);
+ }
+ 
++static u16 vrr_vsync(void)
++{
++	if (!READ_ONCE(vrr_ps5) || vrr_follow_lines == 2160)
++		return FLAVA3_VRR_VSYNC_2160P;
++	if (vrr_follow_lines == 1440)
++		return FLAVA3_VRR_VSYNC_1440P;
++	return vrr_follow_lines == 1080 ? FLAVA3_VRR_VSYNC_1080P : FLAVA3_VRR_VSYNC_OFF;
++}
++
+ static void vrr_follow_fn(struct work_struct *work)
+ {
+-	static const struct { u16 reg; u8 len; u8 v[2]; } steps[] = {
++	u16 vsync = vrr_vsync();
++	const struct { u16 reg; u8 len; u8 v[2]; } steps[] = {
+ 		{ 0x6064, 1, { 0x03 } }, { 0x1047, 1, { 0x30 } }, { 0x600c, 2, { 0x01, 0x00 } },
+-		{ 0x6224, 2, { 0x40, 0x0f } }, { 0x6c07, 1, { 0x80 } },
++		{ FLAVA3_REG_VRR_VSYNC, 2, { vsync & 0xff, vsync >> 8 } }, { 0x6c07, 1, { 0x80 } },
+ 	};
+ 	u8 spd[30] = { 0x83, 0x01, 0x08, 0, 0x1a, 0, 0, 0, 0, 0x07 };
+ 	struct hdmi_prog p;
+@@ -1655,6 +1675,10 @@ static void vrr_follow_fn(struct work_struct *work)
+ 			goto out;
+ 		ret = hdmi_write_reg(0x01, steps[i].reg, steps[i].v, steps[i].len);
+ 	}
++	if (!ret && READ_ONCE(vrr_ps5)) {
++		ret = hdmi_write_reg(0x01, FLAVA3_REG_VRR_PACKET, (u8[]){ 0x80, 0x02 }, 2);
++		pr_info("VRR: HDMI VRR packet on (%d)\n", ret);
++	}
+ 	if (ret)
+ 		pr_warn("VRR: switching the HDMI chip over failed (%d)\n", ret);
+ 	else
+@@ -1700,6 +1724,7 @@ static void vrr_follow_after_setup(const struct drm_display_mode *mode)
+ 		return;
+ 	WRITE_ONCE(vrr_follow_pending, true);
+ 	vrr_follow_hz = mode ? drm_mode_vrefresh(mode) : 60;
++	vrr_follow_lines = mode ? mode->vdisplay : 2160;
+ 	if (setup_frl && READ_ONCE(vrr_after_link)) {
+ 		WRITE_ONCE(vrr_follow_waits, true);	/* frl_check_fn() starts it */
+ 		return;
