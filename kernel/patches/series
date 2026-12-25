@@ -126,5 +126,6 @@
 20-platform/ps5-pro-usb-hotplug.patch                  # Pro: the front USB controllers stay awake, a device in an empty front port is found (official #103)
 60-display/ps5-hpd-suspend.patch                       # no errors and WARN traces for hotplug lines the PS5 doesn't have at every rest (official #102)
 60-display/ps5-flava3-vrr-packet.patch                 # FLAVA3: hdmi.vrr_ps5=1, VRR with the chip's own packet, for AV receivers (#278), off by default
+60-display/ps5-hdmi-standby.patch                      # a TV that turns off while 4K120 is set up no longer loses 4K120 until the next start
 30-salina/ps5-rtc-two-years.patch                      # the clock on consoles whose PS5 corrects it by about a year (mugtaba0786, 10.01)
 60-display/ps5-flava3-audio-at-once.patch              # hdmi.audio_channels applies while the picture runs, to test the silence above 340 MHz (#274)

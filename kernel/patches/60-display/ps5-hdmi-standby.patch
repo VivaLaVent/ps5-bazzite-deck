@@ -1,0 +1,111 @@
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:40:00 +0100
+Subject: [PATCH] hdmi: keep 4K120 when the display went to standby
+
+A display announces its EDID while it turns off. The re-arm then sets 4K120
+up for a display that is gone, the link check sees no link and withdraws
+4K120 for that display until its EDID changes or the console restarts.
+
+On a Slim (13.60, v3.5.20, FLAVA3) with 4K120 up at boot and once more
+later, a TV that was switched on and right off again:
+
+  5162.185  3840x2160@120 over FRL
+  5165.745  4K120 link up (0x7019=43)
+  5165.788  ignoring power off request 0f 36
+  5168.006  got real edid
+  5168.772  3840x2160@120 over FRL
+  5175.456  4K120 link didn't come up (0x7019=00): not offered for this
+            display any more, falling back
+
+0f 36 is the TV's CEC standby message. For 30 s after it a link that does
+not come up no longer counts against the display, and the mode stays. The
+display announces its EDID again when it is back, and the re-arm sets the
+link up, as it did on this console after the TV had been off for 20
+minutes at 4K120.
+
+A failed link without that message falls back as before, also on displays
+without CEC. The VERDE check gets the same exception.
+
+The check, taken out of hdmi.c and run against the times above, withdraws
+4K120 without this change and keeps it with it. Not tried on a console.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 3c4dc2ca6..025645aa9 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -782,6 +782,32 @@ static u32 frl_edid_crc;
+ static void (*frl_fallback_cb)(void);
+ static atomic_t frl_check_seq = ATOMIC_INIT(0);
+ 
++/*
++ * When the display said over CEC that it goes to standby. It announces its EDID while it turns
++ * off, so the re-arm sets 4K120 up again for a display that is gone: that link doesn't come up,
++ * and says nothing about the display. Not cleared by a link that comes up: it can still do that
++ * right after the message.
++ */
++#define SINK_STANDBY_MS	30000
++static ktime_t sink_standby;
++
++void ps5_hdmi_note_standby(void)
++{
++	WRITE_ONCE(sink_standby, ktime_get_boottime());
++}
++EXPORT_SYMBOL_GPL(ps5_hdmi_note_standby);
++
++/* The mode stays: the display announces its EDID when it's back, and the re-arm sets it up. */
++static bool frl_sink_off(void)
++{
++	ktime_t t = READ_ONCE(sink_standby);
++
++	if (!t || ktime_ms_delta(ktime_get_boottime(), t) >= SINK_STANDBY_MS)
++		return false;
++	pr_info("4K120 link didn't come up, the display went to standby: kept for when it's back\n");
++	return true;
++}
++
+ void ps5_hdmi_set_frl_fallback(void (*cb)(void))
+ {
+ 	WRITE_ONCE(frl_fallback_cb, cb);
+@@ -939,7 +965,7 @@ static void frl_check_fn(struct work_struct *work)
+ 		}
+ 		msleep(250);
+ 	}
+-	if (atomic_read(&frl_check_seq) != seq)
++	if (atomic_read(&frl_check_seq) != seq || frl_sink_off())
+ 		return;
+ 	WRITE_ONCE(frl_failed, true);
+ 	pr_warn("hdmi: 4K120 link didn't come up (0x7019=%02x): not offered for this display any more, falling back\n", v);
+@@ -977,7 +1003,7 @@ static void verde_frl_check_fn(struct work_struct *work)
+ 		}
+ 		msleep(250);
+ 	}
+-	if (atomic_read(&frl_check_seq) != seq)
++	if (atomic_read(&frl_check_seq) != seq || frl_sink_off())
+ 		return;
+ 	/* With VRR on the link is not FRL's failure yet: the same setup again at fixed refresh, once. */
+ 	if (READ_ONCE(verde_frl_vrr)) {
+diff --git a/drivers/ps5/ps5-cec.c b/drivers/ps5/ps5-cec.c
+index c257934fe..e9e2ec1c9 100755
+--- a/drivers/ps5/ps5-cec.c
++++ b/drivers/ps5/ps5-cec.c
+@@ -281,6 +281,8 @@ static void ps5_cec_rx(struct ps5_cec *cec, const u8 *data, unsigned int len)
+ 		schedule_work(&cec->config_work);
+ 
+ 	if (ps5_cec_is_power_off(&data[9], flen)) {
++		if (data[9] >> 4 == CEC_LOG_ADDR_TV && data[10] == CEC_MSG_STANDBY)
++			ps5_hdmi_note_standby();
+ 		dev_info(cec->dev, "ignoring power off request %*ph\n",
+ 			 flen, &data[9]);
+ 		return;
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 59fdedd6d..cd4aebe40 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -92,6 +92,7 @@ int ps5_hdmi_vrr_range(int *min_hz, int *max_hz, const char **src);
+ void ps5_hdmi_set_vrr_mode(bool on);
+ bool ps5_hdmi_get_vrr_mode(void);
+ void ps5_hdmi_set_frl_fallback(void (*cb)(void));
++void ps5_hdmi_note_standby(void);
+ /* VERDE VRR (hdmi.verde_vrr): amdgpu sets the callback that withdraws VRR and sets the same mode up again */
+ void ps5_hdmi_set_vrr_fallback(void (*cb)(void));
+ bool ps5_hdmi_verde_vrr(void);
