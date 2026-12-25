@@ -13,7 +13,7 @@ up again while the output runs. 0 needs the sink's channel count and still
 waits for the next video setup, as on the kernel command line.
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 3c4dc2ca6..2903cfb25 100755
+index 3c4dc2ca6..4b36f9f5e 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -1953,8 +1953,6 @@ static int configDpLinkTrainingVerde(bool vrr)
@@ -29,7 +29,7 @@ index 3c4dc2ca6..2903cfb25 100755
  }
  EXPORT_SYMBOL_GPL(ps5_hdmi_set_audio_config);
  
-+/* FLAVA3 with a running output: a write sets the audio up again at once, else the next setup does */
++/* FLAVA3 with a running output: a write sets the audio up again, else the next setup does */
 +static int audio_channels_set(const char *val, const struct kernel_param *kp)
 +{
 +	int ret = param_set_int(val, kp);
