@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Borchev <4501931+Borchev@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 10:38:41 +0100
+Subject: [PATCH] usb: xhci-pci: PS5 Pro front ports stay awake, hotplug works
+
+A device plugged into an empty front port of a Pro was not detected. The
+Pro's APU controllers (1022:13dd, 1022:13de) are xHCI 1.2, so runtime PM
+is on by default, and an idle one goes to D3hot, from where it never comes
+back.
+
+Keep the two out of D3, and hold a runtime PM reference for every
+controller kept out of D3 instead of for Salina only: halted in D0 a
+connect raises no wakeup either. The base model's controllers (1022:13ed,
+1022:13ee) are xHCI 1.1 and are not touched.
+
+From ps5-linux-patches ec8fd5c (#103), where the D3 flag is set by a PCI
+fixup; here it is set in xhci_pci_quirks(). Tested upstream on a Pro and a
+base model.
+
+diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
+index 7453d17ec..66d57facf 100644
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -544,6 +544,11 @@ static void xhci_pci_quirks(struct device *dev, struct xhci_hcd *xhci)
+ 		xhci->quirks |= XHCI_WRITE_64_HI_LO;
+ 	}
+ 
++	/* The PS5 Pro's front ports: these controllers never come back from D3hot */
++	if (pdev->vendor == PCI_VENDOR_ID_AMD &&
++	    (pdev->device == PS5_APU_ID_XHCI_13DD || pdev->device == PS5_APU_ID_XHCI_13DE))
++		pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
++
+ 	if (xhci->quirks & XHCI_RESET_ON_RESUME)
+ 		xhci_dbg_trace(xhci, trace_xhci_dbg_quirks,
+ 				"QUIRK: Resetting on resume");
+@@ -716,9 +721,9 @@ int xhci_pci_common_probe(struct pci_dev *dev, const struct pci_device_id *id)
+ 	/* USB-2 and USB-3 roothubs initialized, allow runtime pm suspend */
+ 	pm_runtime_put_noidle(&dev->dev);
+ 
+-	/* The PS5 Salina controller does not return from runtime D3 */
++	/* A controller kept out of D3 cannot wake from runtime suspend */
+ 	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0 ||
+-	    (xhci->quirks & XHCI_PS5_SALINA_PHY))
++	    (dev->dev_flags & PCI_DEV_FLAGS_NO_D3))
+ 		pm_runtime_get(&dev->dev);
+ 	else if (xhci->quirks & XHCI_DEFAULT_PM_RUNTIME_ALLOW)
+ 		pm_runtime_allow(&dev->dev);
+@@ -784,7 +789,7 @@ void xhci_pci_remove(struct pci_dev *dev)
+ 	xhci->xhc_state |= XHCI_STATE_REMOVING;
+ 
+ 	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0 ||
+-	    (xhci->quirks & XHCI_PS5_SALINA_PHY))
++	    (dev->dev_flags & PCI_DEV_FLAGS_NO_D3))
+ 		pm_runtime_put(&dev->dev);
+ 	else if (xhci->quirks & XHCI_DEFAULT_PM_RUNTIME_ALLOW)
+ 		pm_runtime_forbid(&dev->dev);
