@@ -66,7 +66,7 @@ jobs:
           sudo modprobe nbd max_part=8; sudo qemu-nbd -c /dev/nbd0 f.qcow2; sleep 2; lsblk -f /dev/nbd0
           for p in /dev/nbd0p*; do [ "$(sudo blkid -o value -s TYPE $p)" = btrfs ] && P=$p; done
           sudo mkdir -p /m; sudo mount -o subvol=root $P /m; ls /m; V=/m/var; [ -d /m/var/lib ] || { sudo mkdir -p /v; sudo mount -o subvol=var $P /v; V=/v; }
-          sudo rm -f /m/etc/sddm.conf.d/old.conf; echo x | sudo tee /m/etc/sddm.conf.d/new.conf; echo y | sudo tee $V/lib/bluetooth/AA/cache/CC; sudo getfattr -n security.selinux /m/etc/sddm.conf.d/new.conf /m/etc/passwd
+          sudo rm -f /m/etc/sddm.conf.d/old.conf; echo x | sudo tee /m/etc/sddm.conf.d/new.conf; echo y | sudo tee $V/lib/bluetooth/AA/cache/CC; sudo apt-get install -y -qq attr >/dev/null; sudo getfattr -n security.selinux /m/etc/sddm.conf.d/new.conf /m/etc/passwd || true
           sudo umount /m; sudo umount /v 2>/dev/null; sudo qemu-nbd -d /dev/nbd0; sleep 2
           boot two.log
           tail -30 one.log | cut -c1-200
