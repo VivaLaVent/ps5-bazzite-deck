@@ -1,0 +1,18 @@
+#!/bin/sh
+# Images up to v3.4.6 ran a kernel without SELinux: what was written there (Wi-Fi networks, users, Steam) has no label,
+# and SELinux keeps services like NetworkManager away from unlabeled files. At the first start with SELinux, and again
+# after an older deployment was used: label /etc, /var and /boot, permissive meanwhile. /usr comes labeled with the
+# image. An older deployment always leaves something in the folders searched here.
+M=/var/lib/ps5-bazzite-deck/selinux-labeled-2
+[ -e "$M" ] && [ -z "$(find /etc /var/lib/NetworkManager /var/lib/bluetooth -xdev -context '*:unlabeled_t:*' -print -quit 2>/dev/null)" ] && exit 0
+was=$(getenforce)
+echo "ps5-selinux-relabel: labelling /etc, /var and /boot (SELinux $was)" > /dev/kmsg
+[ "$was" = Enforcing ] && setenforce 0
+restorecon -R -x -T 0 /etc /var /boot 2>&1 | tail -5
+# Decky Loader runs from the home folder as a service: Bazzite's installer labels it bin_t, which a relabel undoes
+for f in /var/home/*/homebrew/services/PluginLoader; do
+    [ -e "$f" ] && chcon -t bin_t "$f"
+done
+[ "$was" = Enforcing ] && setenforce 1
+mkdir -p "${M%/*}" && touch "$M"
+echo "ps5-selinux-relabel: done, SELinux $(getenforce)" > /dev/kmsg
