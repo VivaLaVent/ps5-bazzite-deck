@@ -1,0 +1,241 @@
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:55:00 +0100
+Subject: [PATCH] PS5: cpufreq: leave BOOST for a HOST clock that carries the
+ load
+
+The oberon governor leaves BOOST at the first sample below 35% on the
+busiest thread, 15% on average and 20% on the GPU, and goes straight to
+800 MHz. The same work is 4.4 times the share there: a thread at 18% of
+3500 MHz is at 79% of 800 MHz, above the 75% that asks for BOOST, so the
+next sample goes back and the one after that leaves again. A steady load
+between about 17% and 35% never settles, and the thread has 800 MHz for
+half of the time.
+
+On a Slim (13.60, v3.5.20) six boots logged 3457 changes of clock owner in
+under three hours, up to 210 in a minute. 669 of 1723 stays in HOST ended
+at the next sample, 0.1 s later. The log doesn't say how many of them were
+due to the CPU load.
+
+Leave BOOST for the slowest HOST clock at which this load does not ask for
+a faster one, and step down between the HOST clocks by the same rule, as
+2560 and 1600 MHz could alternate too. Idle still goes to 800 MHz and a
+full load to BOOST, both at the first sample.
+
+When BOOST is entered and left is unchanged, GPU threshold included (#153).
+A GPU load of 12 to 19% in BOOST can still go back and forth: it is above
+50% at the 500 MHz of HOST.
+
+KUnit runs every steady CPU load in steps of 10 MHz through demand_choose()
+and expects one clock after 2 s.
+
+Not tried on a console.
+
+diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
+index 8186611e0..d17c758ee 100644
+--- a/drivers/cpufreq/ps5-cpufreq.c
++++ b/drivers/cpufreq/ps5-cpufreq.c
+@@ -109,6 +109,35 @@ static struct demand_demand demand_sample_cpu(struct demand_policy *g)
+ 	return d;
+ }
+ 
++/* HOST clocks below 3200 MHz, and the CPU load at which each asks for a faster one. */
++static const struct {
++	unsigned int khz, peak, mean;
++} demand_light[] = {
++	{  800000, 25, 10 },
++	{ 1600000, 50, 20 },
++	{ 2560000, 75, 35 },
++};
++
++/*
++ * The slowest HOST clock that carries a CPU load measured at @khz. The same work
++ * is a bigger share of a slower clock: at one too slow for it, the next sample
++ * asks for BOOST again, and the clocks go back and forth while the load lasts.
++ */
++static unsigned int demand_light_khz(struct demand_demand d, unsigned int khz)
++{
++	unsigned int i, from = khz / 1000;
++
++	for (i = 0; i < ARRAY_SIZE(demand_light); i++) {
++		unsigned int to = demand_light[i].khz / 1000;
++
++		/* the shares are rounded down: count one more */
++		if ((d.peak + 1) * from <= demand_light[i].peak * to &&
++		    (d.mean + 1) * from <= demand_light[i].mean * to)
++			return demand_light[i].khz;
++	}
++	return 3200000;
++}
++
+ /* Switch on the first valid qualifying sample, with hysteresis and fault backoff. */
+ static unsigned int demand_choose(struct demand_policy *g, struct demand_demand d,
+ 			       struct ps5_demand_snapshot s, u64 now, bool allow)
+@@ -162,12 +191,15 @@ static unsigned int demand_choose(struct demand_policy *g, struct demand_demand
+ 		if (s.boost && allow && s.ready) {
+ 			if (!low)
+ 				return 3500000;
+-			/* Valid low demand: release directly to the idle HOST target.
+-			 * No successful-exit cooldown. The checked MP1 path must
+-			 * still acknowledge exit and restore HOST clock policy. */
++			/*
++			 * Valid low demand: release directly to the HOST clock
++			 * that carries it, 800 MHz when idle. No successful-exit
++			 * cooldown. The checked MP1 path must still acknowledge
++			 * exit and restore HOST clock policy.
++			 */
+ 			g->high_ms = 0;
+ 			g->down_ms = 0;
+-			g->light_khz = 800000;
++			g->light_khz = demand_light_khz(d, g->policy->cur);
+ 			return g->light_khz;
+ 		}
+ 		if (valid && high && allow && s.ready && now >= g->retry_after)
+@@ -188,7 +220,8 @@ static unsigned int demand_choose(struct demand_policy *g, struct demand_demand
+ 	} else {
+ 		g->down_ms += dt;
+ 		if (g->down_ms >= DEMAND_LIGHT_DOWN_MS) {
+-			g->light_khz = light;
++			g->light_khz = clamp(demand_light_khz(d, g->policy->cur),
++					     light, g->light_khz);
+ 			g->down_ms = 0;
+ 		}
+ 	}
+@@ -505,3 +538,7 @@ module_exit(ps5_cpufreq_exit);
+ MODULE_DESCRIPTION("PlayStation 5 SMU cpufreq driver");
+ MODULE_AUTHOR("Armandas Kvietkus <armandas.kvietkus@proton.me>");
+ MODULE_LICENSE("GPL");
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "ps5-cpufreq_test.c"
++#endif
+diff --git a/drivers/cpufreq/ps5-cpufreq_test.c b/drivers/cpufreq/ps5-cpufreq_test.c
+new file mode 100644
+index 000000000..77e9ae498
+--- /dev/null
++++ b/drivers/cpufreq/ps5-cpufreq_test.c
+@@ -0,0 +1,112 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the oberon governor's choice: a steady load settles on one
++ * clock, and a change of load is still followed on the next sample. Built into
++ * ps5-cpufreq.c for its static helpers.
++ */
++
++#include <kunit/test.h>
++
++#define TEST_BOOST_KHZ	3500000
++
++struct demand_test {
++	struct demand_policy *g;
++	unsigned int khz;	/* the clock chosen last */
++	u64 now;		/* ms */
++};
++
++/*
++ * One 100 ms sample of a load given in MHz: @cpu on the busiest thread, @gpu on
++ * the GPU. In HOST simple_ondemand keeps the GPU near 62% busy, from 500 MHz up.
++ */
++static unsigned int demand_test_sample(struct demand_test *t, unsigned int cpu,
++				       unsigned int gpu)
++{
++	bool boost = t->khz == TEST_BOOST_KHZ;
++	unsigned int gpu_mhz = boost ? PS5_GPU_MHZ_CEIL :
++			       clamp(gpu * 8 / 5, 500, PS5_GPU_MHZ_CEIL);
++	unsigned int peak = min(100, cpu * 100 / (t->khz / 1000));
++	unsigned int busy = min(100, gpu * 100 / gpu_mhz);
++	struct demand_demand d = {
++		.peak = peak, .mean = peak / 8, .gpu = busy, .valid = true,
++	};
++	struct ps5_demand_snapshot s = {
++		.boost = boost, .ready = true, .valid = true, .gpu_busy = busy,
++	};
++
++	t->g->policy->cur = t->khz;
++	t->now += DEMAND_SAMPLE_MS;
++	t->khz = demand_choose(t->g, d, s, t->now, true);
++	return t->khz;
++}
++
++/* After a loading screen the governor is in BOOST. */
++static void demand_test_init(struct kunit *test, struct demand_test *t)
++{
++	t->g = kunit_kzalloc(test, struct_size(t->g, sample, 1), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, t->g);
++	t->g->policy = kunit_kzalloc(test, sizeof(*t->g->policy), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, t->g->policy);
++	t->g->light_khz = 3200000;
++	t->khz = TEST_BOOST_KHZ;
++	t->now = 1000;
++}
++
++/* Every steady CPU load: no change of clock once it has had 2 s to settle. */
++static void demand_test_steady(struct kunit *test)
++{
++	unsigned int cpu, khz, i;
++	struct demand_test t;
++
++	for (cpu = 0; cpu <= 3500; cpu += 10) {
++		demand_test_init(test, &t);
++		for (i = 0; i < 20; i++)
++			khz = demand_test_sample(&t, cpu, 100);
++		for (i = 0; i < 20; i++)
++			KUNIT_ASSERT_EQ_MSG(test, khz, demand_test_sample(&t, cpu, 100),
++					    "CPU %u MHz", cpu);
++	}
++}
++
++/* Idle goes to 800 MHz and a full load to BOOST, each on the first sample. */
++static void demand_test_change(struct kunit *test)
++{
++	struct demand_test t;
++
++	demand_test_init(test, &t);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), 800000);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 3000, 20), TEST_BOOST_KHZ);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), 800000);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 1500), TEST_BOOST_KHZ);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), 800000);
++}
++
++/*
++ * A light load leaves BOOST for the clock that carries it, with the GPU anywhere
++ * below 20% (#153: the Game Mode home page must not stay in BOOST).
++ */
++static void demand_test_release(struct kunit *test)
++{
++	struct demand_test t;
++
++	demand_test_init(test, &t);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 700, 100), 1600000);
++	demand_test_init(test, &t);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 1150, 100), 2560000);
++	demand_test_init(test, &t);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 150, 440), 800000);
++}
++
++static struct kunit_case demand_test_cases[] = {
++	KUNIT_CASE(demand_test_steady),
++	KUNIT_CASE(demand_test_change),
++	KUNIT_CASE(demand_test_release),
++	{}
++};
++
++static struct kunit_suite demand_test_suite = {
++	.name = "ps5_cpufreq",
++	.test_cases = demand_test_cases,
++};
++
++kunit_test_suite(demand_test_suite);
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+index c470db0a7..d390aaadc 100644
+--- a/drivers/ps5/.kunitconfig
++++ b/drivers/ps5/.kunitconfig
+@@ -5,6 +5,8 @@ CONFIG_X86_PS5=y
+ CONFIG_PS5_SPCIE=y
+ CONFIG_PS5_MP1=y
+ CONFIG_PS5_UMC=y
++CONFIG_CPU_FREQ=y
++CONFIG_X86_PS5_CPUFREQ=y
+ CONFIG_PS5_KUNIT_TEST=y
+ CONFIG_HWMON=y
+ CONFIG_PS5_FAN=y
