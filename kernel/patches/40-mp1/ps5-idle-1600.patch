@@ -1,0 +1,137 @@
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:50:00 +0100
+Subject: [PATCH] PS5: cpufreq: idle at 1600 MHz instead of 800
+
+The oberon governor idles at 800 MHz, and looks at the load every 100 ms.
+A burst of work that starts in between runs at 800 MHz until then.
+
+800 MHz saves next to nothing over 1600, as the voltage is almost the same.
+A Slim (13.60, v3.5.20) with a visual novel open and nothing moving, 40 s
+at each scaling_min_freq after 15 s to settle:
+
+  800 MHz   0.844 W   770 mV
+ 1600 MHz   0.874 W   776 mV
+ 2560 MHz   1.023 W   814 mV
+  800 MHz   0.857 W   772 mV
+
+That is the CPU rail; the GPU rail stayed at 5.67 W. While the game was
+being read, 41 of 112 bursts in five minutes started at 800 MHz.
+
+Make 1600 MHz the lowest clock the governor picks. In a simulation of
+demand_choose() a burst that takes 14 ms at full clock is done in 31 ms
+instead of 63, and one of 29 ms in 63 instead of 86. The second one went to
+BOOST half of the time and no longer does. A lower scaling_max_freq still
+gives the slower clocks, and so do the other governors.
+
+Measured on one Slim. An original PS5 may have other voltages. The changed
+governor was not tried on a console.
+
+diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
+index d17c758ee..311644e4b 100644
+--- a/drivers/cpufreq/ps5-cpufreq.c
++++ b/drivers/cpufreq/ps5-cpufreq.c
+@@ -109,12 +109,18 @@ static struct demand_demand demand_sample_cpu(struct demand_policy *g)
+ 	return d;
+ }
+ 
++/*
++ * The clock at idle. 800 MHz needs almost the same voltage and saves 0.02 W, and
++ * every burst of work would start at half the speed. A lower scaling_max_freq
++ * still gets the slower clocks.
++ */
++#define DEMAND_IDLE_KHZ 1600000U
++
+ /* HOST clocks below 3200 MHz, and the CPU load at which each asks for a faster one. */
+ static const struct {
+ 	unsigned int khz, peak, mean;
+ } demand_light[] = {
+-	{  800000, 25, 10 },
+-	{ 1600000, 50, 20 },
++	{ DEMAND_IDLE_KHZ, 50, 20 },
+ 	{ 2560000, 75, 35 },
+ };
+ 
+@@ -143,7 +149,7 @@ static unsigned int demand_choose(struct demand_policy *g, struct demand_demand
+ 			       struct ps5_demand_snapshot s, u64 now, bool allow)
+ {
+ 	u64 dt = g->last_ms && now > g->last_ms ? now - g->last_ms : 0;
+-	unsigned int light = 800000;
++	unsigned int light = DEMAND_IDLE_KHZ;
+ 	bool high, low, valid = d.valid && s.valid;
+ 	bool previous_valid = g->last_valid;
+ 
+@@ -193,9 +199,9 @@ static unsigned int demand_choose(struct demand_policy *g, struct demand_demand
+ 				return 3500000;
+ 			/*
+ 			 * Valid low demand: release directly to the HOST clock
+-			 * that carries it, 800 MHz when idle. No successful-exit
+-			 * cooldown. The checked MP1 path must still acknowledge
+-			 * exit and restore HOST clock policy.
++			 * that carries it. No successful-exit cooldown. The
++			 * checked MP1 path must still acknowledge exit and
++			 * restore HOST clock policy.
+ 			 */
+ 			g->high_ms = 0;
+ 			g->down_ms = 0;
+@@ -208,8 +214,6 @@ static unsigned int demand_choose(struct demand_policy *g, struct demand_demand
+ 			light = 3200000;
+ 		else if (d.peak >= 50 || d.mean >= 20 || d.gpu >= 30)
+ 			light = 2560000;
+-		else if (d.peak >= 25 || d.mean >= 10 || d.gpu >= 15)
+-			light = 1600000;
+ 	} else {
+ 		/* Do not infer low workload from a missing sample. */
+ 		light = g->light_khz;
+@@ -313,7 +317,7 @@ static int demand_init(struct cpufreq_policy *policy)
+ 	if (!g)
+ 		return -ENOMEM;
+ 	g->policy = policy;
+-	g->light_khz = 800000;
++	g->light_khz = DEMAND_IDLE_KHZ;
+ 	INIT_DELAYED_WORK(&g->work, demand_work);
+ 	policy->governor_data = g;
+ 	return 0;
+@@ -327,7 +331,7 @@ static int demand_start(struct cpufreq_policy *policy)
+ 	g->last_ms = g->high_ms = g->low_ms = g->down_ms = g->retry_after = 0;
+ 	g->invalid_since = 0;
+ 	g->last_valid = false;
+-	g->light_khz = clamp(policy->cur, 800000U, 3200000U);
++	g->light_khz = clamp(policy->cur, DEMAND_IDLE_KHZ, 3200000U);
+ 	ps5_mp1_demand_set_governor(true);
+ 	WRITE_ONCE(g->running, true);
+ 	queue_delayed_work(system_freezable_power_efficient_wq, &g->work,
+diff --git a/drivers/cpufreq/ps5-cpufreq_test.c b/drivers/cpufreq/ps5-cpufreq_test.c
+index 77e9ae498..a992f5fdc 100644
+--- a/drivers/cpufreq/ps5-cpufreq_test.c
++++ b/drivers/cpufreq/ps5-cpufreq_test.c
+@@ -68,17 +68,17 @@ static void demand_test_steady(struct kunit *test)
+ 	}
+ }
+ 
+-/* Idle goes to 800 MHz and a full load to BOOST, each on the first sample. */
++/* Idle goes to 1600 MHz and a full load to BOOST, each on the first sample. */
+ static void demand_test_change(struct kunit *test)
+ {
+ 	struct demand_test t;
+ 
+ 	demand_test_init(test, &t);
+-	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), 800000);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), DEMAND_IDLE_KHZ);
+ 	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 3000, 20), TEST_BOOST_KHZ);
+-	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), 800000);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), DEMAND_IDLE_KHZ);
+ 	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 1500), TEST_BOOST_KHZ);
+-	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), 800000);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), DEMAND_IDLE_KHZ);
+ }
+ 
+ /*
+@@ -94,7 +94,7 @@ static void demand_test_release(struct kunit *test)
+ 	demand_test_init(test, &t);
+ 	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 1150, 100), 2560000);
+ 	demand_test_init(test, &t);
+-	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 150, 440), 800000);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 150, 440), DEMAND_IDLE_KHZ);
+ }
+ 
+ static struct kunit_case demand_test_cases[] = {
