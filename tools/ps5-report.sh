@@ -589,12 +589,20 @@ echo; echo "=== Wi-Fi"
 nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null | grep -v -e '^lo' -e p2p | sed 's/^/  /'
 W=; for n in /sys/class/net/wl* /sys/class/net/mlan*; do [ -e "$n" ] && W=${n##*/} && break; done
 [ -n "$W" ] && echo "  $W: driver $(basename "$(readlink -f "/sys/class/net/$W/device/driver")" 2>/dev/null), $(iw dev "$W" get power_save 2>/dev/null)"
+if [ -n "$W" ]; then
+  echo "  link: $(iw dev "$W" link 2>/dev/null | awk -F': ' '/^\t(freq|signal|rx bitrate|tx bitrate)/ { sub(/^\t/, "", $1); printf "%s%s %s", s, $1, $2; s = ", " } END { if (!s) printf "not connected" }')"
+  GW=$(ip -4 route show default dev "$W" 2>/dev/null | awk '{ print $3; exit }')
+  echo "  internet: $(nmcli networking connectivity check 2>/dev/null || echo '?'), router: $(if [ -z "$GW" ]; then echo 'no route'; elif ping -c 2 -W 1 -q "$GW" > /dev/null 2>&1; then echo 'answers'; else echo 'no answer'; fi)"
+fi
 # "unavailable" is also what a switched-off Wi-Fi shows
 echo "  radio: $(nmcli radio wifi 2>/dev/null || echo '?'), rfkill: $(rfkill -rn -o TYPE,SOFT,HARD 2>/dev/null | awk '$1 == "wlan" { printf "soft %s, hard %s", $2, $3; f = 1; exit } END { if (!f) printf "no wlan entry" }')"
 echo "  firmware: $(ls /etc/firmware/nxp/ /lib/firmware/nxp/pcieuartiw620_combo_v1.bin 2>/dev/null | tr '\n' ' ')"
 echo "  from the loader via the initrd (/run/ps5): $(if [ -d /run/ps5 ]; then sudo find /run/ps5 -type f 2>/dev/null | sed 's#^/run/ps5/##' | tr '\n' ' '; echo; elif [ "$WARM" -gt 0 ]; then echo 'nothing: a warm reboot does not go through the loader'; else echo 'nothing: loader older than v2.13'; fi)"
 journalctl -b -u ps5-stage-firmware -u ps5-wifi-repair --no-pager -o cat 2>/dev/null | tail -4 | sed 's/^/  /'
 k | grep -i -e moal -e mlan -e wlan -e mt79 -e 'firmware' | grep -i -e fail -e error -e timeout -e 'already running' | last 10
+[ -n "$W" ] && journalctl -b --no-pager -o short _TRANSPORT=kernel + _SYSTEMD_UNIT=NetworkManager.service 2>/dev/null |
+  grep -E "kernel: $W: (deauth|disassoc|disconnect|[Cc]onnection to AP|associated)|\($W\): state change|NetworkManager state is now" |
+  sed -E 's/^[A-Z][a-z]{2} +[0-9]+ ([0-9:]+) [^ ]+ /  \1 /' | tail -12
 
 echo; echo "=== Ethernet"
 E=; for n in /sys/class/net/*; do [ "$(basename "$(readlink -f "$n/device/driver")" 2>/dev/null)" = mts ] && E=${n##*/} && break; done
