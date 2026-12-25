@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:28:22 +0100
+Subject: [PATCH] hdmi: FLAVA3: hdmi.audio_channels applies at once
+
+Two displays stay silent at 4K60 and 1440p120, the modes above 340 MHz,
+and play at 1440p60 and 1080p (#274). At 4K120 surround needed the audio
+setup sent again with the link up; whether that helps here too could only
+be tried with a 5.1 stream, and one of the displays takes stereo only.
+
+A write to /sys/module/hdmi/parameters/audio_channels now sets the audio
+up again while the output runs. 0 needs the sink's channel count and still
+waits for the next video setup, as on the kernel command line.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 3c4dc2ca6..2903cfb25 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -1953,8 +1953,6 @@ static int configDpLinkTrainingVerde(bool vrr)
+  * has not been confirmed. 0, the most the sink advertises, gave silence in stereo on some.
+  */
+ static int audio_channels = -1;
+-module_param(audio_channels, int, 0644);
+-MODULE_PARM_DESC(audio_channels, "PS5: audio channels the HDMI chip is set up for (default -1: what is playing on FLAVA3, 2 on VERDE; 0 = the most the sink advertises; 2-8)");
+ 
+ /* of the last audio setup; the video setups send the InfoFrame too */
+ static int verde_channels = 2;
+@@ -2585,6 +2583,26 @@ void ps5_hdmi_set_audio_config(int channels)
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_audio_config);
+ 
++/* FLAVA3 with a running output: a write sets the audio up again at once, else the next setup does */
++static int audio_channels_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_int(val, kp);
++
++	if (ret || !audio_channels || hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 ||
++	    !READ_ONCE(flava3_started))
++		return ret;
++	ps5_hdmi_set_audio_config(audio_channels);
++	pr_info("hdmi: audio set up again\n");
++	return 0;
++}
++
++static const struct kernel_param_ops audio_channels_ops = {
++	.set = audio_channels_set,
++	.get = param_get_int,
++};
++module_param_cb(audio_channels, &audio_channels_ops, &audio_channels, 0644);
++MODULE_PARM_DESC(audio_channels, "PS5: audio channels the HDMI chip is set up for (default -1: what is playing on FLAVA3, 2 on VERDE; 0 = the most the sink advertises; 2-8)");
++
+ /* The count and allocation alone, for the running output. */
+ static int flava3_send_channels(void)
+ {
