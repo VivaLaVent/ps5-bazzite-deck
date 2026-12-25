@@ -6,67 +6,18 @@ permissions:
   contents: read
   packages: read
 jobs:
-  labels:
+  m2:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - name: Labels in the published image
+      - name: The wiki's M.2 commands in the published images
         run: |
-          I=ghcr.io/vivalavent/ps5-bazzite-bootc:beta; sudo podman pull -q $I
+          for T in stable beta; do I=ghcr.io/vivalavent/ps5-bazzite-bootc:$T; sudo podman pull -q $I
           sudo podman run --rm -i $I bash -s <<'S'
-          find --version | head -1; find /etc/hostname -context '*' 2>&1 | head -2
-          echo "== none:"; grep -hE '<<none>>' /etc/selinux/targeted/contexts/files/file_contexts* | grep -E '^/(etc|var/lib/(NetworkManager|bluetooth)|var\(|var/\()' 
-          matchpathcon /etc/sddm.conf.d/zz-bazzite-autologin.conf /var/lib/bluetooth/AA/cache/BB /var/lib/bluetooth/AA/CC/info /var/lib/NetworkManager/timestamps
+          echo "=== $(head -2 /usr/share/ps5-bazzite-bootc/VERSION | tr '\n' ' ')"
+          ls -l /usr/bin/ps5-m2-install; command -v git make gcc
+          rpm -q gcc make zlib-ng-compat-devel glibc-devel mesa-vulkan-drivers mesa-dri-drivers
+          git clone -q https://github.com/ps5-linux/ps5-linux-tools /tmp/t && make -C /tmp/t m2_init; echo "m2_init: exit $?"; ls -l /tmp/t/m2_init
+          make -C /tmp/t; echo "all: exit $?"
           S
-      - name: A start after an older version, with SELinux
-        run: |
-          set -x
-          sudo apt-get update -qq; sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
-          B=https://download.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/
-          F=$(curl -sL $B | grep -oE 'Fedora-Cloud-Base-Generic-[^"<> ]*\.qcow2' | head -1); echo "$F"; curl -sL -o f.qcow2 $B$F; ls -l f.qcow2
-          cat > ud <<'U'
-          #cloud-config
-          write_files:
-            - path: /root/t.sh
-              content: |
-                exec > /dev/ttyS0 2>&1
-                echo "=== start $(cat /root/n 2>/dev/null) $(getenforce)"
-                n=$(( $(cat /root/n 2>/dev/null || echo 0) + 1 )); echo $n > /root/n
-                L="/etc/sddm.conf.d /var/lib/bluetooth"
-                show() { find $L -printf '%Z %p\n'; }
-                if [ $n = 1 ]; then mkdir -p $L; echo a > /etc/sddm.conf.d/old.conf; mkdir -p /var/lib/bluetooth/AA/cache; echo b > /var/lib/bluetooth/AA/cache/BB; mkdir -p /var/lib/NetworkManager; fi
-                show
-                time find /etc /var/lib/NetworkManager /var/lib/bluetooth -xdev -context '*:unlabeled_t:*' -print
-                echo "--- script"; time /bin/sh /etc/ps5-selinux-relabel; echo "exit $?, $(getenforce)"; dmesg | grep ps5-selinux
-                show; ls -lZ /var/lib/ps5-bazzite-deck
-                echo "--- again"; time /bin/sh /etc/ps5-selinux-relabel; dmesg | grep -c ps5-selinux
-                sync; echo "=== end"; poweroff
-            - path: /etc/systemd/system/t.service
-              content: |
-                [Service]
-                Type=oneshot
-                ExecStart=/bin/bash /root/t.sh
-                [Install]
-                WantedBy=multi-user.target
-          runcmd:
-            - systemctl enable t.service
-            - systemctl start --no-block t.service
-          U
-          cp t/ps5-selinux-relabel s.sh; python3 - <<'P'
-          import base64
-          u=open('ud').read(); b=base64.b64encode(open('s.sh','rb').read()).decode()
-          u=u.replace("write_files:\n","write_files:\n  - path: /etc/ps5-selinux-relabel\n    encoding: b64\n    permissions: '0755'\n    content: "+b+"\n",1)
-          open('ud','w').write(u)
-          P
-          cloud-localds seed.iso ud
-          boot() { sudo timeout 420 qemu-system-x86_64 -enable-kvm -m 3G -smp 2 -cpu host -nographic -drive file=f.qcow2,if=virtio -drive file=seed.iso,if=virtio,format=raw -nic user -serial file:$1 -monitor none -display none; sed -n '/=== start/,/=== end/p' $1; }
-          boot one.log
-          echo "##### files from outside, without labels, as an older version writes them"
-          sudo modprobe nbd max_part=8; sudo qemu-nbd -c /dev/nbd0 f.qcow2; sleep 2; lsblk -f /dev/nbd0
-          for p in /dev/nbd0p*; do [ "$(sudo blkid -o value -s TYPE $p)" = btrfs ] && P=$p; done
-          sudo mkdir -p /m; sudo mount -o subvol=root $P /m; ls /m; V=/m/var; [ -d /m/var/lib ] || { sudo mkdir -p /v; sudo mount -o subvol=var $P /v; V=/v; }
-          sudo rm -f /m/etc/sddm.conf.d/old.conf; echo x | sudo tee /m/etc/sddm.conf.d/new.conf; echo y | sudo tee $V/lib/bluetooth/AA/cache/CC; sudo apt-get install -y -qq attr >/dev/null; sudo getfattr -n security.selinux /m/etc/sddm.conf.d/new.conf /m/etc/passwd || true
-          sudo umount /m; sudo umount /v 2>/dev/null; sudo qemu-nbd -d /dev/nbd0; sleep 2
-          boot two.log
-          tail -30 one.log | cut -c1-200
+          done
