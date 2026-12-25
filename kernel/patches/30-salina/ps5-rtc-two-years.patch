@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:40:41 +0100
+Subject: [PATCH] rtc: ps5: accept a correction of up to two years on untested
+ layouts
+
+An original PS5 on 10.01 has no RTC under Linux: its registry layout is
+not the tested one, and the correction at 0x6c is -31538696 s, 365 days
+and 45 minutes, where at most 31 days were accepted (mugtaba0786). Its PS5
+system shows the right date, so the counter runs a year ahead and that is
+the real correction. Without the RTC every start began with an old date.
+
+Two years covers it. ps5_rtc_sane() still refuses a result before 2025.
+
+diff --git a/drivers/rtc/ps5_rtc.c b/drivers/rtc/ps5_rtc.c
+index cb243f6a9..a39164efe 100644
+--- a/drivers/rtc/ps5_rtc.c
++++ b/drivers/rtc/ps5_rtc.c
+@@ -195,11 +195,13 @@ static int ps5_nvs_read_image(struct ps5_icc_client *icc, u8 *packet, u8 *image)
+ }
+ 
+ /*
+- * Registry layouts other than the tested one: consoles on 10.01 and 12.20 (#111) have a valid registry whose 0x6c
+- * holds a small negative number, as a correction would. Read there, read-only, only within a month of zero: if it
+- * is something else, the clock is off by at most that until network time, where it started weeks off before.
++ * Registry layouts other than the tested one: consoles on 10.01 and 12.20 (#111) have a valid
++ * registry whose 0x6c holds a negative number, as a correction would: some minutes on most, a year
++ * and 45 minutes on a 10.01 whose PS5 system shows the right date. Read there, read-only, only
++ * within two years of zero, and ps5_rtc_sane() still refuses a result before 2025. If it is
++ * something else, network time puts it right as it did before.
+  */
+-#define PS5_RTC_UNTESTED_MAX	(31 * 86400LL)
++#define PS5_RTC_UNTESTED_MAX	(2 * 366 * 86400LL)
+ 
+ /* 0, or 1 for a correction read from an untested layout. */
+ static int ps5_rtc_read_correction(struct ps5_icc_client *icc, s64 *correction)
