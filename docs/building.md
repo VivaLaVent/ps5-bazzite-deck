@@ -38,7 +38,7 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
   `/run/ps5`), `ps5-ostree-path` (a deployment under the other `boot.N` on M.2 installs) and `ps5-rollback` (the
   automatic rollback, from the emergency hook). Bazzite's out-of-tree
   drivers went with its kernel; `image/kmods/` builds every one of them again for ours (`modules.list`). SELinux and
-  composefs as on Bazzite, with `ps5-selinux-relabel` labelling once what earlier images wrote without SELinux. The
+  composefs as on Bazzite, with `ps5-selinux-relabel` labelling what images without SELinux (up to v3.4.6) wrote. The
   GPU's `cyan_skillfish` firmware is stored unpacked, because amdgpu writes into it on the PS5.
 - **Automatic rollback** (#114): bootc has no bootloader to count failed starts with on the PS5 (greenboot is
   off, below), and the emergency shell has no `bootc`. `ps5-rollback` runs only when a start has ended in that

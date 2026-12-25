@@ -2,6 +2,11 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.22] – unreleased
+Pre-release on top of v3.5.21.
+- `ps5-selinux-relabel` runs again after an older version was used. Images up to v3.4.6 have no SELinux, so what is written there has no label, and the labelling ran once per console. Going back to such a version for a look left files behind that services may not read: BlueZ got `Permission denied` on its own folder and lost pairings (drukqsr, #265, a Slim that went back to v2.16). It fits a login screen that kept coming back as well (Pipow-fmf, #265: SDDM may not read an unlabeled autologin file), not confirmed. Every start now looks for one unlabeled file in `/etc`, `/var/lib/NetworkManager` and `/var/lib/bluetooth` and labels everything again only if there is one
+- Checked in a virtual machine with Fedora 44 and SELinux enforcing: files written into its disk from outside are found and labelled, and the start after that takes 0.01 s for the search
+
 ## [v3.5.21] – 2026-12-23
 Pre-release on top of v3.5.20.
 - Black screen with a cursor instead of Game Mode, since v3.5.3 (mugtaba0786, original PS5 on 10.01): SDDM read none of its settings, so there was no automatic login, and the login screen it fell back to needs `weston`, which isn't in the image. SDDM reads them only when one of the files is dated after 1970-01-01 00:00:00. The drop-in for `bazzite-autologin.service` dates its two files and the folder to exactly that second, and Bazzite's script does the same to every file that is newer than the clock: on a console whose clock starts before the image's build date, that is all of them. The drop-in now uses one second later
