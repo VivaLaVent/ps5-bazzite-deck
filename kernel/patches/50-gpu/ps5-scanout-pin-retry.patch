@@ -16,24 +16,27 @@ resort is a pin anywhere in VRAM, which has to move game data out first. TTM
 only moves a buffer whose reservation lock it gets at once, because the
 framebuffer is reserved without a ticket. RADV allocates a game's private
 buffers with VM_ALWAYS_VALID; they share the reservation of the game's page
-directory, which every submission and mapping change holds. If the game holds
-it at that moment, none of its buffers can move, and this step was tried once.
+directory, which every submission, allocation and mapping change holds. If
+the game holds it at that moment, none of its buffers can move, and this step
+was tried once.
 
-Try the whole pin again for up to 200 ms. The framebuffer is unreserved
-between two rounds, because a submission that uses it waits for it with the
-game's lock already held.
+Try the pin again with the framebuffer reserved with a ticket, as i915 and xe
+do for theirs. TTM then waits for the game's lock instead of skipping its
+buffers. If the game holds the lock and wants the framebuffer, TTM gives up
+with -ENOMEM again, so the framebuffer is unreserved and the pin retried, for
+up to a second.
 
 PS5_SCANOUT_SEGMENT_PINS gets a counter, waited=, for the pins this saved.
 
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
-index 2514071e0..d56bf2978 100644
+index 2514071e0..e2915950f 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
 @@ -1066,6 +1066,7 @@ int amdgpu_bo_pin(struct amdgpu_bo *bo, u32 domain)
  }
  
  #define PS5_SEG_PIN_TRIES	8
-+#define PS5_SEG_PIN_WAIT_MS	200
++#define PS5_SEG_PIN_WAIT_MS	1000
  
  static bool ps5_seg_interrupted(int r)
  {
@@ -46,19 +49,21 @@ index 2514071e0..d56bf2978 100644
   * @domain: domain to be pinned to
   *
   * With amdgpu.ps5_scanout_segment set, a framebuffer that is not already pinned is
-@@ -1158,14 +1159,25 @@ static int ps5_seg_pin_slots(struct amdgpu_bo *bo, int *kind)
+@@ -1158,28 +1159,46 @@ static int ps5_seg_pin_slots(struct amdgpu_bo *bo, int *kind)
   * frame (moving them back and forth under a 64 MiB segment hung the compositor's
   * compute queue on a VM fault).
   *
 - * Returns 0 for success or a negative error code on failure.
-+ * With VRAM full, 3 has to move game data out, and TTM only moves a buffer whose
-+ * lock it gets at once. A game's private buffers (VM_ALWAYS_VALID) all share one
-+ * lock, held during each of its submissions, so at such a moment nothing can move.
-+ * An error here ends the compositor, so -ENOMEM is tried again for a while. @bo is
-+ * unreserved in between: a submission that uses @bo waits for it with the game's
-+ * lock held.
++ * With VRAM full, 3 has to move game data out, and without a ticket TTM only moves a
++ * buffer whose lock it gets at once. A game's private buffers (VM_ALWAYS_VALID) all
++ * share one lock, held during each of its submissions and allocations, so at such a
++ * moment nothing can move. An error here ends the compositor, so on -ENOMEM the pin
++ * is tried again with a ticket: TTM then waits for the lock. @bo is unreserved
++ * between two tries, because a submission that uses @bo may hold the game's lock and
++ * wait for @bo. TTM reports that as -ENOMEM too.
 + *
-+ * Returns 0 for success or a negative error code on failure, with @bo reserved.
++ * Returns 0 for success or a negative error code on failure, with @bo reserved
++ * without a ticket.
   */
  int amdgpu_bo_pin_scanout(struct amdgpu_bo *bo, u32 domain)
  {
@@ -66,6 +71,7 @@ index 2514071e0..d56bf2978 100644
  	struct amdgpu_vram_mgr *mgr = &adev->mman.vram_mgr;
 -	int r, kind = -ENODEV;
 +	unsigned long end = jiffies + msecs_to_jiffies(PS5_SEG_PIN_WAIT_MS);
++	struct ww_acquire_ctx ticket;
 +	bool waited = false;
 +	int r, kind;
  
@@ -74,22 +80,53 @@ index 2514071e0..d56bf2978 100644
  	if (!amdgpu_vram_mgr_ps5_seg_configured() || bo->tbo.pin_count ||
  	    !(domain & AMDGPU_GEM_DOMAIN_VRAM) ||
  	    drm_gem_is_imported(&bo->tbo.base) ||
-@@ -1189,6 +1201,13 @@ int amdgpu_bo_pin_scanout(struct amdgpu_bo *bo, u32 domain)
+-	    amdgpu_ttm_tt_get_usermm(bo->tbo.ttm))
+-		return amdgpu_bo_pin(bo, domain);
++	    amdgpu_ttm_tt_get_usermm(bo->tbo.ttm)) {
++		r = amdgpu_bo_pin(bo, domain);
++		goto out;
++	}
+ 
+ 	/* 1 and 2 */
+ 	r = ps5_seg_pin_slots(bo, &kind);
+ 	if (!r)
+ 		goto pinned;
+ 	if (ps5_seg_interrupted(r))
+-		return r;
+-	if (kind == -ENODEV)
+-		return amdgpu_bo_pin(bo, domain);
++		goto out;
++	if (kind == -ENODEV) {
++		r = amdgpu_bo_pin(bo, domain);
++		goto out;
++	}
+ 
+ 	/* 3: lpfn 0, no slot; the segment's free space is allowed as well */
+ 	r = ps5_seg_pin_range(bo, domain, 0, 0);
+@@ -1188,19 +1207,39 @@ int amdgpu_bo_pin_scanout(struct amdgpu_bo *bo, u32 domain)
+ 		goto pinned;
  	}
  	if (ps5_seg_interrupted(r))
- 		return r;
+-		return r;
++		goto out;
 +	if (r == -ENOMEM && time_before(jiffies, end) && !fatal_signal_pending(current)) {
-+		waited = true;
 +		amdgpu_bo_unreserve(bo);
++		if (waited)
++			ww_acquire_fini(&ticket);
++		waited = true;
 +		usleep_range(1000, 2000);
-+		dma_resv_lock(bo->tbo.base.resv, NULL);
++		/* a new ticket each time: one that met -EDEADLK inside TTM is used up */
++		ww_acquire_init(&ticket, &reservation_ww_class);
++		dma_resv_lock(bo->tbo.base.resv, &ticket);
 +		goto retry;
 +	}
  
  	amdgpu_vram_mgr_ps5_seg_count(mgr, PS5_SEG_PIN_FAILED);
  	dev_err_ratelimited(adev->dev,
-@@ -1197,6 +1216,8 @@ int amdgpu_bo_pin_scanout(struct amdgpu_bo *bo, u32 domain)
- 	return r;
+ 			    "PS5 scanout segment: could not pin a %lu KiB framebuffer (%d)\n",
+ 			    amdgpu_bo_size(bo) >> 10, r);
+-	return r;
++	goto out;
  
  pinned:
 +	if (waited)
@@ -97,6 +134,18 @@ index 2514071e0..d56bf2978 100644
  	/* pin_count was 0: this pin placed it, and the last unpin takes it off again */
  	bo->ps5_seg_fb = true;
  	amdgpu_vram_mgr_ps5_seg_fb_pinned(mgr, amdgpu_bo_size(bo));
+-	return 0;
++out:
++	if (waited) {
++		/* the ticket ends here; a pinned @bo can't move while it is unreserved */
++		amdgpu_bo_unreserve(bo);
++		ww_acquire_fini(&ticket);
++		dma_resv_lock(bo->tbo.base.resv, NULL);
++	}
++	return r;
+ }
+ 
+ /**
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
 index 68f3f188f..06a387257 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
