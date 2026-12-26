@@ -12,13 +12,13 @@ above, the GPU stays at full clock.
 
 A Slim with a steady load of 60 compute jobs a second, on the GPU rail:
 
-  work, of 2230 MHz   as now                   BOOST switched off
-  13%                 22.6 W, 4.8 changes/s    15.2 W
-  18%                 25.2 W, 6.2 changes/s    14.7 W
-  27%                 49.2 W                   20.3 W
-  40%                 61.8 W                   30.0 W
+  work, of 2230 MHz   before                   with this change
+  13%                 22.6 W, 4.8 changes/s    13.7 W
+  18%                 25.2 W, 6.2 changes/s    13.6 W
+  27%                 49.2 W                   20.1 W
+  40%                 61.8 W                   30.1 W
 
-No job was late in either mode.
+No job was late in any of them.
 
 Go by the GPU's work, busy time x clock: BOOST is for half of the full
 clock and more, and is left again below 1000 MHz. A thread that is busy
@@ -27,8 +27,8 @@ over 3200 MHz, and bursts in menus and visual novels entered BOOST for
 nothing.
 
 The GPU's own governor needs up to 0.1 s to follow a jump from a light load
-to a heavy one, and a job or two is late until then. BOOST therefore stays
-for 2 s after the last heavy sample, so a load that comes and goes has that
+to a heavy one, and two jobs are late until then. BOOST therefore stays for
+2 s after the last heavy sample, so a load that comes and goes has that
 once at most.
 
 diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
@@ -321,7 +321,7 @@ index b4ede082f..7c844fb58 100644
  	KUNIT_CASE(demand_test_moving),
  	KUNIT_CASE(demand_test_swing),
 diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
-index d002b9445..fcea08217 100644
+index aa36e8a7a..d9f6a83e1 100644
 --- a/drivers/ps5/gpufreq.c
 +++ b/drivers/ps5/gpufreq.c
 @@ -59,6 +59,8 @@ struct ps5_gpufreq {
@@ -395,7 +395,7 @@ index d002b9445..fcea08217 100644
  	gf->mhz = 0;
  	gf->max_fallback_acked = false;
  	gf->max_retry_permit = false;
-@@ -535,6 +559,8 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
+@@ -537,6 +561,8 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
  		mutex_lock(&gf->lock);
  		gf->demand_ondemand = READ_ONCE(df->governor);
  		gf->demand_busy = gf->busy_ns(dev->parent);
@@ -404,7 +404,7 @@ index d002b9445..fcea08217 100644
  		gf->demand_stamp = ktime_get();
  		WRITE_ONCE(gf->demand_df, df);
  		mutex_unlock(&gf->lock);
-@@ -567,6 +593,8 @@ static int ps5_gpufreq_resume(struct device *dev)
+@@ -569,6 +595,8 @@ static int ps5_gpufreq_resume(struct device *dev)
  	gf->boost_hold_until = 0;
  	gf->demand_stamp = ktime_get();
  	gf->demand_busy = gf->busy_ns(dev->parent);
