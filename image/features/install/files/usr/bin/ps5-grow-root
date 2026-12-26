@@ -2,9 +2,11 @@
 # ps5-linux-image's grow-rootfs for bootc: the root partition is /sysroot, mounted
 # read-only, so resize from a private mount namespace where it is writable (as ostree does).
 set -eu
+R=${PS5_ROOT:-}   # a fake root for tests/ps5-grow-root.sh
 DEV=$(findmnt -no SOURCE /sysroot)
 DISK=/dev/$(lsblk -ndo PKNAME "$DEV")
-PART=$(cat "/sys/class/block/$(basename "$DEV")/partition")
-growpart "$DISK" "$PART" || true   # exits 1 when there is nothing to grow
+PART=$(cat "$R/sys/class/block/$(basename "$DEV")/partition")
+# growpart exits 1 when there is nothing to grow and 2 when it failed: then no marker, the next start tries again
+growpart "$DISK" "$PART" || [ $? -eq 1 ]
 unshare -m sh -c "mount -o remount,rw /sysroot && resize2fs '$DEV'"
-mkdir -p /var/lib/ps5-bazzite-bootc && touch /var/lib/ps5-bazzite-bootc/root-grown
+mkdir -p "$R/var/lib/ps5-bazzite-bootc" && touch "$R/var/lib/ps5-bazzite-bootc/root-grown"
