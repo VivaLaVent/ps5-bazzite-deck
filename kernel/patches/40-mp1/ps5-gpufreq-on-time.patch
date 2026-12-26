@@ -1,0 +1,35 @@
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:27:35 +0000
+Subject: [PATCH] PS5: gpufreq: the GPU's load is looked at on time
+
+devfreq polls with a deferrable timer unless told otherwise. That one
+sleeps along with the CPU it was queued on, and on a quiet console the CPU
+can sleep for seconds. Until the next poll the GPU stays at its clock,
+whatever it has to do. After ten jumps from a light load to a heavy one a
+Slim raised the clock within 0.4 s seven times, and after 0.7, 2.4 and
+more than 3 s.
+
+Use the delayed timer, as panfrost, panthor, lima, msm and nouveau do. The
+ten jumps then took 0.04 to 0.09 s. Late jobs at each of them, with 60
+compute jobs a second, 6 s of light work and 3 s at 67% of the full clock:
+
+  light work   deferrable, two runs   delayed
+  13%          4, 14                  2
+  27%          20, 34                 2
+
+At rest both take the same power, to 3 mW on the GPU and CPU rails. There
+are about 70 more timer interrupts a second, on top of 1240.
+
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index d002b9445..aa36e8a7a 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -523,6 +523,8 @@ static int ps5_gpufreq_probe(struct platform_device *pdev)
+ 
+ 	gf->profile.initial_freq = gf->want;
+ 	gf->profile.polling_ms = 50;
++	/* a deferrable timer sleeps along with its CPU: polls came up to 5 s late */
++	gf->profile.timer = DEVFREQ_TIMER_DELAYED;
+ 	gf->profile.target = ps5_gpufreq_target;
+ 	gf->profile.get_dev_status = ps5_gpufreq_status;
+ 	gf->profile.get_cur_freq = ps5_gpufreq_cur_freq;
