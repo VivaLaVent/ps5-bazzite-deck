@@ -1,0 +1,225 @@
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:12:08 +0000
+Subject: [PATCH] PS5: cpufreq: choose the HOST clock by the load of all CPUs
+ together
+
+Work that is always waiting for a CPU can still keep none of them busy for
+long: two threads taking turns, a script starting programs, a game loading.
+Each piece runs on another CPU, so the busiest one shows a small load, and
+the clock stays at 1600 MHz for as long as the work lasts.
+
+On a Slim, two threads taking turns are 97% busy together and 30% on the
+busiest CPU. They took 5.48 s at 1578 MHz, and 2.46 s at 3493 MHz while
+another busy thread held BOOST; at 3200 MHz that is about 2.7 s. 900 short
+programs in a row took 0.70 s and 0.41 s.
+
+Go by the load of all CPUs added up, at most one CPU's worth. That is never
+less than the busiest CPU, so no load gets a slower clock than before. Take
+a slower clock only if it carries the load with 20% to spare: the sum is
+less steady than the busiest CPU. BOOST is entered and left as before.
+
+diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
+index ade38d201..45cc5f43b 100644
+--- a/drivers/cpufreq/ps5-cpufreq.c
++++ b/drivers/cpufreq/ps5-cpufreq.c
+@@ -53,7 +53,9 @@ struct demand_cpu_sample {
+ };
+ 
+ struct demand_demand {
+-	unsigned int peak, mean, gpu, valid_cpus, online_cpus;
++	/* in percent: the busiest CPU, the mean, all CPUs added up (at most 100), the GPU */
++	unsigned int peak, mean, sum, gpu;
++	unsigned int valid_cpus, online_cpus;
+ 	bool valid;
+ };
+ 
+@@ -73,14 +75,14 @@ static bool demand_registered;
+ static struct demand_demand demand_sample_cpu(struct demand_policy *g)
+ {
+ 	struct demand_demand d = {};
+-	unsigned int cpu, total = 0;
++	unsigned int cpu, total = 0;	/* in 0.01%: 16 roundings to 1% would add up */
+ 	u64 wall = ktime_get_ns();
+ 
+ 	for_each_cpu(cpu, g->policy->cpus) {
+ 		struct demand_cpu_sample *s = &g->sample[cpu];
+ 		struct kernel_cpustat stats;
+ 		u64 busy, dt, db;
+-		unsigned int pct;
++		unsigned int share;
+ 
+ 		if (!cpu_online(cpu)) {
+ 			s->valid = false;
+@@ -95,9 +97,9 @@ static struct demand_demand demand_sample_cpu(struct demand_policy *g)
+ 		    wall - s->wall <= 500 * NSEC_PER_MSEC) {
+ 			dt = wall - s->wall;
+ 			db = min(busy - s->busy, dt);
+-			pct = div64_u64(100 * db, dt);
+-			d.peak = max(d.peak, pct);
+-			total += pct;
++			share = div64_u64(10000 * db, dt);
++			d.peak = max(d.peak, share / 100);
++			total += share;
+ 			d.valid_cpus++;
+ 		}
+ 		s->busy = busy;
+@@ -105,7 +107,8 @@ static struct demand_demand demand_sample_cpu(struct demand_policy *g)
+ 		s->valid = true;
+ 	}
+ 	d.valid = d.online_cpus && d.valid_cpus == d.online_cpus;
+-	d.mean = d.valid_cpus ? total / d.valid_cpus : 0;
++	d.mean = d.valid_cpus ? total / d.valid_cpus / 100 : 0;
++	d.sum = min(total / 100, 100U);
+ 	return d;
+ }
+ 
+@@ -123,14 +126,22 @@ static struct demand_demand demand_sample_cpu(struct demand_policy *g)
+ #define DEMAND_BOOST_MEAN_PCT 35
+ #define DEMAND_LEAVE_MEAN_PCT 32
+ 
+-/* HOST clocks below 3200 MHz, and the CPU load at which each asks for a faster one. */
++/*
++ * HOST clocks below 3200 MHz, and the load of all CPUs added up at which each asks
++ * for a faster one. Work that is always waiting for a CPU can still keep none busy
++ * for long: two threads taking turns, a script starting programs, a game loading.
++ * It moves to another CPU each time, and only the sum shows it.
++ */
+ static const struct {
+-	unsigned int khz, peak, mean;
++	unsigned int khz, sum;
+ } demand_light[] = {
+-	{ DEMAND_IDLE_KHZ, 50, 20 },
+-	{ 2560000, 75, DEMAND_LEAVE_MEAN_PCT },
++	{ DEMAND_IDLE_KHZ, 50 },
++	{ 2560000, 75 },
+ };
+ 
++/* A slower clock has to carry the load with this much to spare, so the clock settles. */
++#define DEMAND_LIGHT_GAP_PCT 20
++
+ /*
+  * The slowest HOST clock that carries a CPU load measured at @khz. The same work
+  * is a bigger share of a slower clock: at one too slow for it, the next sample
+@@ -144,8 +155,7 @@ static unsigned int demand_light_khz(struct demand_demand d, unsigned int khz)
+ 		unsigned int to = demand_light[i].khz / 1000;
+ 
+ 		/* the shares are rounded down: count one more */
+-		if ((d.peak + 1) * from <= demand_light[i].peak * to &&
+-		    (d.mean + 1) * from <= demand_light[i].mean * to)
++		if ((d.sum + 1) * from <= (demand_light[i].sum - DEMAND_LIGHT_GAP_PCT) * to)
+ 			return demand_light[i].khz;
+ 	}
+ 	return 3200000;
+@@ -233,9 +243,9 @@ static unsigned int demand_choose(struct demand_policy *g, struct demand_demand
+ 		}
+ 		if (valid && high && allow && s.ready && now >= g->retry_after)
+ 			return 3500000;
+-		if (d.peak >= 75 || d.mean >= 35 || d.gpu >= 50)
++		if (d.sum >= 75 || d.gpu >= 50)
+ 			light = 3200000;
+-		else if (d.peak >= 50 || d.mean >= 20 || d.gpu >= 30)
++		else if (d.sum >= 50 || d.gpu >= 30)
+ 			light = 2560000;
+ 	} else {
+ 		/* Do not infer low workload from a missing sample. */
+diff --git a/drivers/cpufreq/ps5-cpufreq_test.c b/drivers/cpufreq/ps5-cpufreq_test.c
+index c6f22e1b9..b4ede082f 100644
+--- a/drivers/cpufreq/ps5-cpufreq_test.c
++++ b/drivers/cpufreq/ps5-cpufreq_test.c
+@@ -25,10 +25,11 @@ static unsigned int demand_test_threads(struct demand_test *t, unsigned int thre
+ 	bool boost = t->khz == TEST_BOOST_KHZ;
+ 	unsigned int gpu_mhz = boost ? PS5_GPU_MHZ_CEIL :
+ 			       clamp(gpu * 8 / 5, 500, PS5_GPU_MHZ_CEIL);
+-	unsigned int peak = min(100, cpu * 100 / (t->khz / 1000));
++	unsigned int share = min(10000, cpu * 10000 / (t->khz / 1000));
+ 	unsigned int busy = min(100, gpu * 100 / gpu_mhz);
+ 	struct demand_demand d = {
+-		.peak = peak, .mean = peak * threads / 16, .gpu = busy, .valid = true,
++		.peak = share / 100, .mean = share * threads / 16 / 100,
++		.sum = min(100, share * threads / 100), .gpu = busy, .valid = true,
+ 	};
+ 	struct ps5_demand_snapshot s = {
+ 		.boost = boost, .ready = true, .valid = true, .gpu_busy = busy,
+@@ -99,24 +100,48 @@ static void demand_test_steady_threads(struct kunit *test)
+ }
+ 
+ /*
+- * A load on many threads that swings by 3% every 2 s: near a limit it may enter BOOST
+- * once, but not leave and enter it over and over.
++ * Work that moves to another CPU each time, always waiting for one: 3200 MHz from the
++ * first sample on, over however many CPUs, and no BOOST while the GPU is idle.
++ */
++static void demand_test_moving(struct kunit *test)
++{
++	struct ps5_demand_snapshot s = { .ready = true, .valid = true };
++	struct demand_demand d = { .mean = 6, .sum = 97, .valid = true };
++	unsigned int cpus, i;
++	struct demand_test t;
++
++	for (cpus = 1; cpus <= 16; cpus++) {
++		demand_test_init(test, &t);
++		KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 0), DEMAND_IDLE_KHZ);
++		d.peak = 97 / cpus;
++		for (i = 0; i < 50; i++) {
++			t.g->policy->cur = t.khz;
++			t.now += DEMAND_SAMPLE_MS;
++			t.khz = demand_choose(t.g, d, s, t.now, true);
++			KUNIT_ASSERT_EQ_MSG(test, t.khz, 3200000, "over %u CPUs", cpus);
++		}
++	}
++}
++
++/*
++ * A load that swings by 3% every 2 s, near a limit as well: the clock may take a few
++ * changes to settle, but doesn't follow every swing.
+  */
+ static void demand_test_swing(struct kunit *test)
+ {
+-	unsigned int threads, cpu, khz, i, entered;
++	unsigned int threads, cpu, khz, i, changes;
+ 	struct demand_test t;
+ 
+-	for (threads = 6; threads <= 16; threads++) {
+-		for (cpu = 800; cpu <= 3300; cpu += 5) {
++	for (threads = 1; threads <= 16; threads++) {
++		for (cpu = 20; cpu <= 3300; cpu += 5) {
+ 			demand_test_init(test, &t);
+-			for (i = 0, entered = 0; i < 400; i++) {
++			for (i = 0, changes = 0; i < 400; i++) {
+ 				khz = t.khz;
+ 				demand_test_threads(&t, threads,
+ 						    cpu * (i / 20 % 2 ? 103 : 97) / 100, 0);
+-				entered += khz != TEST_BOOST_KHZ && t.khz == TEST_BOOST_KHZ;
++				changes += khz != t.khz;
+ 			}
+-			KUNIT_ASSERT_LE_MSG(test, entered, 1, "%u threads, CPU %u MHz",
++			KUNIT_ASSERT_LE_MSG(test, changes, 3, "%u threads, CPU %u MHz",
+ 					    threads, cpu);
+ 		}
+ 	}
+@@ -144,7 +169,7 @@ static void demand_test_release(struct kunit *test)
+ 	struct demand_test t;
+ 
+ 	demand_test_init(test, &t);
+-	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 700, 100), 1600000);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 400, 100), 1600000);
+ 	demand_test_init(test, &t);
+ 	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 1150, 100), 2560000);
+ 	demand_test_init(test, &t);
+@@ -176,7 +201,7 @@ static void demand_test_gpu_idle(struct kunit *test)
+ static void demand_test_many_threads(struct kunit *test)
+ {
+ 	struct ps5_demand_snapshot s = { .ready = true, .valid = true };
+-	struct demand_demand d = { .valid = true };
++	struct demand_demand d = { .sum = 100, .valid = true };
+ 	unsigned int load, i, changes, khz;
+ 	struct demand_test t;
+ 
+@@ -202,6 +227,7 @@ static void demand_test_many_threads(struct kunit *test)
+ static struct kunit_case demand_test_cases[] = {
+ 	KUNIT_CASE(demand_test_steady),
+ 	KUNIT_CASE(demand_test_steady_threads),
++	KUNIT_CASE(demand_test_moving),
+ 	KUNIT_CASE(demand_test_swing),
+ 	KUNIT_CASE(demand_test_change),
+ 	KUNIT_CASE(demand_test_release),
