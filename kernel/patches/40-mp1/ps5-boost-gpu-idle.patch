@@ -1,0 +1,300 @@
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:00:15 +0000
+Subject: [PATCH] PS5: cpufreq: no BOOST for a few busy threads while the GPU
+ is idle
+
+BOOST hands both clocks to the firmware, which keeps the GPU at 2000 MHz or
+more while it has nothing to do. On a Slim, one busy thread with the GPU 0%
+busy takes 4.2 W on the CPU rail and 20.2 W on the GPU rail in BOOST, and
+3.0 W and 4.5 W in HOST at 3200 MHz with the GPU at 500, for 9% less work
+(6 s averages of oberon_rails, twice in BOOST and once in HOST).
+
+Stay in HOST at 3200 MHz when only a few threads are busy and the GPU is
+idle, and leave BOOST for it after a second of that. Any GPU work, or many
+busy threads (a mean load of 35%), gets BOOST as before.
+
+Leave only where the mean load is below 32% in HOST. With 35% for both, a
+load on six or more threads near that limit would leave BOOST and enter it
+again about once a second.
+
+diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
+index 311644e4b..ade38d201 100644
+--- a/drivers/cpufreq/ps5-cpufreq.c
++++ b/drivers/cpufreq/ps5-cpufreq.c
+@@ -61,7 +61,7 @@ struct demand_policy {
+ 	struct delayed_work work;
+ 	struct cpufreq_policy *policy;
+ 	bool running, last_valid;
+-	u64 last_ms, high_ms, low_ms, down_ms, retry_after, invalid_since;
++	u64 last_ms, high_ms, low_ms, down_ms, gpu_idle_ms, retry_after, invalid_since;
+ 	unsigned int light_khz;
+ 	struct demand_cpu_sample sample[];
+ };
+@@ -116,12 +116,19 @@ static struct demand_demand demand_sample_cpu(struct demand_policy *g)
+  */
+ #define DEMAND_IDLE_KHZ 1600000U
+ 
++/*
++ * A mean CPU load that enters BOOST, and one that may leave it. The gap keeps a load
++ * near the limit from going back and forth.
++ */
++#define DEMAND_BOOST_MEAN_PCT 35
++#define DEMAND_LEAVE_MEAN_PCT 32
++
+ /* HOST clocks below 3200 MHz, and the CPU load at which each asks for a faster one. */
+ static const struct {
+ 	unsigned int khz, peak, mean;
+ } demand_light[] = {
+ 	{ DEMAND_IDLE_KHZ, 50, 20 },
+-	{ 2560000, 75, 35 },
++	{ 2560000, 75, DEMAND_LEAVE_MEAN_PCT },
+ };
+ 
+ /*
+@@ -144,13 +151,23 @@ static unsigned int demand_light_khz(struct demand_demand d, unsigned int khz)
+ 	return 3200000;
+ }
+ 
++/*
++ * BOOST clocks the GPU at 2000 MHz or more even while it has nothing to do, which
++ * takes about 17 W. A few busy CPU threads alone, as in a loading screen, get the
++ * fastest HOST clock instead: 3200 MHz, with the GPU at 500. A GPU load just below
++ * the limit in BOOST is below the one in HOST as well, so the clocks settle.
++ */
++#define DEMAND_GPU_IDLE_MS 1000
++#define DEMAND_GPU_IDLE_BOOST_PCT 3	/* 67 MHz at 2230 */
++#define DEMAND_GPU_IDLE_HOST_PCT 20	/* 100 MHz at 500 */
++
+ /* Switch on the first valid qualifying sample, with hysteresis and fault backoff. */
+ static unsigned int demand_choose(struct demand_policy *g, struct demand_demand d,
+ 			       struct ps5_demand_snapshot s, u64 now, bool allow)
+ {
+ 	u64 dt = g->last_ms && now > g->last_ms ? now - g->last_ms : 0;
+ 	unsigned int light = DEMAND_IDLE_KHZ;
+-	bool high, low, valid = d.valid && s.valid;
++	bool high, low, cpu_only, valid = d.valid && s.valid;
+ 	bool previous_valid = g->last_valid;
+ 
+ 	g->last_ms = now;
+@@ -190,18 +207,24 @@ static unsigned int demand_choose(struct demand_policy *g, struct demand_demand
+ 	if (s.boost && allow && s.ready && !valid)
+ 		return 3500000; /* tolerate a short missing sample */
+ 	if (d.valid) {
+-		high = d.peak >= 75 || d.mean >= 35 || d.gpu >= 50;
++		high = d.mean >= DEMAND_BOOST_MEAN_PCT || d.gpu >= 50 ||
++		       (d.peak >= 75 && d.gpu >= DEMAND_GPU_IDLE_HOST_PCT);
+ 		low = d.peak < 35 && d.mean < 15 && d.gpu < 20;
+ 		g->high_ms = valid && high && allow && s.ready ? g->high_ms + dt : 0;
+ 		g->low_ms = valid && low ? g->low_ms + dt : 0;
++		/* many busy threads keep BOOST: at 3200 MHz they would enter it again */
++		cpu_only = s.boost && d.gpu < DEMAND_GPU_IDLE_BOOST_PCT &&
++			   (d.mean + 1) * (g->policy->cur / 1000) <=
++			   DEMAND_LEAVE_MEAN_PCT * 3200;
++		g->gpu_idle_ms = valid && cpu_only ? g->gpu_idle_ms + dt : 0;
+ 		if (s.boost && allow && s.ready) {
+-			if (!low)
++			if (!low && g->gpu_idle_ms < DEMAND_GPU_IDLE_MS)
+ 				return 3500000;
+ 			/*
+-			 * Valid low demand: release directly to the HOST clock
+-			 * that carries it. No successful-exit cooldown. The
+-			 * checked MP1 path must still acknowledge exit and
+-			 * restore HOST clock policy.
++			 * Valid low demand, or a CPU load alone: release directly
++			 * to the HOST clock that carries it. No successful-exit
++			 * cooldown. The checked MP1 path must still acknowledge
++			 * exit and restore HOST clock policy.
+ 			 */
+ 			g->high_ms = 0;
+ 			g->down_ms = 0;
+diff --git a/drivers/cpufreq/ps5-cpufreq_test.c b/drivers/cpufreq/ps5-cpufreq_test.c
+index a992f5fdc..c6f22e1b9 100644
+--- a/drivers/cpufreq/ps5-cpufreq_test.c
++++ b/drivers/cpufreq/ps5-cpufreq_test.c
+@@ -16,11 +16,11 @@ struct demand_test {
+ };
+ 
+ /*
+- * One 100 ms sample of a load given in MHz: @cpu on the busiest thread, @gpu on
+- * the GPU. In HOST simple_ondemand keeps the GPU near 62% busy, from 500 MHz up.
++ * One 100 ms sample of a load given in MHz: @cpu on each of @threads threads, @gpu
++ * on the GPU. In HOST simple_ondemand keeps the GPU near 62% busy, from 500 MHz up.
+  */
+-static unsigned int demand_test_sample(struct demand_test *t, unsigned int cpu,
+-				       unsigned int gpu)
++static unsigned int demand_test_threads(struct demand_test *t, unsigned int threads,
++					unsigned int cpu, unsigned int gpu)
+ {
+ 	bool boost = t->khz == TEST_BOOST_KHZ;
+ 	unsigned int gpu_mhz = boost ? PS5_GPU_MHZ_CEIL :
+@@ -28,7 +28,7 @@ static unsigned int demand_test_sample(struct demand_test *t, unsigned int cpu,
+ 	unsigned int peak = min(100, cpu * 100 / (t->khz / 1000));
+ 	unsigned int busy = min(100, gpu * 100 / gpu_mhz);
+ 	struct demand_demand d = {
+-		.peak = peak, .mean = peak / 8, .gpu = busy, .valid = true,
++		.peak = peak, .mean = peak * threads / 16, .gpu = busy, .valid = true,
+ 	};
+ 	struct ps5_demand_snapshot s = {
+ 		.boost = boost, .ready = true, .valid = true, .gpu_busy = busy,
+@@ -40,6 +40,12 @@ static unsigned int demand_test_sample(struct demand_test *t, unsigned int cpu,
+ 	return t->khz;
+ }
+ 
++static unsigned int demand_test_sample(struct demand_test *t, unsigned int cpu,
++				       unsigned int gpu)
++{
++	return demand_test_threads(t, 1, cpu, gpu);
++}
++
+ /* After a loading screen the governor is in BOOST. */
+ static void demand_test_init(struct kunit *test, struct demand_test *t)
+ {
+@@ -52,19 +58,67 @@ static void demand_test_init(struct kunit *test, struct demand_test *t)
+ 	t->now = 1000;
+ }
+ 
+-/* Every steady CPU load: no change of clock once it has had 2 s to settle. */
++/*
++ * Every steady CPU load, with an idle, nearly idle and lightly loaded GPU: no
++ * change of clock once it has had 2 s to settle.
++ */
+ static void demand_test_steady(struct kunit *test)
+ {
+-	unsigned int cpu, khz, i;
++	unsigned int cpu, gpu, khz, i;
+ 	struct demand_test t;
+ 
+-	for (cpu = 0; cpu <= 3500; cpu += 10) {
+-		demand_test_init(test, &t);
+-		for (i = 0; i < 20; i++)
+-			khz = demand_test_sample(&t, cpu, 100);
+-		for (i = 0; i < 20; i++)
+-			KUNIT_ASSERT_EQ_MSG(test, khz, demand_test_sample(&t, cpu, 100),
+-					    "CPU %u MHz", cpu);
++	for (gpu = 0; gpu <= 200; gpu += 5) {
++		for (cpu = 0; cpu <= 3500; cpu += 10) {
++			demand_test_init(test, &t);
++			for (i = 0; i < 20; i++)
++				khz = demand_test_sample(&t, cpu, gpu);
++			for (i = 0; i < 20; i++)
++				KUNIT_ASSERT_EQ_MSG(test, khz, demand_test_sample(&t, cpu, gpu),
++						    "CPU %u MHz, GPU %u MHz", cpu, gpu);
++		}
++	}
++}
++
++/* The same for a load spread evenly over any number of threads. */
++static void demand_test_steady_threads(struct kunit *test)
++{
++	unsigned int threads, cpu, khz, i;
++	struct demand_test t;
++
++	for (threads = 2; threads <= 16; threads++) {
++		for (cpu = 0; cpu <= 3500; cpu += 5) {
++			demand_test_init(test, &t);
++			for (i = 0; i < 20; i++)
++				khz = demand_test_threads(&t, threads, cpu, 0);
++			for (i = 0; i < 20; i++)
++				KUNIT_ASSERT_EQ_MSG(test, khz,
++						    demand_test_threads(&t, threads, cpu, 0),
++						    "%u threads, CPU %u MHz", threads, cpu);
++		}
++	}
++}
++
++/*
++ * A load on many threads that swings by 3% every 2 s: near a limit it may enter BOOST
++ * once, but not leave and enter it over and over.
++ */
++static void demand_test_swing(struct kunit *test)
++{
++	unsigned int threads, cpu, khz, i, entered;
++	struct demand_test t;
++
++	for (threads = 6; threads <= 16; threads++) {
++		for (cpu = 800; cpu <= 3300; cpu += 5) {
++			demand_test_init(test, &t);
++			for (i = 0, entered = 0; i < 400; i++) {
++				khz = t.khz;
++				demand_test_threads(&t, threads,
++						    cpu * (i / 20 % 2 ? 103 : 97) / 100, 0);
++				entered += khz != TEST_BOOST_KHZ && t.khz == TEST_BOOST_KHZ;
++			}
++			KUNIT_ASSERT_LE_MSG(test, entered, 1, "%u threads, CPU %u MHz",
++					    threads, cpu);
++		}
+ 	}
+ }
+ 
+@@ -75,7 +129,7 @@ static void demand_test_change(struct kunit *test)
+ 
+ 	demand_test_init(test, &t);
+ 	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), DEMAND_IDLE_KHZ);
+-	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 3000, 20), TEST_BOOST_KHZ);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 3000, 200), TEST_BOOST_KHZ);
+ 	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), DEMAND_IDLE_KHZ);
+ 	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 1500), TEST_BOOST_KHZ);
+ 	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 20), DEMAND_IDLE_KHZ);
+@@ -97,10 +151,62 @@ static void demand_test_release(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 150, 440), DEMAND_IDLE_KHZ);
+ }
+ 
++/*
++ * A busy thread with an idle GPU, as in a loading screen, runs at 3200 MHz in HOST
++ * and never enters BOOST. From BOOST it gets there after a second, and the first
++ * sample with GPU work goes back.
++ */
++static void demand_test_gpu_idle(struct kunit *test)
++{
++	struct demand_test t;
++	unsigned int i;
++
++	demand_test_init(test, &t);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 50, 0), DEMAND_IDLE_KHZ);
++	for (i = 0; i < 50; i++)
++		KUNIT_ASSERT_EQ(test, demand_test_sample(&t, 3500, 0), 3200000);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 3500, 200), TEST_BOOST_KHZ);
++	for (i = 1; i < DEMAND_GPU_IDLE_MS / DEMAND_SAMPLE_MS; i++)
++		KUNIT_ASSERT_EQ(test, demand_test_sample(&t, 3500, 0), TEST_BOOST_KHZ);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 3500, 0), 3200000);
++	KUNIT_EXPECT_EQ(test, demand_test_sample(&t, 3500, 1500), TEST_BOOST_KHZ);
++}
++
++/* Work on many threads keeps BOOST, with the GPU idle too. */
++static void demand_test_many_threads(struct kunit *test)
++{
++	struct ps5_demand_snapshot s = { .ready = true, .valid = true };
++	struct demand_demand d = { .valid = true };
++	unsigned int load, i, changes, khz;
++	struct demand_test t;
++
++	/* the mean load of all threads, in MHz: 35% of 3200 is 1120 */
++	for (load = 900; load <= 3500; load += 5) {
++		demand_test_init(test, &t);
++		for (i = 0, changes = 0; i < 100; i++) {
++			s.boost = t.khz == TEST_BOOST_KHZ;
++			d.mean = min(100, load * 100 / (t.khz / 1000));
++			d.peak = 100;
++			t.g->policy->cur = t.khz;
++			t.now += DEMAND_SAMPLE_MS;
++			khz = demand_choose(t.g, d, s, t.now, true);
++			changes += khz != t.khz;
++			t.khz = khz;
++		}
++		KUNIT_ASSERT_LE_MSG(test, changes, 1, "mean load %u MHz", load);
++		KUNIT_ASSERT_EQ_MSG(test, t.khz, load > 1120 ? TEST_BOOST_KHZ : t.khz,
++				    "mean load %u MHz", load);
++	}
++}
++
+ static struct kunit_case demand_test_cases[] = {
+ 	KUNIT_CASE(demand_test_steady),
++	KUNIT_CASE(demand_test_steady_threads),
++	KUNIT_CASE(demand_test_swing),
+ 	KUNIT_CASE(demand_test_change),
+ 	KUNIT_CASE(demand_test_release),
++	KUNIT_CASE(demand_test_gpu_idle),
++	KUNIT_CASE(demand_test_many_threads),
+ 	{}
+ };
+ 
