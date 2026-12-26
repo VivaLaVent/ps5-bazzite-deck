@@ -123,8 +123,14 @@
 60-display/ps5-hdmi-config-reply.patch                  # a short HDMI configuration reply is logged and used, so a Slim or Pro cannot lose its picture over it
 60-display/ps5-verde-vrr-off.patch                     # VERDE: VRR off by default, switching it on gives no signal; hdmi.verde_vrr=1 for tests
 60-display/ps5-flava3-surround-again.patch             # FLAVA3: 5.1 and 7.1 also after a mode change made in stereo: the whole audio setup again (#132)
+40-mp1/ps5-gpufreq-set-clock.patch                     # the GPU clock governor works from the clock that was set, not from one measured up to 250 ms before: jumps to a heavy load stuttered with BOOST off
 20-platform/ps5-pro-usb-hotplug.patch                  # Pro: the front USB controllers stay awake, a device in an empty front port is found (official #103)
 60-display/ps5-hpd-suspend.patch                       # no errors and WARN traces for hotplug lines the PS5 doesn't have at every rest (official #102)
 60-display/ps5-flava3-vrr-packet.patch                 # FLAVA3: hdmi.vrr_ps5=1, VRR with the chip's own packet, for AV receivers (#278), off by default
 30-salina/ps5-rtc-two-years.patch                      # the clock on consoles whose PS5 corrects it by about a year (mugtaba0786, 10.01)
 60-display/ps5-flava3-audio-at-once.patch              # hdmi.audio_channels applies while the picture runs, to test the silence above 340 MHz (#274)
+40-mp1/ps5-boost-release.patch                         # oberon governor: BOOST is left for a HOST clock that carries the load, instead of 800 MHz and back every 0.1 s
+40-mp1/ps5-idle-1600.patch                             # oberon governor: idle at 1600 MHz, 800 saves 0.02 W and every burst of work starts at half the speed
+40-mp1/ps5-boost-gpu-idle.patch                         # oberon governor: a few busy threads with an idle GPU run at 3200 MHz in HOST, BOOST would clock the GPU at 2000+ MHz for nothing
+40-mp1/ps5-cpufreq-load-sum.patch                        # oberon governor: the HOST clock goes by the load of all CPUs together; work that moves from CPU to CPU ran at 1600 MHz
+40-mp1/ps5-boost-gpu-work.patch                         # oberon governor: BOOST goes by the work the GPU does, not by its load at a slow clock; a light game ran the GPU at 2230 MHz
