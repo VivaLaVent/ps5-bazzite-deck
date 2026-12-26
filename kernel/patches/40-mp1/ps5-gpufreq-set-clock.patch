@@ -1,0 +1,154 @@
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:27:15 +0000
+Subject: [PATCH] PS5: gpufreq: the GPU's governor works from the clock that
+ was set
+
+devfreq's governor looks at the GPU's load every 50 ms and works out the
+next clock from the current one. With the Oberon policy that is a measured
+clock, and one measurement answers every reader for 250 ms. So after a
+change the governor works from the clock before it.
+
+On a jump from a light load to a heavy one it asks for 2230 MHz. At the
+next poll the GPU is 67% busy, at 500 MHz as far as the governor knows.
+That is a load to keep the clock for, so it asks for 500 MHz again. This
+goes on until the measurement expires.
+
+Measured on a Slim with BOOST switched off and 60 compute jobs a second,
+light and heavy in turns of one second. A job is late after 16.7 ms:
+
+  work, of 2230 MHz   late, of about 465   simulated   with this change
+  13% and 67%         16, 23, 39           17          5
+  27% and 67%         22, 24, 28           25          7
+
+The last two columns come from a simulation of the governor and the load,
+with an old measurement as now and with the clock that was set.
+
+Work from the clock the SMU accepted. While the firmware owns the clock it
+is measured, as before. What cur_freq and hwmon show does not change.
+
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index c1851804a..d002b9445 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -16,6 +16,7 @@
+ #include <linux/units.h>
+ #include <linux/workqueue.h>
+ #include <asm/amd/node.h>
++#include <kunit/static_stub.h>
+ 
+ #define PS5_GPU_MIN_MHZ		500	/* the Pro SMU rejects less */
+ #define PS5_GPU_MAX_MHZ		2230
+@@ -292,6 +293,7 @@ static int ps5_gpufreq_cur_freq(struct device *dev, unsigned long *freq)
+ 	struct ps5_gpufreq *gf = dev_get_drvdata(dev);
+ 	int mhz = READ_ONCE(gf->mhz);
+ 
++	KUNIT_STATIC_STUB_REDIRECT(ps5_gpufreq_cur_freq, dev, freq);
+ 	/* The original Oberon policy uses the same checked clock
+ 	 * sample as amdgpu hwmon. Do not claim an OPP target is measured.
+ 	 * The internal governor uses its nominal target only when sampling fails. */
+@@ -318,13 +320,18 @@ static int ps5_gpufreq_status(struct device *dev,
+ 	struct ps5_gpufreq *gf = dev_get_drvdata(dev);
+ 	u64 busy = gf->busy_ns(dev->parent);
+ 	ktime_t now = ktime_get();
++	int mhz = READ_ONCE(gf->mhz);
+ 
+-	/* Without a reading, the governor works from the clock the SMU accepted. */
+-	if (ps5_gpufreq_cur_freq(dev, &stat->current_frequency)) {
+-		int mhz = READ_ONCE(gf->mhz);
+-
+-		stat->current_frequency = mhz ? mhz * HZ_PER_MHZ : READ_ONCE(gf->want);
+-	}
++	/*
++	 * The clock this load ran at is the one the SMU accepted. A measured one can be
++	 * from before the last change: 67% busy at 2230 MHz then passed for 67% at 500,
++	 * a load to keep the clock for, and the GPU went back to 500. Measure only while
++	 * the firmware owns the clock.
++	 */
++	if (mhz)
++		stat->current_frequency = mhz * HZ_PER_MHZ;
++	else if (ps5_gpufreq_cur_freq(dev, &stat->current_frequency))
++		stat->current_frequency = READ_ONCE(gf->want);
+ 	stat->busy_time = busy - gf->busy;
+ 	stat->total_time = ktime_to_ns(ktime_sub(now, gf->stamp));
+ 	gf->busy = busy;
+@@ -588,5 +595,9 @@ struct platform_device *ps5_gpufreq_register(struct device *gpu,
+ }
+ EXPORT_SYMBOL_GPL(ps5_gpufreq_register);
+ 
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "gpufreq_test.c"
++#endif
++
+ MODULE_DESCRIPTION("PlayStation 5 GPU clock governor");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/ps5/gpufreq_test.c b/drivers/ps5/gpufreq_test.c
+new file mode 100644
+index 000000000..40e057d1f
+--- /dev/null
++++ b/drivers/ps5/gpufreq_test.c
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit test for the GPU clock: which one devfreq's governor works from. Built into
++ * gpufreq.c for its static helpers.
++ */
++
++#include <kunit/test.h>
++
++static unsigned long gpufreq_test_measured;	/* 0: no reading */
++
++static int gpufreq_test_cur_freq(struct device *dev, unsigned long *freq)
++{
++	if (!gpufreq_test_measured)
++		return -ENODATA;
++	*freq = gpufreq_test_measured;
++	return 0;
++}
++
++static u64 gpufreq_test_busy_ns(struct device *dev)
++{
++	return 0;
++}
++
++static void gpufreq_test_status_clock(struct kunit *test)
++{
++	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
++	struct ps5_gpufreq *gf = kunit_kzalloc(test, sizeof(*gf), GFP_KERNEL);
++	struct devfreq_dev_status st = {};
++
++	KUNIT_ASSERT_NOT_NULL(test, dev);
++	KUNIT_ASSERT_NOT_NULL(test, gf);
++	kunit_activate_static_stub(test, ps5_gpufreq_cur_freq, gpufreq_test_cur_freq);
++	dev_set_drvdata(dev, gf);
++	gf->busy_ns = gpufreq_test_busy_ns;
++
++	/* a jump from 500 to 2230 MHz; the last measurement is from before it */
++	gf->want = 2230 * HZ_PER_MHZ;
++	gf->mhz = 2230;
++	gpufreq_test_measured = 500 * HZ_PER_MHZ;
++	KUNIT_EXPECT_EQ(test, ps5_gpufreq_status(dev, &st), 0);
++	KUNIT_EXPECT_EQ(test, st.current_frequency, 2230 * HZ_PER_MHZ);
++
++	/* the firmware owns the clock: only a measurement tells */
++	gf->mhz = 0;
++	gpufreq_test_measured = 2100 * HZ_PER_MHZ;
++	KUNIT_EXPECT_EQ(test, ps5_gpufreq_status(dev, &st), 0);
++	KUNIT_EXPECT_EQ(test, st.current_frequency, 2100 * HZ_PER_MHZ);
++
++	/* without one, the clock the governor asked for */
++	gpufreq_test_measured = 0;
++	KUNIT_EXPECT_EQ(test, ps5_gpufreq_status(dev, &st), 0);
++	KUNIT_EXPECT_EQ(test, st.current_frequency, 2230 * HZ_PER_MHZ);
++}
++
++static struct kunit_case gpufreq_test_cases[] = {
++	KUNIT_CASE(gpufreq_test_status_clock),
++	{}
++};
++
++static struct kunit_suite gpufreq_test_suite = {
++	.name = "ps5_gpufreq",
++	.test_cases = gpufreq_test_cases,
++};
++
++kunit_test_suite(gpufreq_test_suite);

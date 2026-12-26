@@ -123,6 +123,7 @@
 60-display/ps5-hdmi-config-reply.patch                  # a short HDMI configuration reply is logged and used, so a Slim or Pro cannot lose its picture over it
 60-display/ps5-verde-vrr-off.patch                     # VERDE: VRR off by default, switching it on gives no signal; hdmi.verde_vrr=1 for tests
 60-display/ps5-flava3-surround-again.patch             # FLAVA3: 5.1 and 7.1 also after a mode change made in stereo: the whole audio setup again (#132)
+40-mp1/ps5-gpufreq-set-clock.patch                     # the GPU clock governor works from the clock that was set, not from one measured up to 250 ms before: jumps to a heavy load stuttered with BOOST off
 20-platform/ps5-pro-usb-hotplug.patch                  # Pro: the front USB controllers stay awake, a device in an empty front port is found (official #103)
 60-display/ps5-hpd-suspend.patch                       # no errors and WARN traces for hotplug lines the PS5 doesn't have at every rest (official #102)
 60-display/ps5-flava3-vrr-packet.patch                 # FLAVA3: hdmi.vrr_ps5=1, VRR with the chip's own packet, for AV receivers (#278), off by default
