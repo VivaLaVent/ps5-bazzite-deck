@@ -16,12 +16,9 @@ goes on until the measurement expires.
 Measured on a Slim with BOOST switched off and 60 compute jobs a second,
 light and heavy in turns of one second. A job is late after 16.7 ms:
 
-  work, of 2230 MHz   late, of about 465   simulated   with this change
-  13% and 67%         16, 23, 39           17          5
-  27% and 67%         22, 24, 28           25          7
-
-The last two columns come from a simulation of the governor and the load,
-with an old measurement as now and with the clock that was set.
+  work, of 2230 MHz   late, of about 465   with this change
+  13% and 67%         16, 23, 39           8
+  27% and 67%         22, 24, 28           19
 
 Work from the clock the SMU accepted. While the firmware owns the clock it
 is measured, as before. What cur_freq and hwmon show does not change.
