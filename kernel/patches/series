@@ -124,6 +124,7 @@
 60-display/ps5-verde-vrr-off.patch                     # VERDE: VRR off by default, switching it on gives no signal; hdmi.verde_vrr=1 for tests
 60-display/ps5-flava3-surround-again.patch             # FLAVA3: 5.1 and 7.1 also after a mode change made in stereo: the whole audio setup again (#132)
 20-platform/ps5-pro-usb-hotplug.patch                  # Pro: the front USB controllers stay awake, a device in an empty front port is found (official #103)
+50-gpu/ps5-scanout-pin-retry.patch                     # a new framebuffer waits for game data to become movable instead of failing the flip, which ended Game Mode
 60-display/ps5-hpd-suspend.patch                       # no errors and WARN traces for hotplug lines the PS5 doesn't have at every rest (official #102)
 60-display/ps5-flava3-vrr-packet.patch                 # FLAVA3: hdmi.vrr_ps5=1, VRR with the chip's own packet, for AV receivers (#278), off by default
 30-salina/ps5-rtc-two-years.patch                      # the clock on consoles whose PS5 corrects it by about a year (mugtaba0786, 10.01)

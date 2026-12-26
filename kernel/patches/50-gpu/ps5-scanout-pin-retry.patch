@@ -1,0 +1,192 @@
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:20:11 +0000
+Subject: [PATCH] PS5: amdgpu: wait for game data to become movable instead of
+ failing a flip
+
+When a game fills VRAM and gamescope puts a new framebuffer on screen, the
+pin can fail with -ENOMEM although plenty of VRAM could be freed:
+
+  PS5 scanout segment: could not pin a 32640 KiB framebuffer (-12)
+  [drm:amdgpu_dm_plane_helper_prepare_fb] *ERROR* Failed to pin framebuffer: -ENOMEM
+  [gamescope] [Error] drm: flip error: Cannot allocate memory
+  [gamescope] [Error] drm: fatal flip error, aborting
+
+With every slot of the scanout segment taken by other framebuffers, the last
+resort is a pin anywhere in VRAM, which has to move game data out first. TTM
+only moves a buffer whose reservation lock it gets at once, because the
+framebuffer is reserved without a ticket. RADV allocates a game's private
+buffers with VM_ALWAYS_VALID; they share the reservation of the game's page
+directory, which every submission, allocation and mapping change holds. If
+the game holds it at that moment, none of its buffers can move, and this step
+was tried once.
+
+Try the pin again with the framebuffer reserved with a ticket, as i915 and xe
+do for theirs. TTM then waits for the game's lock instead of skipping its
+buffers. If the game holds the lock and wants the framebuffer, TTM gives up
+with -ENOMEM again, so the framebuffer is unreserved and the pin retried, for
+up to a second.
+
+PS5_SCANOUT_SEGMENT_PINS gets a counter, waited=, for the pins this saved.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
+index 2514071e0..e2915950f 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
+@@ -1066,6 +1066,7 @@ int amdgpu_bo_pin(struct amdgpu_bo *bo, u32 domain)
+ }
+ 
+ #define PS5_SEG_PIN_TRIES	8
++#define PS5_SEG_PIN_WAIT_MS	1000
+ 
+ static bool ps5_seg_interrupted(int r)
+ {
+@@ -1142,7 +1143,7 @@ static int ps5_seg_pin_slots(struct amdgpu_bo *bo, int *kind)
+ 
+ /**
+  * amdgpu_bo_pin_scanout - pin a display framebuffer, using the PS5 scanout segment
+- * @bo: &amdgpu_bo buffer object to be pinned, reserved by the caller
++ * @bo: &amdgpu_bo buffer object to be pinned, reserved by the caller without a ticket
+  * @domain: domain to be pinned to
+  *
+  * With amdgpu.ps5_scanout_segment set, a framebuffer that is not already pinned is
+@@ -1158,28 +1159,46 @@ static int ps5_seg_pin_slots(struct amdgpu_bo *bo, int *kind)
+  * frame (moving them back and forth under a 64 MiB segment hung the compositor's
+  * compute queue on a VM fault).
+  *
+- * Returns 0 for success or a negative error code on failure.
++ * With VRAM full, 3 has to move game data out, and without a ticket TTM only moves a
++ * buffer whose lock it gets at once. A game's private buffers (VM_ALWAYS_VALID) all
++ * share one lock, held during each of its submissions and allocations, so at such a
++ * moment nothing can move. An error here ends the compositor, so on -ENOMEM the pin
++ * is tried again with a ticket: TTM then waits for the lock. @bo is unreserved
++ * between two tries, because a submission that uses @bo may hold the game's lock and
++ * wait for @bo. TTM reports that as -ENOMEM too.
++ *
++ * Returns 0 for success or a negative error code on failure, with @bo reserved
++ * without a ticket.
+  */
+ int amdgpu_bo_pin_scanout(struct amdgpu_bo *bo, u32 domain)
+ {
+ 	struct amdgpu_device *adev = amdgpu_ttm_adev(bo->tbo.bdev);
+ 	struct amdgpu_vram_mgr *mgr = &adev->mman.vram_mgr;
+-	int r, kind = -ENODEV;
++	unsigned long end = jiffies + msecs_to_jiffies(PS5_SEG_PIN_WAIT_MS);
++	struct ww_acquire_ctx ticket;
++	bool waited = false;
++	int r, kind;
+ 
++retry:
++	kind = -ENODEV;
+ 	if (!amdgpu_vram_mgr_ps5_seg_configured() || bo->tbo.pin_count ||
+ 	    !(domain & AMDGPU_GEM_DOMAIN_VRAM) ||
+ 	    drm_gem_is_imported(&bo->tbo.base) ||
+-	    amdgpu_ttm_tt_get_usermm(bo->tbo.ttm))
+-		return amdgpu_bo_pin(bo, domain);
++	    amdgpu_ttm_tt_get_usermm(bo->tbo.ttm)) {
++		r = amdgpu_bo_pin(bo, domain);
++		goto out;
++	}
+ 
+ 	/* 1 and 2 */
+ 	r = ps5_seg_pin_slots(bo, &kind);
+ 	if (!r)
+ 		goto pinned;
+ 	if (ps5_seg_interrupted(r))
+-		return r;
+-	if (kind == -ENODEV)
+-		return amdgpu_bo_pin(bo, domain);
++		goto out;
++	if (kind == -ENODEV) {
++		r = amdgpu_bo_pin(bo, domain);
++		goto out;
++	}
+ 
+ 	/* 3: lpfn 0, no slot; the segment's free space is allowed as well */
+ 	r = ps5_seg_pin_range(bo, domain, 0, 0);
+@@ -1188,19 +1207,39 @@ int amdgpu_bo_pin_scanout(struct amdgpu_bo *bo, u32 domain)
+ 		goto pinned;
+ 	}
+ 	if (ps5_seg_interrupted(r))
+-		return r;
++		goto out;
++	if (r == -ENOMEM && time_before(jiffies, end) && !fatal_signal_pending(current)) {
++		amdgpu_bo_unreserve(bo);
++		if (waited)
++			ww_acquire_fini(&ticket);
++		waited = true;
++		usleep_range(1000, 2000);
++		/* a new ticket each time: one that met -EDEADLK inside TTM is used up */
++		ww_acquire_init(&ticket, &reservation_ww_class);
++		dma_resv_lock(bo->tbo.base.resv, &ticket);
++		goto retry;
++	}
+ 
+ 	amdgpu_vram_mgr_ps5_seg_count(mgr, PS5_SEG_PIN_FAILED);
+ 	dev_err_ratelimited(adev->dev,
+ 			    "PS5 scanout segment: could not pin a %lu KiB framebuffer (%d)\n",
+ 			    amdgpu_bo_size(bo) >> 10, r);
+-	return r;
++	goto out;
+ 
+ pinned:
++	if (waited)
++		amdgpu_vram_mgr_ps5_seg_count(mgr, PS5_SEG_PIN_WAITED);
+ 	/* pin_count was 0: this pin placed it, and the last unpin takes it off again */
+ 	bo->ps5_seg_fb = true;
+ 	amdgpu_vram_mgr_ps5_seg_fb_pinned(mgr, amdgpu_bo_size(bo));
+-	return 0;
++out:
++	if (waited) {
++		/* the ticket ends here; a pinned @bo can't move while it is unreserved */
++		amdgpu_bo_unreserve(bo);
++		ww_acquire_fini(&ticket);
++		dma_resv_lock(bo->tbo.base.resv, NULL);
++	}
++	return r;
+ }
+ 
+ /**
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
+index 68f3f188f..06a387257 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
+@@ -942,7 +942,7 @@ static void amdgpu_vram_mgr_ps5_seg_debug(struct amdgpu_vram_mgr *mgr,
+ 		   atomic64_read(&mgr->ps5_seg_fb_bytes),
+ 		   atomic64_read(&mgr->ps5_seg_fb_peak));
+ 	drm_printf(printer,
+-		   "PS5_SCANOUT_SEGMENT_PINS: resident=%d resident_outside=%d free_slot=%d evicted=%d retries=%d outside=%d failed=%d unmovable_redo=%d\n",
++		   "PS5_SCANOUT_SEGMENT_PINS: resident=%d resident_outside=%d free_slot=%d evicted=%d retries=%d outside=%d failed=%d unmovable_redo=%d waited=%d\n",
+ 		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_RESIDENT]),
+ 		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_RESIDENT_OUTSIDE]),
+ 		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_FREE_SLOT]),
+@@ -950,7 +950,8 @@ static void amdgpu_vram_mgr_ps5_seg_debug(struct amdgpu_vram_mgr *mgr,
+ 		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_RETRY]),
+ 		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_OUTSIDE]),
+ 		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_FAILED]),
+-		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_UNMOVABLE_REDO]));
++		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_UNMOVABLE_REDO]),
++		   atomic_read(&mgr->ps5_seg_stat[PS5_SEG_PIN_WAITED]));
+ }
+ 
+ /**
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.h
+index 51ef6fac4..da43eb170 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.h
+@@ -51,7 +51,7 @@ struct amdgpu_vram_mgr {
+ 	u64 ps5_seg_end;
+ 	/* >0 while a scanout pin is clearing a slot: keep newcomers out */
+ 	atomic_t ps5_seg_closing;
+-	atomic_t ps5_seg_stat[8];
++	atomic_t ps5_seg_stat[9];
+ 	/* framebuffers pinned through amdgpu_bo_pin_scanout(), anywhere in VRAM */
+ 	atomic64_t ps5_seg_fb_bytes;
+ 	atomic64_t ps5_seg_fb_peak;
+@@ -66,6 +66,7 @@ enum amdgpu_vram_mgr_ps5_seg_stat {
+ 	PS5_SEG_PIN_OUTSIDE,		/* no cheap slot: pinned anywhere, as without the segment */
+ 	PS5_SEG_PIN_FAILED,		/* every way failed: the pin returned an error */
+ 	PS5_SEG_UNMOVABLE_REDO,		/* an unmovable allocation was moved out of the segment */
++	PS5_SEG_PIN_WAITED,		/* pinned after waiting for game data to become movable */
+ };
+ 
+ /* Where amdgpu_vram_mgr_ps5_seg_pick() wants a framebuffer pinned. */
