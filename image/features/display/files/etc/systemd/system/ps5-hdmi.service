@@ -1,0 +1,16 @@
+[Unit]
+Description=PS5: an HDMI switch tried with ps5-hdmi lasts for one start
+ConditionPathExists=/var/lib/ps5-bazzite-deck/hdmi-trial
+# early: a start without a picture may be switched off soon
+DefaultDependencies=no
+RequiresMountsFor=/var/lib/ps5-bazzite-deck
+After=local-fs.target boot-efi.mount ps5-bootc-sync.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ps5-hdmi boot
+
+[Install]
+WantedBy=sysinit.target

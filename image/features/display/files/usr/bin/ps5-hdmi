@@ -1,0 +1,170 @@
+#!/usr/bin/python3
+"""Try an HDMI switch of the kernel for one start.
+
+A switch that leaves the screen black used to need SSH or a PC to take it back. Here it goes into cmdline.txt for the
+next start, and that start takes it out again as soon as the boot partition is there (ps5-hdmi.service): power off,
+start again, and the picture is as before. "keep" puts it back for good.
+
+Not tried live in /sys/module/hdmi/parameters: most switches only count at the next mode set, so writing the old value
+back would not bring a picture back by itself.
+"""
+import os, re, subprocess, sys
+
+R = os.environ.get("PS5_ROOT", "")  # a fake root for tests
+PARAMS = R + "/sys/module/hdmi/parameters"
+STATE = R + "/var/lib/ps5-bazzite-deck/hdmi-trial"
+SAFE = "force_1080p"  # amdgpu's: 1080p60 only, which every display takes
+USAGE = f"""usage: ps5-hdmi                     the switches and their values, and what is being tried
+       ps5-hdmi try NAME=VALUE     use it for the next start only
+       ps5-hdmi try {SAFE}=1  1080p60 for one start, for a display that shows nothing else
+       ps5-hdmi keep               keep what this start tries
+       ps5-hdmi drop               forget it"""
+
+
+def fail(msg):
+    sys.exit(f"ps5-hdmi: {msg}")
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def write(path, text):
+    """Next to the old file and renamed: a full or unplugged drive leaves the old one."""
+    try:
+        with open(path + ".new", "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(path + ".new", path)
+        os.sync()
+    except OSError as err:
+        fail(f"could not write {path} ({err.strerror}), nothing changed")
+
+
+def cmdline_txt():
+    for d in ("/efi", "/boot/efi"):
+        if os.path.isfile(f"{R}{d}/cmdline.txt"):
+            return f"{R}{d}/cmdline.txt"
+    fail("the boot partition isn't there: plug in the boot USB drive")
+
+
+def trial():
+    """(option, "next" or "running"), or (None, None)"""
+    t = (read(STATE) or "").split()
+    return (t[0], t[1]) if len(t) == 2 and t[1] in ("next", "running") else (None, None)
+
+
+def options(add=None, remove=None, replace=False):
+    """Edits cmdline.txt. Added at the end, where an option wins over the same one before it. ps5-bootc-sync keeps it."""
+    path = cmdline_txt()
+    old = read(path)
+    if not old:
+        fail(f"{path} is empty or can't be read")
+    tokens = old.split()
+    if remove in tokens:
+        # the last one: an equal one before it is the user's own
+        del tokens[len(tokens) - 1 - tokens[::-1].index(remove)]
+    if add:
+        if replace:
+            tokens = [t for t in tokens if t.partition("=")[0] != add.partition("=")[0]]
+        tokens.append(add)
+    if tokens != old.split():
+        write(path, " ".join(tokens) + "\n")
+
+
+def parse(arg):
+    """NAME=VALUE as a kernel option, checked against the switches this kernel has."""
+    name, _, value = arg.partition("=")
+    name = name.removeprefix("hdmi.").removeprefix("amdgpu.")
+    if name == SAFE:
+        if value != "1":
+            fail(f"{SAFE} takes 1 here")
+        return f"amdgpu.{SAFE}=1"
+    now = read(f"{PARAMS}/{name}") if re.fullmatch(r"[a-z0-9_]+", name) else None
+    if now is None:
+        fail(f"this kernel has no HDMI switch '{name}': ps5-hdmi lists them")
+    if now in ("Y", "N"):
+        value = {"on": "1", "off": "0", "y": "1", "n": "0"}.get(value.lower(), value)
+        if value not in ("0", "1"):
+            fail(f"{name} is on or off")
+        now = "1" if now == "Y" else "0"
+    elif not re.fullmatch(r"-?[0-9]{1,9}", value):
+        fail(f"{name} takes a number")
+    if value == now:
+        fail(f"{name} is {value} already")
+    return f"hdmi.{name}={value}"
+
+
+def status():
+    opt, state = trial()
+    if state == "next":
+        print(f"The next start tries {opt}, once. ps5-hdmi drop forgets it.")
+    elif state == "running":
+        print(f"This start tries {opt}. Keep it: ps5-hdmi keep. Otherwise the next start is as before.")
+    if not os.path.isdir(PARAMS):
+        fail("no HDMI switches on this kernel")
+    for name in sorted(os.listdir(PARAMS)):
+        value = read(f"{PARAMS}/{name}")
+        print(f"  {name:20} {({'Y': 'on', 'N': 'off'}).get(value, value)}")
+
+
+def boot():
+    """ps5-hdmi.service: a tried option lasts for the start it was made for."""
+    opt, state = trial()
+    if not opt:
+        return
+    used = opt in (read(R + "/proc/cmdline") or "").split()
+    if used:
+        options(remove=opt)
+        write(STATE, f"{opt} running\n")
+        print(f"this start tries {opt}, the next one is as before unless ps5-hdmi keep is run")
+    elif state == "running":
+        os.remove(STATE)
+        print(f"{opt} was not kept")
+
+
+def main():
+    cmd, args = (sys.argv[1] if len(sys.argv) > 1 else "status"), sys.argv[2:]
+    if cmd in ("-h", "--help", "help"):
+        return print(USAGE)
+    if cmd == "status" and not args:
+        return status()
+    if (cmd, len(args)) not in (("try", 1), ("keep", 0), ("drop", 0), ("boot", 0)):
+        sys.exit(USAGE)
+    new = parse(args[0]) if cmd == "try" else None
+    if not R and os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", os.path.abspath(sys.argv[0]), *sys.argv[1:]])
+    if cmd == "boot":
+        return boot()
+    opt, state = trial()
+    if cmd == "try":
+        if state == "next":
+            options(remove=opt)
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        # the state first: cut off in between, an option that isn't in cmdline.txt does nothing
+        write(STATE, f"{new} next\n")
+        options(add=new)
+        print(f"The next start tries {new}. No picture: power off and start again, it is gone then.")
+        print("A good picture: ps5-hdmi keep")
+    elif not opt:
+        fail("nothing is being tried")
+    elif cmd == "keep":
+        if state == "next":
+            fail(f"{opt} hasn't been tried yet: restart first")
+        options(add=opt, replace=True)
+        os.remove(STATE)
+        print(f"{opt} is kept, also through updates")
+    else:
+        if state == "next":
+            options(remove=opt)
+        os.remove(STATE)
+        print(f"{opt} is forgotten" + (", from the next start" if state == "running" else ""))
+
+
+if __name__ == "__main__":
+    main()

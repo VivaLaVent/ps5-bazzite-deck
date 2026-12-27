@@ -49,6 +49,8 @@ HDR, the RGB range, deep colour, 4K above 60 Hz and VRR on consoles with the VER
 | `verde_frl` | 2160p100/120 over HDMI 2.1 FRL in YCbCr 4:2:2: 10 bpc with HDR, 8 bpc in SDR | 2160p120 from Steam's display settings; `dmesg` says `over VERDE FRL (VIC 118, format 2, 10-bit)` with HDR and "VERDE FRL link up"; picture and sound; a TV that can't do it falls back to 2160p60 |
 | `verde_vrr` | VRR for TVs with HDMI VRR and a FreeSync range; on from v3.4, not yet seen working | on an LG C6 the TV drops the picture about 2 s after every VRR setup; over TMDS the screen stays black until Steam's VRR is off. Reports from other TVs: the mode, SDR or HDR, and `dmesg \| grep -E 'VRR\|notify: 0x0[13]'` (the notify lines need `dyndbg="file drivers/ps5/hdmi.c +p"` on the command line) |
 
+Try one with `ps5-hdmi try verde_vrr=off`: it lasts for the next start only, so a black screen needs no SSH, just another start (`ps5-hdmi keep` makes it stay).
+
 Report per switch: console, TV model and its HDMI input, the mode, what the TV's signal info shows, and `ps5-report`'s SUMMARY line.
 
 Game Mode follows the resolution and refresh rate chosen in Steam's display settings. A `-W`, `-H` or `-r` in `GAMESCOPECMD` (`~/.config/environment.d/`) overrides that choice, so 2160p120 can't be picked with one there.

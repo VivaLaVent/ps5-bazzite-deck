@@ -59,6 +59,8 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
   for the DualSense (`bt-mainconf.sh`), the Bluetooth HID module loaded at start, waking with the PS button.
 - **The kernel package's firmware staging**, without `ps5-stage-gpu-firmware` (it writes to `/usr`; the loader
   brings the Pro's GPU firmware in the initrd).
+- **HDMI switches**: `ps5-hdmi try` puts one in `cmdline.txt` for the next start, and `ps5-hdmi.service` takes it out
+  during that start, so a black screen is gone after another one. `ps5-hdmi keep` makes it stay.
 - **Steam's automount** leaves a mounted partition alone (`automount-skip-mounted.sh`, #126).
 - **MangoHud** shows the fan's duty in percent: the PS5 has no fan speed sensor that we know of, and it read 0%
   (`image/mangohud/README.md`).
