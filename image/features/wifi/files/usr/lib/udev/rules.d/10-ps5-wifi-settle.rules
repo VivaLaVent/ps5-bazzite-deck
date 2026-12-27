@@ -1,0 +1,3 @@
+# The IW620 cuts a Wi-Fi scan short that runs 0.34 s after its driver is ready: 3 of 40 channels, nothing found, and the
+# next scan starts 1.4 s later. NetworkManager leaves a new interface alone until udev is done with it.
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="wlan_pcie", PROGRAM="/usr/bin/sleep 0.4"

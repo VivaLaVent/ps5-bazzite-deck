@@ -239,26 +239,34 @@ def tuned_restore():
 
 def tuned_isolate():
     data = tuned_records()
+    present, mask, stop = [], [], []
     for unit in TUNED_UNITS:
         st = tuned_state(unit)
         if st.get('LoadState') == 'not-found':
             continue
+        present.append(unit)
         rec = data.get(unit)
         if tuned_masked(st):
             if rec and rec['owned'] and st.get('UnitFileState') == 'masked-runtime':
                 if not tuned_stopped(st):
-                    systemctl('stop', unit)
+                    stop.append(unit)
             elif not tuned_stopped(st):
                 raise RuntimeError(f'{unit}: externally masked but still running; stop it first')
         else:
             if rec is None:
                 rec = data[unit] = {'owned': False, 'running': st.get('ActiveState') in
                                      ('active', 'activating', 'reloading')}
-            # Record the original service state before changing it.
             rec['owned'] = True
-            record_tuned(data)
-            systemctl('mask', '--runtime', unit)
-            systemctl('stop', unit)
+            mask.append(unit)
+            stop.append(unit)
+    if mask:
+        # Record the original service state before changing it.
+        record_tuned(data)
+        # One call for both: each one makes systemd reload all its units, and it starts nothing meanwhile.
+        systemctl('mask', '--runtime', *mask)
+    if stop:
+        systemctl('stop', *stop)
+    for unit in present:
         st = tuned_state(unit)
         if not (tuned_masked(st) and tuned_stopped(st)):
             raise RuntimeError(f'{unit}: isolation not confirmed')

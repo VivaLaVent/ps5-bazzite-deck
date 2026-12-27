@@ -426,20 +426,20 @@ class TuneDIsolation(unittest.TestCase):
         calls = []
         def ctl(*args):
             calls.append(args)
-            st = states[args[-1]]
-            if args[0] == 'mask':
-                st.update(LoadState='masked', UnitFileState='masked-runtime')
-            elif args[0] == 'unmask':
-                if st['UnitFileState'] == 'masked-runtime':
-                    st.update(LoadState='loaded', UnitFileState='enabled')
-            elif args[0] == 'stop':
-                st['ActiveState'] = 'inactive'
-            elif args[0] == 'start':
-                if st['LoadState'] == 'masked':
-                    raise RuntimeError('masked')
-                st['ActiveState'] = 'active'
-            else:
-                raise AssertionError(args)
+            for st in (states[unit] for unit in args[1:] if unit != '--runtime'):
+                if args[0] == 'mask':
+                    st.update(LoadState='masked', UnitFileState='masked-runtime')
+                elif args[0] == 'unmask':
+                    if st['UnitFileState'] == 'masked-runtime':
+                        st.update(LoadState='loaded', UnitFileState='enabled')
+                elif args[0] == 'stop':
+                    st['ActiveState'] = 'inactive'
+                elif args[0] == 'start':
+                    if st['LoadState'] == 'masked':
+                        raise RuntimeError('masked')
+                    st['ActiveState'] = 'active'
+                else:
+                    raise AssertionError(args)
         with tempfile.TemporaryDirectory() as d,patch.object(settings,'TUNED_STATE',Path(d)/'state.json'),patch.object(settings,'tuned_state',side_effect=lambda u: dict(states[u])),patch.object(settings,'systemctl',side_effect=ctl) as command:
             yield states,calls,command,ctl
 
@@ -452,6 +452,21 @@ class TuneDIsolation(unittest.TestCase):
             self.assertEqual(calls[-2:],[('unmask','--runtime','tuned.service'),('start','tuned.service')])
             self.assertFalse(settings.TUNED_STATE.exists())
             self.assertEqual(states['tuned-ppd.service']['UnitFileState'],'masked-runtime')
+
+    def test_both_units_in_one_call(self):
+        # systemd reloads all units after every mask call, which holds up the start
+        with self.services() as (states,calls,_,ctl):
+            settings.tuned_isolate()
+            self.assertEqual(calls,[('mask','--runtime',*settings.TUNED_UNITS),('stop',*settings.TUNED_UNITS)])
+            self.assertEqual(settings.tuned_isolation_status(),'isolated')
+            self.assertEqual(settings.tuned_records(),{unit:{'owned':True,'running':True} for unit in settings.TUNED_UNITS})
+
+    def test_external_mask_changes_nothing(self):
+        with self.services() as (states,calls,_,ctl):
+            states['tuned.service'].update(LoadState='masked', UnitFileState='masked')
+            with self.assertRaisesRegex(RuntimeError,'externally masked'): settings.tuned_isolate()
+            self.assertEqual(calls,[])
+            self.assertFalse(settings.TUNED_STATE.exists())
 
     def test_revalidate_stale_journal(self):
         with self.services() as (states,calls,_,ctl):
