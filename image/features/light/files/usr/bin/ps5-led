@@ -1,0 +1,45 @@
+#!/bin/sh
+# The console's light bar: one of the kernel's presets, now and at every start (/sys/class/leds/ps5:<preset>:indicator).
+# The kernel starts with white_dim and brings the last light back after sleep, so a start is all that needs a service.
+R=${PS5_ROOT:-}   # a fake root for tests
+CONF=$R/etc/ps5-bazzite-deck/led.conf
+LEDS=$R/sys/class/leds
+START=white_dim
+fail() { echo "ps5-led: $*" >&2; exit 1; }
+presets() { for d in "$LEDS"/ps5:*:indicator; do [ -e "$d/brightness" ] && d=${d##*/ps5:} && echo "${d%:indicator}"; done; }
+saved() { sed -n 's/^LED=//p' "$CONF" 2>/dev/null; }
+show() { { echo 1 > "$LEDS/ps5:$1:indicator/brightness"; } 2>/dev/null; }
+need_root() { [ -n "$R" ] || [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"; }
+# the whole name of a preset this kernel has: it becomes part of a path
+known() { case "$1" in ''|*[!a-z0-9_]*) return 1 ;; esac; [ -e "$LEDS/ps5:$1:indicator/brightness" ]; }
+
+case "${1:-status}" in
+    status)
+        L=$(saved)
+        echo "Light bar at every start: ${L:-$START, the default}"
+        echo "Change it: ps5-led <preset>, ps5-led off, ps5-led default; ps5-led list shows the presets" ;;
+    list)
+        P=$(presets); [ -n "$P" ] || fail "no light bar driver on this kernel"
+        echo "$P" | grep -v '^zoneb_' | sort
+        # these drive the small light at the power button and leave the bar dark
+        echo "$P" | grep '^zoneb_' | sort | sed 's/$/   (power button light)/' ;;
+    default)
+        need_root "$@"
+        rm -f "$CONF"
+        show "$START" || fail "the light bar driver did not take $START"
+        echo "Light bar: $START, the default" ;;
+    boot)   # ps5-led.service
+        L=$(saved); [ -n "$L" ] || exit 0
+        i=0; until [ -n "$(presets)" ] || [ "$i" -ge 20 ]; do sleep 1; i=$((i + 1)); done
+        known "$L" || fail "this kernel has no preset '$L'"
+        show "$L" || fail "the light bar driver did not take $L" ;;
+    -h|--help|help)
+        echo "usage: ps5-led [<preset>|off|default|list|status]" ;;
+    *)
+        [ -n "$(presets)" ] || fail "no light bar driver on this kernel"
+        known "$1" || fail "no preset '$1': ps5-led list shows them"
+        need_root "$@"
+        show "$1" || fail "the light bar driver did not take $1"
+        mkdir -p "${CONF%/*}" && echo "LED=$1" > "$CONF" || fail "could not write $CONF"
+        echo "Light bar: $1, now and at every start (ps5-led default to go back)" ;;
+esac

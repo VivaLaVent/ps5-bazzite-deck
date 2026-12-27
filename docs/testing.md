@@ -34,6 +34,7 @@ release through Steam's Beta channel (or `sudo bootc upgrade`).
 | Memory | `vram.txt` 2 GB in the log (`VRAM: 2048M`), on a fresh install from its first start; a browser and a game together without OOM |
 | Fan | Idle, game, sleep and shutdown without ramps or cycling; `pwm1_enable` 3 after boot; PS5 Hardware Control curve, full speed and Thermal Guard apply, and the mode survives sleep; the PS5 OS fan behaves as before after a Linux session |
 | Input | DualSense pairs once and reconnects after switching between the PS5 OS and Linux; sleep and wake |
+| Light bar | `ps5-led purple` is still on after sleep and after a cold start; `ps5-led default` brings the dim white back |
 | Network | Wi-Fi connects and survives sleep; a hidden network; Ethernet; `firewall-cmd --state` says `running`; a warm reboot (`ps5-warm-reboot on`) keeps Wi-Fi and Bluetooth |
 | Session | A fresh install starts in Game Mode; Switch to Desktop and back; Steam's own startup video when Game Mode starts; Steam's update check finds nothing |
 | M.2 | `ps5-m2-install`, start from the M.2, `--back`; `--boot`, then a start without the USB drive; `ps5-m2-gpt.bin`, `ps5-m2-gpt-backup.bin` and `M2-RECOVERY.txt` in `/var/lib/ps5-m2` after the first start; `sudo ps5-m2-install --restore-steps` names them; `--restore-table` is for a lost table only (test on a disk image, never by damaging a real drive) |

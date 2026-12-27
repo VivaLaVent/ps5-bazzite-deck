@@ -1,0 +1,11 @@
+[Unit]
+Description=PS5: Light bar chosen with ps5-led
+ConditionPathExists=/etc/ps5-bazzite-deck/led.conf
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ps5-led boot
+
+[Install]
+WantedBy=multi-user.target

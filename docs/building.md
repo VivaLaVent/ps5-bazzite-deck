@@ -60,6 +60,7 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
 - **The kernel package's firmware staging**, without `ps5-stage-gpu-firmware` (it writes to `/usr`; the loader
   brings the Pro's GPU firmware in the initrd).
 - **Steam's automount** leaves a mounted partition alone (`automount-skip-mounted.sh`, #126).
+- **Light bar**: `ps5-led` picks one of the kernel's presets and `ps5-led.service` sets it again at every start.
 - **MangoHud** shows the fan's duty in percent: the PS5 has no fan speed sensor that we know of, and it read 0%
   (`image/mangohud/README.md`).
 - **Tools**: `ps5-report`, `ps5-harvest`, `ps5-m2-install`.
