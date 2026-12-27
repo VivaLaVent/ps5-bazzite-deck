@@ -21,7 +21,7 @@ kernel's `/sys/firmware/ps5` (the GPU's PCI ID on older kernels), through `/usr/
 | `updates` | bootc sync to the boot partition, Steam's OS update channel, the image signing key | all |
 | `install` | first boot settings, root partition growth, swap file, SELinux relabel | all (Pro: old GPU limit removed once) |
 | `reboot` | warm reboot into Linux with kexec, reboot to the PS5 system | all |
-| `power` | `ps5-perf` and the Oberon power settings, clock-gating check, USB runtime power policy | Oberon (original, revised); Pro boost only on the Pro |
+| `power` | `ps5-perf` and the Oberon power settings, `ps5-fan`, clock-gating check, USB runtime power policy | Oberon (original, revised); Pro boost only on the Pro; fan all |
 | `graphics` | DirectMesh, the mesh-shader RADV, as the session's Vulkan driver | Oberon |
 | `session` | Game Mode session hooks, autologin clock fix | all |
 | `bluetooth` | IW620, MediaTek and Pro Bluetooth: controller import, connectable mode, revive, a controller that is dead after a wake, the Pro's own address | all (Pro address only on the Pro) |

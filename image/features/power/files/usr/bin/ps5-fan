@@ -1,0 +1,86 @@
+#!/bin/sh
+# The console's fan (#284): who controls it, and how warm the chip may get.
+# ps5_control --fan of ps5-linux-tools needs /dev/icc, which this kernel doesn't have; its fan driver is ps5_fan (hwmon).
+# At 90 °C the driver goes to full speed by itself with a fixed speed and with the curve. The firmware has its own limit.
+R=${PS5_ROOT:-}   # a fake root for tests
+CONF=$R/etc/ps5-bazzite-deck/fan.conf
+usage() {
+    cat <<'TXT'
+usage: ps5-fan                        what controls the fan now, temperature and speed
+       ps5-fan auto                   the console's own control (the default), now and at every start
+       ps5-fan curve                  the kernel's curve, now and at every start: the fan stops while the chip is cool
+       ps5-fan speed 20-100           a fixed speed in percent, until the next start
+       ps5-fan target 40-90|default   the temperature in °C the console's own control holds, from the next start
+                                      (default 80; lower is cooler and louder)
+TXT
+}
+hwmon() { for h in "$R"/sys/class/hwmon/hwmon*; do [ "$(cat "$h/name" 2>/dev/null)" = ps5_fan ] && echo "$h" && return; done; return 1; }
+fail() { echo "ps5-fan: $*" >&2; exit 1; }
+put() { { echo "$2" > "$H/$1"; } 2>/dev/null || fail "the fan driver did not take $1=$2"; }
+number() { case "$1" in ''|0*|*[!0-9]*|????*) return 1 ;; esac; [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
+saved() { sed -n 's/^MODE=//p' "$CONF" 2>/dev/null; }
+need_root() { [ -n "$R" ] || [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"; }
+need_driver() { H=$(hwmon) || fail "no ps5_fan driver on this kernel"; }
+
+case "${1:-status}" in
+    status)
+        need_driver
+        T=$(cat "$R/sys/module/ps5_fan/parameters/target" 2>/dev/null)
+        case "$(cat "$H/pwm1_enable" 2>/dev/null)" in
+            0) M="full speed" ;;
+            1) M="a fixed speed, until the next start" ;;
+            2) M="the kernel's curve" ;;
+            3) M="the console's own control"
+               case "$T" in '') ;; 0) M="$M, at Sony's target" ;; *) M="$M, target $T °C" ;; esac ;;
+            *) M="unknown" ;;
+        esac
+        echo "Fan: $M"
+        C=$(cat "$H/temp1_input" 2>/dev/null); P=$(cat "$H/pwm1" 2>/dev/null)
+        [ -n "$C" ] && [ -n "$P" ] && echo "  now: chip at $((C / 1000)) °C, fan at $(((P * 100 + 127) / 255))%"
+        [ "$(saved)" = curve ] && echo "  at every start: the kernel's curve (ps5-fan auto to go back)"
+        exit 0 ;;
+    auto)
+        need_root "$@"; need_driver
+        put pwm1_enable 3
+        rm -f "$CONF"
+        echo "Fan: the console's own control, now and at every start" ;;
+    curve)
+        need_root "$@"; need_driver
+        put pwm1_enable 2
+        mkdir -p "${CONF%/*}" && echo MODE=curve > "$CONF" || fail "could not write $CONF"
+        echo "Fan: the kernel's curve, now and at every start (ps5-fan auto to go back)" ;;
+    speed)
+        N=${2%\%}
+        number "$N" 20 100 || fail "speed is 20 to 100 percent"
+        need_root "$@"; need_driver
+        put pwm1_enable 1
+        put pwm1 $(((N * 255 + 50) / 100))
+        echo "Fan: fixed at $N% until the next start (ps5-fan auto to go back)"
+        echo "At 90 °C it goes to full speed and stays on the kernel's curve afterwards." ;;
+    target)
+        [ "${2:-}" = default ] || number "${2:-}" 40 90 || fail "target is 40 to 90 °C, or default"
+        need_root "$@"
+        E=; for d in "$R/efi" "$R/boot/efi"; do [ -f "$d/cmdline.txt" ] && { E=$d; break; }; done
+        [ -n "$E" ] || fail "the boot partition isn't there: plug in the boot USB drive"
+        # one option on the first line, the kernel's command line; ps5-bootc-sync keeps it across updates
+        if [ "$2" = default ]; then ADD=; else ADD=" ps5_fan.target=$2"; fi
+        sed -i -E "1{s/\r\$//; s/(^| )ps5_fan\.target=[^ ]*//g; s/^ +//; s/ *\$/$ADD/}" "$E/cmdline.txt" && sync ||
+            fail "could not write $E/cmdline.txt"
+        if [ -n "$ADD" ]; then echo "Fan: the console's own control holds $2 °C from the next start"
+        else echo "Fan: the console's own control holds its default from the next start"; fi
+        B=$(grep -hos 'ps5_fan\.target=[^ ]*' "$R"/boot/loader/entries/*.conf | sort -u)
+        if [ -z "$ADD" ] && [ -n "$B" ]; then
+            echo "$B is also set with rpm-ostree and comes back: sudo rpm-ostree kargs --delete=${B%%
+*}"
+        fi
+        [ "$(saved)" = curve ] && echo "The kernel's curve is on and has no target: ps5-fan auto to use this one."
+        exit 0 ;;
+    boot)   # ps5-fan.service
+        [ "$(saved)" = curve ] || exit 0
+        i=0; until H=$(hwmon) || [ "$i" -ge 20 ]; do sleep 1; i=$((i + 1)); done
+        need_driver
+        put pwm1_enable 2
+        echo "ps5-fan: the kernel's curve is on" ;;
+    -h|--help|help) usage ;;
+    *) usage >&2; exit 1 ;;
+esac
