@@ -8,7 +8,7 @@ usage() {
     cat <<'TXT'
 usage: ps5-fan                        what controls the fan now, temperature and speed
        ps5-fan auto                   the console's own control (the default), now and at every start
-       ps5-fan curve                  the kernel's curve, now and at every start: cooler at idle, louder in games
+       ps5-fan curve                  the kernel's curve, now and at every start: the fan stops while the chip is cool
        ps5-fan speed 20-100           a fixed speed in percent, until the next start
        ps5-fan target 40-90|default   the temperature in °C the console's own control holds, from the next start
                                       (default 80; lower is cooler and louder)
