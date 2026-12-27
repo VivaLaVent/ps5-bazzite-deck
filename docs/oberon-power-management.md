@@ -25,7 +25,7 @@ older-kernel dispatch remain unchanged.
 | `sudo ps5-perf save` | Save the selected policy and allowance |
 | `sudo ps5-perf restore` | Restore the saved profile |
 | `sudo ps5-perf forget` | Delete the saved profile without changing runtime settings |
-| `ps5-perf fan` | Fan PWM duty, not RPM |
+| `ps5-perf fan` | Fan PWM duty, not RPM; `ps5-fan` sets it |
 | `sudo ps5-perf raw` | Detailed kernel policy state |
 | `sudo ps5-perf off` / `sudo ps5-perf on` | Disable or enable automatic boot configuration |
 
