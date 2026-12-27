@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.22] – unreleased
+## [v3.5.22] – 2026-12-28
 Pre-release on top of v3.5.21.
 - `ps5-selinux-relabel` runs again after an older version was used. Images up to v3.4.6 have no SELinux, so what is written there has no label, and the labelling ran once per console. Going back to such a version for a look left files behind that services may not read: BlueZ got `Permission denied` on its own folder and lost pairings (drukqsr, #265, a Slim that went back to v2.16). It fits a login screen that kept coming back as well (Pipow-fmf, #265: SDDM may not read an unlabeled autologin file), not confirmed. Every start now looks for one unlabeled file in `/etc`, `/var/lib/NetworkManager` and `/var/lib/bluetooth` and labels everything again only if there is one
 - Checked in a virtual machine with Fedora 44 and SELinux enforcing: files written into its disk from outside are found and labelled, and the start after that takes 0.01 s for the search
