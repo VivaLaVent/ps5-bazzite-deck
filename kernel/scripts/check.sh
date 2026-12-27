@@ -84,6 +84,9 @@ for l in open(sys.argv[2], errors="replace"):
     m = re.match(r".*?:(\d+): (ERROR|WARNING|CHECK):", l)
     if not m:
         continue
+    # amdgpu's register names are the kernel's own too, in headers outside the folders --root learns from
+    if re.search(r"CAMELCASE: .*<mm[A-Z0-9_]+>", l):
+        continue
     f, text = where.get(int(m.group(1)), (None, None))
     if f and text and (text in removed.get(f, ()) or text in removed.get("*", ())):
         moved += 1

@@ -134,3 +134,6 @@
 00-base/ftrace-module-symbols.patch                     # upstream for 7.5: a driver loads without a search through all its symbols for every function; amdgpu held up every start for 3 s
 60-display/ps5-hdmi-standby.patch                      # a TV that turns off while 4K120 is set up no longer loses 4K120 until the next start
 60-display/ps5-flava3-hdcp-vrr-unmute.patch           # FLAVA3: no black picture when HDCP fails just as VRR switches on (#294)
+50-gpu/ps5-viola-clock-gating.patch                     # Pro: GFX clock gating judged by the shader arrays, not by a selector readback that can be zero (WP-PROFIX, CG-01)
+40-mp1/ps5-umc-pro.patch                                # Pro: memory clock sensor, counter at 0xd04 of 8 single-channel controllers (WP-PROFIX, F-051)
+50-gpu/ps5-pro-gpu-sensors.patch                        # Pro: one amdgpu hwmon with GPU clock, memory clock and temperature (WP-PROFIX, CLK-02)
