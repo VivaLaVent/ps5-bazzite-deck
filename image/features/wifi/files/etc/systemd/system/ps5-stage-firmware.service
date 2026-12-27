@@ -2,7 +2,10 @@
 DefaultDependencies=no
 Description=Stage PS5 NXP IW620 wifi firmware from EFI partition
 After=local-fs.target
-Before=systemd-modules-load.service network-pre.target
+# The driver needs about four seconds to start the chip, and only what uses the chip waits for it: Bluetooth is on it
+# too. Ordered before systemd-modules-load.service or network-pre.target, everything up to Game Mode would wait as
+# well. NetworkManager takes the Wi-Fi device when it appears.
+Before=bluetooth.service NetworkManager-wait-online.service
 
 [Service]
 Type=oneshot

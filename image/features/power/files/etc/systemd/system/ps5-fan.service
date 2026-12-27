@@ -1,0 +1,11 @@
+[Unit]
+Description=PS5: Fan control chosen with ps5-fan
+ConditionPathExists=/etc/ps5-bazzite-deck/fan.conf
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ps5-fan boot
+
+[Install]
+WantedBy=multi-user.target

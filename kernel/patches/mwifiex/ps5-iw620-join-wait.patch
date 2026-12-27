@@ -1,0 +1,70 @@
+IW620: the first packets after joining a network are no longer lost
+
+Applies to nxp-imx/mwifiex lf-6.18.2_1.0.0 with ps5-linux-mwifiex's patches (build.sh adds it after theirs).
+
+wpa_supplicant reports a connection as soon as its keys are set, and NetworkManager asks for an IP address 10 to 13 ms
+later. On a PS5 Slim with an OpenWrt router (WPA2, 5 GHz), nothing that was sent in the first 48 to 84 ms got an answer
+(five joins, one question to the router every 10 ms). NetworkManager's first request falls into that time: it got no
+answer in all 14 joins I looked at, and the router's log only has the second one. That one follows after 2 s, so the
+address came 2.0 s after the request, and 5.0 s after it in a start after a night off.
+
+The driver now waits 150 ms after it has set the group key of a new connection, before wpa_supplicant can report it.
+A later change of the group key does not wait. moal.ps5_join_wait_ms sets the time, 0 switches it off.
+
+With this patch the first request was answered after 2 to 10 ms in all seven joins (two starts and five times leaving
+and joining again, on the same console and router), and the address was there 0.17 to 0.18 s after joining. In those
+five nothing got lost any more: the router answered from the first question on.
+Compiles against the PS5 kernel tree (7.3.9 + series) without warnings.
+---
+diff --git a/mlinux/moal_cfg80211.c b/mlinux/moal_cfg80211.c
+index f21a35a..baec6ed 100644
+--- a/mlinux/moal_cfg80211.c
++++ b/mlinux/moal_cfg80211.c
+@@ -1780,6 +1780,11 @@ fail:
+ 	return -EFAULT;
+ }
+ 
++static int ps5_join_wait_ms = 150;
++module_param(ps5_join_wait_ms, int, 0644);
++MODULE_PARM_DESC(ps5_join_wait_ms,
++		 "Time between the keys of a new connection and its first data, in ms (default 150, 0: none)");
++
+ #if KERNEL_VERSION(2, 6, 36) < CFG80211_VERSION_CODE
+ /**
+  * @brief Request the driver to add a key
+@@ -1854,6 +1859,21 @@ int woal_cfg80211_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 		return -EFAULT;
+ 	}
+ 
++	/* wpa_supplicant reports the connection after the group key, and
++	 * NetworkManager asks for an address 10 ms later. What is sent in the
++	 * first 50 to 90 ms after the handshake got lost on a console, and
++	 * NetworkManager only asks again after 2 s.
++	 */
++	if (GET_BSS_ROLE(priv) == MLAN_BSS_ROLE_STA) {
++		if (pairwise_key) {
++			priv->ps5_joining = MTRUE;
++		} else if (priv->ps5_joining) {
++			priv->ps5_joining = MFALSE;
++			if (ps5_join_wait_ms > 0)
++				msleep(min(ps5_join_wait_ms, 1000));
++		}
++	}
++
+ 	PRINTM(MINFO, "Crypto keys added\n");
+ 
+ 	LEAVE();
+diff --git a/mlinux/moal_main.h b/mlinux/moal_main.h
+index 8153bf5..abfbdd1 100644
+--- a/mlinux/moal_main.h
++++ b/mlinux/moal_main.h
+@@ -2092,6 +2092,9 @@ struct _moal_private {
+ 	t_u8 host_mlme;
+ 	/** flag for auth */
+ 	t_u8 auth_flag;
++	/** a pairwise key was set, the group key that completes the join
++	 * follows */
++	t_u8 ps5_joining;
+ 	/** flag for auth algorithm */
+ 	t_u16 auth_alg;
+ 	/** auth tx cnt */

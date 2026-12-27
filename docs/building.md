@@ -73,7 +73,7 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
   (`ps5-directmesh`, `60-ps5-directmesh`), and the Game Mode hook that keeps it off gamescope and restarts Game Mode
   after a gamescope crash.
 - **Kernel options** (`kargs.d/10-ps5.toml`, each with its reason there), [**PS5 power management**](oberon-power-management.md)
-  (`ps5-perf` and `ps5-clockgate-check`), **`ps5-swapfile`** below zram, **warm reboot** (`ps5-kexec`, `ps5-warm-reboot`, the reboot units, and a
+  (`ps5-perf` and `ps5-clockgate-check`), **`ps5-fan`** for the fan, **`ps5-swapfile`** below zram, **warm reboot** (`ps5-kexec`, `ps5-warm-reboot`, the reboot units, and a
   `kexec` stand-in when kexec-tools isn't installed).
 
 ### Bazzite parts that don't fit the PS5

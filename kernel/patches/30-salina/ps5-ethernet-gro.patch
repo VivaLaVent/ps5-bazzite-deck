@@ -1,0 +1,208 @@
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:30:00 +0100
+Subject: [PATCH] net: mts: pass received packets to GRO
+
+Every received packet went up the stack on its own through netif_rx(), so a
+TCP download costs the full trip, and up to one ACK, for every one or two
+segments of 1460 bytes. At 1 Gbit/s that is about 81000 packets a second.
+
+Pass them to napi_gro_receive(), as most Ethernet drivers do: segments of
+one connection that arrive together go up as one large packet.
+
+napi_complete_done() hands up what GRO still holds. gbe_poll() called it
+under irq_lock with interrupts off, which did no harm while there was
+nothing to hand up. Now the stack would run there, and a reply sent from it
+takes the transmit lock. Call it before taking irq_lock. Interrupts stay
+masked until the tail unmasks them, and the tail still checks active under
+the lock.
+
+New KUnit test on the real receive path: 64 segments of one connection go
+up as 2 packets instead of 64, with all data and with interrupts on. It
+fails without this change, and also when only netif_rx() is replaced.
+
+Not tried on a console, so the CPU time it saves there is not measured.
+
+diff --git a/drivers/net/ethernet/sony/mts_main.c b/drivers/net/ethernet/sony/mts_main.c
+index cb5ec2124..04d67e27b 100644
+--- a/drivers/net/ethernet/sony/mts_main.c
++++ b/drivers/net/ethernet/sony/mts_main.c
+@@ -379,7 +379,7 @@ static int gbe_rx_poll(struct gbe_priv *p, int budget)
+ 					__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
+ 							       lower_16_bits(w2));
+ 				skb->protocol = eth_type_trans(skb, dev);
+-				netif_rx(skb);
++				napi_gro_receive(&p->napi, skb);
+ 				dev->stats.rx_packets++;
+ 				dev->stats.rx_bytes += len;
+ 			} else {
+@@ -859,8 +859,15 @@ static int gbe_poll(struct napi_struct *napi, int budget)
+ 	if (rx_done >= budget)
+ 		return budget;
+ 
++	/*
++	 * Not under irq_lock: this passes up what GRO still holds, and the stack
++	 * may answer from there.
++	 */
++	if (!napi_complete_done(napi, rx_done))
++		return rx_done;
++
+ 	spin_lock_irqsave(&p->irq_lock, flags);
+-	if (!napi_complete_done(napi, rx_done) || !READ_ONCE(p->active))
++	if (!READ_ONCE(p->active))
+ 		goto out;
+ 
+ 	if (busy || rx_done) {
+diff --git a/drivers/net/ethernet/sony/mts_test.c b/drivers/net/ethernet/sony/mts_test.c
+index 302b9497e..6117b6583 100644
+--- a/drivers/net/ethernet/sony/mts_test.c
++++ b/drivers/net/ethernet/sony/mts_test.c
+@@ -1,11 +1,15 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * KUnit tests for the Ethernet driver's recovery schedule, link register
+- * decoding and ethtool counter table. Built into mts_main.c for the static
+- * helpers.
++ * decoding, ethtool counter table and receive path. Built into mts_main.c for
++ * the static helpers.
+  */
+ 
+ #include <kunit/test.h>
++#include <linux/ip.h>
++#include <linux/tcp.h>
++#include <net/checksum.h>
++#include <net/ip.h>
+ 
+ static void gbe_test_recovery_delay(struct kunit *test)
+ {
+@@ -44,10 +48,119 @@ static void gbe_test_stats(struct kunit *test)
+ 	}
+ }
+ 
++#define GBE_TEST_FRAMES		64
++#define GBE_TEST_PAYLOAD	1460
++
++static struct {
++	unsigned int packets;
++	unsigned int payload;
++	unsigned int irqs_off;
++} gbe_test_rx;
++
++static int gbe_test_receive(struct sk_buff *skb, struct net_device *dev,
++			    struct packet_type *pt, struct net_device *orig_dev)
++{
++	gbe_test_rx.packets++;
++	gbe_test_rx.payload += skb->len - sizeof(struct iphdr) - sizeof(struct tcphdr);
++	gbe_test_rx.irqs_off += irqs_disabled();
++	kfree_skb(skb);
++	return 0;
++}
++
++/* One segment of a TCP download, with valid checksums. */
++static void gbe_test_segment(u8 *buf, unsigned int n)
++{
++	struct ethhdr *eth = (struct ethhdr *)buf;
++	struct iphdr *ip = (struct iphdr *)(eth + 1);
++	struct tcphdr *tcp = (struct tcphdr *)(ip + 1);
++	unsigned int len = sizeof(*tcp) + GBE_TEST_PAYLOAD;
++
++	eth_broadcast_addr(eth->h_dest);
++	eth->h_proto = htons(ETH_P_IP);
++	ip->version = 4;
++	ip->ihl = 5;
++	ip->ttl = 64;
++	ip->protocol = IPPROTO_TCP;
++	ip->frag_off = htons(IP_DF);
++	ip->tot_len = htons(sizeof(*ip) + len);
++	ip->saddr = htonl(0x0a000001);
++	ip->daddr = htonl(0x0a000002);
++	ip->check = ip_fast_csum(ip, ip->ihl);
++	tcp->source = htons(443);
++	tcp->dest = htons(50000);
++	tcp->seq = htonl(n * GBE_TEST_PAYLOAD);
++	tcp->doff = 5;
++	tcp->ack = 1;
++	tcp->window = htons(1000);
++	tcp->check = csum_tcpudp_magic(ip->saddr, ip->daddr, len, IPPROTO_TCP,
++				       csum_partial(tcp, len, 0));
++}
++
++/*
++ * A burst of one download goes up the stack in a few large packets, nothing
++ * is lost, and interrupts are on: a protocol may answer from there.
++ */
++static void gbe_test_rx_gro(struct kunit *test)
++{
++	struct packet_type pt = {
++		.type = htons(ETH_P_IP),
++		.func = gbe_test_receive,
++	};
++	struct net_device *dev;
++	struct gbe_priv *p;
++	int i, done;
++
++	if (!IS_ENABLED(CONFIG_INET))
++		kunit_skip(test, "no TCP to group");
++
++	dev = alloc_etherdev(sizeof(*p));
++	KUNIT_ASSERT_NOT_NULL(test, dev);
++	p = netdev_priv(dev);
++	p->netdev = dev;
++	/* ordinary memory in place of the registers */
++	p->base = (void __iomem *)kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
++	p->rx_ring = kunit_kzalloc(test, GBE_RX_RING_BYTES, GFP_KERNEL);
++	p->rx_pool = kunit_kzalloc(test, GBE_RX_POOL_SIZE, GFP_KERNEL);
++	if (!p->base || !p->rx_ring || !p->rx_pool) {
++		free_netdev(dev);
++		KUNIT_FAIL_AND_ABORT(test, "no memory");
++	}
++	for (i = 0; i < GBE_TEST_FRAMES; i++) {
++		gbe_test_segment((u8 *)p->rx_pool + i * GBE_DESC_RX_LEN, i);
++		p->rx_ring[i].flags = cpu_to_le32(GBE_DESC_DONE |
++						  (ETH_HLEN + 40 + GBE_TEST_PAYLOAD));
++	}
++	spin_lock_init(&p->lock);
++	spin_lock_init(&p->irq_lock);
++	dev->features |= NETIF_F_GRO;
++	set_bit(__LINK_STATE_START, &dev->state);
++	netif_napi_add(dev, &p->napi, gbe_poll);
++	napi_enable(&p->napi);
++	p->active = true;
++	memset(&gbe_test_rx, 0, sizeof(gbe_test_rx));
++	dev_add_pack(&pt);
++
++	local_bh_disable();
++	set_bit(NAPI_STATE_SCHED, &p->napi.state);
++	done = gbe_poll(&p->napi, 2 * GBE_TEST_FRAMES);
++	local_bh_enable();
++
++	dev_remove_pack(&pt);
++	napi_disable(&p->napi);
++	netif_napi_del(&p->napi);
++	free_netdev(dev);
++
++	KUNIT_EXPECT_EQ(test, done, GBE_TEST_FRAMES);
++	KUNIT_EXPECT_EQ(test, gbe_test_rx.payload, GBE_TEST_FRAMES * GBE_TEST_PAYLOAD);
++	KUNIT_EXPECT_LE(test, gbe_test_rx.packets, 4);
++	KUNIT_EXPECT_EQ(test, gbe_test_rx.irqs_off, 0);
++}
++
+ static struct kunit_case gbe_test_cases[] = {
+ 	KUNIT_CASE(gbe_test_recovery_delay),
+ 	KUNIT_CASE(gbe_test_link),
+ 	KUNIT_CASE(gbe_test_stats),
++	KUNIT_CASE(gbe_test_rx_gro),
+ 	{}
+ };
+ 
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+index c470db0a7..f385ff92c 100644
+--- a/drivers/ps5/.kunitconfig
++++ b/drivers/ps5/.kunitconfig
+@@ -9,6 +9,7 @@ CONFIG_PS5_KUNIT_TEST=y
+ CONFIG_HWMON=y
+ CONFIG_PS5_FAN=y
+ CONFIG_NET=y
++CONFIG_INET=y
+ CONFIG_NETDEVICES=y
+ CONFIG_ETHERNET=y
+ CONFIG_NET_VENDOR_SONY=y

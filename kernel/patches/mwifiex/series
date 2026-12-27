@@ -14,3 +14,4 @@ ps5-linux-mwifiex:ps5-iw620-no-tdls.patch
 ps5-iw620-roc-bounded-wait.patch
 ps5-iw620-txpower-bounded-wait.patch
 ps5-linux-mwifiex:ps5-iw620-rest-resume.patch
+ps5-iw620-join-wait.patch
