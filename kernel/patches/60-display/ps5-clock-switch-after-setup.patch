@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sparky3387 <sparky3387@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:06:12 +0100
+Subject: [PATCH] drm/amd/display: DCN 2.0.1: one display clock switch after
+ each stream setup (official ps5-linux-patches 846e182, #104)
+
+From the official patches, one comment shortened: a cold start at
+3840x2160@60 can leave a flat picture, one 186-pixel run repeated over the
+whole screen, while the driver reports the mode as set. Writing
+DENTIST_DISPCLK_CNTL with its own value after the stream setup repairs it.
+AMD does the same on DCN 3.2, 3.5 and 4.0.1.
+
+amdgpu.ps5_dentist_kick already does this write before the dividers
+change; this one comes after the pipe is set up.
+
+Tested there on a CFI-1102A (FLAVA3) at 4K60: 20 of 20 cold starts with a
+picture, none before. Not tried with this kernel, nor on a Slim or Pro.
+
+diff --git a/drivers/gpu/drm/amd/display/dc/dccg/dcn201/dcn201_dccg.c b/drivers/gpu/drm/amd/display/dc/dccg/dcn201/dcn201_dccg.c
+index 5b9ba9a81..33995994a 100644
+--- a/drivers/gpu/drm/amd/display/dc/dccg/dcn201/dcn201_dccg.c
++++ b/drivers/gpu/drm/amd/display/dc/dccg/dcn201/dcn201_dccg.c
+@@ -51,6 +51,24 @@ static void dccg201_update_dpp_dto(struct dccg *dccg, int dpp_inst,
+ 	/* vbios handles it */
+ }
+ 
++/*
++ * Request a DENTIST clock change without changing either divider. Any write
++ * to DENTIST_DISPCLK_CNTL flips DISPCLK_CHGTOG and DPPCLK_CHGTOG, which makes
++ * DENTIST perform a glitchless re-switch of DISPCLK and DPPCLK; that switch
++ * is what resynchronises the display pipe's clock-crossing FIFOs.
++ *
++ * This is the same write as dccg32_wait_for_dentist_change_done() and
++ * dccg35/dccg401's equivalents. Unlike those, it does not poll
++ * DENTIST_DISPCLK_CHG_DONE: on DCN 2.0.1 that bit reads 1 in every state,
++ * before and after a switch, so a wait on it returns immediately.
++ */
++static void dccg201_trigger_dio_fifo_resync(struct dccg *dccg)
++{
++	struct dcn_dccg *dccg_dcn = TO_DCN_DCCG(dccg);
++
++	REG_WRITE(DENTIST_DISPCLK_CNTL, REG_READ(DENTIST_DISPCLK_CNTL));
++}
++
+ static const struct dccg_funcs dccg201_funcs = {
+ 	.update_dpp_dto = dccg201_update_dpp_dto,
+ 	.get_dccg_ref_freq = dccg2_get_dccg_ref_freq,
+@@ -61,6 +79,7 @@ static const struct dccg_funcs dccg201_funcs = {
+ 	.refclk_setup = dccg2_refclk_setup, /* Deprecated - for backward compatibility only */
+ 	.allow_clock_gating = dccg2_allow_clock_gating,
+ 	.enable_memory_low_power = dccg2_enable_memory_low_power,
++	.trigger_dio_fifo_resync = dccg201_trigger_dio_fifo_resync,
+ 	.is_s0i3_golden_init_wa_done = dccg2_is_s0i3_golden_init_wa_done /* Deprecated - for backward compatibility only */
+ };
+ 
+diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.c b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.c
+index eccaa0fc8..0ad003776 100644
+--- a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.c
++++ b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.c
+@@ -635,3 +635,24 @@ void dcn201_unblank_stream(struct pipe_ctx *pipe_ctx,
+ 		hws->funcs.edp_backlight_control(link, true);
+ 	}
+ }
++
++/*
++ * DCN 2.0.1 needs one DENTIST clock change after a stream's pipe is
++ * programmed. Without it, a 3840x2160@60 bring-up intermittently leaves
++ * DCN emitting a single fixed 186-pixel run repeated across the raster.
++ * Divider values, handshake bits, watermarks and HUBP/DPP/MPC/OTG state
++ * read back identical in broken and working pipes; only the extra
++ * clock-change event differs. DCN32, DCN35 and DCN401 do the same.
++ */
++void dcn201_resync_fifo_dccg_dio(struct dce_hwseq *hws, struct dc *dc,
++				 struct dc_state *context, unsigned int current_pipe_idx)
++{
++	struct dccg *dccg = dc->res_pool->dccg;
++
++	(void)hws;
++	(void)context;
++	(void)current_pipe_idx;
++
++	if (dccg && dccg->funcs->trigger_dio_fifo_resync)
++		dccg->funcs->trigger_dio_fifo_resync(dccg);
++}
+diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.h b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.h
+index 4573500c9..d09ab205e 100644
+--- a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.h
++++ b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_hwseq.h
+@@ -44,4 +44,6 @@ void dcn201_pipe_control_lock(
+ void dcn201_init_blank(
+ 		struct dc *dc,
+ 		struct timing_generator *tg);
++void dcn201_resync_fifo_dccg_dio(struct dce_hwseq *hws, struct dc *dc,
++				 struct dc_state *context, unsigned int current_pipe_idx);
+ #endif /* __DC_HWSS_DCN201_H__ */
+diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_init.c b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_init.c
+index 22edcbd3f..a1ead9496 100644
+--- a/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_init.c
++++ b/drivers/gpu/drm/amd/display/dc/hwss/dcn201/dcn201_init.c
+@@ -113,6 +113,7 @@ static const struct hwseq_private_funcs dcn201_private_funcs = {
+ 	.setup_vupdate_interrupt = dcn20_setup_vupdate_interrupt,
+ 	.did_underflow_occur = dcn10_did_underflow_occur,
+ 	.init_blank = dcn201_init_blank,
++	.resync_fifo_dccg_dio = dcn201_resync_fifo_dccg_dio,
+ 	.disable_vga = dcn10_disable_vga,
+ 	.bios_golden_init = dcn10_bios_golden_init,
+ 	.plane_atomic_disable = dcn10_plane_atomic_disable,
+diff --git a/drivers/gpu/drm/amd/display/dc/resource/dcn201/dcn201_resource.c b/drivers/gpu/drm/amd/display/dc/resource/dcn201/dcn201_resource.c
+index 988459b63..813f1ca9e 100644
+--- a/drivers/gpu/drm/amd/display/dc/resource/dcn201/dcn201_resource.c
++++ b/drivers/gpu/drm/amd/display/dc/resource/dcn201/dcn201_resource.c
+@@ -549,7 +549,8 @@ static const struct dcn_hubbub_mask hubbub_mask = {
+ 
+ 
+ static const struct dccg_registers dccg_regs = {
+-		DCCG_COMMON_REG_LIST_DCN_BASE()
++		DCCG_COMMON_REG_LIST_DCN_BASE(),
++		SR(DENTIST_DISPCLK_CNTL)
+ };
+ 
+ static const struct dccg_shift dccg_shift = {
