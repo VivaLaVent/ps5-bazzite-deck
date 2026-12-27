@@ -1,0 +1,51 @@
+#!/bin/sh
+# The memory the loader sets aside for the GPU: vram.txt on the boot partition, in hex bytes (docs/loader-contract.md).
+# It is the least the GPU has, games get more from system memory. Written by hand, a decimal number or a typo in it
+# ends in a black screen, so this takes whole GB and writes the hex. 1 GB froze games (v3.4 to v3.4.3): 2 is the least.
+R=${PS5_ROOT:-}   # a fake root for tests
+fail() { echo "ps5-vram: $*" >&2; exit 1; }
+usage() {
+    cat <<'TXT'
+usage: ps5-vram             the VRAM in use, and what the next start with the loader gets
+       ps5-vram 2-8         set it, in GB
+       ps5-vram default     set 2 GB, the image's default
+A change is used from the next start with the loader: power off, a warm reboot isn't enough.
+TXT
+}
+case "${1:-status}" in
+    status) SET= ;;
+    default) SET=2 ;;
+    [2-8]|[2-8]GB|[2-8]gb|[2-8]G|[2-8]g) SET=${1%[Bb]}; SET=${SET%[Gg]} ;;
+    -h|--help|help) usage; exit 0 ;;
+    *) usage >&2; exit 1 ;;
+esac
+# /boot/efi is only readable by root
+[ -n "$R" ] || [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+E=; for d in "$R/efi" "$R/boot/efi"; do [ -f "$d/cmdline.txt" ] && { E=$d; break; }; done
+
+USE=
+for f in "$R"/sys/class/drm/card*/device/mem_info_vram_total; do
+    read -r USE 2>/dev/null < "$f" && USE=$((USE / 1048576)) && break
+done
+
+if [ -z "$SET" ]; then
+    echo "VRAM: ${USE:-?} MB in use"
+    [ -n "$E" ] || fail "the boot partition isn't there: plug in the boot USB drive"
+    V=$(tr -d '[:space:]' 2>/dev/null < "$E/vram.txt"); V=${V#0[xX]}
+    case "$V" in
+        '') N=512 ;;   # the loader's own size without the file or with an empty one
+        *[!0-9a-fA-F]*|???????????????*) fail "$E/vram.txt holds '$V', not a size in hex bytes: ps5-vram default" ;;
+        *) N=$((0x$V / 1048576)) ;;
+    esac
+    if [ "$N" = "${USE:-}" ]; then echo "  the next start with the loader: the same"
+    else echo "  the next start with the loader: $N MB"; fi
+    exit 0
+fi
+
+[ -n "$E" ] || fail "the boot partition isn't there: plug in the boot USB drive"
+# written next to the old file and renamed, so a full partition or a pulled drive leaves the old size
+{ printf '0x%x\n' $((SET * 1073741824)) > "$E/vram.txt.new" && mv -f "$E/vram.txt.new" "$E/vram.txt"; } 2>/dev/null ||
+    { rm -f "$E/vram.txt.new"; fail "could not write $E/vram.txt, the old size stays"; }
+sync
+if [ "$((SET * 1024))" = "${USE:-}" ]; then echo "VRAM: $SET GB, as now"
+else echo "VRAM: $SET GB from the next start with the loader. Power off, a warm reboot isn't enough."; fi

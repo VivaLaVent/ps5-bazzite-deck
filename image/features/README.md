@@ -19,7 +19,7 @@ kernel's `/sys/firmware/ps5` (the GPU's PCI ID on older kernels), through `/usr/
 | `base` | the model library, the model targets and their generator, the per-model differences (`models/`), rescue and emergency shells, firmware staging order, sshd and extra gettys | all |
 | `boot` | the boot partition (`/boot/efi`, `/dev/ps5-boot`), kernel arguments and their restore, the initramfs modules (loader dumps, ostree path, rollback), boot success marker, no "Take Ownership" of the system drive | all |
 | `updates` | bootc sync to the boot partition, Steam's OS update channel, the image signing key | all |
-| `install` | first boot settings, root partition growth, swap file, SELinux relabel | all (Pro: old GPU limit removed once) |
+| `install` | first boot settings, `ps5-vram`, root partition growth, swap file, SELinux relabel | all (Pro: old GPU limit removed once) |
 | `reboot` | warm reboot into Linux with kexec, reboot to the PS5 system | all |
 | `power` | `ps5-perf` and the Oberon power settings, clock-gating check, USB runtime power policy | Oberon (original, revised); Pro boost only on the Pro |
 | `graphics` | DirectMesh, the mesh-shader RADV, as the session's Vulkan driver | Oberon |

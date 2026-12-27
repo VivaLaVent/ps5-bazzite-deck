@@ -49,7 +49,7 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
   `--confirm-boot`: the console stays on it until the last step of `ROLLBACK.txt` is done by hand, which
   `ps5-auto-rollback.txt` says.
 - **Boot partition**: `ps5-bootc-sync`, `boot-efi.mount` and the `/dev/ps5-boot` rule; `ps5-kargs-restore` (the
-  image's kernel options after `rpm-ostree upgrade`); `ps5-first-boot` (2 GB VRAM); `ps5-grow-root` with
+  image's kernel options after `rpm-ostree upgrade`); `ps5-first-boot` (2 GB VRAM, `ps5-vram` changes it); `ps5-grow-root` with
   `cloud-utils-growpart`, the one package added.
 - **Wi-Fi and Bluetooth**: wpa_supplicant instead of iwd (the IW620 driver sees no networks with iwd), the IW620's
   NetworkManager and driver settings, `ps5-wifi-repair` and `ps5-bt-revive` after a warm reboot, the MediaTek chip's
