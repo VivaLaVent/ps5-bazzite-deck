@@ -1,0 +1,286 @@
+From: ziernaht <202329114+ziernaht@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 09:00:04 +0000
+Subject: [PATCH] cec: ps5: tv_off_sleep=1, sleep when the TV is switched off
+
+The driver drops the TV's standby message together with its power keys,
+so the console stays on when the TV is switched off. There was no way to
+have the two go off together, as CEC players usually do.
+
+ps5_cec.tv_off_sleep=1 turns the TV's own <Standby>, to everyone or to
+the console, into KEY_SLEEP on the CEC input device. logind or the
+desktop then puts the console to sleep. It can be changed at runtime and
+is off by default. Power keys of the remote and messages from other
+devices are dropped as before.
+
+A TV may repeat the message, or answer a standby message from the
+console while that goes to sleep. A late one would send the console back
+to sleep as soon as it wakes, so it is ignored while the console goes to
+sleep, and for 30 s after the start, a wake or the last one.
+
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+index c470db0a7..526482159 100644
+--- a/drivers/ps5/.kunitconfig
++++ b/drivers/ps5/.kunitconfig
+@@ -23,3 +23,4 @@ CONFIG_USB_XHCI_HCD=y
+ CONFIG_DRM=y
+ CONFIG_PS5_HDMI=y
+ CONFIG_FB=y
++CONFIG_PS5_CEC=y
+diff --git a/drivers/ps5/Kconfig b/drivers/ps5/Kconfig
+index 582445a18..16953a7fd 100644
+--- a/drivers/ps5/Kconfig
++++ b/drivers/ps5/Kconfig
+@@ -130,7 +130,8 @@ config PS5_CEC
+ 	help
+ 	  HDMI CEC through the console's HDMI chip, as the ps5-cec adapter.
+ 	  ps5-cec.one_touch_play turns the TV on and switches it to the
+-	  console at boot.
++	  console at boot. ps5-cec.tv_off_sleep=1 puts the console to
++	  sleep when the TV is switched off; it is off by default.
+ 
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called ps5-cec.
+diff --git a/drivers/ps5/ps5-cec.c b/drivers/ps5/ps5-cec.c
+index c257934fe..e308b484a 100755
+--- a/drivers/ps5/ps5-cec.c
++++ b/drivers/ps5/ps5-cec.c
+@@ -9,6 +9,7 @@
+ #include <linux/completion.h>
+ #include <linux/delay.h>
+ #include <linux/slab.h>
++#include <linux/suspend.h>
+ #include <linux/unaligned.h>
+ #include <linux/ps5.h>
+ #include <media/cec.h>
+@@ -19,6 +20,7 @@
+ #define PS5_CEC_QUERY_RETRIES	6
+ #define PS5_CEC_OTP_POLLS	16
+ #define PS5_CEC_RX_QUEUE_SIZE	16
++#define PS5_CEC_TV_OFF_QUIET_MS	30000
+ 
+ #define PS5_CEC_VENDOR_ID	0x080046
+ 
+@@ -33,6 +35,10 @@ static bool one_touch_play = true;
+ module_param(one_touch_play, bool, 0444);
+ MODULE_PARM_DESC(one_touch_play, "Turn the TV on and switch it to the console at boot (default: true)");
+ 
++static bool tv_off_sleep;
++module_param(tv_off_sleep, bool, 0644);
++MODULE_PARM_DESC(tv_off_sleep, "Put the console to sleep when the TV is switched off (default: false)");
++
+ struct ps5_cec_frame {
+ 	u8 len;
+ 	u8 msg[CEC_MAX_MSG_SIZE];
+@@ -82,6 +88,11 @@ struct ps5_cec {
+ 	spinlock_t key_lock;
+ 	unsigned int key;
+ 	struct delayed_work key_work;
++
++	/* tv_off_sleep, under key_lock */
++	bool resting;
++	unsigned long quiet_until;
++	struct notifier_block pm_nb;
+ };
+ 
+ static const unsigned short ps5_cec_keymap[] = {
+@@ -215,6 +226,62 @@ static bool ps5_cec_is_power_off(const u8 *msg, unsigned int len)
+ 	return false;
+ }
+ 
++/* The TV itself goes to standby and tells every device, or us. Its remote's keys don't count. */
++static bool ps5_cec_is_tv_standby(const u8 *msg, unsigned int len, u8 la)
++{
++	u8 dest;
++
++	if (len < 2 || msg[1] != CEC_MSG_STANDBY || msg[0] >> 4 != CEC_LOG_ADDR_TV)
++		return false;
++	dest = msg[0] & 0xf;
++	return dest == CEC_LOG_ADDR_BROADCAST || (dest == la && la != CEC_LOG_ADDR_TV);
++}
++
++static bool ps5_cec_may_sleep(bool resting, unsigned long now, unsigned long quiet_until)
++{
++	return !resting && time_after_eq(now, quiet_until);
++}
++
++/*
++ * KEY_SLEEP, as from a keyboard: logind and the desktop decide what it does. A TV may repeat its
++ * standby message, or answer ours with one while the console goes to sleep. Such a late one would
++ * send the console back to sleep right after it woke, so there is a quiet time after each.
++ */
++static void ps5_cec_tv_off(struct ps5_cec *cec)
++{
++	unsigned long flags;
++	bool sleep;
++
++	spin_lock_irqsave(&cec->key_lock, flags);
++	sleep = ps5_cec_may_sleep(cec->resting, jiffies, cec->quiet_until);
++	if (sleep) {
++		cec->quiet_until = jiffies + msecs_to_jiffies(PS5_CEC_TV_OFF_QUIET_MS);
++		input_report_key(cec->input, KEY_SLEEP, 1);
++		input_sync(cec->input);
++		input_report_key(cec->input, KEY_SLEEP, 0);
++		input_sync(cec->input);
++	}
++	spin_unlock_irqrestore(&cec->key_lock, flags);
++
++	dev_info(cec->dev, "the TV was switched off: %s\n",
++		 sleep ? "going to sleep" : "ignored, too soon after the last start or sleep");
++}
++
++static int ps5_cec_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct ps5_cec *cec = container_of(nb, struct ps5_cec, pm_nb);
++	unsigned long flags;
++
++	if (action != PM_SUSPEND_PREPARE && action != PM_POST_SUSPEND)
++		return NOTIFY_DONE;
++
++	spin_lock_irqsave(&cec->key_lock, flags);
++	cec->resting = action == PM_SUSPEND_PREPARE;
++	cec->quiet_until = jiffies + msecs_to_jiffies(PS5_CEC_TV_OFF_QUIET_MS);
++	spin_unlock_irqrestore(&cec->key_lock, flags);
++	return NOTIFY_DONE;
++}
++
+ static void ps5_cec_request_query(struct ps5_cec *cec, unsigned int delay_ms)
+ {
+ 	unsigned long flags;
+@@ -280,6 +347,10 @@ static void ps5_cec_rx(struct ps5_cec *cec, const u8 *data, unsigned int len)
+ 	if (changed)
+ 		schedule_work(&cec->config_work);
+ 
++	if (READ_ONCE(tv_off_sleep) && ps5_cec_is_tv_standby(&data[9], flen, la)) {
++		ps5_cec_tv_off(cec);
++		return;
++	}
+ 	if (ps5_cec_is_power_off(&data[9], flen)) {
+ 		dev_info(cec->dev, "ignoring power off request %*ph\n",
+ 			 flen, &data[9]);
+@@ -858,6 +929,8 @@ static int ps5_cec_probe(struct auxiliary_device *adev, const struct auxiliary_d
+ 	for (i = 0; i < ARRAY_SIZE(ps5_cec_keymap); i++)
+ 		if (ps5_cec_keymap[i])
+ 			__set_bit(ps5_cec_keymap[i], cec->input->keybit);
++	__set_bit(KEY_SLEEP, cec->input->keybit);
++	cec->quiet_until = jiffies + msecs_to_jiffies(PS5_CEC_TV_OFF_QUIET_MS);
+ 
+ 	ret = input_register_device(cec->input);
+ 	if (ret)
+@@ -874,6 +947,12 @@ static int ps5_cec_probe(struct auxiliary_device *adev, const struct auxiliary_d
+ 		return ret;
+ 	}
+ 
++	/* never unregistered, like the adapter */
++	cec->pm_nb.notifier_call = ps5_cec_pm_notify;
++	ret = register_pm_notifier(&cec->pm_nb);
++	if (ret)
++		dev_warn(dev, "no notice of sleep, tv_off_sleep may act twice: %d\n", ret);
++
+ 	auxiliary_set_drvdata(adev, cec);
+ 	ps5_hdmi_set_cec_handler(ps5_cec_notify, cec);
+ 	schedule_delayed_work(&cec->setup_work,
+@@ -920,3 +999,7 @@ module_init(ps5_cec_init);
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("PS5 HDMI CEC driver");
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "ps5-cec_test.c"
++#endif
+diff --git a/drivers/ps5/ps5-cec_test.c b/drivers/ps5/ps5-cec_test.c
+new file mode 100644
+index 000000000..3ab5ba9ee
+--- /dev/null
++++ b/drivers/ps5/ps5-cec_test.c
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for tv_off_sleep: which CEC messages mean that the TV was
++ * switched off, and when the console may go to sleep for one. Built into
++ * ps5-cec.c for its static helpers.
++ */
++
++#include <kunit/test.h>
++
++#define CEC_TEST_LA	4	/* the console, playback device 1 */
++
++static bool cec_test_standby(u8 from, u8 to, u8 opcode, unsigned int len)
++{
++	const u8 msg[] = { from << 4 | to, opcode, CEC_OP_UI_CMD_POWER_OFF_FUNCTION };
++
++	return ps5_cec_is_tv_standby(msg, len, CEC_TEST_LA);
++}
++
++static void cec_test_tv_standby(struct kunit *test)
++{
++	/* the TV to everyone, and to the console */
++	KUNIT_EXPECT_TRUE(test, cec_test_standby(0, 0xf, CEC_MSG_STANDBY, 2));
++	KUNIT_EXPECT_TRUE(test, cec_test_standby(0, CEC_TEST_LA, CEC_MSG_STANDBY, 2));
++	/* to another player, and from a receiver or another player */
++	KUNIT_EXPECT_FALSE(test, cec_test_standby(0, 8, CEC_MSG_STANDBY, 2));
++	KUNIT_EXPECT_FALSE(test, cec_test_standby(5, 0xf, CEC_MSG_STANDBY, 2));
++	KUNIT_EXPECT_FALSE(test, cec_test_standby(8, CEC_TEST_LA, CEC_MSG_STANDBY, 2));
++	/* a power key of the remote, another message, a bare poll */
++	KUNIT_EXPECT_FALSE(test, cec_test_standby(0, CEC_TEST_LA, CEC_MSG_USER_CONTROL_PRESSED, 3));
++	KUNIT_EXPECT_FALSE(test, cec_test_standby(0, 0xf, CEC_MSG_REQUEST_ACTIVE_SOURCE, 2));
++	KUNIT_EXPECT_FALSE(test, cec_test_standby(0, 0xf, CEC_MSG_STANDBY, 1));
++}
++
++static void cec_test_no_address(struct kunit *test)
++{
++	const u8 all[] = { 0x0f, CEC_MSG_STANDBY }, tv[] = { 0x00, CEC_MSG_STANDBY };
++
++	/* before the bridge has an address, only what goes to everyone counts */
++	KUNIT_EXPECT_TRUE(test, ps5_cec_is_tv_standby(all, 2, CEC_LOG_ADDR_UNREGISTERED));
++	KUNIT_EXPECT_FALSE(test, ps5_cec_is_tv_standby(tv, 2, CEC_LOG_ADDR_TV));
++}
++
++static void cec_test_quiet_time(struct kunit *test)
++{
++	unsigned long quiet = msecs_to_jiffies(PS5_CEC_TV_OFF_QUIET_MS);
++	unsigned long starts[] = { 0, INITIAL_JIFFIES, ULONG_MAX - quiet / 2, ULONG_MAX };
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(starts); i++) {
++		unsigned long now = starts[i], until = now + quiet;
++
++		KUNIT_EXPECT_FALSE(test, ps5_cec_may_sleep(false, now, until));
++		KUNIT_EXPECT_FALSE(test, ps5_cec_may_sleep(false, until - 1, until));
++		KUNIT_EXPECT_TRUE(test, ps5_cec_may_sleep(false, until, until));
++		KUNIT_EXPECT_TRUE(test, ps5_cec_may_sleep(false, until + 100 * quiet, until));
++		/* never while the console is on its way to sleep */
++		KUNIT_EXPECT_FALSE(test, ps5_cec_may_sleep(true, until + quiet, until));
++	}
++}
++
++static void cec_test_around_sleep(struct kunit *test)
++{
++	struct ps5_cec *cec = kunit_kzalloc(test, sizeof(*cec), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, cec);
++	spin_lock_init(&cec->key_lock);
++	cec->quiet_until = jiffies;
++
++	ps5_cec_pm_notify(&cec->pm_nb, PM_HIBERNATION_PREPARE, NULL);
++	KUNIT_EXPECT_FALSE(test, cec->resting);
++	ps5_cec_pm_notify(&cec->pm_nb, PM_SUSPEND_PREPARE, NULL);
++	KUNIT_EXPECT_TRUE(test, cec->resting);
++	ps5_cec_pm_notify(&cec->pm_nb, PM_POST_SUSPEND, NULL);
++	KUNIT_EXPECT_FALSE(test, cec->resting);
++	KUNIT_EXPECT_FALSE(test, ps5_cec_may_sleep(cec->resting, jiffies, cec->quiet_until));
++}
++
++static struct kunit_case cec_test_cases[] = {
++	KUNIT_CASE(cec_test_tv_standby),
++	KUNIT_CASE(cec_test_no_address),
++	KUNIT_CASE(cec_test_quiet_time),
++	KUNIT_CASE(cec_test_around_sleep),
++	{}
++};
++
++static struct kunit_suite cec_test_suite = {
++	.name = "ps5-cec",
++	.test_cases = cec_test_cases,
++};
++
++kunit_test_suite(cec_test_suite);
