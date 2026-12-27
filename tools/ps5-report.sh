@@ -412,7 +412,22 @@ telemetry_collect() {
   echo "  Capability presence is not a valid measurement. No automatic Pro query or peak read."
   return 0
 }
-case "${1:-}" in --mask) mask; exit ;; --edid) edid; exit ;; --kargs) shift; kargs "$@"; exit ;; esac
+# --share: the saved file as a link that is easy to copy off the TV, with fpaste, which Bazzite's own ujust get-logs
+# uses too. The filter runs again, for a file saved by an older ps5-report. Nothing is uploaded without --share.
+share() {
+  grep -qs '^SUMMARY: ' "$1" || { echo "$1 is not a saved ps5-report"; return 1; }
+  command -v fpaste > /dev/null || { echo "no link: fpaste isn't in this image. The report is in $1"; return 1; }
+  local url
+  url=$(mask < "$1" | timeout 60 fpaste -t ps5-report 2> /dev/null | grep -om1 'https://paste\.centos\.org/[^[:space:]]*')
+  [ -n "$url" ] || { echo "no link: the upload to paste.centos.org failed. The report is in $1"; return 1; }
+  echo "link to the report: $url"
+  echo "It works for 24 hours, for everyone who has it. For a GitHub issue attach the file instead: $1"
+}
+SHARE=
+case "${1:-}" in
+  --mask) mask; exit ;; --edid) edid; exit ;; --kargs) shift; kargs "$@"; exit ;;
+  --share) [ -z "${2:-}" ] || { share "$2"; exit; }; SHARE=1 ;;
+esac
 OUT=~/ps5-report-$(date +%Y%m%d-%H%M).txt
 sudo -v < /dev/tty || true
 # one source, or every line counts twice: dmesg while it still has the boot's start, else the journal
@@ -788,3 +803,5 @@ telemetry_collect
 mask < "$OUT.tmp" > "$OUT" && [ -s "$OUT" ] || { rm -f "$OUT"; echo "could not hide the addresses: nothing saved, copy the text above instead"; }
 rm -f "$OUT.tmp"
 echo; echo "saved to $OUT (paste the SUMMARY line in the tester list, the whole file in bug reports; the file hides your display's serial number and the last half of each Bluetooth or network address)"
+[ -s "$OUT" ] || exit 1
+if [ -n "$SHARE" ]; then share "$OUT"; else echo "a link that works for 24 hours instead of the file: ps5-report --share"; fi

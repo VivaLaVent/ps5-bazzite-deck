@@ -62,7 +62,7 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
 - **Steam's automount** leaves a mounted partition alone (`automount-skip-mounted.sh`, #126).
 - **MangoHud** shows the fan's duty in percent: the PS5 has no fan speed sensor that we know of, and it read 0%
   (`image/mangohud/README.md`).
-- **Tools**: `ps5-report`, `ps5-harvest`, `ps5-m2-install`.
+- **Tools**: `ps5-report` (`--share` uploads the report to paste.centos.org and shows a link), `ps5-harvest`, `ps5-m2-install`.
 
 ### Optimizations for games
 
