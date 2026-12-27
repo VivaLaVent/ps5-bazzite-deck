@@ -1,0 +1,12 @@
+[Unit]
+Description=PS5: show an update that didn't start or an automatic rollback
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionUser=!@system
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/ps5/ps5-notices
+
+[Install]
+WantedBy=graphical-session.target

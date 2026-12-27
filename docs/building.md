@@ -48,6 +48,9 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
   previous deployment fails as well, the rollback is undone. A previous deployment older than v3.4.10 has no
   `--confirm-boot`: the console stays on it until the last step of `ROLLBACK.txt` is done by hand, which
   `ps5-auto-rollback.txt` says.
+- **Notices on screen**: `ps5-bootc-sync` leaves one in `/run/ps5-notices` for an update that didn't start, a boot
+  partition it couldn't write and an automatic rollback; `ps5-notices` (a user service) shows them in Game Mode, where
+  `steam_notif_daemon` passes notifications to Steam, and on the desktop.
 - **Boot partition**: `ps5-bootc-sync`, `boot-efi.mount` and the `/dev/ps5-boot` rule; `ps5-kargs-restore` (the
   image's kernel options after `rpm-ostree upgrade`); `ps5-first-boot` (2 GB VRAM); `ps5-grow-root` with
   `cloud-utils-growpart`, the one package added.

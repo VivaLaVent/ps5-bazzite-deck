@@ -12,10 +12,29 @@ Options the user added to cmdline.txt are kept.
 import argparse, errno, json, os, re, shutil, subprocess, sys
 
 STATE = ".ps5-bootc-sync.json"
+notices = None  # where notices go; main() sets it on the console
 
 
 def log(msg):
     print(f"ps5-bootc-sync: {msg}", flush=True)
+
+
+def notice(name, title=None, text=""):
+    """For the person at the TV, who doesn't read the journal: ps5-notices shows these in Game Mode and on the desktop.
+    A title sets the notice, none takes it back. Never a reason to fail."""
+    if not notices:
+        return
+    path = os.path.join(notices, name)
+    try:
+        if title:
+            os.makedirs(notices, exist_ok=True)
+            with open(path + ".new", "w", encoding="utf-8") as f:
+                f.write(f"{title}\n{text}\n")
+            os.replace(path + ".new", path)
+        elif os.path.exists(path):
+            os.remove(path)
+    except OSError as err:
+        log(f"no notice: {err}")
 
 
 def read_entries(boot):
@@ -200,6 +219,22 @@ def warn_older(entries, booted, synced=True):
         log(f"booted an older deployment than the default ({entries[0].get('title', '')}): {action}")
 
 
+def boot_notice(entries, booted, found=True, ok=True):
+    """An installed update that didn't start, or won't: without the boot partition the console keeps its old version."""
+    late = bool(booted and entries) and deployment(booted) != deployment(entries[0].get("options", ""))
+    if not found:
+        if late:
+            notice("boot-partition", "The update hasn't started",
+                   "The boot USB drive isn't plugged in. Plug it in, power off, then start with the loader.")
+    elif not ok:
+        notice("boot-partition", "The boot USB drive could not be updated",
+               "New versions won't start until that works. ps5-report shows the reason under bootc.")
+    elif late:
+        notice("boot-partition", "The update hasn't started yet", "It is ready now: power off, then start with the loader.")
+    else:
+        notice("boot-partition")
+
+
 SLACK = 8  # clusters kept free for cmdline.txt, ROLLBACK.txt and the state file, written after the kernels
 
 
@@ -346,6 +381,8 @@ def confirm_boot(boot, esp, booted, sysroot, dry):
             "does. Making this one the default (bootc rollback)")
         if not dry and subprocess.run([os.environ.get("PS5_BOOTC", "bootc"), "rollback"]).returncode != 0:
             log("bootc rollback failed: path-override.txt stays, the console keeps starting this deployment")
+            notice("rollback", "The last update didn't start",
+                   "The previous version is running, but going back to it for good failed: sudo bootc rollback")
             return 1
     else:
         log("automatic rollback: the default deployment is running, putting the boot partition back to normal")
@@ -355,6 +392,8 @@ def confirm_boot(boot, esp, booted, sysroot, dry):
             os.replace(bak, os.path.join(esp, "cmdline.txt"))   # the user's options are in it; sync keeps them
         os.remove(override)
         os.remove(record)
+        notice("rollback", "The last update didn't start",
+               "The console went back to the previous version by itself. sudo bootc upgrade tries the update again.")
     return sync(boot, esp, dry, booted, sysroot)
 
 
@@ -488,7 +527,11 @@ def main():
                     help="exit 0 when the boot partition already holds the default deployment; changes nothing")
     ap.add_argument("--confirm-boot", action="store_true",
                     help="this start reached the system: clear the record of failed starts, finish an automatic rollback")
+    ap.add_argument("--notices", help="where the notices for ps5-notices go (/run/ps5-notices, but not with --esp)")
     a = ap.parse_args()
+    global notices
+    if not a.dry_run:
+        notices = a.notices or (None if a.esp else "/run/ps5-notices")
 
     booted = open(a.cmdline).read() if a.cmdline and os.path.exists(a.cmdline) else None
     if a.esp:
@@ -501,6 +544,7 @@ def main():
         if a.confirm_boot:
             return 0
         warn_older(read_entries(a.boot), booted, synced=False)
+        boot_notice(read_entries(a.boot), booted, found=False)
         log(f"boot partition ({a.esp or '/dev/ps5-boot'}) not found: bzImage/initrd.img were not updated; "
             "plug in the boot USB drive and run 'sudo ps5-bootc-sync'")
         return 1
@@ -512,7 +556,9 @@ def main():
         if os.path.exists(os.path.join(esp, "path-override.txt")):
             log("path-override.txt is present: a rollback is in progress, leaving the partition alone")
             return 0
-        return sync(a.boot, esp, a.dry_run, booted, a.sysroot)
+        rc = sync(a.boot, esp, a.dry_run, booted, a.sysroot)
+        boot_notice(read_entries(a.boot), booted, ok=rc == 0)
+        return rc
     finally:
         if mounted:
             subprocess.run(["umount", esp])

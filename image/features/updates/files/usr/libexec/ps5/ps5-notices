@@ -1,0 +1,32 @@
+#!/bin/sh
+# Shows what ps5-bootc-sync left in /run/ps5-notices as a notification: an update that didn't start, an automatic
+# rollback. In Game Mode steam_notif_daemon passes notifications on to Steam, on the desktop Plasma shows them.
+# One file is one notice: the title, then the text. Each is shown once until its text changes.
+D=${PS5_NOTICES:-/run/ps5-notices}
+SEEN=${XDG_RUNTIME_DIR:?}/ps5-notices
+PAUSE=${PS5_NOTICES_PAUSE:-10}
+pending() {
+    for f in "$D"/*; do
+        case "$f" in *.new) continue ;; esac
+        [ -f "$f" ] && ! cmp -s "$f" "$SEEN/${f##*/}" && return 0
+    done
+    return 1
+}
+mkdir -p "$SEEN"
+# ps5-boot-success, which reports a rollback, can still be running when the session starts
+sleep "$PAUSE"
+pending || exit 0
+# Steam drops what arrives before its interface is up
+i=0; until pgrep -u "$(id -u)" -x 'steamwebhelper|plasmashell' > /dev/null || [ "$i" -ge 30 ]; do sleep "$PAUSE"; i=$((i + 1)); done
+sleep "$PAUSE"
+for f in "$D"/*; do
+    case "$f" in *.new) continue ;; esac
+    [ -f "$f" ] && ! cmp -s "$f" "$SEEN/${f##*/}" || continue
+    i=0
+    until notify-send --app-name=PS5 --urgency=critical --icon=dialog-warning "$(head -n 1 "$f")" "$(tail -n +2 "$f")"; do
+        i=$((i + 1)); [ "$i" -lt 6 ] || { echo "ps5-notices: nothing takes notifications"; exit 1; }
+        sleep "$PAUSE"
+    done
+    cp "$f" "$SEEN/${f##*/}"
+    echo "ps5-notices: shown: $(head -n 1 "$f")"
+done
