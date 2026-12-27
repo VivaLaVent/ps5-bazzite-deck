@@ -130,3 +130,4 @@
 60-display/ps5-flava3-audio-at-once.patch              # hdmi.audio_channels applies while the picture runs, to test the silence above 340 MHz (#274)
 60-display/ps5-keep-packet4.patch                      # the picture stays after a mode change, screen saver or screen off: DP generic packet 4 is kept (official #105, #97)
 60-display/ps5-clock-switch-after-setup.patch          # no flat picture at 4K on a cold start: one display clock switch after each stream setup (official #104)
+00-base/ftrace-module-symbols.patch                     # upstream for 7.5: a driver loads without a search through all its symbols for every function; amdgpu held up every start for 3 s
