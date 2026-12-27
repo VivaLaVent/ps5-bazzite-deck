@@ -1,0 +1,30 @@
+#!/bin/sh
+# Steam's update button: Bazzite's updater behind it, off by default until it is confirmed on a console.
+# build.sh makes /usr/libexec/ogc/os-update ask "ps5-steam-updates allowed" before it checks for or installs anything.
+R=${PS5_ROOT:-}   # a fake root for tests
+ON=$R/etc/ps5-bazzite-deck/steam-updates
+# the loader starts what ps5-bootc-sync puts on the boot partition: without it an update would install and never start
+boot_partition() { [ -e "$R/dev/ps5-boot" ] || [ -f "$R/boot/efi/cmdline.txt" ] || [ -f "$R/efi/cmdline.txt" ]; }
+# why Steam finds no update right now; prints nothing when it may look
+blocked() {
+    [ -e "$ON" ] || { echo "off (ps5-steam-updates on)"; return; }
+    # Bazzite's updater starts uupd with runcon, which only works with SELinux
+    selinuxenabled 2>/dev/null || { echo "on, but SELinux isn't running, which the updater needs"; return; }
+    [ ! -e "$R/run/ostree/staged-deployment" ] || { echo "on; an update is installed already, start it with the loader"; return; }
+    boot_partition || echo "on, but the boot USB drive isn't plugged in, and an update needs it to start"
+}
+case "${1:-status}" in
+    allowed) [ -z "$(blocked)" ] ;;
+    status) B=$(blocked); echo "Steam's update button: ${B:-on}" ;;
+    on|off)
+        [ -n "$R" ] || [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+        if [ "$1" = on ]; then
+            mkdir -p "${ON%/*}" && touch "$ON" || exit 1
+            echo "Steam's update button is on: Settings, System, Check for updates."
+            echo "After an update restart, then start with the loader: the new version starts from there."
+        else
+            rm -f "$ON" || exit 1
+            echo "Steam's update button is off: updates are sudo bootc upgrade"
+        fi ;;
+    *) echo "usage: ps5-steam-updates [on|off|status]" >&2; exit 1 ;;
+esac

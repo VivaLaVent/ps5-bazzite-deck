@@ -79,8 +79,8 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
 ### Bazzite parts that don't fit the PS5
 
 - Off: `bazzite-hardware-setup` (x86 kernel options), `bootloader-update` and greenboot (GRUB), Steam's OS update
-  check (updates are `sudo bootc upgrade`; Bazzite's updater needs SELinux, on the PS5 since v3.4.7, so this can come
-  back once that is confirmed), `bazzite-rollback-helper` (it rebases to images without the PS5 kernel).
+  check (updates are `sudo bootc upgrade`; Bazzite's updater needs SELinux, on the PS5 since v3.4.7, so
+  `ps5-steam-updates on` brings it back for tests until that is confirmed), `bazzite-rollback-helper` (it rebases to images without the PS5 kernel).
 - Steam's OS Update Channel switches between this image's `:stable` and `:beta` (`os-branch-select`).
 - Identity: `os-release` and `image-info.json` name this image, its channel and where to get help.
 - The emergency and rescue shells open without a root password; SSH and the text consoles on tty2 to tty6 are on.
