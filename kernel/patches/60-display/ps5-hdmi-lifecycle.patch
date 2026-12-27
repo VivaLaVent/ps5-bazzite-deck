@@ -1,0 +1,630 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:25:53 +0000
+Subject: [PATCH] ps5: HDMI: stop the chip at power-off and sleep, one setup
+ for boot and wake
+
+GameOS stops the HDMI chip at power-off (hdmiShutdownPostSync) and in rest
+mode: notifications off, sound muted, picture muted and the output off. After
+rest mode it sets the chip up as it does at boot. It also gives the EMC the
+programs to run by itself when the display is unplugged and when the chip
+gets power. Linux left the chip running at power-off and through sleep, and
+its resume function only ever ran at boot.
+
+Do the same: stop the chip when the HDMI device is shut down or suspended,
+which is after amdgpu and CEC and before SPCIE, and use one setup for boot
+and wake. The programs are the ones GameOS 13.60 builds, checked byte for
+byte in the unit tests. One differs: on VERDE GameOS also sets a sound mute
+bit that Linux never clears.
+
+Turning the notifications on makes the EMC announce the display. After sleep
+that arrives when amdgpu has the picture up already, so it does not re-arm
+the output. A later announcement does, as before.
+
+Replugging the display five times within two minutes left it black, because
+the limit on re-arms counted each of them. The chip reports an unplug, and the
+output needs a re-arm after every one, so the count starts from 0 there. A
+display that keeps dropping out by itself gets 12 in two minutes; after that
+the re-arm waits until there is room.
+
+hdmi.lifecycle=0 leaves the chip alone at power-off and sleep, as before.
+
+Select FB_CORE: the re-arm on the text console blanks the framebuffer.
+
+diff --git a/drivers/ps5/Kconfig b/drivers/ps5/Kconfig
+index 582445a18..2242170e7 100644
+--- a/drivers/ps5/Kconfig
++++ b/drivers/ps5/Kconfig
+@@ -60,6 +60,7 @@ config PS5_UMC
+ config PS5_HDMI
+ 	tristate "PS5 HDMI chip"
+ 	depends on PS5_SPCIE && DRM
++	select FB_CORE
+ 	default y
+ 	help
+ 	  The FLAVA3/VERDE DP-to-HDMI chip, through ICC: video and audio
+diff --git a/drivers/ps5/hdmi-prog.c b/drivers/ps5/hdmi-prog.c
+index d68aa8d5e..ad266300d 100644
+--- a/drivers/ps5/hdmi-prog.c
++++ b/drivers/ps5/hdmi-prog.c
+@@ -218,6 +218,86 @@ void hdmi_prog_audio_mute(struct hdmi_prog *p, u8 mute)
+ 	cmd_add(p, HDMI_OP_AUDIO_MUTE, &mute, 1, 1);
+ }
+ 
++/* GameOS's output stop at power-off and rest mode (hdmiShutdownPostSync). */
++void hdmi_prog_flava3_stop(struct hdmi_prog *p)
++{
++	static const u8 zero[7];
++
++	hdmi_prog_init(p, 1);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write(p, FLAVA3_REG_VIDEO_MUTE, 0x80);
++	hdmi_prog_write(p, FLAVA3_REG_OUTPUT, 0x00);
++	hdmi_prog_write(p, 0x10f0, 0xff);
++	hdmi_prog_write_data(p, 0x10f2, zero, 6);
++	hdmi_prog_write_data(p, 0x10f9, zero, 7);
++	hdmi_prog_write(p, 0x7a88, 0xff);
++	hdmi_prog_end_block(p);
++	hdmi_prog_wait_clear(p, 0x7a84, 0x01);
++	hdmi_prog_output(p, HDMI_OUTPUT_STOP);
++}
++
++/*
++ * GameOS mutes the sound here too (VERDE_MUTE_AUDIO). Linux mutes and unmutes it
++ * with HDMI_OP_AUDIO_MUTE and never clears that bit: set, it would stay silent.
++ */
++void hdmi_prog_verde_stop(struct hdmi_prog *p)
++{
++	hdmi_prog_init(p, 1);
++	hdmi_prog_mask(p, VERDE_REG_MUTE, 0x00, 0x03);
++	hdmi_prog_output(p, HDMI_OUTPUT_STOP);
++}
++
++/*
++ * The sequences the EMC runs by itself when the display is unplugged: mute, and
++ * end what the SCDC and DDC engines are doing. GameOS stores two for FLAVA3 and
++ * one for VERDE.
++ */
++int hdmi_prog_flava3_unplugged_1(struct hdmi_prog *p)
++{
++	hdmi_prog_init(p, 0);
++	hdmi_prog_mask(p, FLAVA3_REG_VIDEO_MUTE, 0x80, 0x80);
++	hdmi_prog_delay(p, 50);
++	hdmi_prog_mask(p, 0x7a88, 0xff, 0xff);
++	hdmi_prog_wait_clear(p, 0x7a84, 0x01);
++	hdmi_prog_mask(p, 0x740a, 0xff, 0xff);
++	hdmi_prog_wait_clear(p, 0x740a, 0xff);
++	hdmi_prog_mask(p, 0x7419, 0x05, 0x07);
++	hdmi_prog_mask(p, 0x7a8b, 0x00, 0x07);
++	hdmi_prog_delay(p, 50);
++	return hdmi_prog_to_sequence(p, HDMI_SEQ_UNPLUGGED_1);
++}
++
++int hdmi_prog_flava3_unplugged_2(struct hdmi_prog *p)
++{
++	hdmi_prog_init(p, 0);
++	hdmi_prog_mask(p, FLAVA3_REG_VIDEO_MUTE, 0x80, 0x80);
++	hdmi_prog_write(p, 0x7a88, 0xff);
++	hdmi_prog_wait_clear(p, 0x7a84, 0x01);
++	hdmi_prog_write(p, 0x740a, 0xff);
++	hdmi_prog_wait_clear(p, 0x740a, 0xff);
++	hdmi_prog_mask(p, 0x7419, 0x05, 0x07);
++	hdmi_prog_mask(p, 0x7a8b, 0x00, 0x07);
++	hdmi_prog_delay(p, 100);
++	return hdmi_prog_to_sequence(p, HDMI_SEQ_UNPLUGGED_2);
++}
++
++int hdmi_prog_verde_unplugged(struct hdmi_prog *p)
++{
++	hdmi_prog_init(p, 0);
++	hdmi_prog_mask(p, VERDE_REG_MUTE, 0x00, 0x03);
++	return hdmi_prog_to_sequence(p, HDMI_SEQ_UNPLUGGED_1);
++}
++
++/* FLAVA3's wait for power, shorter on revisions 4 and 5. */
++int hdmi_prog_flava3_wait_power_on(struct hdmi_prog *p, u8 revision)
++{
++	hdmi_prog_init(p, 0);
++	hdmi_prog_mask(p, 0x100e, 0x00, 0x80);
++	if (!FLAVA3_REVISION_IS_4_5(revision))
++		hdmi_prog_mask(p, FLAVA3_REG_OUTPUT, 0x00, 0xf0);
++	return hdmi_prog_to_sequence(p, HDMI_SEQ_WAIT_POWER_ON);
++}
++
+ #if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
+ #include "hdmi-prog_test.c"
+ #endif
+diff --git a/drivers/ps5/hdmi-prog.h b/drivers/ps5/hdmi-prog.h
+index b24f2a176..246deff8b 100644
+--- a/drivers/ps5/hdmi-prog.h
++++ b/drivers/ps5/hdmi-prog.h
+@@ -52,4 +52,12 @@ void hdmi_prog_output(struct hdmi_prog *p, u8 output);
+ void hdmi_prog_events(struct hdmi_prog *p, u8 enable);
+ void hdmi_prog_audio_mute(struct hdmi_prog *p, u8 mute);
+ 
++/* Whole programs of the chip's life cycle, as GameOS builds them. */
++void hdmi_prog_flava3_stop(struct hdmi_prog *p);
++void hdmi_prog_verde_stop(struct hdmi_prog *p);
++int hdmi_prog_flava3_unplugged_1(struct hdmi_prog *p);
++int hdmi_prog_flava3_unplugged_2(struct hdmi_prog *p);
++int hdmi_prog_verde_unplugged(struct hdmi_prog *p);
++int hdmi_prog_flava3_wait_power_on(struct hdmi_prog *p, u8 revision);
++
+ #endif /* _PS5_HDMI_PROG_H */
+diff --git a/drivers/ps5/hdmi-prog_test.c b/drivers/ps5/hdmi-prog_test.c
+index bd61c225c..160fe9dc2 100644
+--- a/drivers/ps5/hdmi-prog_test.c
++++ b/drivers/ps5/hdmi-prog_test.c
+@@ -178,12 +178,80 @@ static void hdmi_prog_test_overflow(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, hdmi_prog_finish(&s.p), -E2BIG);
+ }
+ 
++/* The life cycle programs against the bytes GameOS 13.60 builds (decoded from its kernel). */
++static void hdmi_prog_test_life_cycle(struct kunit *test)
++{
++	static const u8 unplugged_1[] = {
++		0x00, 0x59, 0x00, 0x01, 0x04, 0x55, 0x10, 0x01, 0x11, 0x51, 0x09, 0x00,
++		0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0x5f, 0x80, 0x80, 0x03, 0x08, 0x01,
++		0x01, 0x00, 0x32, 0x00, 0x00, 0x02, 0x09, 0x03, 0x01, 0x01, 0x7a, 0x88,
++		0xff, 0xff, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01, 0x02, 0x09,
++		0x03, 0x01, 0x01, 0x74, 0x0a, 0xff, 0xff, 0x03, 0x08, 0x03, 0x01, 0x00,
++		0x74, 0x0a, 0xff, 0x02, 0x09, 0x03, 0x01, 0x01, 0x74, 0x19, 0x05, 0x07,
++		0x02, 0x09, 0x03, 0x01, 0x01, 0x7a, 0x8b, 0x00, 0x07, 0x03, 0x08, 0x01,
++		0x01, 0x00, 0x32, 0x00, 0x00,
++	};
++	static const u8 unplugged_2[] = {
++		0x00, 0x4f, 0x00, 0x01, 0x04, 0x4b, 0x10, 0x01, 0x12, 0x47, 0x08, 0x00,
++		0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0x5f, 0x80, 0x80, 0x02, 0x08, 0x02,
++		0x01, 0x01, 0x7a, 0x88, 0xff, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84,
++		0x01, 0x02, 0x08, 0x02, 0x01, 0x01, 0x74, 0x0a, 0xff, 0x03, 0x08, 0x03,
++		0x01, 0x00, 0x74, 0x0a, 0xff, 0x02, 0x09, 0x03, 0x01, 0x01, 0x74, 0x19,
++		0x05, 0x07, 0x02, 0x09, 0x03, 0x01, 0x01, 0x7a, 0x8b, 0x00, 0x07, 0x03,
++		0x08, 0x01, 0x01, 0x00, 0x64, 0x00, 0x00,
++	};
++	static const u8 verde_unplugged[] = {
++		0x00, 0x15, 0x00, 0x01, 0x04, 0x11, 0x10, 0x01, 0x11, 0x0d, 0x01, 0x00,
++		0x02, 0x09, 0x03, 0x01, 0x01, 0x01, 0x05, 0x00, 0x03,
++	};
++	static const u8 power_on[] = {
++		0x00, 0x1e, 0x00, 0x01, 0x04, 0x1a, 0x10, 0x01, 0x08, 0x16, 0x02, 0x00,
++		0x02, 0x09, 0x03, 0x01, 0x01, 0x10, 0x0e, 0x00, 0x80, 0x02, 0x09, 0x03,
++		0x01, 0x01, 0x70, 0x21, 0x00, 0xf0,
++	};
++	static const u8 power_on_4_5[] = {
++		0x00, 0x15, 0x00, 0x01, 0x04, 0x11, 0x10, 0x01, 0x08, 0x0d, 0x01, 0x00,
++		0x02, 0x09, 0x03, 0x01, 0x01, 0x10, 0x0e, 0x00, 0x80,
++	};
++	static const u8 stop[] = {
++		0x01, 0x38, 0x00, 0x03, 0x02, 0x27, 0x02, 0x06, 0x01, 0x70, 0x5f, 0x80,
++		0x01, 0x70, 0x21, 0x00, 0x01, 0x10, 0xf0, 0xff, 0x06, 0x10, 0xf2, 0x00,
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0xf9, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x01, 0x7a, 0x88, 0xff, 0x03, 0x08, 0x03, 0x01, 0x00,
++		0x7a, 0x84, 0x01, 0x05, 0x05, 0x03, 0x01, 0x00,
++	};
++	/* the sound bit left out, see hdmi_prog_verde_stop() */
++	static const u8 verde_stop[] = {
++		0x01, 0x12, 0x00, 0x02, 0x02, 0x09, 0x03, 0x01, 0x01, 0x01, 0x05, 0x00,
++		0x03, 0x05, 0x05, 0x03, 0x01, 0x00,
++	};
++	struct hdmi_prog p;
++
++	KUNIT_ASSERT_EQ(test, hdmi_prog_flava3_unplugged_1(&p), 0);
++	hdmi_prog_expect(test, &p, unplugged_1, sizeof(unplugged_1));
++	KUNIT_ASSERT_EQ(test, hdmi_prog_flava3_unplugged_2(&p), 0);
++	hdmi_prog_expect(test, &p, unplugged_2, sizeof(unplugged_2));
++	KUNIT_ASSERT_EQ(test, hdmi_prog_verde_unplugged(&p), 0);
++	hdmi_prog_expect(test, &p, verde_unplugged, sizeof(verde_unplugged));
++	KUNIT_ASSERT_EQ(test, hdmi_prog_flava3_wait_power_on(&p, 3), 0);
++	hdmi_prog_expect(test, &p, power_on, sizeof(power_on));
++	KUNIT_ASSERT_EQ(test, hdmi_prog_flava3_wait_power_on(&p, 4), 0);
++	hdmi_prog_expect(test, &p, power_on_4_5, sizeof(power_on_4_5));
++	KUNIT_ASSERT_EQ(test, hdmi_prog_flava3_wait_power_on(&p, 5), 0);
++	hdmi_prog_expect(test, &p, power_on_4_5, sizeof(power_on_4_5));
++	hdmi_prog_flava3_stop(&p);
++	hdmi_prog_expect(test, &p, stop, sizeof(stop));
++	hdmi_prog_verde_stop(&p);
++	hdmi_prog_expect(test, &p, verde_stop, sizeof(verde_stop));
++}
++
+ static struct kunit_case hdmi_prog_test_cases[] = {
+ 	KUNIT_CASE(hdmi_prog_test_stop),
+ 	KUNIT_CASE(hdmi_prog_test_block),
+ 	KUNIT_CASE(hdmi_prog_test_commands),
+ 	KUNIT_CASE(hdmi_prog_test_sequence),
+ 	KUNIT_CASE(hdmi_prog_test_overflow),
++	KUNIT_CASE(hdmi_prog_test_life_cycle),
+ 	{}
+ };
+ 
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 8fb05fe39..0ed528f75 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -249,6 +249,21 @@ static int hdmi_send_from(struct hdmi_prog *p, const char *name)
+ #define hdmi_send(p)		hdmi_send_from(p, __func__)
+ #define hdmi_send_checked(p)	hdmi_prog_run(p, NULL, 0, __func__)
+ 
++/* one chip register, read through the EMC */
++static int hdmi_reg_read(u16 reg, u8 *val)
++{
++	struct hdmi_prog p;
++	u8 reply[7];
++	int ret;
++
++	hdmi_prog_init(&p, 4);
++	hdmi_prog_read(&p, reg);
++	ret = hdmi_prog_run(&p, reply, sizeof(reply), __func__);
++	if (!ret)
++		*val = reply[6];
++	return ret;
++}
++
+ /*
+  * From the official driver (Slip, ps5-linux-patches c8fe83a): the PS5 OS sends the HDCP mode (5/1)
+  * on VERDE at HDMI init and resume; nothing sent it here, so VERDE kept whatever the PS5 OS had
+@@ -406,7 +421,7 @@ static void unk_akv(void)
+ 	hdmi_send(&p);
+ }
+ 
+-static void sceControlHdmiEvent(u8 enable)
++static void hdmi_set_events(u8 enable)
+ {
+ 	struct hdmi_prog p;
+ 
+@@ -415,8 +430,51 @@ static void sceControlHdmiEvent(u8 enable)
+ 	hdmi_send(&p);
+ }
+ 
+-void ps5_hdmi_system_resume(void)
++/*
++ * As GameOS does: stop the chip at power-off, reboot and sleep, set it up again
++ * after sleep, and give the EMC the programs it runs when the display is
++ * unplugged. Off, the chip is left as it is at all of these. The EMC may still
++ * hold the programs from GameOS or an earlier boot then.
++ */
++static bool lifecycle = true;
++module_param(lifecycle, bool, 0644);
++MODULE_PARM_DESC(lifecycle, "Stop the HDMI chip at power-off and sleep and set it up again at wake, as the PS5's system does (default 1)");
++
++static void hdmi_store_unplugged(void)
+ {
++	struct hdmi_prog p;
++
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3) {
++		if (!hdmi_prog_verde_unplugged(&p))
++			hdmi_send(&p);
++		return;
++	}
++	if (!hdmi_prog_flava3_unplugged_1(&p))
++		hdmi_send(&p);
++	if (!hdmi_prog_flava3_unplugged_2(&p))
++		hdmi_send(&p);
++}
++
++static void flava3_store_wait_power_on(void)
++{
++	static int revision = -1;
++	struct hdmi_prog p;
++	u8 val = 0;
++
++	if (revision < 0 && !hdmi_reg_read(FLAVA3_REG_REVISION, &val)) {
++		revision = val;
++		pr_info("FLAVA3 revision %d\n", revision);
++	}
++	/* unknown: the longer program, as GameOS */
++	if (!hdmi_prog_flava3_wait_power_on(&p, max(revision, 0)))
++		hdmi_send(&p);
++}
++
++/* What the chip and the EMC need before a display can be announced: at boot and after sleep. */
++static void hdmi_chip_setup(void)
++{
++	if (READ_ONCE(lifecycle))
++		hdmi_store_unplugged();
+ 	verde_send_hdcp_mode();
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+ 		/* Not programmed: on some TVs these make the bridge re-announce during the first modeset and lose video. */
+@@ -428,13 +486,14 @@ void ps5_hdmi_system_resume(void)
+ 		sceSetEdidSequence(1);
+ 		sceSetEdidSequence(2);
+ 		sceSetEdidSequence(3);
++		if (READ_ONCE(lifecycle))
++			flava3_store_wait_power_on();
+ 		sceSetWaitPllSequence();
+ 		unk_akv();
+ 		flava3_send_hdcp_mode();
+ 	}
+-	sceControlHdmiEvent(1);
++	hdmi_set_events(1);
+ }
+-EXPORT_SYMBOL_GPL(ps5_hdmi_system_resume);
+ 
+ static void sceDisableEncode(void)
+ {
+@@ -896,21 +955,6 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
+ 	WRITE_ONCE(frl_edid_ok, ok);
+ }
+ 
+-/* one chip register, read through the EMC */
+-static int hdmi_reg_read(u16 reg, u8 *val)
+-{
+-	struct hdmi_prog p;
+-	u8 reply[7];
+-	int ret;
+-
+-	hdmi_prog_init(&p, 4);
+-	hdmi_prog_read(&p, reg);
+-	ret = hdmi_prog_run(&p, reply, sizeof(reply), __func__);
+-	if (!ret)
+-		*val = reply[6];
+-	return ret;
+-}
+-
+ /*
+  * FLAVA3's last audio setup, as sent. Over FRL the link is up only seconds after it, and the chip
+  * latches an InfoFrame only with a running output, so 5.1 and 7.1 stayed stereo at 4K120: the check
+@@ -3242,8 +3286,16 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_cec_handler);
+  */
+ #define REARM_SETTLE_MS	300	/* quiet time after the last EDID announce */
+ #define REARM_QUIET_MS	5000	/* no console re-arm this soon after a mode setup: it blocks a session switch */
+-#define REARM_MAX	4	/* re-arms per REARM_WINDOW_S */
++/*
++ * A display that only announces itself again may still have its picture: no more
++ * than REARM_MAX re-arms. After an unplug, however short, there is no picture
++ * without one: the count starts from 0, and past REARM_MAX_ALL (a display that
++ * keeps dropping out by itself) the re-arm waits instead of being skipped.
++ */
++#define REARM_MAX	4	/* re-arms per REARM_WINDOW_S since the last unplug */
++#define REARM_MAX_ALL	12	/* re-arms per REARM_WINDOW_S */
+ #define REARM_WINDOW_S	120
++#define REARM_RETRY_MS	10000
+ 
+ /* exported by drm, declared in drm's private drm_internal.h */
+ bool drm_master_internal_acquire(struct drm_device *dev);
+@@ -3251,7 +3303,7 @@ void drm_master_internal_release(struct drm_device *dev);
+ 
+ static DEFINE_MUTEX(rearm_dev_lock);
+ static struct drm_device *rearm_dev;
+-static ktime_t rearm_announce, rearm_hist[16];
++static ktime_t rearm_announce, rearm_replugged, rearm_hist[16];
+ static unsigned int rearm_count;
+ static void rearm_work_fn(struct work_struct *work);
+ static DECLARE_DELAYED_WORK(rearm_work, rearm_work_fn);
+@@ -3353,17 +3405,26 @@ static int rearm_output(struct drm_device *dev)
+ static void rearm_work_fn(struct work_struct *work)
+ {
+ 	ktime_t now = ktime_get();
+-	unsigned int i, recent = 0;
++	unsigned int i, all = 0, recent = 0;
+ 	int ret;
+ 
+ 	mutex_lock(&rearm_dev_lock);
+ 	if (!rearm_dev)
+ 		goto unlock;
+-	for (i = 0; i < ARRAY_SIZE(rearm_hist); i++)
+-		if (rearm_hist[i] && ktime_ms_delta(now, rearm_hist[i]) < REARM_WINDOW_S * 1000LL)
++	for (i = 0; i < ARRAY_SIZE(rearm_hist); i++) {
++		if (!rearm_hist[i] || ktime_ms_delta(now, rearm_hist[i]) >= REARM_WINDOW_S * 1000LL)
++			continue;
++		all++;
++		if (ktime_after(rearm_hist[i], READ_ONCE(rearm_replugged)))
+ 			recent++;
++	}
++	if (!recent && all >= REARM_MAX_ALL) {
++		pr_warn_ratelimited("re-arm: %u in the last %us, waiting\n", all, REARM_WINDOW_S);
++		queue_delayed_work(system_dfl_wq, &rearm_work, msecs_to_jiffies(REARM_RETRY_MS));
++		goto unlock;
++	}
+ 	if (recent >= REARM_MAX) {
+-		pr_warn("re-arm: %u in the last %us, skipping\n", recent, REARM_WINDOW_S);
++		pr_warn("re-arm: %u in the last %us, skipping\n", all, REARM_WINDOW_S);
+ 		goto unlock;
+ 	}
+ 	rearm_hist[rearm_count % ARRAY_SIZE(rearm_hist)] = now;
+@@ -3466,10 +3527,42 @@ static const struct drm_edid *verde_edid_without_hdr(const u8 *raw, size_t size)
+ 	return edid;
+ }
+ 
++/* When the display was unplugged, 0 while there is one; only the notification handler uses it. */
++static ktime_t unplugged_at;
++
++static void rearm_note_replug(void)
++{
++	s64 ms;
++
++	if (!unplugged_at)
++		return;
++	ms = ktime_ms_delta(ktime_get(), unplugged_at);
++	unplugged_at = 0;
++	WRITE_ONCE(rearm_replugged, ktime_get());
++	pr_info("display back after %lld ms\n", ms);
++}
++
++/*
++ * Turning the notifications on makes the EMC announce the display. After sleep
++ * SPCIE holds that back until the devices run again, and by then amdgpu has set
++ * the output up: a re-arm would only take the picture away once more. Any later
++ * announcement is the display's own.
++ */
++#define WAKE_ANNOUNCE_MS	1000	/* from the end of the wake to the held announcement */
++
++static bool wake_announce_due;
++static ktime_t wake_done;
++
++static bool wake_announcement(void)
++{
++	return xchg(&wake_announce_due, false) &&
++	       ktime_ms_delta(ktime_get(), READ_ONCE(wake_done)) < WAKE_ANNOUNCE_MS;
++}
++
+ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+ {
+ 	u32 crc;
+-	bool other, first, same_tv;
++	bool other, first, same_tv, woke;
+ 
+ 	/* PR #57: validate the ICC message before touching its payload */
+ 	if (msg->length < sizeof(*msg) + 4 || msg->length > ICC_MSG_MAX_SIZE)
+@@ -3526,6 +3619,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+ 			ps5_vrr_save_edid(msg);
+ 			pr_info("got real edid\n");
+ 			ps5_hdmi_output_mode();
++			rearm_note_replug();
++			woke = wake_announcement();
+ 
+ 			/* Same sink re-announcing: re-arm. A different one is set up by the hotplug and the compositor. */
+ 			crc = crc32_le(~0, &msg->data[4], length);
+@@ -3557,6 +3652,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+ 			if (other && !same_tv) {
+ 				cancel_delayed_work(&rearm_work);
+ 				pr_info("different display, re-arm skipped\n");
++			} else if (woke) {
++				pr_info("announced by the wake, no re-arm\n");
+ 			} else if (verde_hotplug_limited(!other && !first)) {
+ 				cancel_delayed_work(&rearm_work);
+ 			} else {
+@@ -3570,6 +3667,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+ 			/* unplug: a replug of the same TV may re-arm again, as upstream */
+ 			WRITE_ONCE(sink_gone, true);
+ 			verde_same_edids = 0;
++			if (!unplugged_at)
++				unplugged_at = ktime_get();
+ 			WRITE_ONCE(flava3_started, 0);
+ 		} else if (msg->data[1] == 0x03 ||
+ 			   (msg->data[1] == 0x04 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)) {
+@@ -3611,6 +3710,79 @@ int ps5_hdmi_link_consumer(struct device *consumer)
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_link_consumer);
+ 
++/*
++ * Stop the chip: no more notifications, no work that could unmute it again,
++ * then sound and output off, in GameOS's order. amdgpu has been shut down or
++ * suspended before.
++ */
++static void hdmi_chip_stop(void)
++{
++	struct hdmi_prog p;
++
++	hdmi_set_events(0);
++	WRITE_ONCE(flava3_started, 0);
++	atomic_inc(&frl_check_seq);	/* the link checks leave at their next poll */
++	cancel_delayed_work_sync(&frl_check_work);
++	cancel_delayed_work_sync(&verde_frl_check_work);
++	cancel_delayed_work_sync(&vrr_follow_work);
++
++	ps5_hdmi_set_audio_mute(1);
++	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
++		hdmi_prog_flava3_stop(&p);
++	else
++		hdmi_prog_verde_stop(&p);
++	hdmi_send(&p);
++}
++
++/* Notifications are held from here on: nothing queues another re-arm until the wake. */
++static int ps5_hdmi_prepare(struct device *dev)
++{
++	cancel_delayed_work_sync(&rearm_work);
++	return 0;
++}
++
++static bool stopped_for_sleep;
++
++static int ps5_hdmi_suspend(struct device *dev)
++{
++	stopped_for_sleep = READ_ONCE(lifecycle);
++	if (stopped_for_sleep)
++		hdmi_chip_stop();
++	return 0;
++}
++
++/* Before amdgpu, which sets the output up. */
++static int ps5_hdmi_resume(struct device *dev)
++{
++	if (!stopped_for_sleep)
++		return 0;
++	stopped_for_sleep = false;
++	hdmi_chip_setup();
++	WRITE_ONCE(wake_announce_due, true);
++	return 0;
++}
++
++static void ps5_hdmi_complete(struct device *dev)
++{
++	WRITE_ONCE(wake_done, ktime_get());
++}
++
++static const struct dev_pm_ops ps5_hdmi_pm_ops = {
++	.prepare = pm_sleep_ptr(ps5_hdmi_prepare),
++	.complete = pm_sleep_ptr(ps5_hdmi_complete),
++	SYSTEM_SLEEP_PM_OPS(ps5_hdmi_suspend, ps5_hdmi_resume)
++};
++
++/* Power-off, reboot and warm reboot, after amdgpu and CEC, while SPCIE still answers. */
++static void ps5_hdmi_shutdown(struct auxiliary_device *adev)
++{
++	if (!READ_ONCE(lifecycle))
++		return;
++	disable_delayed_work(&rearm_work);
++	hdmi_chip_stop();
++	pr_info("output stopped\n");
++}
++
+ /* SPCIE adds the child once ICC is up: set the chip up, as the console does at boot. */
+ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
+ {
+@@ -3623,7 +3795,7 @@ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_
+ 	WRITE_ONCE(hdmi_icc, icc);
+ 
+ 	ps5_hdmi_get_configuration();
+-	ps5_hdmi_system_resume();
++	hdmi_chip_setup();
+ 	ps5_hdmi_init_video_config();
+ 
+ 	mutex_lock(&hdmi_dev_lock);
+@@ -3642,7 +3814,9 @@ MODULE_DEVICE_TABLE(auxiliary, ps5_hdmi_ids);
+ static struct auxiliary_driver ps5_hdmi_driver = {
+ 	.name = "hdmi",
+ 	.probe = ps5_hdmi_probe,
++	.shutdown = ps5_hdmi_shutdown,
+ 	.id_table = ps5_hdmi_ids,
++	.driver.pm = pm_sleep_ptr(&ps5_hdmi_pm_ops),
+ 	.driver.suppress_bind_attrs = true,
+ };
+ 
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 59fdedd6d..ac2a85258 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -36,7 +36,6 @@ int spcie_bar2_180000_update_bits(u32 reg, u32 mask, u32 value);
+ int spcie_pervasive0_4000_read(u32 reg, u32 *value);
+ 
+ 
+-void ps5_hdmi_system_resume(void);
+ void ps5_hdmi_init_video_config(void);
+ enum ps5_hdmi_format {
+ 	PS5_HDMI_RGB,
+diff --git a/include/linux/ps5/hdmi.h b/include/linux/ps5/hdmi.h
+index c889290d4..5bb620466 100644
+--- a/include/linux/ps5/hdmi.h
++++ b/include/linux/ps5/hdmi.h
+@@ -59,8 +59,8 @@
+ #define HDMI_SEQ_EDID_FIRST		0x04	/* to 0x07, one per EDID part */
+ #define HDMI_SEQ_WAIT_POWER_ON		0x08
+ #define HDMI_SEQ_WAIT_PLL		0x0a
+-#define HDMI_SEQ_UNPLUGGED_1		0x11	/* FLAVA3 back to unplugged */
+-#define HDMI_SEQ_UNPLUGGED_2		0x12
++#define HDMI_SEQ_UNPLUGGED_1		0x11	/* back to unplugged */
++#define HDMI_SEQ_UNPLUGGED_2		0x12	/* FLAVA3 only */
+ #define HDMI_SEQ_FRL_LINK_UP		0x30
+ 
+ /* EDID notification, byte 0: the FRL rate the link was trained to (decoded) */
+@@ -142,6 +142,10 @@
+ #define FLAVA3_REG_AUDIO_RATE_1		0x62ac	/* 0x82 at 48 kHz */
+ #define FLAVA3_REG_AUDIO_RATE_2		0x70b3	/* 0x02 at 48 kHz */
+ 
++/* VERDE mute: bits 0-1 on for a picture, bit 2 mutes the sound (decoded, meaning inferred) */
++#define VERDE_REG_MUTE			0x0105
++#define VERDE_MUTE_AUDIO		BIT(2)
++
+ /* VERDE InfoFrames (decoded): select in 0x3001 and 0x3006, then trigger */
+ #define VERDE_REG_AVI			0x3058
+ #define VERDE_REG_HF_VSIF		0x30e0
