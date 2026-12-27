@@ -1,6 +1,6 @@
 #!/bin/bash
 # Moves the running PS5 Bazzite Deck system onto the M.2; the USB drive keeps the boot partition
-# (and on bootc /boot), which the loader always starts from. The M.2 must be prepared with m2_init first.
+# (and on bootc /boot), which the loader always starts from. A new M.2 gets its Linux partition with --prepare first.
 set -euo pipefail
 NVME=${NVME:-/dev/nvme0n1p1}
 SRC=/mnt/ps5-m2-src DST=/mnt/ps5-m2-dst
@@ -21,7 +21,7 @@ cmdline_set_root() {   # <cmdline.txt> <root=...>
 # the kernel (block/partitions/efi.c) reads the protective MBR from sector 65536 and the primary GPT from 65537 on,
 # and the backup GPT from the sector the primary names; sfdisk, which reads sector 0, sees no table. The copies are
 # those sectors, raw, checked with the GPT's own CRC32s. Writing them back is only ever done by --restore-table,
-# which the user starts and confirms: nothing here writes a partition table by itself.
+# which the user starts and confirms, and a first table by --prepare, the same way: nothing here writes one by itself.
 TABLE=ps5-m2-gpt.bin; BACKUP=ps5-m2-gpt-backup.bin; META=ps5-m2-gpt.meta
 NOTE=M2-RECOVERY.txt
 M2_STATE=${M2_STATE:-/var/lib/ps5-m2}
@@ -145,6 +145,85 @@ restore_table() {   # <disk> <dir>...: after every check and a typed yes, writes
     echo "Restored. The sectors that were there are in $before. Next: sudo blkid ${NVME:-$disk}, then power off and start with the loader."
 }
 PART_LBA=67584   # the partition's first sector on a PS5 M.2: 2048 after the table
+END_SECTORS=34224   # the PS5's own data at the end of the drive; the backup GPT's header is the last sector before it
+gpt_make() {   # <disk sectors> <primary file> <backup file>: the table m2_init (ps5-linux-tools) writes, byte for byte
+    python3 -I - "$@" "$FIRST_LBA" "$PART_LBA" "$END_SECTORS" <<'PY'
+import struct, sys, uuid, zlib
+total, base, start, tail = (int(sys.argv[i]) for i in (1, 4, 5, 6))
+count, es = 32, 8                       # entries, and the sectors they take
+alt = total - 1 - tail
+first, last = base + 2 + es, alt - es - 1
+end = (last + 1) // 2048 * 2048 - 1
+if end - start < 2048: sys.exit("the drive is too small")
+# m2_init's fixed ids: a drive prepared here is the same as one prepared there
+part = struct.pack("<16s16sQQQ72s", uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4").bytes_le, b"\x41" * 16, start, end, 0, b"")
+entries = part.ljust(count * 128, b"\0")
+def header(my, other, at):
+    h = struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x10000, 92, 0, 0, my, other, first, last, b"\x42" * 16, at, count, 128, zlib.crc32(entries))
+    return (h[:16] + struct.pack("<I", zlib.crc32(h)) + h[20:]).ljust(512, b"\0")
+mbr = bytearray(512)
+mbr[450] = 0xEE
+struct.pack_into("<II", mbr, 454, base + 1, min(alt - base, 0xFFFFFFFF))
+mbr[510:] = b"\x55\xaa"
+open(sys.argv[2], "wb").write(mbr + header(base + 1, alt, base + 2) + entries)
+open(sys.argv[3], "wb").write(entries + header(alt, base + 1, alt - es))
+PY
+}
+nothing_at() { local rc=0; blkid -p -O "$2" "$1" > /dev/null 2>&1 || rc=$?; [ "$rc" = 2 ]; }   # <disk> <byte>: blkid's "found nothing"
+prepare_disk() {   # <disk> <dir>...: gives a drive that never had one its Linux partition; refuses everything else
+    local disk=$1 d n t alt es at cnt ans before w; shift
+    [ -b "$disk" ] || [ -f "$disk" ] || { echo "STOP: $disk not found: is the M.2 drive in its slot?"; return 1; }
+    n=$(disk_sectors "$disk")
+    if [ -b "$disk" ]; then
+        [ "$(blockdev --getss "$disk")" = 512 ] || { echo "STOP: $disk doesn't use sectors of 512 bytes"; return 1; }
+        [ -z "$(lsblk -rno MOUNTPOINTS "$disk" 2>/dev/null | tr -d '\n ')" ] || { echo "STOP: something on $disk is mounted"; return 1; }
+    fi
+    t=$(mktemp -d) || return 1
+    gpt_make "$n" "$t/primary" "$t/backup" 2> "$t/err" || { echo "STOP: $(tail -1 "$t/err")"; rm -rf "$t"; return 1; }
+    # the same check that guards the saved copies, on what is about to be written
+    read -r alt es < <(gpt_check primary "$t/primary") && gpt_check backup "$t/backup" "$alt" "$es" ||
+        { echo "STOP: the new table doesn't pass its own check"; rm -rf "$t"; return 1; }
+    read_sectors "$disk" "$FIRST_LBA" "$READ_SECTORS" > "$t/now"
+    read_sectors "$disk" $((alt - es)) $((es + 1)) > "$t/now-backup"
+    if gpt_check primary "$t/now" > /dev/null 2>&1; then
+        echo "$disk has its Linux partition already. Next: sudo ps5-m2-install"; rm -rf "$t"; return 1
+    fi
+    # an install that lost its table (#114) looks empty to every other tool: a new table would be the end of it
+    w=
+    if gpt_check backup "$t/now-backup" "$alt" "$es" > /dev/null 2>&1; then w="has the backup of a Linux partition table"
+    elif ! nothing_at "$disk" $((PART_LBA * 512)); then w="has a filesystem where the Linux partition starts"
+    elif d=$(saved_copy "$@") && [ "$(meta_get "$d/$META" serial)" = "$(disk_serial "$disk")" ]; then w="had an install before: its partition table is saved in $d"
+    fi
+    if [ -n "$w" ]; then
+        echo "STOP: $disk $w"
+        echo "Its files may still be there. To bring the install back: sudo ps5-m2-install --restore-steps"
+        echo "or https://github.com/VivaLaVent/ps5-bazzite-deck/blob/main/docs/m2-recovery.md"
+        rm -rf "$t"; return 1
+    fi
+    # a drive formatted by the PS5 shows nothing here; one from a PC does, and its files reach into the new partition
+    nothing_at "$disk" 0 || { echo "STOP: $disk has a partition table or files from a PC. Format it in the PS5 system first:"
+        echo "Settings, Storage, M.2 SSD Storage. Everything on it is erased then."; rm -rf "$t"; return 1; }
+    echo "Adds a Linux partition of $(( (alt - PART_LBA) / 2097152 )) GiB to $disk:"
+    [ ! -b "$disk" ] || lsblk -dno MODEL,SIZE,SERIAL "$disk"
+    echo "PS5 games on this drive are lost: move them to the console storage first. The PS5 system can't use the drive"
+    echo "for games while Linux is on it. The PS5's own first $FIRST_LBA and last $END_SECTORS sectors are not touched."
+    read -rp "Type yes to continue: " ans; [ "$ans" = yes ] || { echo "Nothing written."; rm -rf "$t"; return 1; }
+    before=$M2_STATE/before-prepare-$(date +%Y%m%d-%H%M%S)
+    mkdir -p "$before" && head -c $(((2 + es) * 512)) "$t/now" > "$before/primary.bin" && cp "$t/now-backup" "$before/backup.bin" ||
+        { echo "STOP: can't save what is there now"; rm -rf "$t"; return 1; }
+    # the primary last: until it is there, the kernel sees no table at all
+    for w in backup primary; do
+        if [ "$w" = primary ]; then at=$FIRST_LBA; else at=$((alt - es)); fi
+        cnt=$(( $(stat -c %s "$t/$w") / 512 ))
+        [ "$at" -ge "$FIRST_LBA" ] && [ $((at + cnt)) -le $((n - END_SECTORS)) ] || { echo "STOP: $w would be written outside the allowed sectors"; return 1; }
+        dd if="$t/$w" of="$disk" bs=512 seek="$at" count="$cnt" conv=notrunc,fsync status=none &&
+            [ "$(read_sectors "$disk" "$at" "$cnt" | cksum)" = "$(cksum < "$t/$w")" ] || { echo "STOP: writing the $w failed; the old sectors are in $before"; return 1; }
+    done
+    rm -rf "$t"
+    [ ! -b "$disk" ] || { blockdev --rereadpt "$disk" 2>/dev/null || true; udevadm settle -t 10 2>/dev/null || true; }
+    if [ -f "$disk" ] || [ -b "${disk}p1" ]; then echo "Done. Next: sudo ps5-m2-install"
+    else echo "Done, but ${disk}p1 isn't there yet: power off, start with the loader, then sudo ps5-m2-install"; fi
+}
 fetch_copy() {   # <disk> <dest>: reads the saved copy out of the system on the drive, mounting nothing and writing nothing to it
     local disk=$1 dest=$2 src off=$((PART_LBA * 512)) name f
     [ "$(blkid -p -O "$off" -s LABEL -o value "$disk" 2>/dev/null)" = "$LABEL" ] ||
@@ -228,6 +307,7 @@ if [ "${1-}" = --save-table ]; then   # at every start (ps5-bootc-sync.service):
 fi
 if [ "${1-}" = --fetch-copy ]; then fetch_copy "$NVME_DISK" "${2:?--fetch-copy needs a folder to put the copy in}"; exit $?; fi
 if [ "${1-}" = --restore-table ]; then restore_table "$NVME_DISK" ${2:+"$2"} ${E:+"$E"} "$M2_STATE"; exit $?; fi
+if [ "${1-}" = --prepare ]; then prepare_disk "$NVME_DISK" ${E:+"$E"} "$M2_STATE"; exit $?; fi
 if [ "${1-}" = --restore-steps ]; then restore_steps "$NVME_DISK" ${E:+"$E"} "$M2_STATE"; exit 0; fi
 [ -n "$E" ] || { echo "STOP: no boot partition with cmdline.txt mounted at /efi or /boot/efi"; exit 1; }
 STATE=$E/ps5-m2-usb-root.txt
@@ -302,10 +382,9 @@ if [ "${1-}" = --boot ]; then
 fi
 
 [ -b "$NVME" ] || { restore_steps "$NVME_DISK" ${E:+"$E"} "$M2_STATE"; echo; cat << EOF
-If the M.2 never had an install: it needs its Linux partition first. Build and run m2_init once:
-  git clone https://github.com/ps5-linux/ps5-linux-tools ~/ps5-linux-tools && make -C ~/ps5-linux-tools m2_init
-  sudo ~/ps5-linux-tools/m2_init
-Not its install.sh: that adds a second fan and CPU control beside PS5 Bazzite Deck's own.
+If the M.2 never had an install, it needs its Linux partition first:
+  sudo ps5-m2-install --prepare
+It takes the place of m2_init from ps5-linux-tools, and stops when it finds an install that only lost its table.
 More: https://wiki.ps5-linux.eu/installation/m2-install
 EOF
 exit 1; }
