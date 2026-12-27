@@ -130,3 +130,4 @@
 60-display/ps5-flava3-audio-at-once.patch              # hdmi.audio_channels applies while the picture runs, to test the silence above 340 MHz (#274)
 60-display/ps5-keep-packet4.patch                      # the picture stays after a mode change, screen saver or screen off: DP generic packet 4 is kept (official #105, #97)
 60-display/ps5-clock-switch-after-setup.patch          # no flat picture at 4K on a cold start: one display clock switch after each stream setup (official #104)
+60-display/ps5-hdmi-lifecycle.patch                     # the chip is stopped at power-off and sleep and set up again at wake as at boot, as GameOS does; replugs no longer use up the re-arm limit; hdmi.lifecycle=0 off (WP-HDMI-CORE stage 2)
