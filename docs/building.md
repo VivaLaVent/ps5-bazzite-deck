@@ -82,6 +82,8 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
   check (updates are `sudo bootc upgrade`; Bazzite's updater needs SELinux, on the PS5 since v3.4.7, so this can come
   back once that is confirmed), `bazzite-rollback-helper` (it rebases to images without the PS5 kernel).
 - Steam's OS Update Channel switches between this image's `:stable` and `:beta` (`os-branch-select`).
+- Bazzite Portal gets a PS5 page (`image/portal/ps5.yml`: updates, rollback, report, restarts, power mode and drivers) and
+  loses the entries for GRUB, UEFI, other graphics chips and Bazzite's own images (`image/portal/portal.py`).
 - Identity: `os-release` and `image-info.json` name this image, its channel and where to get help.
 - The emergency and rescue shells open without a root password; SSH and the text consoles on tty2 to tty6 are on.
 - `ps5-bootc-channel` moves an install that follows a fixed release tag to `:stable`.

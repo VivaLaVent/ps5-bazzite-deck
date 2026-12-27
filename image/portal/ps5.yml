@@ -1,0 +1,99 @@
+# The PS5 page of Bazzite Portal: portal.py puts it into /usr/share/yafti/yafti.yml, right after the welcome page.
+# The Portal runs a "script" in a terminal, and a "status_script" (3 seconds at most, its first line) to mark the option
+# with that id. tests/portal.sh runs every status_script against the command's own output.
+title: "PS5"
+description: "Updates, restarts and settings of PS5 Bazzite Deck"
+actions:
+  - id: "ps5-update"
+    title: "Update PS5 Bazzite Deck"
+    description: "Installs the newest version of your channel. It starts after a power off, with the loader."
+    default: false
+    script: 'sudo bootc upgrade && echo && echo "If an update was installed: power off, then start with the loader."; echo; echo "Press Enter to close..."; read -r _'
+  - id: "ps5-rollback"
+    title: "Go back to the previous version"
+    description: "For an update that causes trouble. Your files stay. It starts after a power off, with the loader."
+    default: false
+    script: 'read -rp "Go back to the version before this one? [y/N] " a; if [ "$a" = y ]; then sudo bootc rollback && echo && echo "Now power off, then start with the loader."; fi; echo; echo "Press Enter to close..."; read -r _'
+  - id: "ps5-report"
+    title: "Save a report for a bug"
+    description: "Writes what a developer needs into one file. Addresses and serial numbers are left out."
+    default: false
+    script: 'ps5-report; echo; echo "Press Enter to close..."; read -r _'
+  - id: "ps5-wiki"
+    title: "Read the PS5 Linux wiki"
+    description: "Installation, display, controllers and known problems."
+    default: false
+    script: "xdg-open https://wiki.ps5-linux.eu"
+  - id: "ps5-discord"
+    title: "Get help on the PS5 Linux Discord"
+    description: "Bazzite's own support doesn't know this image: ask here first."
+    default: false
+    script: "xdg-open https://discord.gg/RquF23vt7y"
+  - id: "ps5-reboot-to-ps5"
+    title: "Restart into the PS5 system"
+    description: "Leaves Linux. To come back, run the loader again."
+    default: false
+    script: 'read -rp "Restart into the PS5 system now? [y/N] " a; [ "$a" != y ] || ps5-reboot-to-ps5'
+  - id: "ps5-warm-reboot"
+    title: "Restart straight back into Linux"
+    description: "With this on, a restart skips the PS5 system and the loader."
+    default: false
+    status_script: "ps5-warm-reboot | sed -nE 's/^warm reboot: (on|off).*/\\1/p'"
+    options:
+      - id: "on"
+        label: "Restart into Linux"
+        script: 'ps5-warm-reboot on; echo; echo "Press Enter to close..."; read -r _'
+      - id: "off"
+        label: "Restart through the PS5 system"
+        script: 'ps5-warm-reboot off; echo; echo "Press Enter to close..."; read -r _'
+  - id: "ps5-power-mode"
+    title: "Power mode (original PS5 and Slim)"
+    description: "How the processor and the graphics share their clocks. Kept across starts."
+    default: false
+    status_script: "ps5-perf status | sed -nE 's/^Clock policy: +Universal Mode.*/universal/p; s/^Clock policy: +HOST (balanced|performance)$/host-\\1/p'"
+    options:
+      - id: "universal"
+        label: "Universal: the console boosts by itself (default)"
+        script: 'sudo ps5-perf mode universal && sudo ps5-perf save; echo; echo "Press Enter to close..."; read -r _'
+      - id: "host-balanced"
+        label: "Balanced"
+        script: 'sudo ps5-perf mode host-balanced && sudo ps5-perf save; echo; echo "Press Enter to close..."; read -r _'
+      - id: "host-performance"
+        label: "Performance"
+        script: 'sudo ps5-perf mode host-performance && sudo ps5-perf save; echo; echo "Press Enter to close..."; read -r _'
+  - id: "ps5-directmesh"
+    title: "DirectMesh (original PS5 and Slim)"
+    description: "The graphics driver with Mesh shaders, which some new games need. Applies after a restart."
+    default: false
+    status_script: "ps5-directmesh status | sed -nE 's/^DirectMesh: (on|off|not used).*/\\1/p'"
+    options:
+      - id: "on"
+        label: "Use DirectMesh (default)"
+        script: 'ps5-directmesh on; echo; echo "Press Enter to close..."; read -r _'
+      - id: "off"
+        label: "Use the system driver"
+        script: 'ps5-directmesh off; echo; echo "Press Enter to close..."; read -r _'
+  - id: "ps5-pro-boost"
+    title: "Processor boost (PS5 Pro)"
+    description: "3.5 GHz. It adds heat."
+    default: false
+    status_script: "ps5-perf pro-boost | sed -nE 's/.*\\(now: (on|off)\\).*/\\1/p; s/^ps5-perf: not a PS5 Pro$/not a PS5 Pro/p'"
+    options:
+      - id: "on"
+        label: "Boost on (default)"
+        script: 'ps5-perf pro-boost on; echo; echo "Press Enter to close..."; read -r _'
+      - id: "off"
+        label: "Boost off"
+        script: 'ps5-perf pro-boost off; echo; echo "Press Enter to close..."; read -r _'
+  - id: "ps5-bt-address"
+    title: "Controller pairing of its own for Linux (PS5 Pro)"
+    description: "On: a DualSense keeps one pairing for the PS5 system and one for Linux. Applies after a restart."
+    default: false
+    status_script: "ps5-bt-address | sed -nE 's/^Linux-only Bluetooth address: (on|off|not used).*/\\1/p'"
+    options:
+      - id: "on"
+        label: "A pairing of its own (default)"
+        script: 'ps5-bt-address on; echo; echo "Press Enter to close..."; read -r _'
+      - id: "off"
+        label: "Share the PS5 system's pairing"
+        script: 'ps5-bt-address off; echo; echo "Press Enter to close..."; read -r _'

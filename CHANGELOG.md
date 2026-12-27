@@ -13,6 +13,7 @@ Pre-release on top of v3.5.21.
 - `60-display/ps5-flava3-audio-at-once.patch` (#274): on FLAVA3, a write to `/sys/module/hdmi/parameters/audio_channels` sets the sound up again while the picture runs, not only at the next mode change. For the displays that are silent above 340 MHz (4K60, 1440p120): it shows whether the setup comes too early there, as it did for surround at 4K120. 126 patches
 - `ps5-report` shows more about Wi-Fi: signal and speed, whether the router and the internet answer, and the last disconnects with their times, without the network's name. A Pro lost the internet for two to three minutes with full signal (sargntpi), and his two reports could not say why
 - Not taken over: the GPU recovery of ps5-linux-patches 56904f0 (#101). It would run after our own reset steps (#118), but this kernel's clock gating blocks itself when the GPU hangs, so the upstream reset would stop halfway. Needs forced hangs on a console first
+- Bazzite Portal has a PS5 page: update, go back to the previous version, save a report, restart into the PS5 system, warm reboot, power mode, DirectMesh, and the Pro's boost and controller pairing, without a terminal. The entries that can't work here are gone: GRUB, UEFI, other graphics chips and the move to Bazzite's own images. Not tried on a console
 
 ## [v3.5.21] – 2026-12-23
 Pre-release on top of v3.5.20.

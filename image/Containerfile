@@ -22,6 +22,7 @@ COPY --from=kmods /out/ /kmods/
 COPY image/build_files/ /build_files/
 COPY image/rpm/ /kernel/
 COPY image/features/ /features/
+COPY image/portal/ /portal/
 COPY tools/ps5-report.sh tools/ps5-harvest.sh tools/ps5-m2-install.sh /deck/tools/
 
 FROM ${BASE_IMAGE}:${BASE_TAG}
