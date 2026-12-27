@@ -35,3 +35,11 @@ tree already does it), **n/a** (does not apply to our tree).
 | `faffc7a` #96 | S3 improvements, PS-button Bluetooth wake from rest, 13.60 offsets, wake beep and orange light bar in rest, fixes | port / hold | Ported (WP-P4F, `ps5-icc-transport.patch`): a lost ICC interrupt no longer makes every later request time out, and the notification work is always scheduled. Hold with #95 for the S3 decision: rest mode, Bluetooth wake (`icc_power_set_bt_wake`), MP3/PSP resume, the 13.60 offsets. MTS after a failed resume: have (WP-SAL, `ps5-ethernet-recovery.patch`): NAPI is disabled only while the interface is active, and a failed start is retried. Still to review: IW620 Bluetooth surviving idle suspend (Bluetooth program) |
 | `1aef99c` #98 | USB-C port switched on again after rest mode | hold | Rest mode only: it belongs with the S3 decision. s2idle leaves the port powered (USB works after s2idle in every kit test), so nothing to do until rest mode |
 | `770c0a6` #99 | S3 wake path reworked, fewer firmware offsets | hold | Rest mode only (every changed file is under `drivers/ps5/sleep/`): with #95 for the S3 decision |
+| `56904f0` #101 | GPU reset and recovery | hold | Runs after our own reset steps (#118), but our clock gating blocks itself when the GPU hangs, so the reset would stop halfway. Needs forced hangs on a console |
+| `88748eb` #102 | Unused hotplug sources at suspend | port | `ps5-hpd-suspend.patch` |
+| `ec8fd5c` #103 | Pro front USB ports | port | `ps5-pro-usb-hotplug.patch` |
+| `846e182` #104 | Flat picture at 4K on a cold start | port | `ps5-clock-switch-after-setup.patch`; our `ps5_dentist_kick` does the same write before the dividers change |
+| `3704b9d` #105 | Black screen after the screen saver, DPMS or a mode change | port | `ps5-keep-packet4.patch` |
+| `4532ab5` #106 | Linux 7.3.8; Wi-Fi power saving off by default (Pro, MT7925: stalls of 0.9 s every 15 s) | have | We are on 7.3.9; the image switches Wi-Fi power saving off in NetworkManager |
+| `542db16` #107 | Kexec handover off by default | have | `config/ps5.config` |
+| `309a293` #108 | Clock on more system software versions | have | Our driver reads the correction on layouts it doesn't know, `ps5-rtc-two-years.patch` |
