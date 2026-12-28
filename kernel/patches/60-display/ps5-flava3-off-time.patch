@@ -1,0 +1,96 @@
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 15:10:00 +0000
+Subject: [PATCH] hdmi: FLAVA3: a setup counts the time the output is off
+ already
+
+The program with a new mode begins with 500 ms of waiting, with the output
+off, so that the display notices. But ps5_hdmi_init_video_config() has
+switched it off at the start of the setup, before the old stream ends and the
+DP link is trained again. On a Slim at 4K120 that was 483 ms earlier, so the
+output is off for 983 ms.
+
+Wait only for what is left of the 500 ms. After a start and after sleep that
+is nothing, the output has been off for much longer.
+
+Tried on that Slim with an LG C1 at 4K120, six setups each way. In the TV's
+own log the picture is gone for 2.70 to 2.78 s with 983 ms, and for 2.20 to
+2.30 s with this change.
+
+hdmi.off_ms sets the time, live. With 983 it is as before on that Slim.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 691314a88..46c5aa172 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -579,6 +579,33 @@ static void hdmi_chip_setup(void)
+ 	hdmi_set_events(1);
+ }
+ 
++/*
++ * The output is off for this long before the chip gets a new mode, so that the display notices. It
++ * is off since ps5_hdmi_init_video_config() already, or since the chip was stopped, and that time
++ * counts.
++ */
++static unsigned int off_ms = 500;
++module_param(off_ms, uint, 0644);
++MODULE_PARM_DESC(off_ms, "FLAVA3: how long the output is off before a new mode, in ms (default 500; live, from the next setup)");
++
++static ktime_t output_off;	/* since when, 0 while it runs */
++
++static void flava3_output_is_off(ktime_t since)
++{
++	if (!READ_ONCE(output_off))
++		WRITE_ONCE(output_off, since);
++}
++
++static unsigned int flava3_off_left(void)
++{
++	ktime_t since = READ_ONCE(output_off);
++	s64 left = READ_ONCE(off_ms);
++
++	if (since)
++		left -= ktime_ms_delta(ktime_get(), since);
++	return clamp(left, 0, 1000);
++}
++
+ static void sceDisableEncode(void)
+ {
+ 	struct hdmi_prog p;
+@@ -595,6 +622,7 @@ static void sceDisableEncode(void)
+ 	hdmi_prog_mask(&p, 0x7a8b, 0x00, 0x07);
+ 	hdmi_prog_delay(&p, 100);
+ 	hdmi_send(&p);
++	flava3_output_is_off(ktime_sub_ms(ktime_get(), 100));
+ }
+ 
+ static void initIsrForFlava3(void)
+@@ -1292,10 +1320,12 @@ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+ 	u8 vic = drm_match_cea_mode(mode);
+ 	bool manual = !hdmi_mode_is_preset(mode);
+ 	bool yuv420 = ps5_mode_frl(vic) && READ_ONCE(frl_420);
++	unsigned int wait = flava3_off_left();
+ 
+ 	hdmi_prog_init(&p, 1);
+ 	hdmi_prog_mask(&p, 0x7021, 0x00, 0xf0);
+-	hdmi_prog_delay(&p, 500);
++	if (wait)
++		hdmi_prog_delay(&p, wait);
+ 	hdmi_prog_begin_block(&p);
+ 	hdmi_prog_write(&p, 0x100c, 0x01);
+ 	hdmi_prog_write_data(&p, 0x68a0, (u8[]){0x96, 0x04}, 2);
+@@ -2696,6 +2726,7 @@ static void ps5_hdmi_set_video_config(const struct drm_display_mode *mode, unsig
+ 		 bpc, yuv422 ? "YCbCr 4:2:2" : "RGB");
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+ 		setHdmiVideoConfigFlava3(mode, bpc, yuv422);
++		WRITE_ONCE(output_off, 0);
+ 		WRITE_ONCE(flava3_started, ktime_get());
+ 	} else {
+ 		setHdmiVideoConfigVerde(mode, bpc, yuv422);
+@@ -4068,6 +4099,7 @@ static void hdmi_chip_stop(void)
+ 	else
+ 		hdmi_prog_verde_stop(&p);
+ 	hdmi_send(&p);
++	flava3_output_is_off(ktime_get());
+ }
+ 
+ /* Notifications are held from here on: nothing asks for another setup until the wake. */
