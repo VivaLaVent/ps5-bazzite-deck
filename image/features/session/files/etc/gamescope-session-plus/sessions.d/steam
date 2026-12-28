@@ -11,6 +11,8 @@ eval "$(declare -f post_gamescope_start | sed '1s/^post_gamescope_start/ps5_sess
 declare -F ps5_session_post_gamescope_start >/dev/null || ps5_session_post_gamescope_start() { :; }
 post_gamescope_start() {
 	[ -z "$PS5_DIRECTMESH" ] || export VK_DRIVER_FILES=$PS5_DIRECTMESH
+	# the TV switches to Game Mode's resolution while Steam is still starting
+	"${PS5_FIRST_PICTURE:-/usr/libexec/ps5/first-picture}" &
 	ps5_session_post_gamescope_start
 	[ -n "${gamescope_pid:-}" ] || return 0
 	(
