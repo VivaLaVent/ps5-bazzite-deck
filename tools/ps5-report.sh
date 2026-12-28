@@ -597,6 +597,8 @@ fi
 # "unavailable" is also what a switched-off Wi-Fi shows
 echo "  radio: $(nmcli radio wifi 2>/dev/null || echo '?'), rfkill: $(rfkill -rn -o TYPE,SOFT,HARD 2>/dev/null | awk '$1 == "wlan" { printf "soft %s, hard %s", $2, $3; f = 1; exit } END { if (!f) printf "no wlan entry" }')"
 echo "  firmware: $(ls /etc/firmware/nxp/ /lib/firmware/nxp/pcieuartiw620_combo_v1.bin 2>/dev/null | tr '\n' ' ')"
+# only for a reset of the module; size and checksum, never the file: it belongs to the console
+echo "  Bluetooth firmware, for a module reset: $(f=$(ls /etc/firmware/ps5/iw620_bt.bin /lib/firmware/ps5/iw620_bt.bin 2>/dev/null | head -1); if [ -n "$f" ]; then echo "$(stat -c %s "$f") bytes, sha256 $(sha256sum "$f" | cut -c1-16)"; else echo 'not dumped by the loader'; fi)"
 echo "  from the loader via the initrd (/run/ps5): $(if [ -d /run/ps5 ]; then sudo find /run/ps5 -type f 2>/dev/null | sed 's#^/run/ps5/##' | tr '\n' ' '; echo; elif [ "$WARM" -gt 0 ]; then echo 'nothing: a warm reboot does not go through the loader'; else echo 'nothing: loader older than v2.13'; fi)"
 journalctl -b -u ps5-stage-firmware -u ps5-wifi-repair --no-pager -o cat 2>/dev/null | tail -4 | sed 's/^/  /'
 k | grep -i -e moal -e mlan -e wlan -e mt79 -e 'firmware' | grep -i -e fail -e error -e timeout -e 'already running' | last 10
