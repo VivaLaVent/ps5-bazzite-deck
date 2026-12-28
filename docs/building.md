@@ -130,8 +130,9 @@ signed.
 
 ## Building by hand
 
-- Kernel: `bash kernel/build.sh` (git and Docker) leaves the RPM in `~/ps5-build-7.3/linux-bin/`; its header lists the
-  settings (work directory, compiler cache, version suffix). It clones the sources on the host and compiles and
+- Kernel: `bash kernel/build.sh` (git, and Docker or Podman) leaves the RPM in `~/ps5-build-7.3/linux-bin/`; its header
+  lists the settings (work directory, compiler cache, version suffix, container engine). It uses Docker when the daemon
+  answers and Podman otherwise; rootless Podman needs no administrator rights. It clones the sources on the host and compiles and
   packages them in `kernel/builder`'s container (`builder/build.sh`, `builder/linux-ps5.spec`): everything in
   `/usr/lib/modules/<version>`, nothing in `/boot`, `/etc` or `/usr/local`.
 - Image: put that RPM in `image/rpm/`, run `bash image/build_files/fetch-bt-sync.sh`, then from the repository root

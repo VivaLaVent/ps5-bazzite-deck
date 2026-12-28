@@ -90,8 +90,9 @@ jobs:
         if: ${{ !inputs.resume && steps.reuse.outputs.from == '' }}
         run: |
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then D=$HOME/ps5-ci-kernel; else D=$RUNNER_TEMP/ps5-build; fi
-          # the builder leaves root-owned files; the previous build goes through Docker
-          [ ! -d "$D" ] || docker run --rm -v "$(dirname "$D")":/p alpine rm -rf "/p/$(basename "$D")"
+          # files a container left under another user ID go through Docker or, rootless, through Podman's ID mapping
+          [ ! -d "$D" ] || rm -rf "$D" 2>/dev/null ||
+            docker run --rm -v "$(dirname "$D")":/p alpine rm -rf "/p/$(basename "$D")" || podman unshare rm -rf "$D"
           B=kernel/build.sh; [ -f "$B" ] || B=build.sh
           REPO="$D" bash "$B"
           cp "$D"/linux-bin/linux-ps5-*.rpm out/
