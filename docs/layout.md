@@ -26,6 +26,9 @@ kernel/
 - **A kernel change** is a commit in the tree `scripts/tree.sh` makes, written back with `scripts/refresh.sh`, plus a
   `series` line in the folder of the part it changes. `scripts/check.sh` (checkpatch on new lines, W=1) and
   `scripts/kunit.sh` (KUnit) must pass.
+- **PS5 code in amdgpu** goes in `amdgpu_ps5*.c`, `gfx_v10_0_ps5.c` and `display/amdgpu_dm/amdgpu_dm_ps5*.c`. AMD's own
+  files call it through `amdgpu_ps5.h` and `amdgpu_dm_ps5.h`, which hold empty versions for other machines, so a call
+  needs no `#ifdef`.
 - **A hardware fact** (register, command ID, PCI ID, firmware value) goes in `include/linux/ps5/` (`icc.h`, `ids.h`,
   `salina.h`, `mp1.h`, `soc.h`, `titania.h`, `bootparam.h`, `model.h`), with its uncertainty labelled, even if
   nothing uses it yet. Code names it from there.
