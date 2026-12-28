@@ -171,13 +171,13 @@ restore_steps() {   # <disk> <dir>...: prints what to do when the M.2 install is
     fi
     if ! d=$(saved_copy "$@"); then
         echo "No usable copy of its partition table was saved, so there is nothing to restore it from. If the M.2 had an install,"
-        echo "don't run m2_init or ps5-m2-install: both erase the partition. Ask for help with the drive's files first (the PS5 Bazzite Deck"
+        echo "don't run m2_init (it writes a new partition table) or ps5-m2-install (it erases the partition). Ask for help with the drive's files first (the PS5 Bazzite Deck"
         echo "Discord or an issue on GitHub); a tool such as testdisk can often find the lost partition."
         return 0
     fi
     echo "A copy of its partition table was saved in $d. The PS5 keeps the table $FIRST_LBA sectors into the drive, where"
     echo "sfdisk and fdisk don't look. If the files are still on the drive, writing the copy back brings the install back."
-    echo "Do not run m2_init or ps5-m2-install first: both erase the partition."
+    echo "Do not run m2_init (it writes a new partition table) or ps5-m2-install (it erases the partition) first."
     echo "  From the USB system:  sudo ps5-m2-install --restore-table"
     echo "  From another Linux PC with the M.2 in an adapter, nothing mounted, and the folder $d copied to it:"
     echo "     sudo NVME_DISK=/dev/nvmeXn1 bash ps5-m2-install.sh --restore-table /path/to/that/folder"

@@ -1,0 +1,494 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:15:00 +0000
+Subject: [PATCH] PS5: HDMI: a new display is set up once, by the compositor
+
+When a display appears, amdgpu first sets the old mode up again and only
+then tells userspace. The compositor sets up a mode of the display's own,
+and 0.5 s later the output is set up once more, for the sound. From a Slim
+(FLAVA3) with an LG C1 that was switched on after the start:
+
+  76.116  new display announced
+  78.042  picture up               3840x2160@60, from amdgpu
+  78.193  gamescope hears of it
+  79.697  picture up               3840x2160@120, from gamescope
+  80.200  output is set up again   for the sound
+  81.775  picture up
+
+Tell userspace first. The old mode is only set up if nobody has begun a
+setup 0.3 s later. If the DP link to the chip is down, amdgpu sets it up at
+once as before.
+
+A setup inside the hotplug is without sound: userspace and the audio driver
+do not know the display yet. The compositor's comes after that. What is
+left of the second setup is the sound's part, 0.5 s later and in the running
+picture, which the chip takes: a write to hdmi.audio_channels does the same.
+It stays a whole setup if the first one was made in the hotplug, if its link
+did not train, or if VRR is being switched. On the same console:
+
+  48.977  new display announced
+  49.051  gamescope hears of it
+  50.458  picture up               3840x2160@120
+  50.605  gamescope: HDR off       a setup of its own, as before
+  52.077  picture up
+  52.731  audio set up again
+
+By the TV's own log the picture stays 4.2 s after the TV is ready. It was
+6.7 s, without HDR being switched.
+
+Only on FLAVA3 and with the state machine. hdmi.one_setup=0 brings the other
+setups back, live.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index 5911e62a6..895c59132 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -765,6 +765,7 @@ struct amdgpu_display_manager {
+ 	unsigned int ps5_hotplug_failures;
+ 	/* the full-rate DP link was released after a failed training (amdgpu chooses the rate) */
+ 	bool ps5_link_lock_released;
++	bool ps5_compositor_first;	/* a new display is left to the compositor */
+ 	struct delayed_work ps5_hdmi_resetup_work;
+ 	unsigned long ps5_hdmi_resetup_until;
+ 	bool ps5_hdmi_resetup;
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 8118b957f..ec6a30b9d 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -3629,6 +3629,8 @@ void dm_restore_drm_connector_state(struct drm_device *dev,
+ 
+ 	if (connector->connector_type == DRM_MODE_CONNECTOR_WRITEBACK)
+ 		return;
++	if (amdgpu_dm_ps5_compositor_first(connector))
++		return;
+ 
+ 	aconnector = to_amdgpu_dm_connector(connector);
+ 
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+index 76d692699..531a61b20 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+@@ -30,6 +30,8 @@
+ #include "amdgpu_dm_irq.h"
+ 
+ #define PS5_VRR_SETUP_DELAY_MS		100
++#define PS5_COMPOSITOR_MS		300	/* a compositor has begun its setup within this */
++#define PS5_SOUND_SETUP_DELAY_MS	500
+ 
+ #define PS5_HOTPLUG_RETRIES		3
+ 
+@@ -296,6 +298,45 @@ static bool dm_ps5_link_failed(struct drm_device *dev)
+ 	return failed;
+ }
+ 
++/* dm_restore_drm_connector_state() leaves the hotplug's setup to dm_ps5_compositor_setup(). */
++bool amdgpu_dm_ps5_compositor_first(struct drm_connector *connector)
++{
++	return READ_ONCE(drm_to_adev(connector->dev)->dm.ps5_compositor_first) &&
++	       dm_ps5_is_hdmi_connector(connector);
++}
++
++/*
++ * Userspace has just heard of a new display. A compositor sets it up at once, in a mode of its
++ * own, and the old mode in front of that is a second setup without a use. So only if nobody has
++ * done it by now, which dm_restore_drm_connector_state() sees by the stream's sink.
++ */
++static void dm_ps5_compositor_setup(struct drm_device *dev)
++{
++	struct drm_connector_list_iter iter;
++	struct drm_crtc_commit *commit = NULL;
++	struct drm_connector *connector;
++
++	msleep(PS5_COMPOSITOR_MS);
++
++	drm_modeset_lock_all(dev);
++	drm_connector_list_iter_begin(dev, &iter);
++	drm_for_each_connector_iter(connector, &iter) {
++		if (!dm_ps5_is_hdmi_connector(connector))
++			continue;
++		dm_restore_drm_connector_state(dev, connector);
++		if (connector->state->crtc && connector->state->crtc->state->commit && !commit)
++			commit = drm_crtc_commit_get(connector->state->crtc->state->commit);
++	}
++	drm_connector_list_iter_end(&iter);
++	drm_modeset_unlock_all(dev);
++
++	/* a compositor's commit trains the link without the locks */
++	if (commit) {
++		wait_for_completion_timeout(&commit->hw_done, 10 * HZ);
++		drm_crtc_commit_put(commit);
++	}
++}
++
+ /*
+  * hdmi.state_machine=0: what amdgpu did itself up to v3.5.23. All of it is in the
+  * dm_ps5_old_ functions and goes with drivers/ps5/hdmi-rearm.c.
+@@ -343,12 +384,15 @@ static void dm_ps5_hotplug_work_func(struct work_struct *work)
+ 		container_of(to_delayed_work(work), struct amdgpu_display_manager,
+ 			     ps5_hotplug_work);
+ 	struct drm_device *dev = adev_to_drm(dm->adev);
++	/* a link that is down is trained again right away */
++	bool compositor_first = ps5_hdmi_one_setup() && !dm_ps5_link_failed(dev);
+ 	struct drm_connector_list_iter iter;
+ 	struct drm_connector *connector;
+ 	unsigned int failures;
+ 
+ 	dm_ps5_old_hotplug(dm);
+ 
++	WRITE_ONCE(dm->ps5_compositor_first, compositor_first);
+ 	drm_connector_list_iter_begin(dev, &iter);
+ 	drm_for_each_connector_iter(connector, &iter) {
+ 		if (dm_ps5_is_hdmi_connector(connector))
+@@ -356,8 +400,17 @@ static void dm_ps5_hotplug_work_func(struct work_struct *work)
+ 					      DETECT_REASON_HPD);
+ 	}
+ 	drm_connector_list_iter_end(&iter);
++	WRITE_ONCE(dm->ps5_compositor_first, false);
++	if (compositor_first)
++		dm_ps5_compositor_setup(dev);
+ 
+ 	failures = dm_ps5_link_failed(dev) ? dm->ps5_hotplug_failures + 1 : 0;
++	/*
++	 * The sound's part of a second setup is enough if the first came after the hotplug. One in
++	 * the hotplug is without sound, and one with a link that didn't train needs the retry.
++	 */
++	if (ps5_hdmi_one_setup() && (failures || !compositor_first))
++		ps5_hdmi_request_setup(PS5_SOUND_SETUP_DELAY_MS);
+ 	if (failures && !dm->ps5_link_lock_released) {
+ 		/* Full-rate training failed: let amdgpu choose and fall back from now on. */
+ 		drm_connector_list_iter_begin(dev, &iter);
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h
+index 8290e5bdd..6996d5867 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h
+@@ -23,6 +23,7 @@ void amdgpu_dm_ps5_suspend(struct amdgpu_display_manager *dm);
+ void amdgpu_dm_ps5_attach_bridge(struct amdgpu_display_manager *dm, struct drm_encoder *encoder);
+ const struct drm_edid *amdgpu_dm_ps5_edid_read(struct drm_connector *connector,
+ 					       struct i2c_adapter *ddc);
++bool amdgpu_dm_ps5_compositor_first(struct drm_connector *connector);
+ int amdgpu_dm_ps5_atomic_check(struct drm_atomic_commit *state);
+ void amdgpu_dm_ps5_commit_mute(struct drm_atomic_commit *state);
+ void amdgpu_dm_ps5_commit_enable(struct drm_atomic_commit *state);
+@@ -95,6 +96,11 @@ static inline const struct drm_edid *amdgpu_dm_ps5_edid_read(struct drm_connecto
+ 	return drm_edid_read_ddc(connector, ddc);
+ }
+ 
++static inline bool amdgpu_dm_ps5_compositor_first(struct drm_connector *connector)
++{
++	return false;
++}
++
+ static inline int amdgpu_dm_ps5_atomic_check(struct drm_atomic_commit *state)
+ {
+ 	return 0;
+diff --git a/drivers/ps5/hdmi-state.c b/drivers/ps5/hdmi-state.c
+index 443a92265..0a8ccd5fa 100644
+--- a/drivers/ps5/hdmi-state.c
++++ b/drivers/ps5/hdmi-state.c
+@@ -47,6 +47,7 @@ static void hdmi_state_no_setup(struct hdmi_state *s)
+ {
+ 	s->setup_at = HDMI_NEVER;
+ 	s->firm = false;
++	s->sound = false;
+ 	s->wake_wait = false;
+ }
+ 
+@@ -156,22 +157,27 @@ void hdmi_state_setup_cut(struct hdmi_state *s)
+ 	s->cut = true;
+ }
+ 
+-/* A new display has no sound until it is set up a second time. */
+-void hdmi_state_setup_done(struct hdmi_state *s, s64 now)
++/*
++ * A new display has no sound until it is set up a second time. With @sound the
++ * chip takes the sound's part of that alone, in the running picture.
++ */
++void hdmi_state_setup_done(struct hdmi_state *s, s64 now, bool sound)
+ {
+ 	if (now >= s->new_until || !hdmi_state_up(s) || s->setup_at != HDMI_NEVER)
+ 		return;
+ 	s->setup_at = now + HDMI_NEW_AGAIN_MS;
+ 	s->firm = true;
++	s->sound = sound;
+ }
+ 
+ /* DRM wants a setup. False if there is no output to set up or one is coming anyway. */
+ bool hdmi_state_request(struct hdmi_state *s, s64 now, unsigned int delay)
+ {
+-	if (!hdmi_state_up(s) || s->setup_at != HDMI_NEVER)
++	if (!hdmi_state_up(s) || (s->setup_at != HDMI_NEVER && !s->sound))
+ 		return false;
+ 	s->setup_at = now + delay;
+ 	s->firm = true;
++	s->sound = false;	/* a setup has the sound's part in it */
+ 	return true;
+ }
+ 
+@@ -220,12 +226,14 @@ enum hdmi_action hdmi_state_next(struct hdmi_state *s, s64 now)
+ 		return HDMI_DO_HOTPLUG;
+ 	}
+ 	if (now >= s->setup_at) {
++		bool sound = s->sound;
++
+ 		if (s->firm)
+ 			s->new_until = 0;
+ 		else
+ 			hdmi_state_count(s, now);
+ 		hdmi_state_no_setup(s);
+-		return HDMI_DO_SETUP;
++		return sound ? HDMI_DO_SOUND : HDMI_DO_SETUP;
+ 	}
+ 	return HDMI_DO_NOTHING;
+ }
+diff --git a/drivers/ps5/hdmi-state.h b/drivers/ps5/hdmi-state.h
+index 46f43e8f9..e42bfb17d 100644
+--- a/drivers/ps5/hdmi-state.h
++++ b/drivers/ps5/hdmi-state.h
+@@ -46,6 +46,7 @@ enum hdmi_action {
+ 	HDMI_DO_NOTHING,
+ 	HDMI_DO_HOTPLUG,	/* tell DRM about the display */
+ 	HDMI_DO_SETUP,		/* have the output set up again */
++	HDMI_DO_SOUND,		/* ... only the sound, the picture stays */
+ };
+ 
+ /**
+@@ -57,6 +58,7 @@ enum hdmi_action {
+  * @waking: the announcement the wake causes is still to come
+  * @wake_wait: @setup_at waits for the picture of the wake's setup
+  * @firm: the setup at @setup_at is wanted with a picture too
++ * @sound: it is only for the sound, and the chip takes that alone
+  * @gen: changes when work that belongs to an earlier setup is void
+  * @tries: setups and hotplugs displays caused since it was last calm
+  * @asked: when the last of them was
+@@ -73,6 +75,7 @@ struct hdmi_state {
+ 	bool waking;
+ 	bool wake_wait;
+ 	bool firm;
++	bool sound;
+ 	unsigned int gen;
+ 	unsigned int tries;
+ 	s64 asked;
+@@ -95,7 +98,7 @@ bool hdmi_state_hdcp_failed(struct hdmi_state *s);
+ void hdmi_state_down(struct hdmi_state *s);
+ void hdmi_state_setup_begins(struct hdmi_state *s);
+ void hdmi_state_setup_cut(struct hdmi_state *s);
+-void hdmi_state_setup_done(struct hdmi_state *s, s64 now);
++void hdmi_state_setup_done(struct hdmi_state *s, s64 now, bool sound);
+ bool hdmi_state_request(struct hdmi_state *s, s64 now, unsigned int delay);
+ 
+ void hdmi_state_sleep(struct hdmi_state *s);
+diff --git a/drivers/ps5/hdmi-state_test.c b/drivers/ps5/hdmi-state_test.c
+index 7df392ba1..0fb8aee87 100644
+--- a/drivers/ps5/hdmi-state_test.c
++++ b/drivers/ps5/hdmi-state_test.c
+@@ -19,7 +19,7 @@ static unsigned int hdmi_state_test_run(struct hdmi_state *s, s64 from, s64 to)
+ 		setups++;
+ 		hdmi_state_down(s);
+ 		hdmi_state_setup_begins(s);
+-		hdmi_state_setup_done(s, now);
++		hdmi_state_setup_done(s, now, false);
+ 	}
+ 	return setups;
+ }
+@@ -28,7 +28,7 @@ static void hdmi_state_test_start(struct hdmi_state *s)
+ {
+ 	hdmi_state_init(s);
+ 	hdmi_state_setup_begins(s);
+-	hdmi_state_setup_done(s, 0);
++	hdmi_state_setup_done(s, 0, false);
+ 	hdmi_state_picture(s, 1600);
+ }
+ 
+@@ -144,7 +144,7 @@ static void hdmi_state_test_cut(struct kunit *test)
+ 	hdmi_state_setup_begins(&s);
+ 	hdmi_state_unplugged(&s);
+ 	hdmi_state_setup_cut(&s);
+-	hdmi_state_setup_done(&s, 100000);
++	hdmi_state_setup_done(&s, 100000, false);
+ 	KUNIT_EXPECT_FALSE(test, hdmi_state_hdcp_failed(&s));
+ 	hdmi_state_announced(&s, HDMI_SAME, 100500);
+ 	KUNIT_EXPECT_EQ(test, hdmi_state_picture(&s, 100600), HDMI_PICTURE_STALE);
+@@ -193,7 +193,7 @@ static void hdmi_state_test_wake(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 50000, 60000), 0);
+ 	hdmi_state_wake(&s, true);
+ 	hdmi_state_setup_begins(&s);
+-	hdmi_state_setup_done(&s, 100000);
++	hdmi_state_setup_done(&s, 100000, false);
+ 	hdmi_state_unplugged(&s);
+ 	hdmi_state_announced(&s, HDMI_SAME, 100900);	/* before the wake has ended */
+ 	hdmi_state_awake(&s, 100910);
+@@ -240,7 +240,7 @@ static void hdmi_state_test_new_display(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 100000), HDMI_DO_HOTPLUG);
+ 	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 100001), HDMI_DO_NOTHING);
+ 	hdmi_state_setup_begins(&s);
+-	hdmi_state_setup_done(&s, 101000);
++	hdmi_state_setup_done(&s, 101000, false);
+ 	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 101000, 140000), 1);
+ 
+ 	/* nobody else sets it up */
+@@ -253,6 +253,52 @@ static void hdmi_state_test_new_display(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, hdmi_state_up(&s));
+ }
+ 
++/* The same on a chip that takes the sound alone: one setup. A Slim (FLAVA3) with an LG C1. */
++static void hdmi_state_test_sound(struct kunit *test)
++{
++	struct hdmi_state s;
++
++	hdmi_state_test_start(&s);
++	hdmi_state_unplugged(&s);
++	hdmi_state_announced(&s, HDMI_OTHER, 100000);
++	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 100000), HDMI_DO_HOTPLUG);
++	hdmi_state_setup_begins(&s);
++	hdmi_state_setup_done(&s, 100730, true);
++	KUNIT_EXPECT_TRUE(test, hdmi_state_steady(&s));
++	hdmi_state_picture(&s, 101200);
++	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 101229), HDMI_DO_NOTHING);
++	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 101230), HDMI_DO_SOUND);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 101231, 140000), 0);
++
++	/* the compositor sets it up a second time meanwhile: the sound waits for that one */
++	hdmi_state_announced(&s, HDMI_OTHER, 200000);
++	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 200000), HDMI_DO_HOTPLUG);
++	hdmi_state_setup_begins(&s);
++	hdmi_state_setup_done(&s, 200700, true);
++	hdmi_state_down(&s);
++	hdmi_state_setup_begins(&s);
++	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 201200), HDMI_DO_NOTHING);
++	hdmi_state_setup_done(&s, 201800, true);
++	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 202300), HDMI_DO_SOUND);
++
++	/* a VRR switch in that time still gets its setup, which has the sound's part in it */
++	hdmi_state_announced(&s, HDMI_OTHER, 300000);
++	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 300000), HDMI_DO_HOTPLUG);
++	hdmi_state_setup_begins(&s);
++	hdmi_state_setup_done(&s, 300700, true);
++	KUNIT_EXPECT_TRUE(test, hdmi_state_request(&s, 300800, 100));
++	KUNIT_EXPECT_FALSE(test, hdmi_state_request(&s, 300810, 100));
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 300810, 330000), 1);
++
++	/* unplugged before it */
++	hdmi_state_announced(&s, HDMI_OTHER, 400000);
++	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 400000), HDMI_DO_HOTPLUG);
++	hdmi_state_setup_begins(&s);
++	hdmi_state_setup_done(&s, 400700, true);
++	hdmi_state_unplugged(&s);
++	KUNIT_EXPECT_EQ(test, hdmi_state_due(&s), HDMI_NEVER);
++}
++
+ /* A VRR switch is a setup with a picture there, so the picture does not call it off. */
+ static void hdmi_state_test_request(struct kunit *test)
+ {
+@@ -302,6 +348,7 @@ static struct kunit_case hdmi_state_test_cases[] = {
+ 	KUNIT_CASE(hdmi_state_test_wake),
+ 	KUNIT_CASE(hdmi_state_test_wake_unplugged),
+ 	KUNIT_CASE(hdmi_state_test_new_display),
++	KUNIT_CASE(hdmi_state_test_sound),
+ 	KUNIT_CASE(hdmi_state_test_request),
+ 	KUNIT_CASE(hdmi_state_test_hdcp),
+ 	{}
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index bdabe72c2..691314a88 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -72,6 +72,14 @@ static bool state_machine = true;
+ module_param(state_machine, bool, 0444);
+ MODULE_PARM_DESC(state_machine, "One state machine for HDMI hotplug, setup and sleep (default on, 0 = as up to v3.5.23)");
+ 
++/*
++ * A new display was set up in the old mode, then by the compositor in one of its own, and then
++ * once more for the sound: on FLAVA3 about 2 s each, black in between.
++ */
++static bool one_setup = true;
++module_param(one_setup, bool, 0644);
++MODULE_PARM_DESC(one_setup, "FLAVA3: a new display is set up once, by the compositor, then only its sound again (default on; live)");
++
+ static bool hdmi_sm;			/* in use, set at probe */
+ static struct hdmi_state hdmi_state;
+ static DEFINE_SPINLOCK(hdmi_state_lock);
+@@ -2800,6 +2808,28 @@ static int flava3_send_channels(void)
+ 	       hdmi_write_reg(0x02, 0x7204, (u8[]){ 0x10 }, 1);
+ }
+ 
++static int sink_channels = 2;	/* the most the display takes, from the last setup */
++
++/*
++ * The sound's part of a setup can also be sent alone, in the running picture. Not between the
++ * steps that switch VRR on, which begin right after a setup without FRL: if one of them stops the
++ * output for a moment, the waits of the sound's part hang the console.
++ */
++static bool flava3_sound_alone(void)
++{
++	return ps5_hdmi_one_setup() &&
++	       (!READ_ONCE(vrr_follow_pending) || READ_ONCE(vrr_follow_waits));
++}
++
++static void flava3_sound_again(void)
++{
++	guard(hdmi_chip)();
++	if (!flava3_running())
++		return;
++	ps5_hdmi_set_audio_config(READ_ONCE(sink_channels));
++	pr_info("hdmi: audio set up again for a new display\n");
++}
++
+ /* From the HDA driver when a stream is prepared. */
+ void ps5_hdmi_set_stream_channels(int channels)
+ {
+@@ -3535,6 +3565,9 @@ static void hdmi_request_fn(struct work_struct *work)
+ 		pr_info("output is set up again (%u since the display was last calm)\n", tries);
+ 		hdmi_request_setup_now();
+ 		break;
++	case HDMI_DO_SOUND:
++		flava3_sound_again();
++		break;
+ 	case HDMI_DO_NOTHING:
+ 		break;
+ 	}
+@@ -3551,6 +3584,17 @@ bool ps5_hdmi_state_machine(void)
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_state_machine);
+ 
++/**
++ * ps5_hdmi_one_setup() - leave the setup of a new display to the compositor
++ *
++ * Only its sound is set up a second time then (hdmi.one_setup).
++ */
++bool ps5_hdmi_one_setup(void)
++{
++	return READ_ONCE(one_setup) && hdmi_sm && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3;
++}
++EXPORT_SYMBOL_GPL(ps5_hdmi_one_setup);
++
+ /**
+  * ps5_hdmi_request_setup() - have the running output set up again
+  * @delay: in ms from now
+@@ -3968,6 +4012,7 @@ static void hdmi_bridge_enable(struct drm_bridge *bridge, struct drm_atomic_comm
+ 	if (hdmi_setup_cut())
+ 		return;
+ 	ps5_hdmi_set_video_mute(0);
++	WRITE_ONCE(sink_channels, state->channels);
+ 	ps5_hdmi_set_audio_config(state->channels);
+ 	ps5_hdmi_set_audio_mute(0);
+ 	/* the setup clears HDR */
+@@ -3975,7 +4020,7 @@ static void hdmi_bridge_enable(struct drm_bridge *bridge, struct drm_atomic_comm
+ 
+ 	if (hdmi_sm) {
+ 		guard(spinlock_irqsave)(&hdmi_state_lock);
+-		hdmi_state_setup_done(&hdmi_state, hdmi_now());
++		hdmi_state_setup_done(&hdmi_state, hdmi_now(), flava3_sound_alone());
+ 		hdmi_request_kick();
+ 	}
+ }
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 189e0e573..a8ddaf755 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -94,6 +94,7 @@ struct ps5_usbc_state {
+ int ps5_hdmi_vrr_range(int *min_hz, int *max_hz, const char **src);
+ bool ps5_hdmi_get_vrr_mode(void);
+ bool ps5_hdmi_state_machine(void);
++bool ps5_hdmi_one_setup(void);
+ bool ps5_hdmi_request_setup(unsigned int delay);
+ 
+ /* A picture that was set up and did not come up. It is not offered for this display again. */
