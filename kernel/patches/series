@@ -152,3 +152,4 @@
 60-display/ps5-bpc-cap.patch                            # colour stays at 8 bpc by the chip table, no longer by a cap in every DRM driver; the PS5's timing and depth checks in one place each (WP-HDMI-CORE stage 4)
 60-display/ps5-hdmi-rules.patch                         # modes, timings, VRR ranges and sound channels are decided by the chip table, no change in what is offered or sent (WP-HDMI-CORE stage 4)
 60-display/ps5-hdmi-settings.patch                      # hdmi.vrr, hdmi.frl_4k120 and hdmi.hdcp for both chips; verde_vrr, verde_frl, verde_hdcp and flava3_hdcp work one release longer (WP-HDMI-CORE stage 4)
+60-display/amdgpu-vrr-same-refresh.patch                # 4K60 with VRR no longer goes black after 1080p60: a new mode at the same refresh rate gets its own frame limits (WP-D1V)
