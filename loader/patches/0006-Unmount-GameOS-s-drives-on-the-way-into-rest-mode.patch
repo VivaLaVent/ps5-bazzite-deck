@@ -1,0 +1,169 @@
+From cbfd38027bf8b9f152720e73c5124c9096c0fe24 Mon Sep 17 00:00:00 2001
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:32:18 +1100
+Subject: [PATCH] Unmount GameOS's drives on the way into rest mode
+
+After Linux, GameOS repaired its storage and warned that the console wasn't
+turned off properly: rest mode leaves its drives mounted, and Linux never gives
+them back.
+
+The loader now unmounts them while the console goes to rest, once GameOS has
+frozen its own programs. Everything it needs is read from the running console
+(process states, mount table), so there are no addresses per firmware. If the
+freeze isn't seen within two minutes nothing is unmounted, and GameOS repairs
+its drives as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/gameos_drives.h |   8 ++++
+ source/gameos_drives.c  | 102 ++++++++++++++++++++++++++++++++++++++++
+ source/main.c           |   2 +
+ 3 files changed, 112 insertions(+)
+ create mode 100644 include/gameos_drives.h
+ create mode 100644 source/gameos_drives.c
+
+diff --git a/include/gameos_drives.h b/include/gameos_drives.h
+new file mode 100644
+index 0000000..1f5758e
+--- /dev/null
++++ b/include/gameos_drives.h
+@@ -0,0 +1,8 @@
++#ifndef GAMEOS_DRIVES_H
++#define GAMEOS_DRIVES_H
++
++// Call right after enter_rest_mode(). Unmounts GameOS's drives while the
++// console goes to rest, so that GameOS does not repair them after Linux.
++void unmount_gameos_drives(void);
++
++#endif
+diff --git a/source/gameos_drives.c b/source/gameos_drives.c
+new file mode 100644
+index 0000000..0db8192
+--- /dev/null
++++ b/source/gameos_drives.c
+@@ -0,0 +1,102 @@
++#include "gameos_drives.h"
++#include <ps5/kernel.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/param.h>
++#include <sys/mount.h>
++#include <sys/proc.h>
++#include <sys/sysctl.h>
++#include <sys/user.h>
++#include <unistd.h>
++
++// Rest mode leaves GameOS's drives mounted. Linux never gives them back, so the
++// next GameOS start finds them unclean and repairs them.
++//
++// Unmounting them before asking for rest doesn't work: SceShellCore still needs
++// them and the console never goes to sleep. But GameOS freezes its own programs
++// before it suspends, and a payload keeps running for some seconds after that.
++// In that gap nothing uses the drives, and the kernel then switches the SSD off
++// as in any rest.
++
++#define POLL_MS 20
++#define SETTLE_MS 1000           // the suspend call comes just after the freeze
++#define FREEZE_TIMEOUT_MS 120000 // the freeze takes about 14 s on 13.60
++
++static bool gameos_is_frozen(void *buf, size_t size) {
++  int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
++  bool shellcore = false, syscore = false;
++
++  if (sysctl(mib, 4, buf, &size, NULL, 0))
++    return false;
++
++  char *end = (char *)buf + size;
++  for (char *p = buf; p + sizeof(struct kinfo_proc) <= end;) {
++    struct kinfo_proc *ki = (struct kinfo_proc *)p;
++    if (ki->ki_structsize <= 0)
++      return false;
++    p += ki->ki_structsize;
++
++    bool is_shellcore = !strcmp(ki->ki_comm, "SceShellCore");
++    bool is_syscore = !strcmp(ki->ki_comm, "SceSysCore.elf");
++    if ((is_shellcore || is_syscore) && ki->ki_stat != SSTOP)
++      return false;
++    shellcore |= is_shellcore;
++    syscore |= is_syscore;
++  }
++
++  return shellcore && syscore;
++}
++
++static bool is_gameos_drive(const struct statfs *m) {
++  if ((m->f_flags & MNT_RDONLY) || !strcmp(m->f_fstypename, "nullfs"))
++    return false;
++  // USB sticks stay, Linux may start from one.
++  if (!strncmp(m->f_mntonname, "/mnt/usb", 8))
++    return false;
++  // /user is listed as "ssd0.user", without /dev/.
++  return !strncmp(m->f_mntfromname, "/dev/", 5) ||
++         !strncmp(m->f_mntfromname, "ssd", 3);
++}
++
++void unmount_gameos_drives(void) {
++  int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
++  size_t proc_size = 0;
++  int mounts = getfsstat(NULL, 0, MNT_NOWAIT);
++
++  if (mounts <= 0 || sysctl(mib, 4, NULL, &proc_size, NULL, 0))
++    return;
++
++  // Room to spare: both lists change while GameOS closes its programs.
++  mounts += 64;
++  proc_size *= 2;
++  struct statfs *mnt = calloc(mounts, sizeof(*mnt));
++  void *procs = malloc(proc_size);
++  if (!mnt || !procs)
++    goto out;
++
++  sync();
++  // Not every hypervisor path has set this already.
++  kernel_set_ucred_authid(getpid(), 0x4800000000000007ULL);
++
++  int frozen = 0;
++  for (int waited = 0; frozen < SETTLE_MS; waited += POLL_MS) {
++    if (waited >= FREEZE_TIMEOUT_MS)
++      goto out; // the drives stay mounted: GameOS repairs them, as before
++    usleep(POLL_MS * 1000);
++    frozen = gameos_is_frozen(procs, proc_size) ? frozen + POLL_MS : 0;
++  }
++
++  // No output from here on, the network is going to sleep too. Newest mount
++  // first, so that no drive goes away under another one.
++  int n = getfsstat(mnt, mounts * sizeof(*mnt), MNT_NOWAIT);
++  for (int i = n - 1; i >= 0; i--) {
++    if (is_gameos_drive(&mnt[i]))
++      unmount(mnt[i].f_mntonname, MNT_FORCE);
++  }
++
++out:
++  free(procs);
++  free(mnt);
++}
+diff --git a/source/main.c b/source/main.c
+index b6e1372..0106aac 100644
+--- a/source/main.c
++++ b/source/main.c
+@@ -3,6 +3,7 @@
+ #include "hv_defeat_0607.h"
+ #include "hv_defeat_1160.h"
+ #include "config.h"
++#include "gameos_drives.h"
+ #include "hv_defeat_13xx.h"
+ #include "loader.h"
+ #include "prepare_resume.h"
+@@ -65,6 +66,7 @@ int main(void) {
+ 
+   sleep(5);
+   enter_rest_mode();
++  unmount_gameos_drives();
+ 
+   while (1) {
+     sleep(30);
+-- 
+2.43.0
+
