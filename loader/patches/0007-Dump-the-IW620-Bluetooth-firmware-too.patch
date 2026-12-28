@@ -1,0 +1,269 @@
+From 3de7e9d88b85a887fa85bae69898e085a6014cb8 Mon Sep 17 00:00:00 2001
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 22:53:58 +0000
+Subject: [PATCH] Dump the IW620 Bluetooth firmware too
+
+After a reset, the Bluetooth half of the IW620 waits for its firmware on USB.
+GameOS keeps that image in its kernel, apart from the Wi-Fi one. Linux had no
+copy, so it could never start the module again.
+
+The loader now writes it to lib/ps5/iw620_bt.bin next to the initrd it loaded
+and adds it to the initrd under /ps5. There is no offset per firmware: the
+image is found after the Wi-Fi image by its form, a chain of blocks that ends
+in the last-block command, 128 to 256 KiB long. Only mapped pages are read.
+If nothing matches there is no dump, and everything else works as before.
+---
+ include/bluetooth_firmware.h |  11 ++++
+ source/bluetooth_firmware.c  | 100 +++++++++++++++++++++++++++++++++++
+ source/firmware.c            |  76 +++++++++++++++++++++++++-
+ 3 files changed, 185 insertions(+), 2 deletions(-)
+ create mode 100644 include/bluetooth_firmware.h
+ create mode 100644 source/bluetooth_firmware.c
+
+diff --git a/include/bluetooth_firmware.h b/include/bluetooth_firmware.h
+new file mode 100644
+index 0000000..cbf7e21
+--- /dev/null
++++ b/include/bluetooth_firmware.h
+@@ -0,0 +1,11 @@
++#ifndef BLUETOOTH_FIRMWARE_H
++#define BLUETOOTH_FIRMWARE_H
++
++#include <stdint.h>
++
++// Finds the IW620 Bluetooth firmware in [start, end) of the running kernel.
++// Returns its size and sets *va, or returns 0.
++uint32_t find_iw620_bluetooth_firmware(uint64_t start, uint64_t end,
++                                       uint64_t *va);
++
++#endif
+diff --git a/source/bluetooth_firmware.c b/source/bluetooth_firmware.c
+new file mode 100644
+index 0000000..f5af6b8
+--- /dev/null
++++ b/source/bluetooth_firmware.c
+@@ -0,0 +1,100 @@
++#include "bluetooth_firmware.h"
++#include "utils.h"
++#include <stdbool.h>
++#include <stddef.h>
++
++// The image has no offset per firmware here: it is found by its form. It is a
++// chain of blocks, each a 16-byte header and up to 0x200 bytes of data, and
++// the only end is a block with the "last block" command.
++#define BLOCK_LAST 4
++#define BLOCK_COMMAND_MAX 0x1f
++#define BLOCK_DATA_MAX 0x200
++
++// 13.60 has 171,668 bytes. The Wi-Fi image has the same form and three times
++// that size.
++#define IMAGE_SIZE_MIN (128u << 10)
++#define IMAGE_SIZE_MAX (256u << 10)
++
++#define CHAIN_SIZE_MAX (2u << 20)
++
++#define SCAN_STEP 16ull
++#define SCAN_PAGE 0x1000ull
++
++struct block_header {
++  uint32_t command;
++  uint32_t address;
++  uint32_t length;
++  uint32_t crc;
++};
++
++// Bytes from this header to the next one, 0 if it isn't a block header.
++static uint32_t block_size(const struct block_header *h) {
++  if (h->command == 0 || h->command > BLOCK_COMMAND_MAX)
++    return 0;
++  switch (h->command) {
++  case BLOCK_LAST:
++  case 6:
++  case 7:
++  case 10:
++    return sizeof(*h); // no data, whatever the length says
++  }
++  if (h->length == 0 || h->length > BLOCK_DATA_MAX)
++    return 0;
++  return sizeof(*h) + h->length;
++}
++
++static bool readable(uint64_t va, uint32_t len) {
++  return vtophys(va) != 0 && vtophys(va + len - 1) != 0;
++}
++
++// Size of the chain of blocks that starts at va, 0 if it breaks off.
++static uint32_t chain_size(uint64_t va) {
++  uint32_t size = 0;
++
++  while (size < CHAIN_SIZE_MAX) {
++    struct block_header h;
++    uint32_t len;
++
++    if (!readable(va + size, sizeof(h)))
++      return 0;
++    kread(va + size, &h, sizeof(h));
++    len = block_size(&h);
++    if (len == 0)
++      return 0;
++    size += len;
++    if (h.command == BLOCK_LAST)
++      return size;
++  }
++  return 0;
++}
++
++uint32_t find_iw620_bluetooth_firmware(uint64_t start, uint64_t end,
++                                       uint64_t *va) {
++  static struct block_header page[SCAN_PAGE / sizeof(struct block_header)];
++
++  _Static_assert(sizeof(struct block_header) == SCAN_STEP, "scan step");
++  start = ALIGN_UP(start, SCAN_STEP);
++  for (uint64_t at = start & ~(SCAN_PAGE - 1); at < end;
++       at += SCAN_PAGE) {
++    // Where the kernel's data ends isn't known: never read past it.
++    if (!readable(at, SCAN_PAGE))
++      return 0;
++    kread(at, page, sizeof(page));
++    for (uint32_t i = 0; i < SCAN_PAGE / SCAN_STEP; i++) {
++      uint64_t block = at + i * SCAN_STEP;
++      uint32_t size;
++
++      if (block < start || block_size(&page[i]) == 0)
++        continue;
++      size = chain_size(block);
++      if (size >= IMAGE_SIZE_MIN && size <= IMAGE_SIZE_MAX) {
++        *va = block;
++        return size;
++      }
++      // Another chip's image: its last blocks alone would look like a match.
++      if (size > IMAGE_SIZE_MAX)
++        start = block + size;
++    }
++  }
++  return 0;
++}
+diff --git a/source/firmware.c b/source/firmware.c
+index f35957d..5f559ba 100644
+--- a/source/firmware.c
++++ b/source/firmware.c
+@@ -1,4 +1,5 @@
+ #include "firmware.h"
++#include "bluetooth_firmware.h"
+ #include "utils.h"
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -9,6 +10,8 @@
+ #include <unistd.h>
+ 
+ #define PS5_WIFI_FW_BOOT_PATH "lib/nxp/pcieuartiw620_combo_v1.bin"
++#define PS5_BT_FW_BOOT_PATH "lib/ps5/iw620_bt.bin"
++#define PS5_BT_FW_SCAN_SIZE (8u << 20) // 13.60: 4.5 MiB after the Wi-Fi image
+ #define PS5_PRO_GPU_FW_BOOT_PATH_BASE "lib/firmware/amdgpu/viola"
+ 
+ // An amdgpu firmware file is a 0x100-byte driver header followed by the ucode
+@@ -484,6 +487,59 @@ static int dump_ps5_wifi_firmware(const char *boot_file_path) {
+   return 0;
+ }
+ 
++// The Bluetooth half of the IW620 has its own image, later in the same kernel.
++static int dump_ps5_bluetooth_firmware(const char *boot_file_path) {
++  char boot_dir[512];
++  char fw_path[512];
++  uint8_t buf[0x4000];
++  uint64_t start, fw_va;
++  uint32_t fw_size;
++  int fd;
++
++  if (env_offset.PS5_WIFI_FW_OFFSET == 0 || env_offset.PS5_WIFI_FW_SIZE == 0)
++    return -1;
++
++  start = ps5_wifi_firmware_va() + ps5_wifi_firmware_size();
++  fw_size = find_iw620_bluetooth_firmware(start, start + PS5_BT_FW_SCAN_SIZE,
++                                          &fw_va);
++  if (fw_size == 0) {
++    notify("PS5 Bluetooth firmware not found on firmware %04x\n", fw);
++    return -1;
++  }
++
++  if (build_firmware_path(boot_file_path, boot_dir, sizeof(boot_dir), fw_path,
++                          sizeof(fw_path), PS5_BT_FW_BOOT_PATH) < 0 ||
++      create_firmware_dirs(boot_dir, PS5_BT_FW_BOOT_PATH) < 0) {
++    notify("Could not create PS5 Bluetooth firmware directory\n");
++    return -1;
++  }
++
++  fd = open(fw_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
++  if (fd < 0) {
++    notify("Could not create PS5 Bluetooth firmware file %s\n", fw_path);
++    return -1;
++  }
++
++  for (size_t copied = 0; copied < fw_size; copied += sizeof(buf)) {
++    size_t chunk = fw_size - copied;
++    if (chunk > sizeof(buf))
++      chunk = sizeof(buf);
++
++    kread(fw_va + copied, buf, chunk);
++    if (write_all(fd, buf, chunk) < 0) {
++      close(fd);
++      unlink(fw_path);
++      notify("Could not write PS5 Bluetooth firmware file %s\n", fw_path);
++      return -1;
++    }
++  }
++
++  close(fd);
++  notify("Dumped PS5 Bluetooth firmware to %s (%u bytes at %#llx)\n", fw_path,
++         fw_size, (unsigned long long)(fw_va - get_offset_va(0)));
++  return 0;
++}
++
+ // One newc entry header and its name, padded to 4 bytes. The archive starts
+ // 4-byte aligned in a page-aligned buffer, so absolute alignment is the same.
+ static uint8_t *cpio_entry(uint8_t *p, uint32_t ino, uint32_t mode,
+@@ -543,13 +599,14 @@ static uint8_t *cpio_file(uint8_t *p, uint8_t *end, uint32_t ino, uint32_t mode,
+ 
+ // Appends what the loader dumped to the initrd as a cpio archive, so Linux has
+ // it on the first start wherever the boot files are: the PS5 Pro GPU firmware
+-// where amdgpu loads it, and the Wi-Fi firmware and Bluetooth pairing export
+-// under /ps5 in the boot directory's layout. Returns the new initrd size.
++// where amdgpu loads it, and the Wi-Fi and Bluetooth firmware and the pairing
++// export under /ps5 in the boot directory's layout. Returns the new initrd size.
+ size_t append_dumps_to_initrd(const char *boot_file_path, uint8_t *initrd,
+                               size_t initrd_size, size_t capacity) {
+   static const char *const gpu_dirs[] = {"usr", "usr/lib", "usr/lib/firmware",
+                                          "usr/lib/firmware/amdgpu"};
+   static const char *const ps5_dirs[] = {"ps5", "ps5/lib", "ps5/lib/nxp"};
++  static const char *const bt_dirs[] = {"ps5", "ps5/lib", "ps5/lib/ps5"};
+   uint8_t *p = initrd + initrd_size, *end = initrd + capacity, *start, *mark;
+   char boot_dir[512], path[640], name[64], wifi[640], bt[640];
+   int have_wifi, have_bt;
+@@ -602,6 +659,18 @@ size_t append_dumps_to_initrd(const char *boot_file_path, uint8_t *initrd,
+     }
+   }
+ 
++  snprintf(path, sizeof(path), "%s/%s", boot_dir, PS5_BT_FW_BOOT_PATH);
++  if (stat(path, &st) == 0) {
++    mark = p;
++    for (size_t i = 0; i < ARRAY_COUNT(bt_dirs); i++)
++      p = cpio_dir(p, end, ino++, i ? 0755 : 0700, bt_dirs[i]);
++    p = cpio_file(p, end, ino++, 0644, path, "ps5/" PS5_BT_FW_BOOT_PATH);
++    if (!p) {
++      p = mark;
++      notify("Could not add the Bluetooth firmware to the initrd\n");
++    }
++  }
++
+   if (p == start || end - p < 256)
+     return initrd_size;
+   p = cpio_entry(p, 0, 0, 0, "TRAILER!!!");
+@@ -619,5 +688,8 @@ int dump_device_firmwares(const char *boot_file_path) {
+       dump_ps5_pro_gpu_firmware(boot_file_path) < 0)
+     ret = -1;
+ 
++  // Linux only needs it to start the Bluetooth module again after a reset.
++  dump_ps5_bluetooth_firmware(boot_file_path);
++
+   return ret;
+ }
