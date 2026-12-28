@@ -1,7 +1,8 @@
 # The PS5 kernel's build environment (kernel/build.sh builds it and runs builder/build.sh in it): Debian trixie's
 # GCC, as ps5-linux-image's kernel builder used up to v3.5.12, with pahole 1.31 instead of trixie's 1.30, whose BTF
 # Bazzite's LAVD scheduler (sched_ext) can't load, and rpm to package the result.
-FROM debian:trixie
+# fully qualified: Podman has no default registry
+FROM docker.io/library/debian:trixie
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
