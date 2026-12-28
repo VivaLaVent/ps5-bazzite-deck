@@ -153,3 +153,4 @@
 60-display/ps5-hdmi-rules.patch                         # modes, timings, VRR ranges and sound channels are decided by the chip table, no change in what is offered or sent (WP-HDMI-CORE stage 4)
 60-display/ps5-hdmi-settings.patch                      # hdmi.vrr, hdmi.frl_4k120 and hdmi.hdcp for both chips; verde_vrr, verde_frl, verde_hdcp and flava3_hdcp work one release longer (WP-HDMI-CORE stage 4)
 60-display/amdgpu-vrr-same-refresh.patch                # 4K60 with VRR no longer goes black after 1080p60: a new mode at the same refresh rate gets its own frame limits (WP-D1V)
+60-display/ps5-hdmi-wait.patch                          # FLAVA3: a setup reads the clock ratio the display is in and waits only as long as that calls for, up to 0.4 s less black; hdmi.short_setup=0 off (WP-HDMI-WAIT)
