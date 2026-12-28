@@ -1,0 +1,600 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:12:34 +0000
+Subject: [PATCH] PS5: HDMI: one name for each setting
+
+VRR, FRL and HDCP had a setting for each chip, so one had to know the chip
+to switch them. They are hdmi.vrr, hdmi.frl_4k120 and hdmi.hdcp on both
+now. verde_vrr, verde_frl, verde_hdcp and flava3_hdcp still work on their
+own chip and say what they are called now; they are to go a release later.
+
+The defaults stay. That of hdmi.vrr is the chip's: on with FLAVA3, off with
+VERDE, where TVs lost the picture. hdmi.vrr=1 tries it there.
+
+hdmi.vrr=0 and hdmi.frl_4k120=0 count on VERDE as well now.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+index 2d798efbf..a5ef4b9ad 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+@@ -391,7 +391,7 @@ static void dm_ps5_hotplug_handler(void *data, enum drm_connector_status status)
+ }
+ 
+ /*
+- * VERDE VRR failed for this display (hdmi.verde_vrr): the connector stops being VRR capable before
++ * VERDE VRR failed for this display (hdmi.vrr=1): the connector stops being VRR capable before
+  * the same mode is set up again, so the new stream is fixed refresh;
+  * amdgpu_dm_update_freesync_caps() keeps it so until the EDID changes.
+  */
+@@ -705,7 +705,7 @@ void amdgpu_dm_ps5_freesync_caps(struct amdgpu_dm_connector *amdgpu_dm_connector
+ 
+ 		/* the TV's own VRR range (the generic DP path can't see past the HDMI chip) */
+ 		freesync_capable = !ps5_hdmi_vrr_range(&lo, &hi, &src);
+-		/* VERDE (hdmi.verde_vrr): only a sink with HDMI VRR, and not one VRR failed with; FLAVA3 has no block */
++		/* VERDE: only a sink with HDMI VRR, and not one VRR failed with */
+ 		block = ps5_hdmi_vrr_block();
+ 		if (block) {
+ 			freesync_capable = false;
+@@ -738,14 +738,12 @@ void amdgpu_dm_ps5_freesync_caps(struct amdgpu_dm_connector *amdgpu_dm_connector
+ 	} else {
+ 		static bool ps5_vrr_off_logged;
+ 
+-		/* No VRR on FLAVA3 with hdmi.vrr=0, nor on VERDE without hdmi.verde_vrr. */
+ 		amdgpu_dm_connector->min_vfreq = 0;
+ 		amdgpu_dm_connector->max_vfreq = 0;
+ 		amdgpu_dm_connector->as_type = ADAPTIVE_SYNC_TYPE_NONE;
+ 		if (!ps5_vrr_off_logged) {
+ 			ps5_vrr_off_logged = true;
+-			drm_info(connector->dev, "PS5 VRR: not offered (%s=0)\n",
+-				 ps5_hdmi_get_caps().vrr_setting ?: "unknown HDMI chip");
++			drm_info(connector->dev, "PS5 VRR: not offered, hdmi.vrr=1 switches it on\n");
+ 		}
+ 	}
+ 	*capable = freesync_capable;
+@@ -790,7 +788,7 @@ void amdgpu_dm_ps5_build_timing_sdp(struct dc_stream_state *new_stream)
+ 		p->sb[2 * i + 1] = f[i] & 0xff;
+ 	}
+ 	p->sb[10] = 0x01;
+-	/* VERDE with hdmi.verde_vrr: Sony's 1440p fields, as the official dm_ps5_set_vrr_sdp() */
++	/* VERDE with VRR: Sony's 1440p fields, as the official dm_ps5_set_vrr_sdp() */
+ 	if (ps5_hdmi_get_caps().vrr_ignores_msa &&
+ 	    t->h_addressable == 2560 && t->v_addressable == 1440) {
+ 		if (t->pix_clk_100hz >= 2414000 && t->pix_clk_100hz <= 2418000) {
+@@ -810,7 +808,7 @@ void amdgpu_dm_ps5_select_vrr_packet(const struct dm_crtc_state *new_crtc_state,
+ 				     struct dc_info_packet *vrr_infopacket)
+ {
+ 	vrr_infopacket->valid = false;
+-	/* VERDE with hdmi.verde_vrr keeps the timing packet whenever VRR is supported, as official */
++	/* VERDE with VRR keeps the timing packet whenever VRR is supported, as official */
+ 	if (!amdgpu_dm_crtc_vrr_active(new_crtc_state) &&
+ 	    !(ps5_hdmi_get_caps().vrr_ignores_msa && new_crtc_state->vrr_supported))
+ 		new_stream->adaptive_sync_infopacket.valid = false;
+diff --git a/drivers/ps5/hdmi-caps.c b/drivers/ps5/hdmi-caps.c
+index 2aa3a54cb..b57799fc3 100644
+--- a/drivers/ps5/hdmi-caps.c
++++ b/drivers/ps5/hdmi-caps.c
+@@ -27,19 +27,19 @@ static const struct ps5_hdmi_caps hdmi_chips[] = {
+ 		.frl = true,
+ 		.frl_420 = true,
+ 		.vrr = true,
++		.vrr_default = true,
+ 		.vrr_follow = true,
+ 		.vrr_min_hz = 48,		/* the PS5 system's; lower, OLEDs flicker visibly */
+ 		.hdr = true,
+ 		.stream_channels = true,
+ 		.max_bpc = 8,
+ 		.dp_audio_n = 0x80000,		/* choppy with the default, Maud is too coarse */
+-		.vrr_setting = "hdmi.vrr",
+ 	},
+ 	[HDMI_IC_TYPE_VERDE] = {
+ 		.stream_1440p = true,
+ 		.preset_1440p_khz = HDMI_TMDS_MAX_KHZ,
+ 		.frl = true,
+-		.vrr = true,
++		.vrr = true,			/* off by default: TVs lost the picture */
+ 		.vrr_strict = true,
+ 		.vrr_ignores_msa = true,	/* DPCD 0x0007 says so; FLAVA3 loses its input */
+ 		.hdr = true,
+@@ -47,7 +47,6 @@ static const struct ps5_hdmi_caps hdmi_chips[] = {
+ 		.hdr_any_mode = true,
+ 		.no_6bpc = true,
+ 		.max_bpc = 8,
+-		.vrr_setting = "hdmi.verde_vrr",
+ 	},
+ };
+ 
+@@ -59,7 +58,7 @@ struct ps5_hdmi_caps hdmi_caps(u8 ic_type, const struct hdmi_settings *on)
+ 	caps.frl &= on->frl;
+ 	caps.frl_420 &= on->frl_420;
+ 	caps.stream_1440p &= on->stream_1440p;
+-	caps.vrr &= on->vrr;
++	caps.vrr &= on->vrr < 0 ? caps.vrr_default : on->vrr > 0;
+ 	caps.vrr_follow &= caps.vrr;
+ 	caps.vrr_strict &= caps.vrr;
+ 	caps.vrr_ignores_msa &= caps.vrr;
+diff --git a/drivers/ps5/hdmi-caps.h b/drivers/ps5/hdmi-caps.h
+index 4997ff5a9..6f5aa0879 100644
+--- a/drivers/ps5/hdmi-caps.h
++++ b/drivers/ps5/hdmi-caps.h
+@@ -9,7 +9,7 @@
+  * @frl: 2160p100/120 over FRL
+  * @frl_420: ... as 4:2:0 on displays with FRL rate 3
+  * @stream_1440p: the display's own 1440p timings
+- * @vrr: variable refresh
++ * @vrr: variable refresh, -1 for the chip's default
+  * @hdr: HDR InfoFrames
+  * @hdr_any_mode: HDR10 in modes other than 1080p60 and 2160p60
+  */
+@@ -17,7 +17,7 @@ struct hdmi_settings {
+ 	bool frl;
+ 	bool frl_420;
+ 	bool stream_1440p;
+-	bool vrr;
++	int vrr;
+ 	bool hdr;
+ 	bool hdr_any_mode;
+ };
+diff --git a/drivers/ps5/hdmi-caps_test.c b/drivers/ps5/hdmi-caps_test.c
+index f6bec59e1..a18acccd7 100644
+--- a/drivers/ps5/hdmi-caps_test.c
++++ b/drivers/ps5/hdmi-caps_test.c
+@@ -4,11 +4,12 @@
+ #include <kunit/test.h>
+ 
+ static const struct hdmi_settings hdmi_caps_all = {
+-	.frl = true, .vrr = true, .hdr = true, .hdr_any_mode = true,
++	.frl = true, .vrr = 1, .hdr = true, .hdr_any_mode = true,
+ };
+ 
+ static void hdmi_caps_test_flava3(struct kunit *test)
+ {
++	struct hdmi_settings on = hdmi_caps_all;
+ 	const struct hdmi_settings none = { };
+ 	struct ps5_hdmi_caps caps = hdmi_caps(HDMI_IC_TYPE_FLAVA3, &hdmi_caps_all);
+ 
+@@ -17,6 +18,9 @@ static void hdmi_caps_test_flava3(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, caps.max_bpc, 8);
+ 	KUNIT_EXPECT_EQ(test, caps.dp_audio_n, 0x80000);
+ 
++	on.vrr = -1;
++	KUNIT_EXPECT_TRUE(test, hdmi_caps(HDMI_IC_TYPE_FLAVA3, &on).vrr);
++
+ 	caps = hdmi_caps(HDMI_IC_TYPE_FLAVA3, &none);
+ 	KUNIT_EXPECT_FALSE(test, caps.frl || caps.vrr || caps.hdr);
+ 	KUNIT_EXPECT_EQ(test, caps.dp_audio_n, 0x80000);
+@@ -32,7 +36,7 @@ static void hdmi_caps_test_verde(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, caps.max_bpc, 8);
+ 	KUNIT_EXPECT_EQ(test, caps.dp_audio_n, 0);
+ 
+-	on.vrr = false;
++	on.vrr = -1;
+ 	on.hdr_any_mode = false;
+ 	caps = hdmi_caps(HDMI_IC_TYPE_VERDE, &on);
+ 	KUNIT_EXPECT_FALSE(test, caps.vrr || caps.vrr_ignores_msa || caps.hdr_any_mode);
+diff --git a/drivers/ps5/hdmi-modes_test.c b/drivers/ps5/hdmi-modes_test.c
+index b9d1e81cc..501f46a13 100644
+--- a/drivers/ps5/hdmi-modes_test.c
++++ b/drivers/ps5/hdmi-modes_test.c
+@@ -10,7 +10,7 @@
+ static struct ps5_hdmi_caps modes_test_caps(u8 ic_type)
+ {
+ 	const struct hdmi_settings on = {
+-		.frl = true, .frl_420 = true, .stream_1440p = true, .vrr = true,
++		.frl = true, .frl_420 = true, .stream_1440p = true, .vrr = 1,
+ 		.hdr = true, .hdr_any_mode = true,
+ 	};
+ 
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index f730e43a9..3f5c608ac 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -323,64 +323,91 @@ static int hdmi_reg_read(u16 reg, u8 *val)
+ 	return ret;
+ }
+ 
+-/*
+- * From the official driver (Slip, ps5-linux-patches c8fe83a): the PS5 OS sends the HDCP mode (5/1)
+- * on VERDE at HDMI init and resume; nothing sent it here, so VERDE kept whatever the PS5 OS had
+- * set. Values 0 to 3 as the official hdcp_mode; -1 (the default) sends nothing. A test switch for
+- * VERDE black screens and mode-set loops. *
+- */
+-static int verde_hdcp = 3;
+-module_param(verde_hdcp, int, 0644);
+-MODULE_PARM_DESC(verde_hdcp, "VERDE: HDCP mode sent at the next HDMI init or resume, 0 to 3 as the official hdcp_mode (default 3: off, HDCP 2.2 bit set; -1: none)");
+-
+-static void verde_send_hdcp_mode(void)
++/* A switch that can also be -1, the chip's default */
++static int hdmi_switch_parse(const char *val, int *to)
+ {
+-	struct hdmi_prog p;
+-	int mode = READ_ONCE(verde_hdcp);
++	bool on = true;
+ 	int ret;
+ 
+-	if (hdmi_ic_type != HDMI_IC_TYPE_VERDE || mode < 0 || mode > 3)
+-		return;
+-	hdmi_prog_init(&p, 0);
+-	hdmi_prog_hdcp_mode(&p, mode);
+-	ret = hdmi_send(&p);
+-	pr_info("verde: HDCP mode %d sent: %d\n", mode, ret);
++	if (val && sysfs_streq(val, "-1")) {
++		*to = -1;
++		return 0;
++	}
++	ret = val ? kstrtobool(val, &on) : 0;
++	if (!ret)
++		*to = on;
++	return ret;
++}
++
++static int hdmi_switch_set(const char *val, const struct kernel_param *kp)
++{
++	int on, ret = hdmi_switch_parse(val, &on);
++
++	if (!ret)
++		WRITE_ONCE(*(int *)kp->arg, on);
++	return ret;
+ }
+ 
++static const struct kernel_param_ops hdmi_switch_ops = {
++	.flags = KERNEL_PARAM_OPS_FL_NOARG,
++	.set = hdmi_switch_set,
++	.get = param_get_int,
++};
++
+ /*
++ * The HDCP mode (5/1), as the PS5 OS sends it: on VERDE at HDMI init and resume (Slip,
++ * ps5-linux-patches c8fe83a), on FLAVA3 before each output start. 0 to 3 as the official hdcp_mode,
++ * -1 sends nothing.
++ *
+  * FLAVA3 starts HDCP with the output unless 5/1 turned it off. Where the display fails it, the chip
+  * mutes the picture about 3 s after the start and announces event 0x04: on such a display every
+  * mode change after boot ended in a black screen (#97). As rmux's base driver does: HDCP off before
+  * each start, and if it fails all the same, stopped and the output unmuted (flava3_hdcp_failed()).
+- * -1 sends nothing and recovers nothing.
++ * With -1 nothing is recovered either.
+  *
+  * On the original PS5 with old system software the picture stays black with
+  * mode 3 and comes up with 2 (#189: 4.03 and 4.50, SMU firmware 0x00335900 on
+  * 4.50). Newer system software has 0x00335a00. -2 picks the mode by that.
+  */
+-#define FLAVA3_HDCP_AUTO	(-2)
++#define HDCP_AUTO		(-2)
+ #define SMU_FLAVA3_HDCP_ON	0x00335900	/* the newest known to need mode 2 */
+ 
+-static int flava3_hdcp = FLAVA3_HDCP_AUTO;
+-module_param(flava3_hdcp, int, 0644);
+-MODULE_PARM_DESC(flava3_hdcp, "FLAVA3: HDCP mode sent before each HDMI output start, 0 to 3 as the official hdcp_mode (default -2: 2 on old system software, else 3, off with the HDCP 2.2 bit set; -1: none, and no unmute after an HDCP failure)");
++static int hdcp = HDCP_AUTO;
++module_param(hdcp, int, 0644);
++MODULE_PARM_DESC(hdcp, "HDCP mode sent to the HDMI chip, 0 to 3 as the official hdcp_mode (default -2: 2 on FLAVA3 with old system software, else 3, off with the HDCP 2.2 bit set; -1: none, and no unmute after an HDCP failure)");
+ 
+-static int flava3_hdcp_mode(void)
++static int hdmi_hdcp_mode(void)
+ {
+-	int mode = READ_ONCE(flava3_hdcp);
++	int mode = READ_ONCE(hdcp);
+ 	u32 smu;
+ 
+-	if (mode != FLAVA3_HDCP_AUTO)
++	if (mode != HDCP_AUTO)
+ 		return mode;
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3)
++		return 3;
+ 	smu = READ_ONCE(ps5_identity()->smu_version);
+ 	return smu && smu <= SMU_FLAVA3_HDCP_ON ? 2 : 3;
+ }
+ 
++static void verde_send_hdcp_mode(void)
++{
++	struct hdmi_prog p;
++	int mode = hdmi_hdcp_mode();
++	int ret;
++
++	if (hdmi_ic_type != HDMI_IC_TYPE_VERDE || mode < 0 || mode > 3)
++		return;
++	hdmi_prog_init(&p, 0);
++	hdmi_prog_hdcp_mode(&p, mode);
++	ret = hdmi_send(&p);
++	pr_info("verde: HDCP mode %d sent: %d\n", mode, ret);
++}
++
+ static void flava3_send_hdcp_mode(void)
+ {
+ 	u32 smu = READ_ONCE(ps5_identity()->smu_version);
+ 	static int logged_mode = -1;
+-	int mode = flava3_hdcp_mode();
++	int mode = hdmi_hdcp_mode();
+ 	static u32 logged_smu;
+ 	struct hdmi_prog p;
+ 	int ret;
+@@ -391,7 +418,7 @@ static void flava3_send_hdcp_mode(void)
+ 	 * This driver probes before MP1, which reads the SMU version. No output
+ 	 * starts before amdgpu's first mode set, where the version is known.
+ 	 */
+-	if (READ_ONCE(flava3_hdcp) == FLAVA3_HDCP_AUTO && !READ_ONCE(hdmi_dev) &&
++	if (READ_ONCE(hdcp) == HDCP_AUTO && !READ_ONCE(hdmi_dev) &&
+ 	    ps5_model() == PS5_MODEL_ORIGINAL && !smu)
+ 		return;
+ 	hdmi_prog_init(&p, 4);
+@@ -860,18 +887,17 @@ MODULE_PARM_DESC(verde_deep_colour, "VERDE: HDR as 12 bpc YCbCr 4:2:2 in every T
+  * 2160p60 never goes over FRL: when it did (v3.0 to v3.2), Game Mode at a TV's native 4K had no
+  * HDMI audio. It uses TMDS, where HDR goes out as 12-bit YCbCr 4:2:2.
+  */
+-static bool verde_frl = true;
+-module_param(verde_frl, bool, 0444);
+-MODULE_PARM_DESC(verde_frl, "VERDE: 2160p100/120 over HDMI 2.1 FRL (default on)");
+ 
+ /*
+- * 4K120 over FRL (Sony's 13.60 setup, mode id 211): VIC 118 gets mode index 0x0b, the chip trains
+- * the link after 5/3 02, event sequence 0x30 updates the InfoFrames once it's up. The DP link (HBR3
+- * x4) carries it as 4:2:2. FLAVA3 only, when the TV lists 4K120; hdmi.frl_4k120=0 never offers it.
++ * FLAVA3: 4K120 over FRL (Sony's 13.60 setup, mode id 211): VIC 118 gets mode index 0x0b, the
++ * chip trains the link after 5/3 02, event sequence 0x30 updates the InfoFrames once it's up. The
++ * DP link (HBR3 x4) carries it as 4:2:2.
++ *
++ * Both only when the TV lists the mode; hdmi.frl_4k120=0 never offers it.
+  */
+-static bool frl_4k120 = true;
+-module_param(frl_4k120, bool, 0644);
+-MODULE_PARM_DESC(frl_4k120, "Offer 3840x2160 at 120 Hz over HDMI 2.1 FRL on FLAVA3 consoles (default on; 0 never offers it)");
++static int frl_4k120 = 1;
++module_param_cb(frl_4k120, &hdmi_switch_ops, &frl_4k120, 0644);
++MODULE_PARM_DESC(frl_4k120, "Offer 3840x2160 at 100 and 120 Hz over HDMI 2.1 FRL (default on; 0 never offers it)");
+ 
+ /*
+  * Below Max_FRL_Rate 4 the 4:2:2 setup does not fit; 4:2:0 at 8 bpc fits in rate 3. Nobody has
+@@ -947,21 +973,19 @@ static bool hdmi_failed(enum ps5_hdmi_failure what)
+ }
+ 
+ /*
+- * VERDE VRR (the official hdmi.verde_vrr): for sinks with HDMI VRR in the HF-VSDB and an AMD VSDB
+- * FreeSync range the bridge follows the DP timing and the VRR packets are sent. It is set up with
+- * the video: ps5_hdmi_set_vrr_mode() records what amdgpu wants, the next video setup programs VRR
+- * on or off (a VRR switch re-runs the setup, as on FLAVA3). If a VRR setup fails the same mode is
+- * set up again at fixed refresh once, and VRR stays off for that display until its EDID changes.
+- * Off by default: nothing below runs and every bridge write is the one made without it.
++ * VRR on VERDE (the official hdmi.verde_vrr): for sinks with HDMI VRR in the HF-VSDB and an AMD
++ * VSDB FreeSync range the bridge follows the DP timing and the VRR packets are sent. It is set up
++ * with the video: ps5_hdmi_set_vrr_mode() records what amdgpu wants, the next video setup
++ * programs VRR on or off (a VRR switch re-runs the setup, as on FLAVA3). If a VRR setup fails the
++ * same mode is set up again at fixed refresh once, and VRR stays off for that display until its
++ * EDID changes. Without hdmi.vrr=1 nothing below runs and every bridge write is the one made
++ * without it.
+  */
+-static bool verde_vrr;
+-module_param(verde_vrr, bool, 0444);
+-MODULE_PARM_DESC(verde_vrr, "VERDE: HDMI VRR for sinks with HDMI VRR and a FreeSync range (test, default off)");
+ static bool sink_hf_vrr;			/* the sink's EDID has HDMI VRR (edid_hf_vrr()) */
+ static bool verde_freesync;
+ module_param(verde_freesync, bool, 0444);
+-MODULE_PARM_DESC(verde_freesync, "VERDE: with verde_vrr, VRR also for sinks with a FreeSync range but no HDMI VRR (test, default off)");
+-/* amdgpu's last ps5_hdmi_set_vrr_mode(), VERDE with verde_vrr */
++MODULE_PARM_DESC(verde_freesync, "VERDE: with vrr=1, VRR also for sinks with a FreeSync range but no HDMI VRR (test, default off)");
++/* amdgpu's last ps5_hdmi_set_vrr_mode(), VERDE with VRR */
+ static bool verde_vrr_want;
+ static bool verde_vrr_bad;			/* a VRR setup failed ... */
+ static u32 verde_vrr_bad_crc;			/* ... for the display with this EDID crc */
+@@ -1408,10 +1432,9 @@ static void setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+  * (amdgpu_dm_freesync.c) and MSA kept (link_dpms.c), switched over after the setup with the
+  * picture muted, plus a FreeSync SPD for the TV.
+  */
+-static bool vrr = true;
+-module_param(vrr, bool, 0444);
+-
+-MODULE_PARM_DESC(vrr, "VRR on FLAVA3 consoles: offer the TV's VRR range, switched with Steam's VRR setting (default on; 0 never offers it)");
++static int vrr = -1;
++module_param_cb(vrr, &hdmi_switch_ops, &vrr, 0444);
++MODULE_PARM_DESC(vrr, "VRR: offer the TV's VRR range, switched with Steam's VRR setting (default -1: on with FLAVA3, off with VERDE, where TVs lost the picture; 0 never, 1 always)");
+ 
+ /*
+  * At 4K120 the FRL link comes up seconds after the setup. A switch to VRR before that went wrong at
+@@ -1479,6 +1502,105 @@ static bool verde_1440p_high = true;
+ module_param(verde_1440p_high, bool, 0644);
+ MODULE_PARM_DESC(verde_1440p_high, "VERDE: the sink's own 1440p timings, e.g. 1440p144, within its TMDS clock (default on)");
+ 
++/*
++ * Settings that had a name for each chip. An old name still counts on its chip, over the new one,
++ * so that a command line does what it did. It is to go one release later.
++ */
++struct hdmi_old_setting {
++	const char *name;
++	const char *now;
++	int *to;
++	u8 ic_type;
++	bool given;
++	int value;
++};
++
++static struct hdmi_old_setting old_verde_vrr = {
++	.name = "verde_vrr", .now = "vrr", .to = &vrr, .ic_type = HDMI_IC_TYPE_VERDE,
++};
++
++static struct hdmi_old_setting old_verde_frl = {
++	.name = "verde_frl", .now = "frl_4k120", .to = &frl_4k120, .ic_type = HDMI_IC_TYPE_VERDE,
++};
++
++static struct hdmi_old_setting old_verde_hdcp = {
++	.name = "verde_hdcp", .now = "hdcp", .to = &hdcp, .ic_type = HDMI_IC_TYPE_VERDE,
++};
++
++static struct hdmi_old_setting old_flava3_hdcp = {
++	.name = "flava3_hdcp", .now = "hdcp", .to = &hdcp, .ic_type = HDMI_IC_TYPE_FLAVA3,
++};
++
++static void hdmi_old_setting_use(const struct hdmi_old_setting *old)
++{
++	if (!old->given || old->ic_type != hdmi_ic_type)
++		return;
++	WRITE_ONCE(*old->to, old->value);
++	pr_warn("hdmi.%s is now hdmi.%s; the old name still works, but is to go\n",
++		old->name, old->now);
++}
++
++/* On the command line before the chip is known, then from ps5_hdmi_get_configuration(). */
++static void hdmi_old_settings_use(void)
++{
++	hdmi_old_setting_use(&old_verde_vrr);
++	hdmi_old_setting_use(&old_verde_frl);
++	hdmi_old_setting_use(&old_verde_hdcp);
++	hdmi_old_setting_use(&old_flava3_hdcp);
++}
++
++static int hdmi_old_switch_set(const char *val, const struct kernel_param *kp)
++{
++	struct hdmi_old_setting *old = kp->arg;
++	int ret = hdmi_switch_parse(val, &old->value);
++
++	if (ret)
++		return ret;
++	old->given = true;
++	hdmi_old_setting_use(old);
++	return 0;
++}
++
++static int hdmi_old_int_set(const char *val, const struct kernel_param *kp)
++{
++	struct hdmi_old_setting *old = kp->arg;
++	int ret = kstrtoint(val, 0, &old->value);
++
++	if (ret)
++		return ret;
++	old->given = true;
++	hdmi_old_setting_use(old);
++	return 0;
++}
++
++/* what counts, whichever name it was set by */
++static int hdmi_old_get(char *buf, const struct kernel_param *kp)
++{
++	const struct hdmi_old_setting *old = kp->arg;
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(*old->to));
++}
++
++static const struct kernel_param_ops hdmi_old_switch_ops = {
++	.flags = KERNEL_PARAM_OPS_FL_NOARG,
++	.set = hdmi_old_switch_set,
++	.get = hdmi_old_get,
++};
++
++static const struct kernel_param_ops hdmi_old_int_ops = {
++	.set = hdmi_old_int_set,
++	.get = hdmi_old_get,
++};
++
++module_param_cb(verde_vrr, &hdmi_old_switch_ops, &old_verde_vrr, 0444);
++MODULE_PARM_DESC(verde_vrr, "Old name of vrr on VERDE");
++module_param_cb(verde_frl, &hdmi_old_switch_ops, &old_verde_frl, 0444);
++MODULE_PARM_DESC(verde_frl, "Old name of frl_4k120 on VERDE");
++module_param_cb(verde_hdcp, &hdmi_old_int_ops, &old_verde_hdcp, 0644);
++MODULE_PARM_DESC(verde_hdcp, "Old name of hdcp on VERDE");
++module_param_cb(flava3_hdcp, &hdmi_old_int_ops, &old_flava3_hdcp, 0644);
++MODULE_PARM_DESC(flava3_hdcp, "Old name of hdcp on FLAVA3");
++
+ /**
+  * ps5_hdmi_get_caps() - what the console's HDMI chip can do
+  *
+@@ -1487,11 +1609,10 @@ MODULE_PARM_DESC(verde_1440p_high, "VERDE: the sink's own 1440p timings, e.g. 14
+  */
+ struct ps5_hdmi_caps ps5_hdmi_get_caps(void)
+ {
+-	const bool verde = hdmi_ic_type == HDMI_IC_TYPE_VERDE;
+ 	const struct hdmi_settings on = {
+-		.frl = verde ? verde_frl : READ_ONCE(frl_4k120),
+-		.vrr = verde ? verde_vrr : vrr,
+-		.hdr = !verde || READ_ONCE(verde_infoframes),
++		.frl = READ_ONCE(frl_4k120),
++		.vrr = READ_ONCE(vrr),
++		.hdr = hdmi_ic_type != HDMI_IC_TYPE_VERDE || READ_ONCE(verde_infoframes),
+ 		.hdr_any_mode = verde_deep_colour,
+ 		.frl_420 = frl_yuv420,
+ 		.stream_1440p = READ_ONCE(verde_1440p_high),
+@@ -2291,7 +2412,7 @@ static int verde_frl_output_sequence(bool vrr)
+ /*
+  * Sequence 0x8a: InfoFrames and packet enables, then unmute. No HDR or ALLM here: the HDR InfoFrame
+  * arrives after the video setup (ps5_hdmi_set_hdr_config()) and is written again once the link is
+- * up (verde_frl_resend_infoframes()); ALLM is not offered on VERDE. VRR (verde_vrr) is in the
++ * up (verde_frl_resend_infoframes()); ALLM is not offered on VERDE. VRR is in the
+  * sequence.
+  */
+ static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 range, bool vrr)
+@@ -2409,7 +2530,7 @@ static int verde_frl_setup(const struct drm_display_mode *mode, unsigned int bpc
+ /*
+  * VRR for this setup: amdgpu asked for it (ps5_hdmi_set_vrr_mode()) and the mode and display can
+  * have it. A request that cannot be met is a VRR failure (the official source_vrr && !vrr): the
+- * display goes to fixed refresh, set up now, and amdgpu stops offering VRR. Without hdmi.verde_vrr
++ * display goes to fixed refresh, set up now, and amdgpu stops offering VRR. Without hdmi.vrr=1
+  * nothing is asked and this is false without side effects.
+  */
+ static bool verde_vrr_start(const struct drm_display_mode *mode, u32 crc)
+@@ -2437,7 +2558,7 @@ static int verde_tmds_setup(const struct drm_display_mode *mode, unsigned int bp
+ 
+ /*
+  * 4:2:2 only with verde_infoframes: the AVI then says what amdgpu sends. With it off the bridge
+- * gets the RGB setup it always got, whatever the stream is. The FRL setup (verde_frl) is a
++ * gets the RGB setup it always got, whatever the stream is. The FRL setup is a
+  * different one. A failed VRR setup is made again once at fixed refresh (the official retry), the
+  * bridge starting from initVerde() as for any setup.
+  */
+@@ -2692,7 +2813,7 @@ static void ps5_hdmi_set_audio_mute(int mute)
+ /* Longer than the 3.2 s an HDCP failure takes to show after an output start (rmux's base driver: 5 s). */
+ #define HDCP_ABORT_MS	5000
+ 
+-/* FLAVA3 event 0x04 shortly after an output start: see flava3_hdcp. */
++/* FLAVA3 event 0x04 shortly after an output start: see hdcp. */
+ static void flava3_hdcp_failed(void)
+ {
+ 	ktime_t started = READ_ONCE(flava3_started);
+@@ -2700,7 +2821,7 @@ static void flava3_hdcp_failed(void)
+ 	int ret, video = 0, audio;
+ 	bool follow;
+ 
+-	if (flava3_hdcp_mode() < 0 || !started || ms >= HDCP_ABORT_MS)
++	if (hdmi_hdcp_mode() < 0 || !started || ms >= HDCP_ABORT_MS)
+ 		return;
+ 	ret = stopHdcpHw();
+ 	/*
+@@ -2754,6 +2875,7 @@ static int ps5_hdmi_get_configuration(void)
+ 	dp_ch_swap = msg->data[0x7];
+ 
+ 	pr_info("HDMI IC Type [%s]\n", hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 ? "FLAVA3" : "VERDE");
++	hdmi_old_settings_use();
+ 	pr_info("TMDS Polarity [%s]\n", tmds_polarity ? "Reverse" : "Normal");
+ 	pr_info("TMDS Ch Swap [%s]\n", tmds_ch_swap ? "Swap" : "Normal");
+ 	pr_info("DP Polarity [0x%x]\n", dp_polarity);
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index d6dac3cbc..2ab67b2d6 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -50,6 +50,7 @@ enum ps5_hdmi_format {
+  * @frl: 2160p100/120 over FRL
+  * @frl_420: ... as 4:2:0 on displays with FRL rate 3
+  * @vrr: variable refresh
++ * @vrr_default: ... without hdmi.vrr
+  * @vrr_follow: VRR is switched on after the setup, in steps
+  * @vrr_strict: VRR by the official driver's rules: a display with HDMI VRR and a FreeSync
+  *	range, and only the modes it lists
+@@ -64,7 +65,6 @@ enum ps5_hdmi_format {
+  *	limit of each mode
+  * @stream_channels: the sound is set up for the channels that play, else for two
+  * @dp_audio_n: Naud on the DP link, 0 for the default
+- * @vrr_setting: the parameter that switches VRR
+  */
+ struct ps5_hdmi_caps {
+ 	bool manual_timing;
+@@ -74,6 +74,7 @@ struct ps5_hdmi_caps {
+ 	bool frl;
+ 	bool frl_420;
+ 	bool vrr;
++	bool vrr_default;
+ 	bool vrr_follow;
+ 	bool vrr_strict;
+ 	int vrr_min_hz;
+@@ -85,7 +86,6 @@ struct ps5_hdmi_caps {
+ 	unsigned int max_bpc;
+ 	bool stream_channels;
+ 	u32 dp_audio_n;
+-	const char *vrr_setting;
+ };
+ 
+ struct ps5_hdmi_caps ps5_hdmi_get_caps(void);
