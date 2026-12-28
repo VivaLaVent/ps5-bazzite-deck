@@ -1,12 +1,13 @@
 #!/bin/bash
 # PS5 kernel RPM: Linux KERNEL_TAG + kernel/patches/series + kernel/config/ps5.config over rmux's config, and the IW620
-# Wi-Fi driver (patches/mwifiex), compiled and packaged in kernel/builder's container.
+# Wi-Fi driver (patches/mwifiex), compiled and packaged in kernel/builder's container, with Docker or Podman.
 # Usage: bash kernel/build.sh   -> $REPO/linux-bin/linux-ps5-<version>-<release>.x86_64.rpm
 #   REPO        work directory, must not exist yet (default ~/ps5-build-7.3)
 #   CCACHE_DIR  compiler cache kept between builds (default ~/.cache/ps5-kernel-ccache)
 #   PATCHES     a patches/ directory to build instead of this one (its series and mwifiex/)
 #   LOCALVERSION, RELEASE   the kernel's version suffix and the RPM release (default -viva, 1)
 #   LINUX_URL, MWIFIEX_URL, NXP_MWIFIEX_URL  where the sources are cloned from
+#   CONTAINER_ENGINE  docker or podman (default docker if its daemon answers, else podman)
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,8 +19,13 @@ KERNEL_TAG=v7.3.9
 MWIFIEX_COMMIT=1ce8d66
 NXP_MWIFIEX_TAG=lf-6.18.2_1.0.0
 
+if [ -z "${CONTAINER_ENGINE:-}" ]; then
+    CONTAINER_ENGINE=docker
+    ! docker info >/dev/null 2>&1 && command -v podman >/dev/null && CONTAINER_ENGINE=podman
+fi
+
 [ -d "$REPO" ] && { echo "$REPO already exists. Remove it (rm -rf $REPO) or set REPO."; exit 1; }
-for t in git docker curl python3 sha256sum; do command -v $t >/dev/null || { echo "missing tool: $t"; exit 1; }; done
+for t in git "$CONTAINER_ENGINE" curl python3 sha256sum; do command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }; done
 mkdir -p "$REPO" "$CCACHE_DIR"
 REPO=$(cd "$REPO" && pwd)
 
@@ -58,8 +64,12 @@ grep -v '^#' "$PATCHES/mwifiex/series" | while read -r p; do
 done
 
 echo "==> 4. compile and package (kernel/builder)"
-docker build -q -t ps5-kernel-builder "$SRC/builder" >/dev/null
-docker run --rm --user "$(id -u):$(id -g)" -e RELEASE="${RELEASE:-1}" \
+"$CONTAINER_ENGINE" build -q -t ps5-kernel-builder "$SRC/builder" >/dev/null
+# Rootless Podman maps --user to a subordinate ID that cannot write the mounted folders; keep-id maps it to the caller.
+# Asked of the binary, as "docker" can be Podman's stand-in.
+userns=()
+[[ $("$CONTAINER_ENGINE" --version) == podman* && $(id -u) != 0 ]] && userns=(--userns keep-id)
+"$CONTAINER_ENGINE" run --rm "${userns[@]}" --user "$(id -u):$(id -g)" -e RELEASE="${RELEASE:-1}" \
     -v "$REPO":/work -v "$SRC":/kernel:ro -v "$CCACHE_DIR":/ccache ps5-kernel-builder bash /kernel/builder/build.sh
 grep -E '^CONFIG_LSM=|^CONFIG_DEBUG_INFO_BTF=|^CONFIG_MT7921E=|^CONFIG_MODULE_ALLOW_BTF_MISMATCH=|^CONFIG_NF_CONNTRACK_NETBIOS_NS=|^CONFIG_RTC_HCTOSYS=|^CONFIG_EROFS_FS=|^CONFIG_ACPI_EC=' "$REPO/linux/.config"
 ls -l "$REPO"/linux-bin/linux-ps5-*.rpm
