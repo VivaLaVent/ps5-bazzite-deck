@@ -146,3 +146,4 @@
 60-display/ps5-usbc-quiet-poll.patch                    # USB-C: the port controller is asked only when there is something to log, not every second (WP-GPU-INT)
 60-display/ps5-hdmi-bridge.patch                        # the HDMI chip is a DRM bridge behind amdgpu's encoder, no change in what is sent to it (WP-HDMI-CORE stage 3a)
 60-display/ps5-hdmi-state.patch                         # one state machine decides when the HDMI output is set up again, hdmi.state_machine=0 off (WP-HDMI-CORE stage 3b)
+60-display/ps5-hdmi-one-setup.patch                     # FLAVA3: a new display is set up once, by the compositor, then only its sound again; hdmi.one_setup=0 off
