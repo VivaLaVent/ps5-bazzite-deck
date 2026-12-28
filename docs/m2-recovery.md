@@ -26,4 +26,4 @@ At every start and after `ps5-m2-install`, the system copies the table (primary 
    It stops unless the drive has the same size and serial as when the copy was made, the table is missing or damaged, and nothing is mounted. It shows what it will write, saves what is there first, asks for `yes`, and writes only the table's own sectors, never below sector 65536.
 5. Put the drive back in the console and start with the loader. `sudo blkid /dev/nvme0n1p1` should say `LABEL="bazzite-bootc-m2"`.
 
-If step 3 finds no copy, the system there never saved one or its filesystem is damaged. Do not run `m2_init` or `ps5-m2-install`: both erase the partition. Ask for help with the drive's files first.
+If step 3 finds no copy, the system there never saved one or its filesystem is damaged. Do not run `m2_init` (it writes a new partition table) or `ps5-m2-install` (it erases the partition). Ask for help with the drive's files first.
