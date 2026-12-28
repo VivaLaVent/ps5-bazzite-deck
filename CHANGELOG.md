@@ -2,6 +2,14 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.23] – unreleased
+Pre-release on top of v3.5.22.
+- `60-display/ps5-hdmi-lifecycle.patch` (#311, Delta): the HDMI chip is stopped at power-off, restart and sleep in the order the PS5's own system uses, and set up again at wake with the same steps as at boot. The console's controller gets the PS5 system's own programs for an unplugged display and for power-on. Every unplug starts the limit on setting the output up again from 0: five replugs within two minutes left the display black. `hdmi.lifecycle=0` leaves the chip alone at power-off and sleep. Tested by him on an original PS5 (FLAVA3): 8 quick replugs, 4 sleeps, a warm reboot and a power-off. Not tried on a Slim, a Pro or with VERDE
+- `70-connectivity/ps5-mediatek-search.patch` (drukqsr, #265): on the MediaTek modules (Slim, Pro) a search for Bluetooth devices no longer drops a connected controller. The module hardly serves a connection while it searches, a search took 5.12 s and a DualSense gives up after 5 s. With something connected, the search now takes 3.84 s and the LE scan before it leaves half of the time to the connection. Found in his btmon recording. Not tried on a console
+- `60-display/ps5-hdmi-it-content.patch`: `hdmi.it_content=0` no longer tells the display that the picture is computer content and a game. For skazzy3's Vizio VO420E (2009), which shows everything blocky; whether it helps is not known. Writable, from the next mode change. The default is unchanged
+- `60-display/ps5-hdmi-standby.patch` refitted around #311, its code is unchanged
+- Checked here: all 135 patches apply on 7.3.9 (`d88db0afb`), and the changed files build with W=1 and no warnings
+
 ## [v3.5.22] – 2026-12-28
 Pre-release on top of v3.5.21.
 - `ps5-selinux-relabel` runs again after an older version was used. Images up to v3.4.6 have no SELinux, so what is written there has no label, and the labelling ran once per console. Going back to such a version for a look left files behind that services may not read: BlueZ got `Permission denied` on its own folder and lost pairings (drukqsr, #265, a Slim that went back to v2.16). It fits a login screen that kept coming back as well (Pipow-fmf, #265: SDDM may not read an unlabeled autologin file), not confirmed. Every start now looks for one unlabeled file in `/etc`, `/var/lib/NetworkManager` and `/var/lib/bluetooth` and labels everything again only if there is one

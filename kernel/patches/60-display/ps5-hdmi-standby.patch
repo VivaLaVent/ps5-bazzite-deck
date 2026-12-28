@@ -39,10 +39,10 @@ ten times in a row:
    535.841  4K120 link up (0x7019=43)
 
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 3c4dc2ca6..32d6a6859 100755
+index abc8209ac..1c9e26ff7 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
-@@ -782,6 +782,22 @@ static u32 frl_edid_crc;
+@@ -841,6 +841,22 @@ static u32 frl_edid_crc;
  static void (*frl_fallback_cb)(void);
  static atomic_t frl_check_seq = ATOMIC_INIT(0);
  
@@ -65,7 +65,7 @@ index 3c4dc2ca6..32d6a6859 100755
  void ps5_hdmi_set_frl_fallback(void (*cb)(void))
  {
  	WRITE_ONCE(frl_fallback_cb, cb);
-@@ -939,7 +955,7 @@ static void frl_check_fn(struct work_struct *work)
+@@ -983,7 +999,7 @@ static void frl_check_fn(struct work_struct *work)
  		}
  		msleep(250);
  	}
@@ -74,7 +74,7 @@ index 3c4dc2ca6..32d6a6859 100755
  		return;
  	WRITE_ONCE(frl_failed, true);
  	pr_warn("hdmi: 4K120 link didn't come up (0x7019=%02x): not offered for this display any more, falling back\n", v);
-@@ -977,7 +993,7 @@ static void verde_frl_check_fn(struct work_struct *work)
+@@ -1021,7 +1037,7 @@ static void verde_frl_check_fn(struct work_struct *work)
  		}
  		msleep(250);
  	}
@@ -83,7 +83,7 @@ index 3c4dc2ca6..32d6a6859 100755
  		return;
  	/* With VRR on the link is not FRL's failure yet: the same setup again at fixed refresh, once. */
  	if (READ_ONCE(verde_frl_vrr)) {
-@@ -3444,6 +3460,7 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+@@ -3555,6 +3571,7 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  			const struct drm_edid *edid, *old;
  			u16 length = get_unaligned_le16(msg->data + 2);
  
@@ -91,11 +91,11 @@ index 3c4dc2ca6..32d6a6859 100755
  			if (length < EDID_LENGTH || length > msg->length - sizeof(*msg) - 4) {
  				pr_info_ratelimited("ignored an EDID announcement of %u bytes, keeping the previous EDID\n",
  						    length);
-@@ -3528,6 +3545,7 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+@@ -3643,6 +3660,7 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  			}
  		} else if (msg->data[1] == 0x01) {
  			/* unplug: a replug of the same TV may re-arm again, as upstream */
 +			WRITE_ONCE(sink_gone, true);
  			verde_same_edids = 0;
- 			WRITE_ONCE(flava3_started, 0);
- 		} else if (msg->data[1] == 0x03 ||
+ 			if (!unplugged_at)
+ 				unplugged_at = ktime_get();

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 00:48:17 +0100
+Subject: [PATCH] hdmi: it_content=0 leaves out "computer content, game"
+
+Every mode is announced as IT content of the type game. IT content asks
+the display not to filter the picture. A Vizio VO420E (2009, no content
+types in its EDID) shows everything blocky, as if 540p were enlarged, at
+1080p60 and 720p, with every hdmi.rgb_range (skazzy3). The PS5's own
+system does the same to it with the RGB range on Full, not on Limited.
+
+hdmi.it_content=0 leaves out both the flag and the type, on FLAVA3 and
+VERDE. Writable, applied at the next mode change. The default is unchanged,
+because TVs choose their game mode by it.
+
+Whether this is what the Vizio reacts to is not known: not tried yet.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 0ed528f75..c4b5cbd1b 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -774,6 +774,11 @@ module_param(rgb_range, uint, 0644);
+ MODULE_PARM_DESC(rgb_range, "AVI RGB quantization range: 1 full (default), 2 limited, 0 default (TV decides)");
+ static bool avi_rgb;
+ 
++/* IT content asks the display to show the pixels unfiltered. */
++static bool it_content = true;
++module_param(it_content, bool, 0644);
++MODULE_PARM_DESC(it_content, "PS5: tell the display the picture is computer content, a game (default 1; 0 for TVs that show it blocky)");
++
+ /*
+  * VERDE InfoFrames: AVI (4:2:2, BT.2020, RGB range) and HDR (DRM) the way the PS5 OS writes them,
+  * read at each modeset; off by default, the bridge then gets the fixed AVI it always got. HDR is
+@@ -1292,7 +1297,7 @@ static void setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+ 		hdmi_prog_mask(&p, 0x7227, vic, 0xff);
+ 	}
+ 	/* Enable IT content */
+-	hdmi_prog_mask(&p, 0x7226, 1 << 7, 0x80);
++	hdmi_prog_mask(&p, 0x7226, it_content << 7, 0x80);
+ 	/* Q1:Q0 for RGB output, CTA-861 codes 0 default, 1 limited, 2 full (the parameter order differs). */
+ 	{
+ 		static const u8 q_code[] = { 0, 2, 1 };	/* rgb_range 0 default, 1 full, 2 limited */
+@@ -1301,7 +1306,7 @@ static void setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+ 			       q_code[rgb_range] << 2 : 0x00, 0x0c);
+ 	}
+ 	/* Set content type (game) */
+-	hdmi_prog_mask(&p, 0x7228, 3 << 4, 0x30);
++	hdmi_prog_mask(&p, 0x7228, it_content ? 3 << 4 : 0, 0x30);
+ 	hdmi_prog_write(&p, 0x7204, 0x40);
+ 	hdmi_prog_wait_clear(&p, 0x7204, 0x40);
+ 	hdmi_prog_delay(&p, 10);
+@@ -2094,10 +2099,10 @@ static void verde_avi(u8 avi[18], u8 vic, u8 format, bool bt2020, u8 range)
+ 	avi[1] = HDMI_AVI_INFOFRAME_SIZE;
+ 	avi[3] = format == PS5_HDMI_422 ? 0x20 : format == PS5_HDMI_444 ? 0x40 : 0x00;
+ 	avi[4] = bt2020 ? 0xe8 : 0x28;
+-	avi[5] = (bt2020 ? 0x60 : 0x00) | 0x80 |
++	avi[5] = (bt2020 ? 0x60 : 0x00) | (it_content ? 0x80 : 0x00) |
+ 		 (rgb ? (range == 1 ? 0x08 : range == 2 ? 0x04 : 0x00) : 0x00);
+ 	avi[6] = vic;
+-	avi[7] = (range == 1 ? 0x40 : 0x00) | 0x30;
++	avi[7] = (range == 1 ? 0x40 : 0x00) | (it_content ? 0x30 : 0x00);
+ 	for (i = 0; i < 3 + HDMI_AVI_INFOFRAME_SIZE; i++)
+ 		sum += avi[i];
+ 	avi[2] = -sum;
