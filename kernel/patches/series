@@ -149,3 +149,4 @@
 60-display/ps5-hdmi-cleanup.patch                       # one test for the HDMI connector, one table of what each chip can do, one callback when 4K120 or VRR fails; hdmi.state_machine=0 stays, in a file of its own (WP-HDMI-CORE stage 3c)
 60-display/ps5-dcn201-takeover.patch                    # the loader's pending display clock change is finished once, not before every change; triple buffer flags on DCN 2.0.1 only (WP-HDMI-CORE stage 3c)
 60-display/ps5-bpc-cap.patch                            # colour stays at 8 bpc by the chip table, no longer by a cap in every DRM driver; the PS5's timing and depth checks in one place each (WP-HDMI-CORE stage 4)
+60-display/ps5-hdmi-rules.patch                         # modes, timings, VRR ranges and sound channels are decided by the chip table, no change in what is offered or sent (WP-HDMI-CORE stage 4)

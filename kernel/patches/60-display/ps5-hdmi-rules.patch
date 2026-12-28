@@ -1,0 +1,1221 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:10:41 +0000
+Subject: [PATCH] PS5: HDMI: the chip table decides about modes, VRR ranges and
+ sound
+
+Which modes, timings, depths, VRR ranges and channels go out was decided by
+checks for one chip or the other all over hdmi.c. Each is a line in
+hdmi-caps.c now, and hdmi-modes.c meets it with what the display takes.
+That file talks to nobody, so KUnit covers it. hdmi.c still looks at the
+chip where the two need different programs.
+
+- the VRR range came out of two EDID parsers with a rule each; there is
+  one parser, and the chip says which rule holds.
+- amdgpu asks for VRR in a mode without knowing the chip.
+- the HDR block goes from the EDID of any chip without HDR, which is VERDE
+  with hdmi.verde_infoframes=0, as before.
+
+No change in what is offered or sent.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+index 8bbac4995..2d798efbf 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+@@ -961,14 +961,9 @@ void amdgpu_dm_ps5_check_underflow(struct amdgpu_display_manager *dm, bool enabl
+ void amdgpu_dm_ps5_limit_vrr(struct dm_crtc_state *dm_new_crtc_state,
+ 			     const struct amdgpu_dm_connector *aconnector)
+ {
+-	/*
+-	 * VERDE VRR (hdmi.verde_vrr): only the modes the bridge follows have it, as in the official
+-	 * freesync code; the others are fixed refresh. FLAVA3 and VERDE without verde_vrr are not
+-	 * touched.
+-	 */
++	/* VRR only in the modes the bridge follows; the others are fixed refresh. */
+ 	if (dm_new_crtc_state->vrr_supported && dm_ps5_has_vrr(aconnector) &&
+-	    ps5_hdmi_get_caps().vrr_ignores_msa &&
+-	    !ps5_hdmi_verde_vrr_allowed(&dm_new_crtc_state->base.mode)) {
++	    !ps5_hdmi_vrr_mode_valid(&dm_new_crtc_state->base.mode)) {
+ 		dm_new_crtc_state->vrr_supported = false;
+ 		memset(&dm_new_crtc_state->freesync_config, 0, sizeof(dm_new_crtc_state->freesync_config));
+ 		dm_new_crtc_state->freesync_config.state = VRR_STATE_UNSUPPORTED;
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index fdc844df2..c44bc2df4 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -9,7 +9,7 @@ ps5_gpufreq-y := gpufreq.o
+ obj-$(CONFIG_PS5_UMC) += ps5_umc.o
+ ps5_umc-y := umc.o
+ obj-$(CONFIG_PS5_HDMI) += ps5_hdmi.o
+-ps5_hdmi-y := hdmi.o hdmi-caps.o hdmi-prog.o hdmi-rearm.o hdmi-state.o
++ps5_hdmi-y := hdmi.o hdmi-caps.o hdmi-modes.o hdmi-prog.o hdmi-rearm.o hdmi-state.o
+ obj-$(CONFIG_PS5_USBC_DP) += ps5_usbc_dp.o
+ ps5_usbc_dp-y := usbc_dp.o
+ obj-$(CONFIG_PS5_SVM) += ps5_svm.o
+diff --git a/drivers/ps5/hdmi-caps.c b/drivers/ps5/hdmi-caps.c
+index 4f992ab69..2aa3a54cb 100644
+--- a/drivers/ps5/hdmi-caps.c
++++ b/drivers/ps5/hdmi-caps.c
+@@ -8,6 +8,7 @@
+ #include <linux/ps5/hdmi.h>
+ 
+ #include "hdmi-caps.h"
++#include "hdmi-modes.h"
+ 
+ /*
+  * RGB is held to 8 bpc: deeper comes out as posterized contours. That is not the
+@@ -16,19 +17,30 @@
+ static const struct ps5_hdmi_caps hdmi_chips[] = {
+ 	/* no configuration reply: nothing beyond a plain picture */
+ 	[0] = {
++		.preset_1440p_khz = HDMI_TMDS_MAX_KHZ,
+ 		.max_bpc = 8,
+ 	},
+ 	[HDMI_IC_TYPE_FLAVA3] = {
++		.manual_timing = true,
++		.fixed_syncs = true,
++		.preset_1440p_khz = 340000,	/* its setup is the 60 Hz one */
+ 		.frl = true,
++		.frl_420 = true,
+ 		.vrr = true,
++		.vrr_follow = true,
++		.vrr_min_hz = 48,		/* the PS5 system's; lower, OLEDs flicker visibly */
+ 		.hdr = true,
++		.stream_channels = true,
+ 		.max_bpc = 8,
+ 		.dp_audio_n = 0x80000,		/* choppy with the default, Maud is too coarse */
+ 		.vrr_setting = "hdmi.vrr",
+ 	},
+ 	[HDMI_IC_TYPE_VERDE] = {
++		.stream_1440p = true,
++		.preset_1440p_khz = HDMI_TMDS_MAX_KHZ,
+ 		.frl = true,
+ 		.vrr = true,
++		.vrr_strict = true,
+ 		.vrr_ignores_msa = true,	/* DPCD 0x0007 says so; FLAVA3 loses its input */
+ 		.hdr = true,
+ 		.frl_hdr_10bpc = true,
+@@ -45,7 +57,11 @@ struct ps5_hdmi_caps hdmi_caps(u8 ic_type, const struct hdmi_settings *on)
+ 	struct ps5_hdmi_caps caps = hdmi_chips[ic_type < ARRAY_SIZE(hdmi_chips) ? ic_type : 0];
+ 
+ 	caps.frl &= on->frl;
++	caps.frl_420 &= on->frl_420;
++	caps.stream_1440p &= on->stream_1440p;
+ 	caps.vrr &= on->vrr;
++	caps.vrr_follow &= caps.vrr;
++	caps.vrr_strict &= caps.vrr;
+ 	caps.vrr_ignores_msa &= caps.vrr;
+ 	caps.hdr &= on->hdr;
+ 	caps.hdr_any_mode &= on->hdr_any_mode;
+diff --git a/drivers/ps5/hdmi-caps.h b/drivers/ps5/hdmi-caps.h
+index 7b6ca1251..4997ff5a9 100644
+--- a/drivers/ps5/hdmi-caps.h
++++ b/drivers/ps5/hdmi-caps.h
+@@ -7,12 +7,16 @@
+ /**
+  * struct hdmi_settings - which of the chip's abilities the module parameters leave on
+  * @frl: 2160p100/120 over FRL
++ * @frl_420: ... as 4:2:0 on displays with FRL rate 3
++ * @stream_1440p: the display's own 1440p timings
+  * @vrr: variable refresh
+  * @hdr: HDR InfoFrames
+  * @hdr_any_mode: HDR10 in modes other than 1080p60 and 2160p60
+  */
+ struct hdmi_settings {
+ 	bool frl;
++	bool frl_420;
++	bool stream_1440p;
+ 	bool vrr;
+ 	bool hdr;
+ 	bool hdr_any_mode;
+diff --git a/drivers/ps5/hdmi-modes.c b/drivers/ps5/hdmi-modes.c
+new file mode 100644
+index 000000000..819c71dff
+--- /dev/null
++++ b/drivers/ps5/hdmi-modes.c
+@@ -0,0 +1,184 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Which modes and which VRR range go out to a display through the PS5's HDMI chip.
++ */
++
++#include <linux/bitops.h>
++#include <linux/minmax.h>
++#include <drm/drm_edid.h>
++
++#include "hdmi-modes.h"
++
++/* This chip's highest refresh rate, for a range without an upper end. */
++#define HDMI_VRR_MAX_HZ		120
++
++/*
++ * Number of EDID extension blocks. A display with more than one can report 1 in
++ * the base block and the real number in the HDMI Forum EDID Extension Override
++ * Data Block, bytes 4 to 6 of the first CTA block (HF-EEODB, HDMI 2.1 10.3.6).
++ */
++int edid_ext_blocks(const u8 *e, int len)
++{
++	const u8 *cta = e + EDID_LENGTH;
++
++	if (len < EDID_LENGTH)
++		return 0;
++	if (e[0x7e] && len >= 2 * EDID_LENGTH && cta[0] == 0x02 && cta[1] >= 3 &&
++	    cta[2] >= 7 && cta[4] >> 5 == 7 && (cta[4] & 0x1f) >= 2 &&
++	    cta[5] == 0x78 && cta[6])
++		return cta[6];
++	return e[0x7e];
++}
++
++/* The chip has a setup of its own for @mode, which sets the timing. */
++bool hdmi_mode_is_preset(const struct ps5_hdmi_caps *caps, const struct drm_display_mode *mode)
++{
++	u8 vic = drm_match_cea_mode(mode);
++
++	if (hdmi_mode_is_1440p(mode))
++		return mode->htotal == 2720 && mode->clock <= caps->preset_1440p_khz;
++	return vic == 16 || vic == 63 || vic == 64 || vic == 97 ||
++	       (caps->frl && (vic == 117 || vic == 118));
++}
++
++/* Exactly one hsync and one vsync polarity */
++static bool hdmi_sync_plain(const struct drm_display_mode *mode)
++{
++	return hweight32(mode->flags & (DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC)) == 1 &&
++	       hweight32(mode->flags & (DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC)) == 1;
++}
++
++/* Progressive TMDS timings up to 600 MHz, and 2160p100/120 over FRL. */
++bool hdmi_mode_ok(const struct ps5_hdmi_caps *caps, const struct hdmi_sink *sink,
++		  const struct drm_display_mode *mode)
++{
++	u8 vic = drm_match_cea_mode(mode);
++
++	if (vic == 117 || vic == 118)
++		return caps->frl && sink->frl && (vic == 118 || mode->clock == 1188000);
++	if (mode->flags & ~(DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC |
++			    DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC) ||
++	    mode->hdisplay < 640 || mode->hdisplay > 3840 ||
++	    mode->vdisplay < 480 || mode->vdisplay > 2160 ||
++	    mode->clock < 25000 || mode->clock > HDMI_TMDS_MAX_KHZ)
++		return false;
++	if (hdmi_mode_is_preset(caps, mode))
++		return true;
++
++	/* The display's own timing: no standard (CTA) format, scrambling the display takes */
++	if (vic || mode->hsync_end <= mode->hsync_start || mode->vsync_end <= mode->vsync_start ||
++	    (hdmi_mode_is_hi_rate(mode) && !sink->scdc))
++		return false;
++	if (hdmi_mode_is_1440p(mode)) {
++		if (caps->stream_1440p)
++			return hdmi_sync_plain(mode) && mode->clock <= sink->tmds_khz;
++		/* only above 340 MHz, as in rmux's tree; below, the chip's own (2720 total) */
++		if (!hdmi_mode_is_hi_rate(mode))
++			return false;
++	}
++	/* sync pulses the registers can hold */
++	return caps->manual_timing && mode->htotal - mode->hsync_start >= 2;
++}
++
++/* What an EDID says about VRR, 0 where it says nothing */
++struct edid_vrr {
++	int amd_min, amd_max;		/* AMD FreeSync VSDB */
++	bool amd_supported;
++	int hf_min, hf_max;		/* HDMI Forum VSDB or SCDB; no hf_max: open-ended */
++};
++
++static void edid_vrr_parse(const u8 *e, int len, struct edid_vrr *vrr)
++{
++	int ext, n = edid_ext_blocks(e, len), i;
++
++	*vrr = (struct edid_vrr){ };
++	for (ext = 1; ext <= n && (ext + 1) * EDID_LENGTH <= len; ext++) {
++		const u8 *b = &e[ext * EDID_LENGTH];
++		int d = b[2];
++
++		if (b[0] != 0x02 || d < 4 || d > 127)
++			continue;
++		for (i = 4; i < d; i += 1 + (b[i] & 0x1f)) {
++			int tag = b[i] >> 5, l = b[i] & 0x1f;
++			const u8 *p = &b[i + 1];
++
++			if ((tag != 3 && tag != 7) || l < 3 || i + 1 + l > d)
++				continue;
++			if (tag == 3 && p[0] == 0x1a && p[1] == 0x00 && p[2] == 0x00 && l >= 7) {
++				vrr->amd_supported = p[4] & 0x01;
++				vrr->amd_min = p[5];
++				vrr->amd_max = p[6];
++			} else if (((tag == 3 && p[0] == 0xd8 && p[1] == 0x5d && p[2] == 0xc4) ||
++				    (tag == 7 && p[0] == 0x79)) && l >= 10) {
++				vrr->hf_min = p[8] & 0x3f;
++				vrr->hf_max = ((p[8] & 0xc0) << 2) | p[9];
++			}
++		}
++	}
++}
++
++/* The display's VRR range as this chip offers it. False if there is none. */
++bool hdmi_vrr_range(const struct ps5_hdmi_caps *caps, const u8 *edid, int len,
++		    struct hdmi_vrr_range *range)
++{
++	struct edid_vrr vrr;
++	bool amd;
++
++	edid_vrr_parse(edid, len, &vrr);
++	amd = vrr.amd_min && vrr.amd_max > vrr.amd_min + 10;
++	range->hdmi_only = !amd;
++
++	if (caps->vrr_strict) {
++		/* the official driver's rule: the FreeSync range alone, if marked supported */
++		amd &= vrr.amd_supported;
++		vrr.hf_min = 0;
++	}
++	if (vrr.hf_min && !vrr.hf_max)
++		vrr.hf_max = vrr.amd_max > vrr.hf_min + 10 ? vrr.amd_max : HDMI_VRR_MAX_HZ;
++
++	if (vrr.hf_min && vrr.hf_max > vrr.hf_min + 10) {
++		range->min_hz = vrr.hf_min;
++		range->max_hz = vrr.hf_max;
++		range->src = "HDMI VRR range";
++	} else if (amd) {
++		range->min_hz = vrr.amd_min;
++		range->max_hz = vrr.amd_max;
++		range->src = "FreeSync range";
++	} else {
++		return false;
++	}
++	range->min_hz = max(range->min_hz, caps->vrr_min_hz);
++	return range->max_hz > range->min_hz + 10;
++}
++
++/*
++ * The chip can run @mode with VRR. With vrr_strict only the ones the official
++ * driver allows: the standard 1080p and 2160p modes and the two 1440p timings that
++ * amdgpu_dm_ps5_build_timing_sdp() has Sony's fields for.
++ */
++bool hdmi_vrr_mode_ok(const struct ps5_hdmi_caps *caps, const struct drm_display_mode *mode)
++{
++	u8 vic;
++
++	if (!caps->vrr_strict)
++		return caps->vrr;
++	if (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN |
++			   DRM_MODE_FLAG_3D_MASK) ||
++	    mode->vscan > 1)
++		return false;
++	vic = drm_match_cea_mode(mode);
++	if (vic == 16 || vic == 63 || vic == 97 || vic == 117 || vic == 118)
++		return true;
++	if (mode->hdisplay != 2560 || mode->hsync_start != 2608 ||
++	    mode->hsync_end != 2640 || mode->htotal != 2720 ||
++	    mode->vdisplay != 1440 || mode->vsync_start != 1443 ||
++	    mode->vsync_end != 1448 ||
++	    mode->flags != (DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC))
++		return false;
++	return (mode->vtotal == 1481 && (mode->clock == 241500 || mode->clock == 241700)) ||
++	       (mode->vtotal == 1525 && (mode->clock == 497500 || mode->clock == 497750));
++}
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "hdmi-modes_test.c"
++#endif
+diff --git a/drivers/ps5/hdmi-modes.h b/drivers/ps5/hdmi-modes.h
+new file mode 100644
+index 000000000..6a96a62ff
+--- /dev/null
++++ b/drivers/ps5/hdmi-modes.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * What goes out to a display: the chip's abilities (hdmi-caps.c) met with what
++ * the display takes. Only decides, nothing here talks to the chip.
++ */
++#ifndef _PS5_HDMI_MODES_H
++#define _PS5_HDMI_MODES_H
++
++#include <linux/ps5.h>
++#include <drm/drm_modes.h>
++
++#define HDMI_TMDS_MAX_KHZ	600000
++
++/**
++ * struct hdmi_sink - what the display takes
++ * @tmds_khz: its TMDS clock
++ * @scdc: scrambling, for more than 340 MHz
++ * @frl: 2160p100/120 over FRL
++ */
++struct hdmi_sink {
++	unsigned int tmds_khz;
++	bool scdc;
++	bool frl;
++};
++
++/**
++ * struct hdmi_vrr_range - a display's VRR range
++ * @min_hz: lowest refresh rate
++ * @max_hz: highest
++ * @hdmi_only: no usable FreeSync range in the EDID
++ * @src: where the range is from
++ */
++struct hdmi_vrr_range {
++	int min_hz;
++	int max_hz;
++	bool hdmi_only;
++	const char *src;
++};
++
++/* Above 340 MHz the chip scrambles at a 1/40 clock ratio, as for 4K60. */
++static inline bool hdmi_mode_is_hi_rate(const struct drm_display_mode *mode)
++{
++	return mode->clock > 340000;
++}
++
++static inline bool hdmi_mode_is_1440p(const struct drm_display_mode *mode)
++{
++	return mode->hdisplay == 2560 && mode->vdisplay == 1440;
++}
++
++int edid_ext_blocks(const u8 *e, int len);
++
++bool hdmi_mode_is_preset(const struct ps5_hdmi_caps *caps, const struct drm_display_mode *mode);
++bool hdmi_mode_ok(const struct ps5_hdmi_caps *caps, const struct hdmi_sink *sink,
++		  const struct drm_display_mode *mode);
++
++bool hdmi_vrr_range(const struct ps5_hdmi_caps *caps, const u8 *edid, int len,
++		    struct hdmi_vrr_range *range);
++bool hdmi_vrr_mode_ok(const struct ps5_hdmi_caps *caps, const struct drm_display_mode *mode);
++
++#endif
+diff --git a/drivers/ps5/hdmi-modes_test.c b/drivers/ps5/hdmi-modes_test.c
+new file mode 100644
+index 000000000..b9d1e81cc
+--- /dev/null
++++ b/drivers/ps5/hdmi-modes_test.c
+@@ -0,0 +1,173 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* KUnit tests for the modes and VRR ranges offered. Built into hdmi-modes.c. */
++
++#include <kunit/test.h>
++
++#include <linux/ps5/hdmi.h>
++
++#include "hdmi-caps.h"
++
++static struct ps5_hdmi_caps modes_test_caps(u8 ic_type)
++{
++	const struct hdmi_settings on = {
++		.frl = true, .frl_420 = true, .stream_1440p = true, .vrr = true,
++		.hdr = true, .hdr_any_mode = true,
++	};
++
++	return hdmi_caps(ic_type, &on);
++}
++
++/* the chip's own 1440p timing at 60 Hz, and a monitor's at 120 and 144 Hz */
++static const struct drm_display_mode modes_test_1440p60 = {
++	DRM_MODE("2560x1440", 0, 241500, 2560, 2608, 2640, 2720, 0, 1440, 1443, 1448, 1481, 0,
++		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC)
++};
++
++static const struct drm_display_mode modes_test_1440p120 = {
++	DRM_MODE("2560x1440", 0, 497750, 2560, 2608, 2640, 2720, 0, 1440, 1443, 1448, 1525, 0,
++		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC)
++};
++
++static const struct drm_display_mode modes_test_1440p144 = {
++	DRM_MODE("2560x1440", 0, 586590, 2560, 2568, 2600, 2640, 0, 1440, 1465, 1470, 1543, 0,
++		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC)
++};
++
++static const struct drm_display_mode modes_test_1080p75 = {
++	DRM_MODE("1920x1080", 0, 174500, 1920, 1968, 2000, 2080, 0, 1080, 1083, 1088, 1119, 0,
++		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC)
++};
++
++static const struct drm_display_mode modes_test_2160p120 = {
++	DRM_MODE("3840x2160", 0, 1188000, 3840, 4016, 4104, 4400, 0, 2160, 2168, 2178, 2250, 0,
++		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC),
++	.picture_aspect_ratio = HDMI_PICTURE_ASPECT_16_9,
++};
++
++static void hdmi_modes_test_flava3(struct kunit *test)
++{
++	const struct ps5_hdmi_caps caps = modes_test_caps(HDMI_IC_TYPE_FLAVA3);
++	struct hdmi_sink sink = { .tmds_khz = 600000, .scdc = true, .frl = true };
++
++	KUNIT_EXPECT_TRUE(test, hdmi_mode_is_preset(&caps, &modes_test_1440p60));
++	KUNIT_EXPECT_FALSE(test, hdmi_mode_is_preset(&caps, &modes_test_1440p120));
++	KUNIT_EXPECT_TRUE(test, hdmi_mode_ok(&caps, &sink, &modes_test_1440p120));
++	KUNIT_EXPECT_TRUE(test, hdmi_mode_ok(&caps, &sink, &modes_test_1440p144));
++	KUNIT_EXPECT_TRUE(test, hdmi_mode_ok(&caps, &sink, &modes_test_1080p75));
++	KUNIT_EXPECT_TRUE(test, hdmi_mode_ok(&caps, &sink, &modes_test_2160p120));
++
++	sink.scdc = false;
++	KUNIT_EXPECT_FALSE(test, hdmi_mode_ok(&caps, &sink, &modes_test_1440p120));
++	sink.frl = false;
++	KUNIT_EXPECT_FALSE(test, hdmi_mode_ok(&caps, &sink, &modes_test_2160p120));
++}
++
++static void hdmi_modes_test_verde(struct kunit *test)
++{
++	struct ps5_hdmi_caps caps = modes_test_caps(HDMI_IC_TYPE_VERDE);
++	struct hdmi_sink sink = { .tmds_khz = 600000, .scdc = true, .frl = true };
++
++	KUNIT_EXPECT_TRUE(test, hdmi_mode_is_preset(&caps, &modes_test_1440p120));
++	KUNIT_EXPECT_TRUE(test, hdmi_mode_ok(&caps, &sink, &modes_test_1440p144));
++	/* no manual setup */
++	KUNIT_EXPECT_FALSE(test, hdmi_mode_ok(&caps, &sink, &modes_test_1080p75));
++
++	sink.tmds_khz = 550000;
++	KUNIT_EXPECT_FALSE(test, hdmi_mode_ok(&caps, &sink, &modes_test_1440p144));
++	sink.tmds_khz = 600000;
++	caps.stream_1440p = false;
++	KUNIT_EXPECT_FALSE(test, hdmi_mode_ok(&caps, &sink, &modes_test_1440p144));
++	KUNIT_EXPECT_TRUE(test, hdmi_mode_ok(&caps, &sink, &modes_test_1440p120));
++}
++
++#define MODES_TEST_EDID	(2 * EDID_LENGTH)
++
++/* An EDID with a CTA block that has the two VRR blocks; a maximum of 0 leaves FreeSync out. */
++static void modes_test_edid(u8 *e, int amd_min, int amd_max, bool amd_supported,
++			    int hf_min, int hf_max)
++{
++	u8 *b = e + EDID_LENGTH, *p = b + 4;
++
++	memset(e, 0, MODES_TEST_EDID);
++	e[0x7e] = 1;
++	b[0] = 0x02;
++	b[1] = 0x03;
++	if (amd_max) {
++		const u8 amd[] = { 3 << 5 | 7, 0x1a, 0x00, 0x00, 0x01, amd_supported,
++				   amd_min, amd_max };
++
++		memcpy(p, amd, sizeof(amd));
++		p += sizeof(amd);
++	}
++	if (hf_min) {
++		const u8 hf[] = { 3 << 5 | 10, 0xd8, 0x5d, 0xc4, 0x01, 120, 0x80, 0, 0,
++				  (hf_max >> 2 & 0xc0) | hf_min, hf_max & 0xff };
++
++		memcpy(p, hf, sizeof(hf));
++		p += sizeof(hf);
++	}
++	b[2] = p - b;
++}
++
++static void hdmi_modes_test_vrr_range(struct kunit *test)
++{
++	const struct ps5_hdmi_caps flava3 = modes_test_caps(HDMI_IC_TYPE_FLAVA3);
++	const struct ps5_hdmi_caps verde = modes_test_caps(HDMI_IC_TYPE_VERDE);
++	u8 *e = kunit_kzalloc(test, MODES_TEST_EDID, GFP_KERNEL);
++	struct hdmi_vrr_range range;
++
++	KUNIT_ASSERT_NOT_NULL(test, e);
++
++	/* both: the HDMI range on FLAVA3, not below 48 Hz; the FreeSync range as it is on VERDE */
++	modes_test_edid(e, 40, 144, true, 40, 120);
++	KUNIT_EXPECT_TRUE(test, hdmi_vrr_range(&flava3, e, MODES_TEST_EDID, &range));
++	KUNIT_EXPECT_EQ(test, range.min_hz, 48);
++	KUNIT_EXPECT_EQ(test, range.max_hz, 120);
++	KUNIT_EXPECT_FALSE(test, range.hdmi_only);
++	KUNIT_EXPECT_TRUE(test, hdmi_vrr_range(&verde, e, MODES_TEST_EDID, &range));
++	KUNIT_EXPECT_EQ(test, range.min_hz, 40);
++	KUNIT_EXPECT_EQ(test, range.max_hz, 144);
++
++	/* HDMI alone, open-ended */
++	modes_test_edid(e, 0, 0, false, 48, 0);
++	KUNIT_EXPECT_TRUE(test, hdmi_vrr_range(&flava3, e, MODES_TEST_EDID, &range));
++	KUNIT_EXPECT_EQ(test, range.max_hz, 120);
++	KUNIT_EXPECT_TRUE(test, range.hdmi_only);
++	KUNIT_EXPECT_FALSE(test, hdmi_vrr_range(&verde, e, MODES_TEST_EDID, &range));
++
++	/* FreeSync that does not say it is supported */
++	modes_test_edid(e, 48, 120, false, 0, 0);
++	KUNIT_EXPECT_TRUE(test, hdmi_vrr_range(&flava3, e, MODES_TEST_EDID, &range));
++	KUNIT_EXPECT_FALSE(test, hdmi_vrr_range(&verde, e, MODES_TEST_EDID, &range));
++
++	/* nothing left above 48 Hz, and none at all */
++	modes_test_edid(e, 24, 57, true, 0, 0);
++	KUNIT_EXPECT_FALSE(test, hdmi_vrr_range(&flava3, e, MODES_TEST_EDID, &range));
++	modes_test_edid(e, 0, 0, false, 0, 0);
++	KUNIT_EXPECT_FALSE(test, hdmi_vrr_range(&flava3, e, MODES_TEST_EDID, &range));
++}
++
++static void hdmi_modes_test_vrr_mode(struct kunit *test)
++{
++	const struct ps5_hdmi_caps flava3 = modes_test_caps(HDMI_IC_TYPE_FLAVA3);
++	const struct ps5_hdmi_caps verde = modes_test_caps(HDMI_IC_TYPE_VERDE);
++
++	KUNIT_EXPECT_TRUE(test, hdmi_vrr_mode_ok(&flava3, &modes_test_1440p144));
++	KUNIT_EXPECT_FALSE(test, hdmi_vrr_mode_ok(&verde, &modes_test_1440p144));
++	KUNIT_EXPECT_TRUE(test, hdmi_vrr_mode_ok(&verde, &modes_test_1440p120));
++}
++
++static struct kunit_case hdmi_modes_test_cases[] = {
++	KUNIT_CASE(hdmi_modes_test_flava3),
++	KUNIT_CASE(hdmi_modes_test_verde),
++	KUNIT_CASE(hdmi_modes_test_vrr_range),
++	KUNIT_CASE(hdmi_modes_test_vrr_mode),
++	{}
++};
++
++static struct kunit_suite hdmi_modes_test_suite = {
++	.name = "ps5_hdmi_modes",
++	.test_cases = hdmi_modes_test_cases,
++};
++
++kunit_test_suite(hdmi_modes_test_suite);
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index e8cf25b00..f730e43a9 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -40,6 +40,7 @@
+ #include <drm/drm_modeset_lock.h>
+ 
+ #include "hdmi-caps.h"
++#include "hdmi-modes.h"
+ #include "hdmi-prog.h"
+ #include "hdmi-rearm.h"
+ #include "hdmi-state.h"
+@@ -131,24 +132,6 @@ static void hdmi_gen_next(atomic_t *count)
+ 	hdmi_state.gen++;
+ }
+ 
+-/*
+- * Number of EDID extension blocks. A display with more than one can report 1 in
+- * the base block and the real number in the HDMI Forum EDID Extension Override
+- * Data Block, bytes 4 to 6 of the first CTA block (HF-EEODB, HDMI 2.1 10.3.6).
+- */
+-static int edid_ext_blocks(const u8 *e, int len)
+-{
+-	const u8 *cta = e + EDID_LENGTH;
+-
+-	if (len < EDID_LENGTH)
+-		return 0;
+-	if (e[0x7e] && len >= 2 * EDID_LENGTH && cta[0] == 0x02 && cta[1] >= 3 &&
+-	    cta[2] >= 7 && cta[4] >> 5 == 7 && (cta[4] & 0x1f) >= 2 &&
+-	    cta[5] == 0x78 && cta[6])
+-		return cta[6];
+-	return e[0x7e];
+-}
+-
+ /*
+  * SCDC sink: an HF-VSDB with SCDC_Present, or 4K / 4:2:0-only modes (an HDMI 2.x TV
+  * showing its HDMI 1.4 EDID still lists those and needs the Source Version to come back).
+@@ -839,8 +822,6 @@ static void mask_7203(void)
+ 	hdmi_send(&p);
+ }
+ 
+-static bool hdmi_mode_is_hi_rate(const struct drm_display_mode *mode);
+-
+ /*
+  * AVI RGB range: the GPU sends full range, but "default" reads as LIMITED for CTA timings like
+  * 1080p (crushed blacks). hdmi.rgb_range: 1 full (default), 2 limited, 0 default.
+@@ -987,12 +968,6 @@ static u32 verde_vrr_bad_crc;			/* ... for the display with this EDID crc */
+ static bool verde_frl_vrr;			/* the running FRL setup has VRR on */
+ static u32 verde_frl_vrr_crc;
+ 
+-/* VERDE with hdmi.verde_vrr */
+-static bool verde_has_vrr(void)
+-{
+-	return hdmi_ic_type == HDMI_IC_TYPE_VERDE && verde_vrr;
+-}
+-
+ /* 2160p100/120, where the chip has them */
+ static bool ps5_mode_frl(u8 vic)
+ {
+@@ -1051,7 +1026,7 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
+ 	bool changed = crc != frl_edid_crc;
+ 
+ 	edid_frl_caps(e, len, &max_frl, &y422);
+-	WRITE_ONCE(frl_420, frl_yuv420 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 && max_frl == 3);
++	WRITE_ONCE(frl_420, ps5_hdmi_get_caps().frl_420 && max_frl == 3);
+ 	ok = (max_frl >= 4 && y422) || frl_420;
+ 	if (changed) {
+ 		frl_edid_crc = crc;
+@@ -1237,21 +1212,6 @@ static void setVideoAdditionalConfigFrlFlava3(void)
+ 	scrambling = false;
+ }
+ 
+-/* The bridge's own setups; FLAVA3 takes any other timing through its manual setup (index 0x05, from rmux) */
+-static bool hdmi_mode_is_preset(const struct drm_display_mode *mode)
+-{
+-	u8 vic = drm_match_cea_mode(mode);
+-
+-	/*
+-	 * FLAVA3's 1440p setup is the 60 Hz one: above 340 MHz (100 and 120 Hz) the timing goes in
+-	 * by the manual setup. VERDE has no manual setup and keeps its 1440p setup at every rate.
+-	 */
+-	if (mode->hdisplay == 2560 && mode->vdisplay == 1440)
+-		return mode->htotal == 2720 &&
+-		       (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || mode->clock <= 340000);
+-	return vic == 16 || vic == 63 || vic == 64 || vic == 97 || ps5_mode_frl(vic);
+-}
+-
+ static bool manual_timing;
+ 
+ static void flava3_manual_timing(struct hdmi_prog *p, const struct drm_display_mode *mode)
+@@ -1280,7 +1240,8 @@ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+ {
+ 	struct hdmi_prog p;
+ 	u8 vic = drm_match_cea_mode(mode);
+-	bool manual = !hdmi_mode_is_preset(mode);
++	const struct ps5_hdmi_caps caps = ps5_hdmi_get_caps();
++	bool manual = !hdmi_mode_is_preset(&caps, mode);
+ 	bool yuv420 = ps5_mode_frl(vic) && READ_ONCE(frl_420);
+ 
+ 	hdmi_prog_init(&p, 1);
+@@ -1480,8 +1441,6 @@ static bool vrr_hdmi_packet(void)
+ }
+ 
+ #define VRR_FOLLOW_STEP_MS	250	/* between the follow steps (tested up to 1000) */
+-/* Never below 48 Hz, the PS5 system's floor: lower, OLEDs flicker visibly. */
+-#define VRR_MIN_HZ		48
+ #define VRR_FOLLOW_SETTLE_MS	500	/* after the last step, before the picture comes back */
+ 
+ static bool vrr_requested;		/* VRR switched on, as last set up */
+@@ -1490,7 +1449,7 @@ static bool vrr_follow_pending;		/* the setup's unmute waits for the follow bloc
+ static bool vrr_follow_waits;		/* ... and that waits for the FRL link (vrr_after_link) */
+ static unsigned int vrr_follow_hz = 60;
+ static unsigned int vrr_follow_lines = 2160;
+-static unsigned int vrr_min_hz = VRR_MIN_HZ;	/* the range's low end, also sent in the FreeSync SPD */
++static unsigned int vrr_min_hz;	/* the range's low end, also sent in the FreeSync SPD */
+ static atomic_t vrr_follow_gen = ATOMIC_INIT(0);	/* bumped by every setup and VRR switch */
+ 
+ static u8 vrr_edid[512];
+@@ -1511,17 +1470,20 @@ static void ps5_vrr_save_edid(const struct icc_msg *msg)
+ 	spin_unlock_irqrestore(&vrr_edid_lock, flags);
+ }
+ 
+-/* FLAVA3's follow mode (everything below up to ps5_hdmi_set_vrr_mode()), hdmi.vrr */
+-static bool vrr_flava3(void)
+-{
+-	return vrr && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3;
+-}
++/*
++ * VERDE's 1440p setup takes the timing from the DP stream, so the sink's own 1440p timings work
++ * too: 1440p144 on monitors, which the bridge's 2720-wide timing doesn't reach. Tested on a Slim by
++ * PS5-CachyOS (abrocoma).
++ */
++static bool verde_1440p_high = true;
++module_param(verde_1440p_high, bool, 0644);
++MODULE_PARM_DESC(verde_1440p_high, "VERDE: the sink's own 1440p timings, e.g. 1440p144, within its TMDS clock (default on)");
+ 
+ /**
+  * ps5_hdmi_get_caps() - what the console's HDMI chip can do
+  *
+- * With the settings as they are now: HDR on VERDE and 4K120 on FLAVA3 can be
+- * switched while the console runs. What the display takes comes after that.
++ * With the settings as they are now, some can be changed while the console runs.
++ * What the display takes comes after that (hdmi-modes.c).
+  */
+ struct ps5_hdmi_caps ps5_hdmi_get_caps(void)
+ {
+@@ -1531,167 +1493,45 @@ struct ps5_hdmi_caps ps5_hdmi_get_caps(void)
+ 		.vrr = verde ? verde_vrr : vrr,
+ 		.hdr = !verde || READ_ONCE(verde_infoframes),
+ 		.hdr_any_mode = verde_deep_colour,
++		.frl_420 = frl_yuv420,
++		.stream_1440p = READ_ONCE(verde_1440p_high),
+ 	};
+ 
+ 	return hdmi_caps(hdmi_ic_type, &on);
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_get_caps);
+ 
+-/*
+- * VERDE with hdmi.verde_vrr: the official range rule (dm_ps5_parse_vrr_range() and the PS5 freesync
+- * code in amdgpu_dm_update_freesync_caps()). Only the AMD VSDB counts: its supported bit, a
+- * minimum, a maximum above it and above min + 10. An HDMI Forum-only range is not used for the
+- * bridge and the minimum is not clamped. Does not touch vrr_min_hz (the FLAVA3 FreeSync SPD).
+- */
+-static int verde_vrr_range(int *min_hz, int *max_hz, const char **src)
+-{
+-	unsigned int amd_min = 0, amd_max = 0;
+-	int ext, n, off, len, end, elen;
+-	unsigned long flags;
+-	u8 *e;
+-
+-	e = kmalloc(sizeof(vrr_edid), GFP_KERNEL);
+-	if (!e)
+-		return -ENOMEM;
+-	spin_lock_irqsave(&vrr_edid_lock, flags);
+-	elen = vrr_edid_len;
+-	memcpy(e, vrr_edid, elen);
+-	spin_unlock_irqrestore(&vrr_edid_lock, flags);
+-
+-	if (elen < 128) {
+-		kfree(e);
+-		return -ENODATA;
+-	}
+-
+-	n = edid_ext_blocks(e, elen);
+-	for (ext = 1; ext <= n && (ext + 1) * 128 <= elen; ext++) {
+-		const u8 *b = &e[ext * 128];
+-
+-		end = b[2];
+-		if (b[0] != 0x02 || end < 4 || end > 127)
+-			continue;
+-		for (off = 4; off < end; off += 1 + len) {
+-			const u8 *db = b + off;
+-
+-			len = db[0] & 0x1f;
+-			if (off + 1 + len > end)
+-				break;
+-			if (db[0] >> 5 == 3 && len >= 7 &&
+-			    db[1] == 0x1a && !db[2] && !db[3] &&
+-			    (db[5] & 0x01) && db[6] && db[7] > db[6]) {
+-				amd_min = db[6];
+-				amd_max = db[7];
+-			}
+-		}
+-	}
+-	kfree(e);
+-
+-	if (!amd_min || amd_max <= amd_min + 10)
+-		return -ENODATA;
+-	*min_hz = amd_min;
+-	*max_hz = amd_max;
+-	*src = "FreeSync range";
+-	return 0;
+-}
+-
+-/* the TV's VRR range: HDMI Forum VSDB or SCDB (VRRmin/VRRmax), else the AMD FreeSync VSDB (VERDE: see above) */
++/* The display's VRR range, as the chip offers it. */
+ int ps5_hdmi_vrr_range(int *min_hz, int *max_hz, const char **src)
+ {
+-	int amd_min = 0, amd_max = 0, hf_min = 0, hf_max = 0;
+-	int ext, n, i, len;
+-	unsigned long flags;
+-	bool amd;
+-	u8 *e;
++	const struct ps5_hdmi_caps caps = ps5_hdmi_get_caps();
++	struct hdmi_vrr_range range;
++	bool ok;
++	int len;
+ 
+-	if (verde_has_vrr())
+-		return verde_vrr_range(min_hz, max_hz, src);
++	u8 *e __free(kfree) = kmalloc(sizeof(vrr_edid), GFP_KERNEL);
+ 
+-	e = kmalloc(sizeof(vrr_edid), GFP_KERNEL);
+ 	if (!e)
+ 		return -ENOMEM;
+-	spin_lock_irqsave(&vrr_edid_lock, flags);
+-	len = vrr_edid_len;
+-	memcpy(e, vrr_edid, len);
+-	spin_unlock_irqrestore(&vrr_edid_lock, flags);
+-
+-	if (len < 128) {
+-		kfree(e);
+-		return -ENODATA;
++	scoped_guard(spinlock_irqsave, &vrr_edid_lock) {
++		len = vrr_edid_len;
++		memcpy(e, vrr_edid, len);
+ 	}
+-
+-	n = edid_ext_blocks(e, len);
+-	for (ext = 1; ext <= n && (ext + 1) * 128 <= len; ext++) {
+-		const u8 *b = &e[ext * 128];
+-		int d = b[2];
+-
+-		if (b[0] != 0x02 || d < 4 || d > 127)
+-			continue;
+-		for (i = 4; i < d; i += 1 + (b[i] & 0x1f)) {
+-			int tag = b[i] >> 5, l = b[i] & 0x1f;
+-			const u8 *p = &b[i + 1];
+-
+-			if ((tag != 3 && tag != 7) || l < 3 || i + 1 + l > d)
+-				continue;
+-			if (tag == 3 && p[0] == 0x1a && p[1] == 0x00 && p[2] == 0x00 && l >= 7) {
+-				amd_min = p[5];
+-				amd_max = p[6];
+-			} else if (((tag == 3 && p[0] == 0xd8 && p[1] == 0x5d && p[2] == 0xc4) ||
+-				    (tag == 7 && p[0] == 0x79)) && l >= 10) {
+-				hf_min = p[8] & 0x3f;
+-				hf_max = ((p[8] & 0xc0) << 2) | p[9];
+-			}
+-		}
+-	}
+-	kfree(e);
+-
+-	/* VRRmax 0 is open-ended: use the FreeSync maximum, else 120 Hz, this chip's highest. */
+-	if (hf_min >= 1 && hf_max == 0)
+-		hf_max = amd_max > hf_min + 10 ? amd_max : 120;
+-
+-	amd = amd_min >= 1 && amd_max > amd_min + 10;
+-	WRITE_ONCE(vrr_hdmi_only, !amd);
+-	if (hf_min >= 1 && hf_max > hf_min + 10) {
+-		*min_hz = hf_min; *max_hz = hf_max; *src = "HDMI VRR range";
+-	} else if (amd) {
+-		*min_hz = amd_min; *max_hz = amd_max; *src = "FreeSync range";
+-	} else {
++	if (len < EDID_LENGTH)
+ 		return -ENODATA;
+-	}
+-	*min_hz = max(*min_hz, VRR_MIN_HZ);
+-	if (*max_hz <= *min_hz + 10)
++
++	ok = hdmi_vrr_range(&caps, e, len, &range);
++	WRITE_ONCE(vrr_hdmi_only, range.hdmi_only);
++	if (!ok)
+ 		return -ENODATA;
+-	WRITE_ONCE(vrr_min_hz, *min_hz);
++	*min_hz = range.min_hz;
++	*max_hz = range.max_hz;
++	*src = range.src;
++	WRITE_ONCE(vrr_min_hz, range.min_hz);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_vrr_range);
+ 
+-/*
+- * VERDE VRR modes, as the official vrr_mode_ok(): the standard 1080p/2160p ones (VICs 16, 63, 97,
+- * 117, 118) and the two 1440p timings the bridge follows, for which amdgpu_dm_freesync.c adds
+- * Sony's 1440p fields (sb[11], sb[13]) to the timing SDP.
+- */
+-static bool vrr_mode_ok(const struct drm_display_mode *mode)
+-{
+-	u8 vic;
+-
+-	if (!mode || mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN |
+-				    DRM_MODE_FLAG_3D_MASK) ||
+-	    mode->vscan > 1)
+-		return false;
+-	vic = drm_match_cea_mode(mode);
+-	if (vic == 16 || vic == 63 || vic == 97 || vic == 117 || vic == 118)
+-		return true;
+-	/* the two 1440p timings the bridge follows, with Sony's 1440p SDP fields (amdgpu_dm_freesync.c), as official */
+-	if (mode->hdisplay != 2560 || mode->hsync_start != 2608 ||
+-	    mode->hsync_end != 2640 || mode->htotal != 2720 ||
+-	    mode->vdisplay != 1440 || mode->vsync_start != 1443 ||
+-	    mode->vsync_end != 1448 ||
+-	    mode->flags != (DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC))
+-		return false;
+-	return (mode->vtotal == 1481 && (mode->clock == 241500 || mode->clock == 241700)) ||
+-	       (mode->vtotal == 1525 && (mode->clock == 497500 || mode->clock == 497750));
+-}
+-
+ /* A VRR setup failed for the display whose EDID is the current one. */
+ static bool verde_vrr_failed_now(void)
+ {
+@@ -1701,11 +1541,11 @@ static bool verde_vrr_failed_now(void)
+ /*
+  * Why VRR is not offered for this display even though the chip can: 0 nothing, 1 no HDMI VRR in the
+  * EDID (the official sink_hf_vrr rule, unless hdmi.verde_freesync), 2 a VRR setup failed for it.
+- * FLAVA3 and VERDE without verde_vrr: always 0.
++ * Always 0 without the official driver's rules (vrr_strict).
+  */
+ int ps5_hdmi_vrr_block(void)
+ {
+-	if (!verde_has_vrr())
++	if (!ps5_hdmi_get_caps().vrr_strict)
+ 		return 0;
+ 	if (!READ_ONCE(sink_hf_vrr) && !verde_freesync)
+ 		return 1;
+@@ -1713,19 +1553,26 @@ int ps5_hdmi_vrr_block(void)
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_vrr_block);
+ 
+-/* This mode can go out with VRR on: VERDE with verde_vrr, a sink with HDMI VRR, a mode the bridge follows, inside the range. */
+-bool ps5_hdmi_verde_vrr_allowed(const struct drm_display_mode *mode)
++/*
++ * This mode can go out with VRR on. With the official driver's rules: a display that
++ * is not blocked, a mode the chip follows, a refresh rate inside the range.
++ */
++bool ps5_hdmi_vrr_mode_valid(const struct drm_display_mode *mode)
+ {
++	const struct ps5_hdmi_caps caps = ps5_hdmi_get_caps();
+ 	const char *src;
+ 	int lo, hi, refresh;
+ 
+-	if (!verde_has_vrr() || ps5_hdmi_vrr_block() || !vrr_mode_ok(mode) ||
+-	    ps5_hdmi_vrr_range(&lo, &hi, &src))
++	if (!hdmi_vrr_mode_ok(&caps, mode))
++		return false;
++	if (!caps.vrr_strict)
++		return true;
++	if (ps5_hdmi_vrr_block() || ps5_hdmi_vrr_range(&lo, &hi, &src))
+ 		return false;
+ 	refresh = drm_mode_vrefresh(mode);
+ 	return refresh >= lo && refresh <= hi;
+ }
+-EXPORT_SYMBOL_GPL(ps5_hdmi_verde_vrr_allowed);
++EXPORT_SYMBOL_GPL(ps5_hdmi_vrr_mode_valid);
+ 
+ /* A VRR setup failed for the display with this EDID crc: fixed refresh for it until the EDID changes. */
+ static void verde_vrr_fail(u32 crc, const char *why)
+@@ -1748,7 +1595,7 @@ static bool vrr_stock_setup(void)
+ 	int lo, hi;
+ 
+ 	/* not in FRL modes: 4K120 VRR runs on Sony's FRL setup without them */
+-	return vrr_flava3() && !setup_frl && !ps5_hdmi_vrr_range(&lo, &hi, &src);
++	return ps5_hdmi_get_caps().vrr_follow && !setup_frl && !ps5_hdmi_vrr_range(&lo, &hi, &src);
+ }
+ 
+ /* a program that is one write */
+@@ -1860,11 +1707,13 @@ static DECLARE_DELAYED_WORK(vrr_follow_work, vrr_follow_fn);
+ 
+ static void ps5_hdmi_set_vrr_mode(bool on)
+ {
++	const struct ps5_hdmi_caps caps = ps5_hdmi_get_caps();
++
+ 	hdmi_gen_next(&vrr_follow_gen);
+ 	vrr_requested = on;
+-	WRITE_ONCE(vrr_follow, on && vrr_flava3());
+-	/* VERDE has no follow block: the next video setup programs it */
+-	WRITE_ONCE(verde_vrr_want, on && hdmi_ic_type == HDMI_IC_TYPE_VERDE && READ_ONCE(verde_vrr));
++	WRITE_ONCE(vrr_follow, on && caps.vrr_follow);
++	/* without a follow block (VERDE) the next video setup programs it */
++	WRITE_ONCE(verde_vrr_want, on && caps.vrr && !caps.vrr_follow);
+ 	if (!vrr_follow) {
+ 		cancel_delayed_work(&vrr_follow_work);
+ 		WRITE_ONCE(vrr_follow_pending, false);	/* the coming setup unmutes as usual */
+@@ -2323,7 +2172,7 @@ static void verde_queue_spd(struct hdmi_prog *p, bool vrr)
+ 	const char *src;
+ 	int lo, hi;
+ 
+-	if (!vrr || READ_ONCE(sink_hf_vrr) || verde_vrr_range(&lo, &hi, &src)) {
++	if (!vrr || READ_ONCE(sink_hf_vrr) || ps5_hdmi_vrr_range(&lo, &hi, &src)) {
+ 		hdmi_prog_write_data(p, 0x31d0, verde_spd, sizeof(verde_spd));
+ 		return;
+ 	}
+@@ -2567,7 +2416,7 @@ static bool verde_vrr_start(const struct drm_display_mode *mode, u32 crc)
+ {
+ 	if (!READ_ONCE(verde_vrr_want))
+ 		return false;
+-	if (ps5_hdmi_verde_vrr_allowed(mode))
++	if (ps5_hdmi_vrr_mode_valid(mode))
+ 		return true;
+ 	verde_vrr_fail(crc, "the stream is variable, the mode or the display cannot follow");
+ 	verde_vrr_kick();
+@@ -2754,7 +2603,7 @@ static void ps5_hdmi_set_audio_config(int channels)
+ {
+ 	guard(mutex)(&flava3_audio_lock);
+ 	if (audio_channels < 0)
+-		channels = hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 ? stream_channels : 2;
++		channels = ps5_hdmi_get_caps().stream_channels ? stream_channels : 2;
+ 	else if (audio_channels >= 2 && audio_channels <= 8)
+ 		channels = audio_channels;
+ 	channels = clamp(channels, 2, 8);
+@@ -2809,7 +2658,7 @@ void ps5_hdmi_set_stream_channels(int channels)
+ 	if (channels == stream_channels)
+ 		return;
+ 	stream_channels = channels;
+-	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || audio_channels >= 0)
++	if (!ps5_hdmi_get_caps().stream_channels || audio_channels >= 0)
+ 		return;
+ 	/*
+ 	 * Set up for two channels, the chip plays no more than those: the whole setup again.
+@@ -2934,57 +2783,24 @@ static unsigned int ps5_sink_tmds_khz(const struct drm_display_info *info)
+ 	return clamp(khz, 165000U, 340000U);
+ }
+ 
+-/*
+- * VERDE's 1440p setup takes the timing from the DP stream, so the sink's own 1440p timings work
+- * too: 1440p144 on monitors, which the bridge's 2720-wide timing doesn't reach. Tested on a Slim by
+- * PS5-CachyOS (abrocoma).
+- */
+-static bool verde_1440p_high = true;
+-module_param(verde_1440p_high, bool, 0644);
+-MODULE_PARM_DESC(verde_1440p_high, "VERDE: the sink's own 1440p timings, e.g. 1440p144, within its TMDS clock (default on)");
+-
+-/* Exactly one hsync and one vsync polarity */
+-static bool hdmi_sync_plain(const struct drm_display_mode *mode)
++/* The display's side of hdmi_mode_ok(), from its last EDID and probe */
++static bool hdmi_mode_valid(const struct drm_display_mode *mode)
+ {
+-	return hweight32(mode->flags & (DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC)) == 1 &&
+-	       hweight32(mode->flags & (DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC)) == 1;
+-}
++	const struct ps5_hdmi_caps caps = ps5_hdmi_get_caps();
++	const struct hdmi_sink sink = {
++		.tmds_khz = READ_ONCE(sink_tmds_khz),
++		.scdc = READ_ONCE(sink_scdc),
++		.frl = frl_offer_ok(),
++	};
+ 
+-/* Above 340 MHz the bridge scrambles at a 1/40 clock ratio, as for 4K60 */
+-static bool hdmi_mode_is_hi_rate(const struct drm_display_mode *mode)
+-{
+-	return mode->clock > 340000;
++	return hdmi_mode_ok(&caps, &sink, mode);
+ }
+ 
+-/* Progressive TMDS timings up to 600 MHz: the bridge's setups on both chips, FLAVA3's manual setup for the rest */
+ bool ps5_hdmi_mode_valid(const struct drm_display_mode *mode, int force_1080p)
+ {
+-	u8 vic = drm_match_cea_mode(mode);
+-
+ 	if (force_1080p)
+-		return vic == 16; /* 1080p60 */
+-	if (vic == 117 || vic == 118)	/* 2160p100/120 over FRL */
+-		return ps5_mode_frl(vic) && frl_offer_ok() && (vic == 118 || mode->clock == 1188000);
+-	if (mode->flags & ~(DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC |
+-			    DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC) ||
+-	    mode->hdisplay < 640 || mode->hdisplay > 3840 ||
+-	    mode->vdisplay < 480 || mode->vdisplay > 2160 ||
+-	    mode->clock < 25000 || mode->clock > 600000)
+-		return false;
+-	if (hdmi_mode_is_preset(mode))
+-		return true;
+-	if (hdmi_ic_type == HDMI_IC_TYPE_VERDE && mode->hdisplay == 2560 && mode->vdisplay == 1440)
+-		return READ_ONCE(verde_1440p_high) && !vic && hdmi_sync_plain(mode) &&
+-		       mode->hsync_end > mode->hsync_start && mode->vsync_end > mode->vsync_start &&
+-		       mode->clock <= READ_ONCE(sink_tmds_khz) && (!hdmi_mode_is_hi_rate(mode) || sink_scdc);
+-	/* other 1440p timings only above 340 MHz, as in rmux's tree; below, the bridge's own (2720 total) */
+-	if (mode->hdisplay == 2560 && mode->vdisplay == 1440 && !hdmi_mode_is_hi_rate(mode))
+-		return false;
+-	/* manual: no standard (CTA) format, sync pulses the registers can hold, scrambling the sink takes */
+-	return hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 && !vic &&
+-	       mode->hsync_end > mode->hsync_start && mode->htotal - mode->hsync_start >= 2 &&
+-	       mode->vsync_end > mode->vsync_start &&
+-	       (!hdmi_mode_is_hi_rate(mode) || sink_scdc);
++		return drm_match_cea_mode(mode) == 16; /* 1080p60 */
++	return hdmi_mode_valid(mode);
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_mode_valid);
+ 
+@@ -3057,6 +2873,7 @@ static int hdmi_bridge_get_modes(struct drm_bridge *bridge, struct drm_connector
+ {
+ 	struct drm_device *dev = connector->dev;
+ 	const struct drm_display_info *info = &connector->display_info;
++	const struct ps5_hdmi_caps caps = ps5_hdmi_get_caps();
+ 	unsigned int override = READ_ONCE(tmds_khz);
+ 	int tmds = info->max_tmds_clock ? info->max_tmds_clock : 340000;
+ 	int max_hz = info->monitor_range.max_vfreq;
+@@ -3069,7 +2886,7 @@ static int hdmi_bridge_get_modes(struct drm_bridge *bridge, struct drm_connector
+ 		return 0;	/* no EDID */
+ 
+ 	if (override >= 25000) {
+-		tmds = min(override, 600000U);
++		tmds = min(override, HDMI_TMDS_MAX_KHZ);
+ 		connector->display_info.max_tmds_clock = tmds;
+ 	}
+ 	for (vic = 1; vic < 256; vic++) {
+@@ -3121,7 +2938,7 @@ static int hdmi_bridge_get_modes(struct drm_bridge *bridge, struct drm_connector
+ 
+ 	list_for_each_entry(m, &connector->probed_modes, head) {
+ 		if (m->hdisplay == pref_w && m->vdisplay == pref_h && drm_mode_vrefresh(m) == 60 &&
+-		    m->clock <= tmds && hdmi_mode_is_preset(m) && ps5_hdmi_mode_valid(m, 0)) {
++		    m->clock <= tmds && hdmi_mode_is_preset(&caps, m) && hdmi_mode_valid(m)) {
+ 			pick = m;
+ 			break;
+ 		}
+@@ -3171,20 +2988,21 @@ void ps5_hdmi_fixup_timing(struct drm_display_mode *m)
+ {
+ 	static u16 last_hs, last_vs;
+ 	static u32 last_flags;
++	const struct ps5_hdmi_caps caps = ps5_hdmi_get_caps();
+ 	bool h, v, pol = false;
+ 
+-	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3)
++	if (!caps.fixed_syncs)
+ 		return;
+ 	/* The bridge's manual setup takes +H -V only: timings sent with +H +V (75 Hz monitors, VESA
+ 	 * modes such as 800x600 and 1280x1024) stay black. Found by PS5-CachyOS. */
+-	if ((m->hdisplay != 2560 || m->vdisplay != 1440) && !hdmi_mode_is_preset(m)) {
++	if (!hdmi_mode_is_1440p(m) && !hdmi_mode_is_preset(&caps, m)) {
+ 		if ((m->flags & (DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_PVSYNC)) &&
+ 		    (m->flags & ~(DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC |
+ 				  DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC)) == 0)
+ 			m->flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC;
+ 		return;
+ 	}
+-	if (m->hdisplay != 2560 || m->vdisplay != 1440)
++	if (!hdmi_mode_is_1440p(m))
+ 		return;
+ 
+ 	h = v = false;
+@@ -3234,7 +3052,7 @@ unsigned int ps5_hdmi_bpc_limit(const struct drm_display_mode *mode,
+ 	/* 2160p100/120 over FRL: the DP link decides */
+ 	if (requested <= 8 || (ps5_mode_frl(drm_match_cea_mode(mode)) && frl_offer_ok()))
+ 		return requested;
+-	khz = min(ps5_sink_tmds_khz(info), 600000U);
++	khz = min(ps5_sink_tmds_khz(info), HDMI_TMDS_MAX_KHZ);
+ 	if (!info->hdmi.scdc.supported || !info->hdmi.scdc.scrambling.supported)
+ 		khz = min(khz, 340000U);
+ 	for (bpc = 12; bpc > 8; bpc -= 2)
+@@ -3286,8 +3104,11 @@ static void fix_edid(u8 *edid)
+ 	edid[0x7f] = -sum & 0xff;
+ }
+ 
+-/* VERDE without verde_infoframes has no HDR setup: without the HDR Static Metadata block nothing switches to an HDR output the TV never learns of. */
+-static void verde_drop_hdr(u8 *e, int len)
++/*
++ * For a chip without HDR (VERDE with verde_infoframes off): without the HDR Static Metadata block
++ * nothing switches to an HDR output the TV never learns of.
++ */
++static void edid_drop_hdr(u8 *e, int len)
+ {
+ 	int ext = edid_ext_blocks(e, len), x, i, j;
+ 
+@@ -3693,8 +3514,8 @@ static void hdmi_event(struct icc_msg *msg)
+ 				fix_edid(&msg->data[4]);
+ 				edid_list_bt2020_rgb(&msg->data[4], length);
+ 				/* read per announcement: toggling verde_infoframes live takes effect when the TV announces again */
+-				if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 && !READ_ONCE(verde_infoframes))
+-					verde_drop_hdr(&msg->data[4], length);
++				if (!ps5_hdmi_get_caps().hdr)
++					edid_drop_hdr(&msg->data[4], length);
+ 				frl_note_edid(byte0, &msg->data[4], length);
+ 			}
+ 			edid = drm_edid_alloc(&msg->data[4], length);
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index c770549cd..d6dac3cbc 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -43,8 +43,17 @@ enum ps5_hdmi_format {
+ 
+ /**
+  * struct ps5_hdmi_caps - what the console's HDMI chip can do, whatever the display
++ * @manual_timing: it takes timings it has no setup of its own for
++ * @fixed_syncs: it places the picture as if the syncs were +hsync -vsync, whatever they are
++ * @stream_1440p: 1440p takes its timing from the DP stream, so the display's own work too
++ * @preset_1440p_khz: up to this pixel clock 1440p goes out with the chip's own setup
+  * @frl: 2160p100/120 over FRL
++ * @frl_420: ... as 4:2:0 on displays with FRL rate 3
+  * @vrr: variable refresh
++ * @vrr_follow: VRR is switched on after the setup, in steps
++ * @vrr_strict: VRR by the official driver's rules: a display with HDMI VRR and a FreeSync
++ *	range, and only the modes it lists
++ * @vrr_min_hz: the lowest refresh rate VRR may go to
+  * @vrr_ignores_msa: the chip may be told to ignore the MSA timing, and gets the VRR
+  *	packet whenever the mode has VRR, not only while it is on
+  * @hdr: HDR10
+@@ -53,18 +62,28 @@ enum ps5_hdmi_format {
+  * @no_6bpc: a mode that only fits at 6 bpc is no RGB mode
+  * @max_bpc: the most bits per colour RGB may have; above 8, ps5_hdmi_bpc_limit() has the
+  *	limit of each mode
++ * @stream_channels: the sound is set up for the channels that play, else for two
+  * @dp_audio_n: Naud on the DP link, 0 for the default
+  * @vrr_setting: the parameter that switches VRR
+  */
+ struct ps5_hdmi_caps {
++	bool manual_timing;
++	bool fixed_syncs;
++	bool stream_1440p;
++	int preset_1440p_khz;
+ 	bool frl;
++	bool frl_420;
+ 	bool vrr;
++	bool vrr_follow;
++	bool vrr_strict;
++	int vrr_min_hz;
+ 	bool vrr_ignores_msa;
+ 	bool hdr;
+ 	bool frl_hdr_10bpc;
+ 	bool hdr_any_mode;
+ 	bool no_6bpc;
+ 	unsigned int max_bpc;
++	bool stream_channels;
+ 	u32 dp_audio_n;
+ 	const char *vrr_setting;
+ };
+@@ -107,7 +126,7 @@ enum ps5_hdmi_failure {
+ void ps5_hdmi_set_failure_handler(void (*handler)(void *data, enum ps5_hdmi_failure what),
+ 				  void *data);
+ int ps5_hdmi_vrr_block(void);
+-bool ps5_hdmi_verde_vrr_allowed(const struct drm_display_mode *mode);
++bool ps5_hdmi_vrr_mode_valid(const struct drm_display_mode *mode);
+ bool ps5_usbc_dp_matches_link(unsigned int aux_index, unsigned int hpd_index,
+ 			      bool bios_usbc);
+ bool ps5_usbc_dp_enabled(void);
