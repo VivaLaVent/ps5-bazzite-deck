@@ -1,0 +1,210 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:20:37 +0000
+Subject: [PATCH] PS5: Viola clock gating without the selector readback
+
+GFX clock gating never came up on the PS5 Pro: the harvest that has to
+run first stopped at "GRBM index not broadcast" (first Pro harvest,
+22 December 2026). It required GRBM_GFX_INDEX to read back 0xe0000000,
+and after that the array it had just selected, three times more.
+
+The original's harvest found that this register can read zero after a
+valid selection, so it checks what was selected and not the selector.
+Do the same on the Pro: select broadcast first, then judge each array by
+its fuses against the enumerated CUs and by the total of 30 WGPs. As on
+the original, all four arrays are visited again after the writes.
+
+The Pro can only be tried through a tester's report, so read everything
+before the first decision and, when the harvest refuses, log all of it:
+the selector values, the gating registers and all four arrays.
+
+The order of selection, register values and masks are unchanged, and so
+is the fallback: any mismatch rolls back and leaves gating off for this
+boot. amdgpu.ps5_gfx_clock_gating=0 keeps it off. Only the Pro runs this
+code.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+index 5eb70bfe1..40c814a94 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -5785,14 +5785,16 @@ static bool viola_cg_predict_targets(u32 cc, u32 user, u32 enumerated,
+ /* Validate all four Viola arrays before writes, with queues quiesced. */
+ static int gfx_v10_0_viola_harvest(struct amdgpu_device *adev)
+ {
+-	struct viola_sa { u32 cc, user, old_gcr, old_utcl, gcr, utcl; } sa[2][2];
++	struct viola_sa {
++		u32 index, cc, user, old_gcr, old_utcl, gcr, utcl;
++		bool usable;
++	} sa[2][2] = {};
+ 	struct oberon_cg_snapshot snapshot;
+-	u32 expected, busy, mask = oberon_cg_override_mask() &
++	u32 index, busy, gcr, utcl, mask = oberon_cg_override_mask() &
+ 		~RLC_CGTT_MGCG_OVERRIDE__GFXIP_MGLS_OVERRIDE_MASK;
+ 	unsigned int i, j, pass, total = 0, touched = 0;
+ 	const char *why = NULL;
+ 	int r, release;
+-	const u32 broadcast = 0xe0000000U;
+ 
+ 	if (!amdgpu_ps5_viola_cg_compatible(adev) || adev->no_hw_access || amdgpu_sriov_vf(adev) ||
+ 	    !adev->gfx.rlc.oberon_cg_enabled || adev->gfx.rlc.oberon_cg_blocked ||
+@@ -5817,75 +5819,75 @@ static int gfx_v10_0_viola_harvest(struct amdgpu_device *adev)
+ 		return r;
+ 	r = -EIO;
+ 	mutex_lock(&adev->grbm_idx_mutex);
+-	if (RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX) != broadcast) {
+-		why = "GRBM index not broadcast";
+-		goto unlock;
+-	}
++	/*
++	 * As on Oberon, the selector need not read back what was written, so it
++	 * is logged and never checked. That the selection works shows in what it
++	 * selects: each array has to match its enumerated CUs, and four reads of
++	 * one array could not add up to 30 WGPs.
++	 */
++	index = RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX);
++	gfx_v10_0_select_se_sh(adev, U32_MAX, U32_MAX, U32_MAX, 0);
+ 	gfx_v10_0_oberon_cg_snapshot(adev, &snapshot);
+ 	busy = RREG32_SOC15(GC, 0, mmGRBM_STATUS);
+-	if (!viola_cg_baseline(&snapshot, mask, true) || busy == U32_MAX ||
+-	    (busy & GRBM_STATUS__GUI_ACTIVE_MASK)) {
+-		why = busy == U32_MAX || (busy & GRBM_STATUS__GUI_ACTIVE_MASK) ?
+-		      "GFX busy" : "CG baseline";
+-		dev_info(adev->dev, "Viola CG harvest: override=%08x/%08x ctrl=%08x ctrl_3d=%08x poll=%08x cp_mem=%08x rlc_mem=%08x grbm=%08x\n",
+-			 snapshot.override, mask, snapshot.ctrl, snapshot.ctrl_3d,
+-			 snapshot.poll, snapshot.cp_mem, snapshot.rlc_mem, busy);
+-		goto unlock;
++	for (i = 0; i < 2; i++) {
++		for (j = 0; j < 2; j++) {
++			struct viola_sa *a = &sa[i][j];
++
++			gfx_v10_0_select_se_sh(adev, i, j, 0, 0);
++			a->index = RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX);
++			a->cc = RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG);
++			a->user = RREG32_SOC15(GC, 0, mmGC_USER_SHADER_ARRAY_CONFIG);
++			a->old_gcr = RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA);
++			a->old_utcl = RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE);
++			a->usable = a->old_utcl != U32_MAX &&
++				viola_cg_predict_targets(a->cc, a->user,
++							 adev->gfx.cu_info.bitmap[0][i][j],
++							 a->old_gcr, &a->gcr, &a->utcl);
++			total += 8 - hweight32((a->cc >> 16) & 0xffU);
++		}
+ 	}
++	if (busy == U32_MAX || (busy & GRBM_STATUS__GUI_ACTIVE_MASK))
++		why = "GFX busy";
++	else if (!viola_cg_baseline(&snapshot, mask, true))
++		why = "CG baseline";
++	else if (!sa[0][0].usable || !sa[0][1].usable ||
++		 !sa[1][0].usable || !sa[1][1].usable)
++		why = "array prediction";
++	else if (total != 30)
++		why = "active WGP total";
++	if (why)
++		goto restore;
++
++	/* Write and read back each array, then visit all four again. */
+ 	for (pass = 0; pass < 2; pass++) {
+ 		for (i = 0; i < 2; i++) {
+ 			for (j = 0; j < 2; j++) {
+ 				struct viola_sa *a = &sa[i][j];
++
+ 				gfx_v10_0_select_se_sh(adev, i, j, 0, 0);
+-				expected = (i << 16) | (j << 8);
+-				why = "GRBM index select";
+-				if (RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX) != expected)
+-					goto restore;
+ 				if (!pass) {
+-					a->cc = RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG);
+-					a->user = RREG32_SOC15(GC, 0, mmGC_USER_SHADER_ARRAY_CONFIG);
+-					a->old_gcr = RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA);
+-					a->old_utcl = RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE);
+-					if (a->old_utcl == U32_MAX ||
+-					    !viola_cg_predict_targets(a->cc, a->user,
+-						adev->gfx.cu_info.bitmap[0][i][j], a->old_gcr,
+-						&a->gcr, &a->utcl)) {
+-						why = "array prediction";
+-						dev_info(adev->dev, "Viola CG harvest: se=%u sh=%u cc=%08x user=%08x gcr=%08x utcl=%08x cu=%08x\n",
+-							 i, j, a->cc, a->user, a->old_gcr,
+-							 a->old_utcl,
+-							 adev->gfx.cu_info.bitmap[0][i][j]);
+-						goto restore;
+-					}
+-					total += 8 - hweight32((a->cc >> 16) & 0xffU);
+-				} else {
+-					why = "array changed between passes";
++					why = "array changed before write";
+ 					if (RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG) != a->cc ||
+ 					    RREG32_SOC15(GC, 0, mmGC_USER_SHADER_ARRAY_CONFIG) != a->user ||
+ 					    RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA) != a->old_gcr ||
+ 					    RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE) != a->old_utcl)
+ 						goto restore;
+-					why = "register write readback";
+ 					touched++;
+ 					if (a->gcr != a->old_gcr)
+ 						WREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA, a->gcr);
+-					if (RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA) != a->gcr)
+-						goto restore;
+ 					if (a->utcl != a->old_utcl)
+ 						WREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE, a->utcl);
+-					if (RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE) != a->utcl)
+-						goto restore;
++				}
++				why = pass ? "register revisit" : "register write readback";
++				gcr = RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA);
++				utcl = RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE);
++				if (gcr != a->gcr || utcl != a->utcl)
++					goto restore;
++				if (pass)
+ 					dev_info(adev->dev, "Viola CG harvest: se=%u sh=%u cc=%08x user=%08x gcr=%08x utcl=%08x verified\n",
+ 						 i, j, a->cc, a->user, a->gcr, a->utcl);
+-				}
+ 			}
+ 		}
+-		if (total != 30) {
+-			why = "active WGP total";
+-			dev_info(adev->dev, "Viola CG harvest: %u active WGPs, expected 30\n",
+-				 total);
+-			goto restore;
+-		}
+ 	}
+ 	r = 0;
+ restore:
+@@ -5898,11 +5900,6 @@ static int gfx_v10_0_viola_harvest(struct amdgpu_device *adev)
+ 			j = touched % 2;
+ 			a = &sa[i][j];
+ 			gfx_v10_0_select_se_sh(adev, i, j, 0, 0);
+-			expected = (i << 16) | (j << 8);
+-			if (RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX) != expected) {
+-				r = -EUCLEAN;
+-				continue;
+-			}
+ 			WREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA, a->old_gcr);
+ 			WREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE, a->old_utcl);
+ 			if (RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE_VIOLA) != a->old_gcr ||
+@@ -5913,13 +5910,22 @@ static int gfx_v10_0_viola_harvest(struct amdgpu_device *adev)
+ 			 r == -EUCLEAN ? "unverified" : "verified");
+ 	}
+ 	gfx_v10_0_select_se_sh(adev, U32_MAX, U32_MAX, U32_MAX, 0);
+-	if (!r)
+-		why = "GRBM index restore";
+-	if (RREG32_SOC15(GC, 0, mmGRBM_GFX_INDEX) != broadcast)
+-		r = -EUCLEAN;
+-unlock:
+ 	mutex_unlock(&adev->grbm_idx_mutex);
+ 	release = amdgpu_gfx_rlc_end_gating(adev, true, false);
++	dev_info(adev->dev, "Viola CG harvest: index=%08x, selected %08x %08x %08x %08x\n",
++		 index, sa[0][0].index, sa[0][1].index, sa[1][0].index, sa[1][1].index);
++	if (r) {
++		dev_info(adev->dev, "Viola CG harvest: %u WGPs override=%08x/%08x ctrl=%08x ctrl_3d=%08x poll=%08x cp_mem=%08x rlc_mem=%08x grbm=%08x\n",
++			 total, snapshot.override, mask, snapshot.ctrl, snapshot.ctrl_3d,
++			 snapshot.poll, snapshot.cp_mem, snapshot.rlc_mem, busy);
++		for (i = 0; i < 2; i++)
++			for (j = 0; j < 2; j++)
++				dev_info(adev->dev, "Viola CG harvest: se=%u sh=%u cc=%08x user=%08x gcr=%08x utcl=%08x cu=%08x %s\n",
++					 i, j, sa[i][j].cc, sa[i][j].user,
++					 sa[i][j].old_gcr, sa[i][j].old_utcl,
++					 adev->gfx.cu_info.bitmap[0][i][j],
++					 sa[i][j].usable ? "usable" : "refused");
++	}
+ 	if (r || release) {
+ 		dev_err(adev->dev, "Viola CG harvest: verification failed r=%d release=%d (%s); blocked\n",
+ 			r, release, r && why ? why : "RLC release");

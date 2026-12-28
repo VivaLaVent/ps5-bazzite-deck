@@ -1,7 +1,7 @@
 #!/bin/bash
 # ps5-harvest: one archive of what the project still needs to know about this console, mainly from the Slim and the
 # Pro, to post with a bug report or when asked. Read-only: it changes no setting and writes only the archive.
-# One command, no questions, about 2 minutes:  sudo ps5-harvest
+# One command, no questions, about 2 minutes:  sudo ps5-harvest  (best after the console has slept and woken once)
 #   --firmware X.XX  add the PS5 system software version (optional)
 #   --quick          skip the 60 s idle sample and the controller sample
 # Output: ps5-harvest-<model>-<UTC time>.tar.gz in the home folder (and on the Desktop if there is one),
@@ -27,6 +27,7 @@ mask() { if command -v ps5-report >/dev/null; then ps5-report --mask; else cat; 
 klog() { journalctl -k -b "${1:-0}" --no-pager -o short-monotonic 2>/dev/null; }
 section() { printf '\n== %s\n' "$1"; }
 echo "ps5-harvest: collecting (about 2 minutes). Please leave the console alone until it says Done."
+[ "$QUICK" = 0 ] && echo "A window with a spinning cube opens for a few seconds: that measures the GPU clock under load."
 
 # The original console's ACPI tables under GameOS 13.60: a different hash is worth a look, not an error.
 declare -A REF=(
@@ -126,20 +127,54 @@ xhci_sample() {
     cat /sys/module/xhci_hcd/parameters/salina_poll 2>/dev/null | sed 's/^/salina_poll=/'
 }
 
-gpu_clock() {
-    # the clock each model's own path reports: freq1_input everywhere, the SMU table on the Pro, MP1's record on Oberon
-    local h
+gpu_sample() {
+    # one line per amdgpu sensor device: GPU load, GPU clock, memory clock, temperature, and the governor's clock
+    local h f v
     for h in /sys/class/hwmon/hwmon*; do
         [ "$(cat "$h/name" 2>/dev/null)" = amdgpu ] || continue
-        for _ in 1 2 3 4 5; do echo "freq1_input $(cat "$h/freq1_input" 2>&1 | tail -1)"; sleep 0.3; done
+        printf '%s %s busy=%s%%' "$1" "$(basename "$h")" "$(cat "$h/device/gpu_busy_percent" 2>/dev/null || echo '?')"
+        for f in freq1_input freq2_input temp1_input; do
+            if [ ! -e "$h/$f" ]; then v="not there"; else v=$(cat "$h/$f" 2>/dev/null) || v="no reading"; fi
+            printf ' %s=%s' "$f" "$v"
+        done
+        printf ' governor=%s\n' "$(cat /sys/class/devfreq/*ps5-gpufreq*/cur_freq 2>/dev/null)"
+    done
+}
+
+gpu_load() {
+    # a spinning cube in the desktop session, not held to the display's rate, so that the GPU clock has to rise
+    local t
+    t=$(command -v vkcube) || { echo "clock under load: vkcube is not in this image"; return; }
+    [ -n "${DISPLAY:-}" ] || { echo "clock under load: not run from a terminal on the desktop"; return; }
+    runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$U")" timeout -k 2 8 \
+        "$t" --present_mode 0 --width 1920 --height 1080 > "$W/cube" 2>&1 &
+    local pid=$!
+    sleep 2
+    for _ in 1 2 3 4 5; do gpu_sample load; sleep 1; done
+    wait "$pid"
+    # 124 is timeout ending it, as meant; anything else is vkcube giving up by itself
+    [ $? = 124 ] || { echo "vkcube stopped by itself:"; tail -3 "$W/cube"; }
+}
+
+gpu_clock() {
+    # what overlays read, idle and under load; then every clock asked for since boot, and MP1's record on Oberon
+    local h f
+    for _ in 1 2 3; do gpu_sample idle; sleep 1; done
+    for h in /sys/class/hwmon/hwmon*; do
+        [ "$(cat "$h/name" 2>/dev/null)" = amdgpu ] || continue
         [ -e "$h/device/pp_dpm_sclk" ] && sed 's/^/pp_dpm_sclk /' "$h/device/pp_dpm_sclk" 2>&1
+    done
+    [ "$QUICK" = 0 ] && gpu_load
+    for f in /sys/class/devfreq/*ps5-gpufreq*/trans_stat; do
+        [ -r "$f" ] && { echo "clocks asked for since boot (last column: ms at each):"; cat "$f"; }
     done
     grep -E '^(owner|faulted|gpu_requested_mhz|gfx_clock_)' /sys/kernel/debug/ps5_mp1/clock_policy 2>/dev/null || echo "(no MP1 clock record)"
 }
 
 mem_counters() {
     # every memory channel's performance monitor registers, twice, 2 s apart: GameOS puts the memory clock counter at
-    # another offset on the Slim and the Pro (F-051); the word that gains about 1.75 billion a second is it
+    # another offset on the Slim (F-051); the word that gains about 1.75 billion a second is it. On the Pro it is known
+    # (0xd04, about 2.24 billion a second) and freq2_input above should say the same
     local r=/sys/kernel/debug/ps5_umc/registers h
     for h in /sys/class/hwmon/hwmon*; do
         [ "$(cat "$h/name" 2>/dev/null)" = amdgpu ] && echo "freq2_input $(cat "$h/freq2_input" 2>&1 | tail -1)"
@@ -165,7 +200,9 @@ rtc() {
     section "BAPM, MP1 and telemetry"
     klog | grep -E "mp1: |BAPM|PS5: SMU firmware|CPU clock control|ps5-gpufreq|cpufreq" | head -40
     section "GPU"
-    klog | grep -E "CG harvest|PS5 GFX CG|CG profile|Viola|PS5 Pro|WGPs|RLC reinit|SMU is initialized" | head -40
+    klog | grep -E "CG harvest|PS5 GFX CG|GFX CG trial|CG profile|Viola|PS5 Pro|WGPs|RLC reinit|SMU is initialized" | head -80
+    echo "ring and reset problems:"
+    klog | grep -E "ring .* timeout|GPU reset|soft recover|page fault" | head -20 | grep . || echo "none"
     section "GPU clock"; gpu_clock
     section "Memory clock and counters"; mem_counters
     section "PCI host bridge windows and BARs"
@@ -181,7 +218,7 @@ rtc() {
     klog | grep -iE "bluetooth|btusb|mt79|moal|wlan" | tail -30
     section "RTC"; rtc
     section "sleep (this boot)"
-    klog | grep -iE "PM: suspend|s2idle|PM: resume|ACPI: PM" | tail -20
+    klog | grep -iE "PM: suspend|s2idle|PM: resume" | tail -20 | grep . || echo "(this console has not slept since it started)"
     section "machine checks"
     klog | grep -iE "mce|machine check|hardware error" | tail -20
     section "problems this boot"

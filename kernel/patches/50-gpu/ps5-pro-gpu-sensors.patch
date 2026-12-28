@@ -1,0 +1,103 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:21:10 +0000
+Subject: [PATCH] PS5: one GPU sensor device on the Pro
+
+The Pro had two hwmon devices called amdgpu. Ours, from before its SMU
+backend, showed the temperature and no clock; amdgpu's own showed the
+clock, and a temperature that always failed. A tool that takes the first
+one it finds, as ps5-report does, had no GPU clock.
+
+Give the SMU backend the SoC temperature and the measured memory clock,
+let amdgpu's hwmon show freq2_input on the Pro, and register ours only
+where amdgpu has none: on the original and the Slim as before, and on a
+Pro with amdgpu.ps5_smu=0.
+
+The clock itself was right: 500 MHz in the first Pro harvest is what the
+SMU answers for an idle GPU, the 2170 MHz in the log is the boot clock.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 5ff7bfd83..75b3ee8ee 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -1237,7 +1237,10 @@ static int amdgpu_dm_init(struct amdgpu_device *adev)
+ 	{
+ 		int t;
+ 
+-		if (!ps5_soc_temp(&t)) {
++		/* The Pro's SMU backend brings amdgpu's own hwmon, with the same sensors. */
++		if (!(amdgpu_ps5_viola_fw(adev) &&
++		      amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_SMC)) &&
++		    !ps5_soc_temp(&t)) {
+ 			ps5_hwmon = hwmon_device_register_with_info(adev->dev, "amdgpu", adev,
+ 								     &ps5_hwmon_chip, ps5_clock_groups);
+ 			if (IS_ERR(ps5_hwmon))
+diff --git a/drivers/gpu/drm/amd/pm/amdgpu_pm.c b/drivers/gpu/drm/amd/pm/amdgpu_pm.c
+index aa55a8347..98bbf3192 100644
+--- a/drivers/gpu/drm/amd/pm/amdgpu_pm.c
++++ b/drivers/gpu/drm/amd/pm/amdgpu_pm.c
+@@ -36,6 +36,9 @@
+ #include <linux/string_choices.h>
+ #include <linux/units.h>
+ #include <asm/processor.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5/umc.h>
++#endif
+ 
+ #define MAX_NUM_OF_FEATURES_PER_SUBSET		8
+ #define MAX_NUM_OF_SUBSETS			8
+@@ -3884,6 +3887,14 @@ static umode_t hwmon_attributes_visible(struct kobject *kobj,
+ 					  (void *)&tmp) == -EOPNOTSUPP)
+ 		return 0;
+ 
++#ifdef CONFIG_X86_PS5
++	/* the PS5 Pro's memory clock is measured, see ps5_umc */
++	if (amdgpu_ps5_viola_fw(adev) && ps5_umc_clock_supported() &&
++	    (attr == &sensor_dev_attr_freq2_input.dev_attr.attr ||
++	     attr == &sensor_dev_attr_freq2_label.dev_attr.attr))
++		return effective_mode;
++#endif
++
+ 	/* no mclk on APUs other than gc 9,4,3*/
+ 	if (((adev->flags & AMD_IS_APU) && (gc_ver != IP_VERSION(9, 4, 3))) &&
+ 	    (attr == &sensor_dev_attr_freq2_input.dev_attr.attr ||
+diff --git a/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c b/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c
+index b9345d283..97b120b5f 100644
+--- a/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c
++++ b/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c
+@@ -36,6 +36,7 @@
+ #ifdef CONFIG_X86_PS5
+ #include <linux/ps5.h>
+ #include <linux/ps5/mp1_client.h>
++#include <linux/ps5/umc.h>
+ #endif
+ 
+ /*
+@@ -619,7 +620,8 @@ static int ps5_read_sensor(struct smu_context *smu,
+ 			   uint32_t *size)
+ {
+ 	uint32_t *value = data;
+-	int ret;
++	int ret, temp;
++	u32 khz;
+ 
+ 	if (!data || !size)
+ 		return -EINVAL;
+@@ -631,6 +633,18 @@ static int ps5_read_sensor(struct smu_context *smu,
+ 			return ret;
+ 		*value *= 100;
+ 		break;
++	case AMDGPU_PP_SENSOR_GFX_MCLK:
++		ret = ps5_umc_read_clock(&khz);
++		if (ret)
++			return ret;
++		*value = khz / 10;
++		break;
++	case AMDGPU_PP_SENSOR_EDGE_TEMP:
++		ret = ps5_soc_temp(&temp);
++		if (ret)
++			return ret;
++		*value = temp;
++		break;
+ 	case AMDGPU_PP_SENSOR_GPU_LOAD:
+ 		*value = amdgpu_fence_ps5_busy_percent(smu->adev);
+ 		break;

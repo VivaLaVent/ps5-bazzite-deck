@@ -1,0 +1,219 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:20:59 +0000
+Subject: [PATCH] PS5: memory clock sensor on the Pro
+
+The Pro's memory controllers have the original's performance monitor in
+another layout: one channel per controller, the memory clock counter at
+0xd04 instead of 0xd20, and 0xa2000000 as the control word. Two register
+dumps 2.0 s apart in the first Pro harvest give 2241.6 MHz on all eight
+controllers, for 2250 nominal at 18 Gbps.
+
+Give ps5_umc a layout per CPUID range, as GameOS chooses it (F-051), and
+use those two readings as a test. It still only reads, and a control word
+other than the known one still means no reading. The original's registers
+are the same; the Slim keeps no sensor until its layout is decoded.
+
+The traffic counters' positions go in <linux/ps5/soc.h>; how many bytes a
+count stands for on the Pro is not known yet.
+
+diff --git a/drivers/ps5/umc.c b/drivers/ps5/umc.c
+index e971175c3..cc9681a45 100644
+--- a/drivers/ps5/umc.c
++++ b/drivers/ps5/umc.c
+@@ -61,9 +61,33 @@ static bool umc_last_valid;
+ static u32 umc_last_khz;
+ static struct dentry *umc_debugfs;
+ 
+-static bool umc_layout_known(u32 cpuid)
++/* Where the memory clock counter is, and the control word of a running monitor. */
++struct umc_layout {
++	u32 running;
++	u32 clk_lo;
++	u32 clk_hi;
++};
++
++static const struct umc_layout umc_oberon = {
++	.running = PS5_UMC_PERFMON_CTL_RUNNING,
++	.clk_lo = PS5_UMC_PERFMON_CLK_LO,
++	.clk_hi = PS5_UMC_PERFMON_CLK_HI,
++};
++
++static const struct umc_layout umc_viola = {
++	.running = PS5PRO_UMC_PERFMON_CTL_RUNNING,
++	.clk_lo = PS5PRO_UMC_PERFMON_CLK_LO,
++	.clk_hi = PS5PRO_UMC_PERFMON_CLK_HI,
++};
++
++/* By CPUID as GameOS chooses it (F-051); NULL for the Slim, not decoded. */
++static const struct umc_layout *umc_layout(u32 cpuid)
+ {
+-	return cpuid >= PS5_CPUID_OBERON_FIRST && cpuid < PS5_CPUID_UMC_SPLIT;
++	if (cpuid >= PS5_CPUID_OBERON_FIRST && cpuid < PS5_CPUID_UMC_SPLIT)
++		return &umc_oberon;
++	if (cpuid >= PS5_CPUID_VIOLA_FIRST && cpuid <= PS5_CPUID_VIOLA_LAST)
++		return &umc_viola;
++	return NULL;
+ }
+ 
+ /* The clock between two samples; -EAGAIN if they cannot be compared. */
+@@ -89,7 +113,7 @@ static int umc_read(unsigned int umc, unsigned int ch, u32 offset, u32 *val)
+ }
+ 
+ /* Channel 0 of the first controller: all channels run on one clock. */
+-static int umc_sample_clock(struct umc_sample *s)
++static int umc_sample_clock(const struct umc_layout *l, struct umc_sample *s)
+ {
+ 	u32 ctl, hi, lo, again;
+ 	int i, ret;
+@@ -97,21 +121,21 @@ static int umc_sample_clock(struct umc_sample *s)
+ 	ret = umc_read(0, 0, PS5_UMC_PERFMON_CTL, &ctl);
+ 	if (ret)
+ 		return ret;
+-	if (ctl != PS5_UMC_PERFMON_CTL_RUNNING)
++	if (ctl != l->running)
+ 		return -ENODATA;
+ 
+ 	for (i = 0; i < UMC_STAMP_TRIES; i++) {
+ 		u64 start, end;
+ 
+-		ret = umc_read(0, 0, PS5_UMC_PERFMON_CLK_HI, &hi);
++		ret = umc_read(0, 0, l->clk_hi, &hi);
+ 		if (ret)
+ 			return ret;
+ 		start = ktime_get_raw_ns();
+-		ret = umc_read(0, 0, PS5_UMC_PERFMON_CLK_LO, &lo);
++		ret = umc_read(0, 0, l->clk_lo, &lo);
+ 		end = ktime_get_raw_ns();
+ 		if (ret)
+ 			return ret;
+-		ret = umc_read(0, 0, PS5_UMC_PERFMON_CLK_HI, &again);
++		ret = umc_read(0, 0, l->clk_hi, &again);
+ 		if (ret)
+ 			return ret;
+ 		if (hi != again || end - start > UMC_STAMP_SLACK_NS)
+@@ -126,16 +150,17 @@ static int umc_sample_clock(struct umc_sample *s)
+ 
+ bool ps5_umc_clock_supported(void)
+ {
+-	return enable && umc_layout_known(ps5_identity()->cpuid);
++	return enable && umc_layout(ps5_identity()->cpuid);
+ }
+ EXPORT_SYMBOL_GPL(ps5_umc_clock_supported);
+ 
+ int ps5_umc_read_clock(u32 *khz)
+ {
++	const struct umc_layout *l = umc_layout(ps5_identity()->cpuid);
+ 	struct umc_sample now;
+ 	int ret;
+ 
+-	if (!ps5_umc_clock_supported())
++	if (!enable || !l)
+ 		return -EOPNOTSUPP;
+ 
+ 	guard(mutex)(&umc_lock);
+@@ -146,7 +171,7 @@ int ps5_umc_read_clock(u32 *khz)
+ 		return 0;
+ 	}
+ 
+-	ret = umc_sample_clock(&now);
++	ret = umc_sample_clock(l, &now);
+ 	if (ret)
+ 		goto none;
+ 	if (umc_last_valid)
+@@ -156,7 +181,7 @@ int ps5_umc_read_clock(u32 *khz)
+ 		umc_last = now;
+ 		usleep_range(UMC_WINDOW_MIN_NS / NSEC_PER_USEC + 1000,
+ 			     UMC_WINDOW_MIN_NS / NSEC_PER_USEC + 3000);
+-		ret = umc_sample_clock(&now);
++		ret = umc_sample_clock(l, &now);
+ 		if (!ret)
+ 			ret = umc_clock_khz(&umc_last, &now, khz);
+ 	}
+@@ -174,7 +199,7 @@ EXPORT_SYMBOL_GPL(ps5_umc_read_clock);
+ 
+ /*
+  * Every register of every channel's monitor page, for calibration and for the
+- * layouts of the Slim and the Pro: "umc channel raw-monotonic-ns", then the words
++ * layout of the Slim: "umc channel raw-monotonic-ns", then the words
+  * from 0xd00 up. A word that reads all ones or fails is "-".
+  */
+ static int registers_show(struct seq_file *m, void *unused)
+diff --git a/drivers/ps5/umc_test.c b/drivers/ps5/umc_test.c
+index 4dcc391fd..e80997559 100644
+--- a/drivers/ps5/umc_test.c
++++ b/drivers/ps5/umc_test.c
+@@ -22,6 +22,14 @@ static void umc_test_clock(struct kunit *test)
+ 	b.ns = a.ns + UMC_WINDOW_MIN_NS;
+ 	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), 0);
+ 	KUNIT_EXPECT_EQ(test, khz, 850000);
++
++	/* the Pro, UMC 0 of its first harvest: two readings about 2 s apart */
++	a.clocks = 0x73c198f25c;
++	a.ns = 220480476794;
++	b.clocks = 0x74cd427af6;
++	b.ns = 222483823658;
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), 0);
++	KUNIT_EXPECT_EQ(test, khz, 2241562);
+ }
+ 
+ static void umc_test_no_clock(struct kunit *test)
+@@ -57,14 +65,18 @@ static void umc_test_no_clock(struct kunit *test)
+ 
+ static void umc_test_layout(struct kunit *test)
+ {
+-	KUNIT_EXPECT_TRUE(test, umc_layout_known(PS5_CPUID_OBERON_REF));
+-	/* the Slim and the Pro (WP-VAR reports), and no PS5 at all */
+-	KUNIT_EXPECT_FALSE(test, umc_layout_known(0x840f80));
+-	KUNIT_EXPECT_FALSE(test, umc_layout_known(0x840fd0));
+-	KUNIT_EXPECT_FALSE(test, umc_layout_known(0));
++	KUNIT_EXPECT_PTR_EQ(test, umc_layout(PS5_CPUID_OBERON_REF), &umc_oberon);
++	KUNIT_EXPECT_PTR_EQ(test, umc_layout(0x840fd0), &umc_viola);
++	/* the Slim (WP-VAR report), and no PS5 at all */
++	KUNIT_EXPECT_NULL(test, umc_layout(0x840f80));
++	KUNIT_EXPECT_NULL(test, umc_layout(0));
++	/* past the Pro's CPUIDs */
++	KUNIT_EXPECT_NULL(test, umc_layout(PS5_CPUID_VIOLA_LAST + 1));
+ 	/* the addresses t2b-r01 read: first and last channel */
+ 	KUNIT_EXPECT_EQ(test, PS5_SMN_UMC(0, 0, PS5_UMC_PERFMON_CLK_LO), 0x50d20);
+ 	KUNIT_EXPECT_EQ(test, PS5_SMN_UMC(7, 1, PS5_UMC_PERFMON_CTR_LO(1)), 0x752d30);
++	/* and the Pro's clock counter on its last controller */
++	KUNIT_EXPECT_EQ(test, PS5_SMN_UMC(7, 0, PS5PRO_UMC_PERFMON_CLK_LO), 0x750d04);
+ }
+ 
+ static struct kunit_case umc_test_cases[] = {
+diff --git a/include/linux/ps5/soc.h b/include/linux/ps5/soc.h
+index 66c7bfc42..635363af0 100644
+--- a/include/linux/ps5/soc.h
++++ b/include/linux/ps5/soc.h
+@@ -44,7 +44,8 @@
+  * The fifth pair is 0xd14 and 0xd48 (it counts, cal-r01). GameOS starts
+  * it and it keeps running under Linux; nothing in Linux writes it. The
+  * layout holds for CPUIDs below PS5_CPUID_UMC_SPLIT. GameOS uses other
+- * offsets from there and from PS5_CPUID_VIOLA_FIRST (F-051), not decoded.
++ * offsets from there (the Slim, not decoded) and from PS5_CPUID_VIOLA_FIRST
++ * (the Pro, below).
+  */
+ #define PS5_SMN_UMC(umc, ch, off)	(((umc) << 20) | 0x50000 | ((ch) * 0x2000) | (off))
+ #define PS5_UMC_MAX			8
+@@ -69,6 +70,21 @@
+ #define PS5_UMC_PERFMON_EVENT_D		0x80000227
+ #define PS5_UMC_PERFMON_EVENT_E		0x80000025
+ #define PS5_UMC_PERFMON_BURST_BYTES	32
++/*
++ * The Pro's monitor, from two readings 2 s apart (CPUID 0x840fd0): only
++ * channel 0 of each UMC answers. The memory clock is at 0xd04, at 2241.6 MHz
++ * on all eight for 18 Gbps, then from 0xd10 each selector is followed by its
++ * own counter. The first five selectors are the original's, in its order, then
++ * 0x8000014e, 0x8000014f and 0x8000024e. Bytes per count are not calibrated.
++ */
++#define PS5PRO_UMC_CHANNELS		1
++#define PS5PRO_UMC_PERFMON_CTL_RUNNING	0xa2000000
++#define PS5PRO_UMC_PERFMON_CLK_LO	0xd04
++#define PS5PRO_UMC_PERFMON_CLK_HI	0xd08
++#define PS5PRO_UMC_PERFMON_SEL(n)	(0xd10 + (n) * 12)
++#define PS5PRO_UMC_PERFMON_CTR_LO(n)	(0xd14 + (n) * 12)
++#define PS5PRO_UMC_PERFMON_CTR_HI(n)	(0xd18 + (n) * 12)
++#define PS5PRO_UMC_PERFMON_SELECTORS	8
+ /* UMC init picks memory P-states by comparing the memory clock to these. */
+ #define PS5_UMC_MCLK_LOW_MHZ		1750
+ #define PS5_UMC_MCLK_HIGH_MHZ		2250

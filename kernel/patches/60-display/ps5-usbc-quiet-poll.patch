@@ -1,0 +1,96 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 01:22:47 +0000
+Subject: [PATCH] PS5: amdgpu_dm: do not ask the USB-C port controller every
+ second
+
+The USB-C work sent two requests a second to the EMC, for the connection
+state and the controller mode, for as long as the console was on. The
+answers only reach one log line. A monitor is detected from the DCN hotplug
+signal and, with usbc_dp.probe_without_hpd=1, from a DPCD read.
+
+Send the two requests only when that line is written: at start, after a
+notification and when the hotplug state changes. Plugging a device that is
+not a monitor is no longer logged here; the USB core logs it.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index 9d1d8b9b7..42e7ff8c3 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -364,8 +364,6 @@ struct amdgpu_display_manager {
+ 	bool ps5_usbc_detected_active;
+ 	unsigned int ps5_usbc_aux_failures;
+ 	bool ps5_usbc_rescan;
+-	bool ps5_usbc_state_valid;
+-	struct ps5_usbc_state ps5_usbc_state;
+ #endif
+ 	struct dc *dc;
+ 
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5_usbc.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5_usbc.c
+index 4325c1903..e0cf6b4b8 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5_usbc.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5_usbc.c
+@@ -42,7 +42,7 @@ static void amdgpu_dm_ps5_usbc_work(struct work_struct *work)
+ 			     ps5_usbc_work);
+ 	struct amdgpu_dm_connector *aconnector = dm->ps5_usbc_connector;
+ 	struct dc_link *link = aconnector->dc_link;
+-	struct ps5_usbc_state state;
++	struct ps5_usbc_state state = {};
+ 	u8 dpcd[DP_RECEIVER_CAP_SIZE] = {};
+ 	unsigned long flags;
+ 	bool rescan, changed, active, native_hpd;
+@@ -56,18 +56,6 @@ static void amdgpu_dm_ps5_usbc_work(struct work_struct *work)
+ 	if (!READ_ONCE(dm->ps5_usbc_running))
+ 		return;
+ 
+-	ret = ps5_usbc_dp_get_state(&state);
+-	if (ret) {
+-		dev_warn_ratelimited(dm->adev->dev, "USB-C state query failed: %d\n", ret);
+-		state = dm->ps5_usbc_state;
+-	}
+-	ps5_usbc_dp_get_mode(&mode);
+-	changed = !ret && (!dm->ps5_usbc_state_valid ||
+-		state.dp_alt != dm->ps5_usbc_state.dp_alt ||
+-		state.hpd != dm->ps5_usbc_state.hpd ||
+-		state.orientation != dm->ps5_usbc_state.orientation ||
+-		state.pin_assignment != dm->ps5_usbc_state.pin_assignment);
+-
+ 	scoped_guard(mutex, &aconnector->hpd_lock) {
+ 		guard(mutex)(&dm->dc_lock);
+ 		dc_exit_ips_for_hw_access(dm->dc);
+@@ -92,19 +80,21 @@ static void amdgpu_dm_ps5_usbc_work(struct work_struct *work)
+ 		}
+ 		active = native_hpd || READ_ONCE(link->ps5_aux_connected);
+ 	}
+-	changed |= native_hpd != dm->ps5_usbc_native_hpd;
+-	changed |= active != dm->ps5_usbc_detected_active;
++	changed = native_hpd != dm->ps5_usbc_native_hpd ||
++		  active != dm->ps5_usbc_detected_active;
+ 	dm->ps5_usbc_native_hpd = native_hpd;
+-	if (!ret) {
+-		dm->ps5_usbc_state = state;
+-		dm->ps5_usbc_state_valid = true;
+-	}
+-	if (changed || rescan)
++	/* The port controller's view is for the log only: ask it when there is something to log. */
++	if (changed || rescan) {
++		ret = ps5_usbc_dp_get_state(&state);
++		if (ret)
++			dev_warn_ratelimited(dm->adev->dev, "USB-C state query failed: %d\n", ret);
++		ps5_usbc_dp_get_mode(&mode);
+ 		drm_info(aconnector->base.dev,
+ 			 "PS5 USB-C %s: AUX index=%u HPD index=%u mode=%u candidate_alt=%u candidate_hpd=%u native_hpd=%u logical_connected=%u aux_probe=%d orientation=%u pin=%u\n",
+ 			 aconnector->base.name, link->ddc_hw_inst, link->hpd_src,
+ 			 mode, state.dp_alt, state.hpd, native_hpd, active, aux_ret, state.orientation,
+ 			 state.pin_assignment);
++	}
+ 
+ 	/* Reuse DRM's connection/disconnection and MST handling, with real AUX. */
+ 	if (active != dm->ps5_usbc_detected_active || rescan ||
+@@ -156,7 +146,6 @@ void amdgpu_dm_ps5_usbc_start(struct amdgpu_display_manager *dm)
+ 		return;
+ 	/* A rejected policy SET must not suppress native HPD/AUX observation. */
+ 	amdgpu_dm_ps5_usbc_configure(dm);
+-	dm->ps5_usbc_state_valid = false;
+ 	dm->ps5_usbc_aux_failures = 0;
+ 	WRITE_ONCE(dm->ps5_usbc_connector->dc_link->ps5_aux_connected, false);
+ 	spin_lock_irqsave(&dm->ps5_usbc_work_lock, flags);
