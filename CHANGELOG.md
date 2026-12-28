@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.23] – unreleased
+## [v3.5.23] – 2026-12-28
 Pre-release on top of v3.5.22.
 - `60-display/ps5-flava3-vrr-auto.patch` (#278, Perayke): the HDMI VRR signal of `hdmi.vrr_ps5=1` is sent by itself to displays with an HDMI VRR range and no FreeSync range. It cured VRR behind his Marantz receiver on v3.5.22, at 4K120 and 1080p120, in Game Mode and on the desktop. `hdmi.vrr_ps5` is now -1 (automatic, default), 0 (never) or 1 (always). TVs without FreeSync that are connected directly get it too, which has not been tried. FLAVA3 only
 - `60-display/ps5-hdmi-lifecycle.patch` (#311, Delta): the HDMI chip is stopped at power-off, restart and sleep in the order the PS5's own system uses, and set up again at wake with the same steps as at boot. The console's controller gets the PS5 system's own programs for an unplugged display and for power-on. Every unplug starts the limit on setting the output up again from 0: five replugs within two minutes left the display black. `hdmi.lifecycle=0` leaves the chip alone at power-off and sleep. Tested by him on an original PS5 (FLAVA3): 8 quick replugs, 4 sleeps, a warm reboot and a power-off. Not tried on a Slim, a Pro or with VERDE
