@@ -2,13 +2,27 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.23] – unreleased
+## [v3.5.24] – unreleased
+Pre-release on top of v3.5.23, with a new loader. Delta's rework of the display code and his clean rest. Tested by him on an original PS5 (13.60, FLAVA3) only; not on a Slim, a Pro, with VERDE or on other system software.
+- `loader/patches/0006-Unmount-GameOS-s-drives-on-the-way-into-rest-mode.patch` (#320, #248): the loader unmounts the PS5 system's drives while the console goes to rest, once that system has frozen its own programs, newest mount first and never a USB drive. The PS5 system no longer repairs its storage after Linux. No addresses per firmware. If the freeze isn't seen within two minutes nothing is unmounted, as before. A dozen clean rests on his console, saves and M.2 drive intact. `tests/loader-gameos-drives.sh`
+- `60-display/ps5-hdmi-state.patch` (#316): one state (off, starting, running, unplugged, asleep) decides when the HDMI output is set up again, where five places with limits of their own did. Each connection gets one setup, none is left out: after four quick ones each next one waits longer. An unplug stops the rest of a running setup, the VRR steps, the link check, audio and an HDCP failure wait for it, and after a wake without a picture within 3 s the output is set up again. `hdmi.state_machine=0` brings the old code back, for one release. On VERDE it has only run against a simulated chip
+- `60-display/ps5-hdmi-bridge.patch` (#315): the HDMI chip is a DRM bridge that amdgpu attaches to its output, instead of 39 functions of our own; `drm_edid.c` has no PS5 code left. No change in what the chip is sent: 1,022 programs identical in his simulation, 176 on the console
+- `60-display/ps5-usbc-quiet-poll.patch` (#315): the USB-C port's controller is no longer asked twice a second for one log line
+- `50-gpu/ps5-amdgpu-split.patch`, `60-display/ps5-amdgpu-dm-split.patch` (#313): the PS5's code in amdgpu is in files of its own, which makes kernel updates easier. No change in behaviour intended; 20,035 of 20,213 functions have identical machine code
+- `50-gpu/ps5-viola-clock-gating.patch` (#313): **GPU clock gating can run on the Pro for the first time.** Its check read a register back that can read zero after a valid write, and so always gave up (sargntpi's reports). It now looks at the shader arrays, as on the original. `amdgpu.ps5_gfx_clock_gating=0` switches it off
+- `40-mp1/ps5-umc-pro.patch`, `50-gpu/ps5-pro-gpu-sensors.patch` (#313): the Pro's memory clock is measured (2250 MHz nominal), and it has one `amdgpu` sensor device with GPU clock, memory clock and temperature instead of two incomplete ones
+- `ps5-harvest` measures the GPU clock idle and under load; a window with a spinning cube opens for a few seconds
+- 144 kernel patches
+
+## [v3.5.23] – 2026-12-28
 Pre-release on top of v3.5.22.
+- `60-display/ps5-flava3-vrr-auto.patch` (#278, Perayke): the HDMI VRR signal of `hdmi.vrr_ps5=1` is sent by itself to displays with an HDMI VRR range and no FreeSync range. It cured VRR behind his Marantz receiver on v3.5.22, at 4K120 and 1080p120, in Game Mode and on the desktop. `hdmi.vrr_ps5` is now -1 (automatic, default), 0 (never) or 1 (always). TVs without FreeSync that are connected directly get it too, which has not been tried. FLAVA3 only
 - `60-display/ps5-hdmi-lifecycle.patch` (#311, Delta): the HDMI chip is stopped at power-off, restart and sleep in the order the PS5's own system uses, and set up again at wake with the same steps as at boot. The console's controller gets the PS5 system's own programs for an unplugged display and for power-on. Every unplug starts the limit on setting the output up again from 0: five replugs within two minutes left the display black. `hdmi.lifecycle=0` leaves the chip alone at power-off and sleep. Tested by him on an original PS5 (FLAVA3): 8 quick replugs, 4 sleeps, a warm reboot and a power-off. Not tried on a Slim, a Pro or with VERDE
 - `70-connectivity/ps5-mediatek-search.patch` (drukqsr, #265): on the MediaTek modules (Slim, Pro) a search for Bluetooth devices no longer drops a connected controller. The module hardly serves a connection while it searches, a search took 5.12 s and a DualSense gives up after 5 s. With something connected, the search now takes 3.84 s and the LE scan before it leaves half of the time to the connection. Found in his btmon recording. Not tried on a console
 - `60-display/ps5-hdmi-it-content.patch`: `hdmi.it_content=0` no longer tells the display that the picture is computer content and a game. For skazzy3's Vizio VO420E (2009), which shows everything blocky; whether it helps is not known. Writable, from the next mode change. The default is unchanged
 - `60-display/ps5-hdmi-standby.patch` refitted around #311, its code is unchanged
-- Checked here: all 135 patches apply on 7.3.9 (`d88db0afb`), and the changed files build with W=1 and no warnings
+- `kernel/build.sh` builds with rootless Podman when Docker doesn't answer (#314, jzwmvqttmd-svg). Where Docker answers, it runs the same commands as before
+- Checked here: all 136 patches apply on 7.3.9 (`d88db0afb`), and the changed files build with W=1 and no warnings
 
 ## [v3.5.22] – 2026-12-28
 Pre-release on top of v3.5.21.

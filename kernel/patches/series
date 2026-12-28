@@ -137,6 +137,7 @@
 60-display/ps5-flava3-hdcp-vrr-unmute.patch           # FLAVA3: no black picture when HDCP fails just as VRR switches on (#294)
 70-connectivity/ps5-mediatek-search.patch              # Slim: searching for Bluetooth devices no longer drops the connected controller (drukqsr, #265)
 60-display/ps5-hdmi-it-content.patch                   # hdmi.it_content=0 for TVs that show everything blocky (skazzy3), on by default
+60-display/ps5-flava3-vrr-auto.patch                   # the HDMI VRR packet by itself for displays without FreeSync: AV receivers, Sony TVs (#278)
 50-gpu/ps5-viola-clock-gating.patch                     # Pro: GFX clock gating judged by the shader arrays, not by a selector readback that can be zero (WP-PROFIX, CG-01)
 40-mp1/ps5-umc-pro.patch                                # Pro: memory clock sensor, counter at 0xd04 of 8 single-channel controllers (WP-PROFIX, F-051)
 50-gpu/ps5-pro-gpu-sensors.patch                        # Pro: one amdgpu hwmon with GPU clock, memory clock and temperature (WP-PROFIX, CLK-02)

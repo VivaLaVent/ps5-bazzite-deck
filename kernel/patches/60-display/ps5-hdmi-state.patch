@@ -1049,7 +1049,7 @@ index 7a1eae89e..aeb7c61b4 100755
  			goto out;
  		ret = hdmi_write_reg(0x01, steps[i].reg, steps[i].v, steps[i].len);
  	}
- 	if (!ret && READ_ONCE(vrr_ps5)) {
+ 	if (!ret && vrr_hdmi_packet()) {
 +		guard(hdmi_chip)();
 +		if (vrr_follow_over(gen))
 +			return;

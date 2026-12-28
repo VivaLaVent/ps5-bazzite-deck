@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 10:43:55 +0100
+Subject: [PATCH] hdmi: FLAVA3: HDMI VRR packet by itself for displays without
+ FreeSync
+
+hdmi.vrr_ps5=1 (v3.5.22) cured VRR behind Perayke's Marantz receiver at
+4K120 and 1080p120, in Game Mode and on the desktop (#278). The receiver
+passes on the TV's HDMI VRR range but not its FreeSync range, so nothing
+told it about VRR: the follow steps send FreeSync's SPD only.
+
+Make it the default for exactly that case: an HDMI VRR range and no
+FreeSync range in the EDID. hdmi.vrr_ps5 is now -1 (automatic), 0 (never)
+or 1 (always). Displays with a FreeSync range get the same as before.
+
+TVs without FreeSync connected directly, such as sargntpi's Sony, get the
+packet too now. That has not been tried.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index c4b5cbd1b..7957d944e 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -1386,9 +1386,19 @@ MODULE_PARM_DESC(vrr_after_link, "FLAVA3: at 4K120, switch to VRR once the link
+  * (FLAVA3_REG_VRR_PACKET) and a VSync value per resolution. Without that packet only a display that
+  * knows AMD's FreeSync SPD is told about VRR; an AV receiver blanks at low rates (#278).
+  */
+-static bool vrr_ps5;
+-module_param(vrr_ps5, bool, 0644);
+-MODULE_PARM_DESC(vrr_ps5, "FLAVA3: VRR with the HDMI VRR packet too, as the PS5 system does (test, default off)");
++static int vrr_ps5 = -1;
++module_param(vrr_ps5, int, 0644);
++MODULE_PARM_DESC(vrr_ps5, "FLAVA3: VRR with the HDMI VRR packet too, as the PS5 system does (default -1: for displays with HDMI VRR but no FreeSync; 0 never, 1 always)");
++
++/* the display's EDID has an HDMI VRR range and no FreeSync range */
++static bool vrr_hdmi_only;
++
++static bool vrr_hdmi_packet(void)
++{
++	int v = READ_ONCE(vrr_ps5);
++
++	return v < 0 ? READ_ONCE(vrr_hdmi_only) : v;
++}
+ 
+ #define VRR_FOLLOW_STEP_MS	250	/* between the follow steps (tested up to 1000) */
+ /* Never below 48 Hz, the PS5 system's floor: lower, OLEDs flicker visibly. */
+@@ -1504,6 +1514,7 @@ int ps5_hdmi_vrr_range(int *min_hz, int *max_hz, const char **src)
+ 	int amd_min = 0, amd_max = 0, hf_min = 0, hf_max = 0;
+ 	int ext, n, i, len;
+ 	unsigned long flags;
++	bool amd;
+ 	u8 *e;
+ 
+ 	if (ps5_hdmi_verde_vrr())
+@@ -1551,9 +1562,11 @@ int ps5_hdmi_vrr_range(int *min_hz, int *max_hz, const char **src)
+ 	if (hf_min >= 1 && hf_max == 0)
+ 		hf_max = amd_max > hf_min + 10 ? amd_max : 120;
+ 
++	amd = amd_min >= 1 && amd_max > amd_min + 10;
++	WRITE_ONCE(vrr_hdmi_only, !amd);
+ 	if (hf_min >= 1 && hf_max > hf_min + 10) {
+ 		*min_hz = hf_min; *max_hz = hf_max; *src = "HDMI VRR range";
+-	} else if (amd_min >= 1 && amd_max > amd_min + 10) {
++	} else if (amd) {
+ 		*min_hz = amd_min; *max_hz = amd_max; *src = "FreeSync range";
+ 	} else {
+ 		return -ENODATA;
+@@ -1699,7 +1712,7 @@ static void vrr_follow_unmute(void)
+ 
+ static u16 vrr_vsync(void)
+ {
+-	if (!READ_ONCE(vrr_ps5) || vrr_follow_lines == 2160)
++	if (!vrr_hdmi_packet() || vrr_follow_lines == 2160)
+ 		return FLAVA3_VRR_VSYNC_2160P;
+ 	if (vrr_follow_lines == 1440)
+ 		return FLAVA3_VRR_VSYNC_1440P;
+@@ -1740,7 +1753,7 @@ static void vrr_follow_fn(struct work_struct *work)
+ 			goto out;
+ 		ret = hdmi_write_reg(0x01, steps[i].reg, steps[i].v, steps[i].len);
+ 	}
+-	if (!ret && READ_ONCE(vrr_ps5)) {
++	if (!ret && vrr_hdmi_packet()) {
+ 		ret = hdmi_write_reg(0x01, FLAVA3_REG_VRR_PACKET, (u8[]){ 0x80, 0x02 }, 2);
+ 		pr_info("VRR: HDMI VRR packet on (%d)\n", ret);
+ 	}
