@@ -63,22 +63,27 @@ else
   (cd "$W" && "$W/head/scripts/checkpatch.pl" --strict --root="$W/head" --no-signoff --terse --show-types \
     --ignore FILE_PATH_CHANGES,COMMIT_MESSAGE,MISSING_SIGN_OFF "$W/change.diff") > "$W/checkpatch.txt" || true
   # a line that only moved or was re-indented (the same text, ignoring whitespace, is removed in the same file, or
-  # in a file the change deletes, as when a file is split) is old code: not this change's to fix, so only findings
-  # on new lines count
+  # in a file the change deletes, or anywhere if it is now in a file the change creates, as when a file is split) is
+  # old code: not this change's to fix, so only findings on new lines count
   python3 - "$W/change.diff" "$W/checkpatch.txt" > "$W/findings.txt" << 'EOF'
 import re, sys
 diff = open(sys.argv[1], errors="replace").read().split("\n")
 norm = lambda t: re.sub(r"\s+", "", t)
-removed, where, f = {}, {}, None
+removed, where, f, old, created = {}, {}, None, None, set()
 for n, l in enumerate(diff, 1):
-    if l.startswith("+++ b/"):
+    if l.startswith("--- a/") or l == "--- /dev/null":
+        old = l[4:]
+    elif l.startswith("+++ b/"):
         f = l[6:]
+        if old == "/dev/null":
+            created.add(f)
     elif l.startswith("+++ /dev/null"):
         f = "*"  # a deleted file: its lines may reappear in any file
     elif l.startswith("-") and not l.startswith("---") and f:
         removed.setdefault(f, set()).add(norm(l[1:]))
     elif l.startswith("+") and f:
         where[n] = (f, norm(l[1:]))
+everywhere = set().union(*removed.values())
 moved = 0
 for l in open(sys.argv[2], errors="replace"):
     m = re.match(r".*?:(\d+): (ERROR|WARNING|CHECK):", l)
@@ -88,7 +93,8 @@ for l in open(sys.argv[2], errors="replace"):
     if re.search(r"CAMELCASE: .*<mm[A-Z0-9_]+>", l):
         continue
     f, text = where.get(int(m.group(1)), (None, None))
-    if f and text and (text in removed.get(f, ()) or text in removed.get("*", ())):
+    if f and text and (text in removed.get(f, ()) or text in removed.get("*", ()) or
+                       f in created and text in everywhere):
         moved += 1
     else:
         print(l, end="")
