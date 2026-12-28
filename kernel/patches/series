@@ -137,3 +137,4 @@
 60-display/ps5-flava3-hdcp-vrr-unmute.patch           # FLAVA3: no black picture when HDCP fails just as VRR switches on (#294)
 70-connectivity/ps5-mediatek-search.patch              # Slim: searching for Bluetooth devices no longer drops the connected controller (drukqsr, #265)
 60-display/ps5-hdmi-it-content.patch                   # hdmi.it_content=0 for TVs that show everything blocky (skazzy3), on by default
+60-display/ps5-flava3-vrr-auto.patch                   # the HDMI VRR packet by itself for displays without FreeSync: AV receivers, Sony TVs (#278)
