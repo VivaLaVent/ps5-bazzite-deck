@@ -38,7 +38,7 @@ tree already does it), **n/a** (does not apply to our tree).
 | `56904f0` #101 | GPU reset and recovery | hold | Runs after our own reset steps (#118), but our clock gating blocks itself when the GPU hangs, so the reset would stop halfway. Needs forced hangs on a console |
 | `88748eb` #102 | Unused hotplug sources at suspend | port | `ps5-hpd-suspend.patch` |
 | `ec8fd5c` #103 | Pro front USB ports | port | `ps5-pro-usb-hotplug.patch` |
-| `846e182` #104 | Flat picture at 4K on a cold start | port | `ps5-clock-switch-after-setup.patch`; our `ps5_dentist_kick` does the same write before the dividers change |
+| `846e182` #104 | Flat picture at 4K on a cold start | port | `ps5-clock-switch-after-setup.patch`; our `ps5_dentist_kick` does the same write, but only once before the first divider change |
 | `3704b9d` #105 | Black screen after the screen saver, DPMS or a mode change | port | `ps5-keep-packet4.patch` |
 | `4532ab5` #106 | Linux 7.3.8; Wi-Fi power saving off by default (Pro, MT7925: stalls of 0.9 s every 15 s) | have | We are on 7.3.9; the image switches Wi-Fi power saving off in NetworkManager |
 | `542db16` #107 | Kexec handover off by default | have | `config/ps5.config` |
