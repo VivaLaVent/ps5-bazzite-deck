@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.24] – unreleased
+## [v3.5.24] – 2026-12-28
 Pre-release on top of v3.5.23, with a new loader. Delta's rework of the display code and his clean rest, and one setup instead of three for a new display (VMCpp). The clean rest was tested by Delta on an original PS5 with 13.60 only. The display code ran on his original and on VMCpp's Slim (both FLAVA3), not on a Pro or with VERDE.
 - `loader/patches/0006-Unmount-GameOS-s-drives-on-the-way-into-rest-mode.patch` (#320, #248): the loader unmounts the PS5 system's drives while the console goes to rest, once that system has frozen its own programs, newest mount first and never a USB drive. The PS5 system no longer repairs its storage after Linux. No addresses per firmware. If the freeze isn't seen within two minutes nothing is unmounted, as before. A dozen clean rests on his console, saves and M.2 drive intact. `tests/loader-gameos-drives.sh`
 - `60-display/ps5-hdmi-state.patch` (#316): one state (off, starting, running, unplugged, asleep) decides when the HDMI output is set up again, where five places with limits of their own did. Each connection gets one setup, none is left out: after four quick ones each next one waits longer. An unplug stops the rest of a running setup, the VRR steps, the link check, audio and an HDCP failure wait for it, and after a wake without a picture within 3 s the output is set up again. `hdmi.state_machine=0` brings the old code back, until the state machine has been seen working on a VERDE console. On VERDE it has only run against a simulated chip
