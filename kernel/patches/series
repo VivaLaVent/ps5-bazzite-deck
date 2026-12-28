@@ -142,3 +142,4 @@
 50-gpu/ps5-pro-gpu-sensors.patch                        # Pro: one amdgpu hwmon with GPU clock, memory clock and temperature (WP-PROFIX, CLK-02)
 50-gpu/ps5-amdgpu-split.patch                           # amdgpu's PS5 code in amdgpu_ps5*.c and gfx_v10_0_ps5.c behind one header of hooks, no change in behaviour (WP-GPU-INT)
 60-display/ps5-amdgpu-dm-split.patch                    # the same for the display code: amdgpu_dm_ps5.c, amdgpu_dm_ps5_usbc.c and amdgpu_ps5_sensors.c (WP-GPU-INT)
+60-display/ps5-usbc-quiet-poll.patch                    # USB-C: the port controller is asked only when there is something to log, not every second (WP-GPU-INT)
