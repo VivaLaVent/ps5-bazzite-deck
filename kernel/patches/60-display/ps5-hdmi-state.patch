@@ -1,0 +1,1714 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 04:25:58 +0000
+Subject: [PATCH] PS5: HDMI: one state machine for hotplug, setup and sleep
+
+Whether and when the HDMI output is set up again was decided in five
+places that did not know of each other: the re-arm with limits of 4 and 12
+per 120 s, the same for VERDE, amdgpu's own back-off after failed link
+training, its second setup within 10 s of a hotplug, and its setup for a VRR
+switch. A display plugged in once more than a limit allows stayed black. What
+belongs to a setup but runs after it (the 4K120 link check, the switch to
+VRR) had a counter each, and an unplug stopped none of it.
+
+hdmi-state.c now keeps one state: off, starting, running, unplugged or
+asleep. The rule is GameOS's: each connection gets a setup that began after
+the display announced itself, and an announcement while connected is a new
+connection. GameOS counts none of them. Here a setup makes some displays
+announce themselves again, so after four quick ones each waits twice as long,
+up to 10 s, or 2.4 s after an unplug. None is left out.
+
+- a mode set by the compositor counts as that setup, so a display is no
+  longer set up twice because both reacted.
+- an unplug stops what is left of the setup. If the picture comes back
+  without another setup, as at wake, the rest is taken up again.
+- the wake's own announcement waits for the picture of the setup amdgpu has
+  just made. If it does not come in 3 s, there is another one. It was left
+  out before, picture or not.
+- a new display that the compositor does not set up in 5 s is set up here.
+- a mutex is held over each sequence sent to the chip. A setup, the VRR
+  steps, the link check, audio and an HDCP failure no longer interleave.
+- the display's events are handled one after the other on a queue of their
+  own, as in GameOS. One can wait for a setup, and SPCIE's queue also has
+  the buttons and thermal alerts.
+
+A mode set sends the chip the same bytes as before.
+
+hdmi.state_machine=0 brings the old code back; it is to go one release
+later. It is on for both chips. On VERDE it has only run against a simulated
+chip so far.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+index b1d126d36..197041a15 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+@@ -31,6 +31,7 @@
+ 
+ #define PS5_HDMI_RESETUP_WINDOW_MS	10000
+ #define PS5_HDMI_RESETUP_DELAY_MS	500
++#define PS5_VRR_SETUP_DELAY_MS		100
+ 
+ #define PS5_HOTPLUG_RETRIES		3
+ #define PS5_HOTPLUG_BACKOFF_MS		5000
+@@ -358,8 +359,11 @@ static void dm_ps5_hotplug_handler(void *data, enum drm_connector_status status)
+ 	unsigned int failures = READ_ONCE(dm->ps5_hotplug_failures);
+ 	unsigned int delay = 0;
+ 
+-	/* Don't retrain on every notification while link training keeps failing. */
+-	if (failures >= PS5_HOTPLUG_RETRIES)
++	/*
++	 * Don't retrain on every notification while link training keeps failing. With
++	 * the HDMI driver's state machine they already come further and further apart.
++	 */
++	if (failures >= PS5_HOTPLUG_RETRIES && !ps5_hdmi_state_machine())
+ 		delay = min_t(unsigned int,
+ 			      PS5_HOTPLUG_BACKOFF_MS << min(failures - PS5_HOTPLUG_RETRIES, 4U),
+ 			      PS5_HOTPLUG_BACKOFF_MAX_MS);
+@@ -975,8 +979,9 @@ void amdgpu_dm_ps5_commit_enable(struct drm_atomic_commit *state)
+ 
+ 		drm_atomic_bridge_chain_enable(bridge, state);
+ 
+-		/* No audio after a hotplug until it's set up again. */
+-		if (time_before(jiffies, dm->ps5_hdmi_resetup_until) && !dm->ps5_hdmi_resetup)
++		/* No audio after a hotplug until it's set up again. The state machine does so. */
++		if (!ps5_hdmi_state_machine() &&
++		    time_before(jiffies, dm->ps5_hdmi_resetup_until) && !dm->ps5_hdmi_resetup)
+ 			mod_delayed_work(system_dfl_wq, &dm->ps5_hdmi_resetup_work,
+ 					 msecs_to_jiffies(PS5_HDMI_RESETUP_DELAY_MS));
+ 	}
+@@ -990,9 +995,11 @@ void amdgpu_dm_ps5_commit_vrr(struct amdgpu_display_manager *dm,
+ 	    ps5_dm_is_hdmi_bridge(dm_new_crtc_state->stream->dm_stream_context)) {
+ 		bool want = dm_new_crtc_state->freesync_config.state == VRR_STATE_ACTIVE_VARIABLE;
+ 
+-		if (want != ps5_hdmi_get_vrr_mode() && !dm->ps5_hdmi_resetup &&
++		if (want == ps5_hdmi_get_vrr_mode() || dm->ps5_hdmi_resetup)
++			return;
++		if (ps5_hdmi_state_machine() ? ps5_hdmi_request_setup(PS5_VRR_SETUP_DELAY_MS) :
+ 		    queue_delayed_work(system_dfl_wq, &dm->ps5_hdmi_resetup_work,
+-				       msecs_to_jiffies(100)))
++				       msecs_to_jiffies(PS5_VRR_SETUP_DELAY_MS)))
+ 			drm_info(dm->ddev, "PS5 VRR: switched %s\n", want ? "on" : "off");
+ 	}
+ }
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index 3a5795335..0e609f412 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -9,7 +9,7 @@ ps5_gpufreq-y := gpufreq.o
+ obj-$(CONFIG_PS5_UMC) += ps5_umc.o
+ ps5_umc-y := umc.o
+ obj-$(CONFIG_PS5_HDMI) += ps5_hdmi.o
+-ps5_hdmi-y := hdmi.o hdmi-prog.o
++ps5_hdmi-y := hdmi.o hdmi-prog.o hdmi-state.o
+ obj-$(CONFIG_PS5_USBC_DP) += ps5_usbc_dp.o
+ ps5_usbc_dp-y := usbc_dp.o
+ obj-$(CONFIG_PS5_SVM) += ps5_svm.o
+diff --git a/drivers/ps5/hdmi-state.c b/drivers/ps5/hdmi-state.c
+new file mode 100644
+index 000000000..443a92265
+--- /dev/null
++++ b/drivers/ps5/hdmi-state.c
+@@ -0,0 +1,247 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * State of the PS5's HDMI output.
++ *
++ * A display that is unplugged, or announces itself again, takes the chip's
++ * output down, and a compositor that keeps its mode does not set it up again.
++ * So each connection needs one setup that began after its announcement. Whoever
++ * makes it, DRM for its own reasons or this file's request, it counts.
++ *
++ * GameOS follows the same rule: its event thread turns an announcement while a
++ * display is connected into a disconnect and a new connection, without counting
++ * them (sceHdmi, 13.60). Unlike there a setup here can make some displays
++ * announce themselves again. They would never settle, so after a few quick
++ * setups each one waits twice as long, until the picture comes up before the
++ * next is due. None is ever left out.
++ */
++
++#include <linux/minmax.h>
++#include <linux/string.h>
++
++#include "hdmi-state.h"
++
++void hdmi_state_init(struct hdmi_state *s)
++{
++	memset(s, 0, sizeof(*s));
++	s->present = true;	/* until the chip says otherwise */
++	s->hotplug_at = HDMI_NEVER;
++	s->setup_at = HDMI_NEVER;
++}
++
++const char *hdmi_state_name(const struct hdmi_state *s)
++{
++	switch (s->output) {
++	case HDMI_ASLEEP:
++		return "asleep";
++	case HDMI_OFF:
++		return "off";
++	case HDMI_STARTING:
++		return s->present ? "starting" : "unplugged";
++	case HDMI_RUNNING:
++		return s->present ? "running" : "unplugged";
++	}
++	return "?";
++}
++
++static void hdmi_state_no_setup(struct hdmi_state *s)
++{
++	s->setup_at = HDMI_NEVER;
++	s->firm = false;
++	s->wake_wait = false;
++}
++
++/* @gone: there was no display, so no picture that could still come up. */
++static unsigned int hdmi_state_delay(const struct hdmi_state *s, bool gone)
++{
++	unsigned int doubled;
++
++	if (s->tries < HDMI_QUICK_SETUPS)
++		return HDMI_SETTLE_MS;
++	doubled = min(s->tries - HDMI_QUICK_SETUPS + 1, 8U);
++	return min(HDMI_SETTLE_MS << doubled,
++		   gone ? HDMI_REPLUG_MAX_MS : HDMI_BACKOFF_MAX_MS);
++}
++
++void hdmi_state_announced(struct hdmi_state *s, enum hdmi_display display, s64 now)
++{
++	bool woke = s->waking && now < s->wake_until, gone = !s->present;
++	unsigned int delay;
++
++	if (s->output == HDMI_ASLEEP)
++		return;
++	s->present = true;
++	s->waking = false;
++	if (now - s->asked >= HDMI_CALM_MS)
++		s->tries = 0;
++
++	delay = hdmi_state_delay(s, gone);
++	if (display != HDMI_SAME)
++		s->hotplug_at = now + (s->tries < HDMI_QUICK_SETUPS ? 0 : delay);
++
++	hdmi_state_no_setup(s);
++	if (display == HDMI_OTHER) {
++		s->setup_at = s->hotplug_at + HDMI_HOTPLUG_MS;
++	} else if (woke) {
++		s->setup_at = now + HDMI_WAKE_PICTURE_MS;
++		s->wake_wait = true;
++	} else {
++		s->setup_at = now + delay;
++	}
++}
++
++/* A pending hotplug stays: DRM does not know that display's EDID yet. */
++void hdmi_state_unplugged(struct hdmi_state *s)
++{
++	if (s->output == HDMI_ASLEEP)
++		return;
++	s->present = false;
++	s->lost = true;
++	hdmi_state_no_setup(s);
++}
++
++enum hdmi_picture hdmi_state_picture(struct hdmi_state *s, s64 now)
++{
++	bool back = s->lost;
++
++	if (s->output == HDMI_OFF || s->output == HDMI_ASLEEP)
++		return HDMI_PICTURE_STALE;
++	if (back && s->cut) {
++		if (s->setup_at == HDMI_NEVER)
++			s->setup_at = now + hdmi_state_delay(s, true);
++		s->present = true;
++		return HDMI_PICTURE_STALE;
++	}
++	/* The chip was slow to report the setup before the unplug. */
++	if (back && s->setup_at != HDMI_NEVER && !s->wake_wait)
++		return HDMI_PICTURE_STALE;
++
++	s->output = HDMI_RUNNING;
++	s->present = true;
++	s->lost = false;
++	if (!s->firm)
++		hdmi_state_no_setup(s);
++	return back ? HDMI_PICTURE_BACK : HDMI_PICTURE_UP;
++}
++
++/* True if it is about the output as it is now: then there is a picture once it is unmuted. */
++bool hdmi_state_hdcp_failed(struct hdmi_state *s)
++{
++	if (!hdmi_state_up(s))
++		return false;
++	s->output = HDMI_RUNNING;
++	if (!s->firm)
++		hdmi_state_no_setup(s);
++	return true;
++}
++
++void hdmi_state_down(struct hdmi_state *s)
++{
++	if (s->output != HDMI_ASLEEP)
++		s->output = HDMI_OFF;
++	s->gen++;
++}
++
++/* Every announcement so far is served by this setup. */
++void hdmi_state_setup_begins(struct hdmi_state *s)
++{
++	s->output = HDMI_STARTING;
++	s->gen++;
++	s->lost = false;
++	s->cut = false;
++	hdmi_state_no_setup(s);
++}
++
++void hdmi_state_setup_cut(struct hdmi_state *s)
++{
++	s->cut = true;
++}
++
++/* A new display has no sound until it is set up a second time. */
++void hdmi_state_setup_done(struct hdmi_state *s, s64 now)
++{
++	if (now >= s->new_until || !hdmi_state_up(s) || s->setup_at != HDMI_NEVER)
++		return;
++	s->setup_at = now + HDMI_NEW_AGAIN_MS;
++	s->firm = true;
++}
++
++/* DRM wants a setup. False if there is no output to set up or one is coming anyway. */
++bool hdmi_state_request(struct hdmi_state *s, s64 now, unsigned int delay)
++{
++	if (!hdmi_state_up(s) || s->setup_at != HDMI_NEVER)
++		return false;
++	s->setup_at = now + delay;
++	s->firm = true;
++	return true;
++}
++
++void hdmi_state_sleep(struct hdmi_state *s)
++{
++	s->output = HDMI_ASLEEP;
++	s->gen++;
++	s->hotplug_at = HDMI_NEVER;
++	hdmi_state_no_setup(s);
++}
++
++/*
++ * @announces: turning the notifications on makes the EMC announce the display.
++ * That is held back until the devices run again, when DRM has already set the
++ * output up, so its picture is waited for. When the wake ends is not known yet.
++ */
++void hdmi_state_wake(struct hdmi_state *s, bool announces)
++{
++	if (s->output != HDMI_ASLEEP)
++		return;
++	s->output = HDMI_OFF;
++	s->present = true;
++	s->lost = false;
++	s->cut = false;
++	s->waking = announces;
++	s->wake_until = HDMI_NEVER;
++}
++
++void hdmi_state_awake(struct hdmi_state *s, s64 now)
++{
++	s->wake_until = now + HDMI_WAKE_MS;
++}
++
++static void hdmi_state_count(struct hdmi_state *s, s64 now)
++{
++	s->tries++;
++	s->asked = now;
++}
++
++enum hdmi_action hdmi_state_next(struct hdmi_state *s, s64 now)
++{
++	if (now >= s->hotplug_at) {
++		s->hotplug_at = HDMI_NEVER;
++		s->new_until = now + HDMI_NEW_MS;
++		hdmi_state_count(s, now);
++		return HDMI_DO_HOTPLUG;
++	}
++	if (now >= s->setup_at) {
++		if (s->firm)
++			s->new_until = 0;
++		else
++			hdmi_state_count(s, now);
++		hdmi_state_no_setup(s);
++		return HDMI_DO_SETUP;
++	}
++	return HDMI_DO_NOTHING;
++}
++
++/* The setup asked for cannot be done yet. */
++void hdmi_state_postpone(struct hdmi_state *s, s64 now, unsigned int delay)
++{
++	if (s->setup_at == HDMI_NEVER && s->present)
++		s->setup_at = now + delay;
++}
++
++void hdmi_state_failed(struct hdmi_state *s, s64 now)
++{
++	hdmi_state_postpone(s, now, hdmi_state_delay(s, false));
++}
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "hdmi-state_test.c"
++#endif
+diff --git a/drivers/ps5/hdmi-state.h b/drivers/ps5/hdmi-state.h
+new file mode 100644
+index 000000000..46f43e8f9
+--- /dev/null
++++ b/drivers/ps5/hdmi-state.h
+@@ -0,0 +1,134 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * What the PS5's HDMI output is doing, and when it has to be set up again. Only
++ * decides: hdmi.c feeds it events and does what it asks for. Callers serialize
++ * access; times are in ms of one monotonic clock.
++ */
++#ifndef _PS5_HDMI_STATE_H
++#define _PS5_HDMI_STATE_H
++
++#include <linux/minmax.h>
++#include <linux/types.h>
++
++#define HDMI_SETTLE_MS		300	/* quiet time after a display announces itself */
++#define HDMI_QUICK_SETUPS	4	/* at once, then each waits twice as long */
++#define HDMI_BACKOFF_MAX_MS	10000
++#define HDMI_REPLUG_MAX_MS	2400	/* ... after an unplug: there is no picture to wait for */
++#define HDMI_CALM_MS		30000	/* without a request: the count starts again */
++#define HDMI_WAKE_MS		1000	/* from the end of the wake to the announcement it causes */
++#define HDMI_WAKE_PICTURE_MS	3000	/* the picture of the wake's own setup is up within this */
++#define HDMI_HOTPLUG_MS		5000	/* the compositor sets a new display up within this */
++#define HDMI_NEW_MS		10000	/* a setup this soon after a new display is done twice */
++#define HDMI_NEW_AGAIN_MS	500
++
++#define HDMI_NEVER		S64_MAX
++
++enum hdmi_output {
++	HDMI_OFF,		/* DRM has the output off, or never set it up */
++	HDMI_STARTING,		/* set up, the picture has not been reported yet */
++	HDMI_RUNNING,		/* the chip reported the picture */
++	HDMI_ASLEEP,		/* stopped for sleep or power-off */
++};
++
++enum hdmi_display {
++	HDMI_SAME,		/* the EDID announced last */
++	HDMI_CHANGED,		/* the same display with another EDID */
++	HDMI_OTHER,		/* another display, or the first one */
++};
++
++enum hdmi_picture {
++	HDMI_PICTURE_STALE,	/* of an output that is no more: nothing to do */
++	HDMI_PICTURE_UP,
++	HDMI_PICTURE_BACK,	/* after an unplug, without a setup: finish what it stopped */
++};
++
++enum hdmi_action {
++	HDMI_DO_NOTHING,
++	HDMI_DO_HOTPLUG,	/* tell DRM about the display */
++	HDMI_DO_SETUP,		/* have the output set up again */
++};
++
++/**
++ * struct hdmi_state - state of the HDMI output
++ * @output: what the output does; without @present it is unplugged
++ * @present: a display is connected, as far as is known
++ * @lost: unplugged since the last setup began
++ * @cut: that setup was not finished because of it
++ * @waking: the announcement the wake causes is still to come
++ * @wake_wait: @setup_at waits for the picture of the wake's setup
++ * @firm: the setup at @setup_at is wanted with a picture too
++ * @gen: changes when work that belongs to an earlier setup is void
++ * @tries: setups and hotplugs displays caused since it was last calm
++ * @asked: when the last of them was
++ * @wake_until: end of the time in which an announcement is the wake's
++ * @new_until: end of the time in which a new display is set up twice, 0 without one
++ * @hotplug_at: when to tell DRM, HDMI_NEVER if there is nothing to tell
++ * @setup_at: when to set up again, HDMI_NEVER if there is no need
++ */
++struct hdmi_state {
++	enum hdmi_output output;
++	bool present;
++	bool lost;
++	bool cut;
++	bool waking;
++	bool wake_wait;
++	bool firm;
++	unsigned int gen;
++	unsigned int tries;
++	s64 asked;
++	s64 wake_until;
++	s64 new_until;
++	s64 hotplug_at;
++	s64 setup_at;
++};
++
++void hdmi_state_init(struct hdmi_state *s);
++const char *hdmi_state_name(const struct hdmi_state *s);
++
++/* The display, from the chip's notifications. */
++void hdmi_state_announced(struct hdmi_state *s, enum hdmi_display display, s64 now);
++void hdmi_state_unplugged(struct hdmi_state *s);
++enum hdmi_picture hdmi_state_picture(struct hdmi_state *s, s64 now);
++bool hdmi_state_hdcp_failed(struct hdmi_state *s);
++
++/* The output, from DRM. */
++void hdmi_state_down(struct hdmi_state *s);
++void hdmi_state_setup_begins(struct hdmi_state *s);
++void hdmi_state_setup_cut(struct hdmi_state *s);
++void hdmi_state_setup_done(struct hdmi_state *s, s64 now);
++bool hdmi_state_request(struct hdmi_state *s, s64 now, unsigned int delay);
++
++void hdmi_state_sleep(struct hdmi_state *s);
++void hdmi_state_wake(struct hdmi_state *s, bool announces);
++void hdmi_state_awake(struct hdmi_state *s, s64 now);
++
++/* What to do now. */
++enum hdmi_action hdmi_state_next(struct hdmi_state *s, s64 now);
++void hdmi_state_postpone(struct hdmi_state *s, s64 now, unsigned int delay);
++void hdmi_state_failed(struct hdmi_state *s, s64 now);
++
++/* When there is something to do, HDMI_NEVER if nothing is coming. */
++static inline s64 hdmi_state_due(const struct hdmi_state *s)
++{
++	return min(s->hotplug_at, s->setup_at);
++}
++
++/* An output set up for the display that is there. */
++static inline bool hdmi_state_up(const struct hdmi_state *s)
++{
++	return (s->output == HDMI_STARTING || s->output == HDMI_RUNNING) && s->present && !s->lost;
++}
++
++/* ... and not about to be set up again because the display announced itself since. */
++static inline bool hdmi_state_steady(const struct hdmi_state *s)
++{
++	return hdmi_state_up(s) && (s->setup_at == HDMI_NEVER || s->firm || s->wake_wait);
++}
++
++/* Work begun at generation @gen must stop: another setup began, or the display is gone. */
++static inline bool hdmi_state_over(const struct hdmi_state *s, unsigned int gen)
++{
++	return s->gen != gen || s->lost;
++}
++
++#endif
+diff --git a/drivers/ps5/hdmi-state_test.c b/drivers/ps5/hdmi-state_test.c
+new file mode 100644
+index 000000000..7df392ba1
+--- /dev/null
++++ b/drivers/ps5/hdmi-state_test.c
+@@ -0,0 +1,315 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the HDMI output's state: when it is set up again. The orders
++ * and times are from kernel logs of an original PS5 (FLAVA3) unless noted. Built
++ * into hdmi-state.c.
++ */
++
++#include <kunit/test.h>
++
++/* What the driver does at @now; runs what is due and returns the number of setups. */
++static unsigned int hdmi_state_test_run(struct hdmi_state *s, s64 from, s64 to)
++{
++	unsigned int setups = 0;
++	s64 now;
++
++	for (now = from; now < to; now++) {
++		if (hdmi_state_next(s, now) != HDMI_DO_SETUP)
++			continue;
++		setups++;
++		hdmi_state_down(s);
++		hdmi_state_setup_begins(s);
++		hdmi_state_setup_done(s, now);
++	}
++	return setups;
++}
++
++static void hdmi_state_test_start(struct hdmi_state *s)
++{
++	hdmi_state_init(s);
++	hdmi_state_setup_begins(s);
++	hdmi_state_setup_done(s, 0);
++	hdmi_state_picture(s, 1600);
++}
++
++static void hdmi_state_test_replug(struct kunit *test)
++{
++	struct hdmi_state s;
++	unsigned int gen;
++
++	hdmi_state_test_start(&s);
++	KUNIT_EXPECT_STREQ(test, hdmi_state_name(&s), "running");
++	gen = s.gen;
++	hdmi_state_unplugged(&s);
++	KUNIT_EXPECT_STREQ(test, hdmi_state_name(&s), "unplugged");
++	KUNIT_EXPECT_TRUE(test, hdmi_state_over(&s, gen));
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 100000, 101000), 0);
++
++	hdmi_state_announced(&s, HDMI_SAME, 101000);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 101000, 101300), 0);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 101300, 101301), 1);
++	KUNIT_EXPECT_STREQ(test, hdmi_state_name(&s), "starting");
++	KUNIT_EXPECT_EQ(test, hdmi_state_picture(&s, 103000), HDMI_PICTURE_UP);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 103000, 200000), 0);
++}
++
++/* However many replugs, the last one gets its setup, and soon. */
++static void hdmi_state_test_quick_replugs(struct kunit *test)
++{
++	struct hdmi_state s;
++	s64 now = 100000;
++	int i;
++
++	hdmi_state_test_start(&s);
++	for (i = 0; i < 40; i++) {
++		hdmi_state_unplugged(&s);
++		hdmi_state_test_run(&s, now, now + 200);
++		now += 200;
++		hdmi_state_announced(&s, HDMI_SAME, now);
++		hdmi_state_test_run(&s, now, now + 700);
++		now += 700;
++	}
++	hdmi_state_unplugged(&s);
++	hdmi_state_announced(&s, HDMI_SAME, now);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, now, now + HDMI_REPLUG_MAX_MS + 1), 1);
++	KUNIT_EXPECT_TRUE(test, hdmi_state_up(&s));
++}
++
++/* A display that announces itself after each setup, without a picture until it is left alone. */
++static void hdmi_state_test_storm(struct kunit *test)
++{
++	struct hdmi_state s;
++	unsigned int setups = 0;
++	s64 now, picture = HDMI_NEVER, announce = HDMI_NEVER;
++
++	hdmi_state_test_start(&s);
++	hdmi_state_announced(&s, HDMI_SAME, 100000);
++	for (now = 100000; now < 220000; now++) {
++		if (now == announce)
++			hdmi_state_announced(&s, HDMI_SAME, now);
++		if (now == picture)
++			hdmi_state_picture(&s, now);
++		if (hdmi_state_next(&s, now) == HDMI_DO_SETUP) {
++			setups++;
++			hdmi_state_setup_begins(&s);
++			announce = now + 500;
++			picture = now + 2000;
++		}
++	}
++	KUNIT_EXPECT_GT(test, setups, HDMI_QUICK_SETUPS);
++	KUNIT_EXPECT_LE(test, setups, 8);
++	KUNIT_EXPECT_STREQ(test, hdmi_state_name(&s), "running");
++}
++
++/* The same without any picture: it is tried for as long as it takes, but slowly. */
++static void hdmi_state_test_never_up(struct kunit *test)
++{
++	struct hdmi_state s;
++	unsigned int setups = 0;
++	s64 now;
++
++	hdmi_state_test_start(&s);
++	hdmi_state_announced(&s, HDMI_SAME, 100000);
++	for (now = 100000; now < 220000; now++) {
++		if (hdmi_state_next(&s, now) != HDMI_DO_SETUP)
++			continue;
++		setups++;
++		hdmi_state_setup_begins(&s);
++		hdmi_state_announced(&s, HDMI_SAME, now + 1);
++	}
++	KUNIT_EXPECT_GE(test, setups, 12);
++	KUNIT_EXPECT_LE(test, setups, 22);
++}
++
++/* A mode set of the compositor's serves the announcement before it. */
++static void hdmi_state_test_drm_first(struct kunit *test)
++{
++	struct hdmi_state s;
++
++	hdmi_state_test_start(&s);
++	hdmi_state_unplugged(&s);
++	hdmi_state_announced(&s, HDMI_SAME, 100000);
++	hdmi_state_down(&s);
++	hdmi_state_setup_begins(&s);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 100100, 130000), 0);
++}
++
++/* Unplugged during the setup: the rest is left out, and a late report does not count. */
++static void hdmi_state_test_cut(struct kunit *test)
++{
++	struct hdmi_state s;
++
++	hdmi_state_test_start(&s);
++	hdmi_state_down(&s);
++	hdmi_state_setup_begins(&s);
++	hdmi_state_unplugged(&s);
++	hdmi_state_setup_cut(&s);
++	hdmi_state_setup_done(&s, 100000);
++	KUNIT_EXPECT_FALSE(test, hdmi_state_hdcp_failed(&s));
++	hdmi_state_announced(&s, HDMI_SAME, 100500);
++	KUNIT_EXPECT_EQ(test, hdmi_state_picture(&s, 100600), HDMI_PICTURE_STALE);
++	KUNIT_EXPECT_FALSE(test, hdmi_state_hdcp_failed(&s));
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 100600, 101000), 1);
++
++	/* the picture comes back without an EDID: only half of it was set up */
++	hdmi_state_down(&s);
++	hdmi_state_setup_begins(&s);
++	hdmi_state_unplugged(&s);
++	hdmi_state_setup_cut(&s);
++	KUNIT_EXPECT_EQ(test, hdmi_state_picture(&s, 110000), HDMI_PICTURE_STALE);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 110000, 111000), 1);
++}
++
++/* Off in the middle of a setup and not back: the link check must not blame the display (#286). */
++static void hdmi_state_test_gone(struct kunit *test)
++{
++	struct hdmi_state s;
++	unsigned int gen;
++
++	hdmi_state_test_start(&s);
++	hdmi_state_setup_begins(&s);
++	gen = s.gen;
++	hdmi_state_unplugged(&s);
++	KUNIT_EXPECT_TRUE(test, hdmi_state_over(&s, gen));
++
++	/* a mode set while nothing is connected */
++	hdmi_state_setup_begins(&s);
++	KUNIT_EXPECT_FALSE(test, hdmi_state_over(&s, s.gen));
++	KUNIT_EXPECT_FALSE(test, s.present);
++	KUNIT_EXPECT_STREQ(test, hdmi_state_name(&s), "unplugged");
++	hdmi_state_announced(&s, HDMI_SAME, 100000);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 100000, 101000), 1);
++}
++
++/* The wake's own announcement: unplug, EDID and picture in one go, no other setup. */
++static void hdmi_state_test_wake(struct kunit *test)
++{
++	struct hdmi_state s;
++
++	hdmi_state_test_start(&s);
++	hdmi_state_announced(&s, HDMI_SAME, 50000);
++	hdmi_state_sleep(&s);
++	KUNIT_EXPECT_STREQ(test, hdmi_state_name(&s), "asleep");
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 50000, 60000), 0);
++	hdmi_state_wake(&s, true);
++	hdmi_state_setup_begins(&s);
++	hdmi_state_setup_done(&s, 100000);
++	hdmi_state_unplugged(&s);
++	hdmi_state_announced(&s, HDMI_SAME, 100900);	/* before the wake has ended */
++	hdmi_state_awake(&s, 100910);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 100910, 101500), 0);
++	KUNIT_EXPECT_EQ(test, hdmi_state_picture(&s, 101500), HDMI_PICTURE_BACK);
++	KUNIT_EXPECT_TRUE(test, hdmi_state_up(&s));
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 101500, 130000), 0);
++
++	/* the same, but the picture does not come */
++	hdmi_state_sleep(&s);
++	hdmi_state_wake(&s, true);
++	hdmi_state_setup_begins(&s);
++	hdmi_state_awake(&s, 200000);
++	hdmi_state_unplugged(&s);
++	hdmi_state_announced(&s, HDMI_SAME, 200100);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 200100, 204000), 1);
++}
++
++/* Woken without a display: two unplug events, the display seconds later. */
++static void hdmi_state_test_wake_unplugged(struct kunit *test)
++{
++	struct hdmi_state s;
++
++	hdmi_state_test_start(&s);
++	hdmi_state_sleep(&s);
++	hdmi_state_wake(&s, true);
++	hdmi_state_setup_begins(&s);
++	hdmi_state_awake(&s, 258490);
++	hdmi_state_unplugged(&s);
++	hdmi_state_unplugged(&s);
++	hdmi_state_announced(&s, HDMI_SAME, 262443);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 262443, 262744), 1);
++	KUNIT_EXPECT_EQ(test, hdmi_state_picture(&s, 264663), HDMI_PICTURE_UP);
++}
++
++/* A new display: DRM is told at once, and sets it up; then once more, for the sound. */
++static void hdmi_state_test_new_display(struct kunit *test)
++{
++	struct hdmi_state s;
++
++	hdmi_state_test_start(&s);
++	hdmi_state_unplugged(&s);
++	hdmi_state_announced(&s, HDMI_OTHER, 100000);
++	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 100000), HDMI_DO_HOTPLUG);
++	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 100001), HDMI_DO_NOTHING);
++	hdmi_state_setup_begins(&s);
++	hdmi_state_setup_done(&s, 101000);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 101000, 140000), 1);
++
++	/* nobody else sets it up */
++	hdmi_state_unplugged(&s);
++	hdmi_state_announced(&s, HDMI_OTHER, 200000);
++	KUNIT_EXPECT_EQ(test, hdmi_state_next(&s, 200000), HDMI_DO_HOTPLUG);
++	KUNIT_EXPECT_EQ(test, hdmi_state_due(&s), 200000 + HDMI_HOTPLUG_MS);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 200001, 200000 + HDMI_HOTPLUG_MS), 0);
++	KUNIT_EXPECT_GE(test, hdmi_state_test_run(&s, 205000, 240000), 1);
++	KUNIT_EXPECT_TRUE(test, hdmi_state_up(&s));
++}
++
++/* A VRR switch is a setup with a picture there, so the picture does not call it off. */
++static void hdmi_state_test_request(struct kunit *test)
++{
++	struct hdmi_state s;
++
++	hdmi_state_test_start(&s);
++	KUNIT_EXPECT_TRUE(test, hdmi_state_request(&s, 100000, 100));
++	KUNIT_EXPECT_FALSE(test, hdmi_state_request(&s, 100010, 100));
++	hdmi_state_picture(&s, 100050);
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 100050, 130000), 1);
++	KUNIT_EXPECT_EQ(test, s.tries, 0);
++
++	hdmi_state_unplugged(&s);
++	KUNIT_EXPECT_FALSE(test, hdmi_state_request(&s, 140000, 100));
++	hdmi_state_down(&s);
++	hdmi_state_announced(&s, HDMI_SAME, 140000);
++	KUNIT_EXPECT_FALSE(test, hdmi_state_request(&s, 140001, 100));
++}
++
++/* HDCP given up on after the output start (#97, #307): the picture is there, once unmuted. */
++static void hdmi_state_test_hdcp(struct kunit *test)
++{
++	struct hdmi_state s;
++
++	hdmi_state_test_start(&s);
++	hdmi_state_setup_begins(&s);
++	hdmi_state_announced(&s, HDMI_SAME, 103000);
++	KUNIT_EXPECT_TRUE(test, hdmi_state_hdcp_failed(&s));
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 103000, 130000), 0);
++
++	/* about the connection before */
++	hdmi_state_setup_begins(&s);
++	hdmi_state_unplugged(&s);
++	hdmi_state_announced(&s, HDMI_SAME, 140000);
++	KUNIT_EXPECT_FALSE(test, hdmi_state_hdcp_failed(&s));
++	KUNIT_EXPECT_EQ(test, hdmi_state_test_run(&s, 140000, 141000), 1);
++}
++
++static struct kunit_case hdmi_state_test_cases[] = {
++	KUNIT_CASE(hdmi_state_test_replug),
++	KUNIT_CASE(hdmi_state_test_quick_replugs),
++	KUNIT_CASE(hdmi_state_test_storm),
++	KUNIT_CASE(hdmi_state_test_never_up),
++	KUNIT_CASE(hdmi_state_test_drm_first),
++	KUNIT_CASE(hdmi_state_test_cut),
++	KUNIT_CASE(hdmi_state_test_gone),
++	KUNIT_CASE(hdmi_state_test_wake),
++	KUNIT_CASE(hdmi_state_test_wake_unplugged),
++	KUNIT_CASE(hdmi_state_test_new_display),
++	KUNIT_CASE(hdmi_state_test_request),
++	KUNIT_CASE(hdmi_state_test_hdcp),
++	{}
++};
++
++static struct kunit_suite hdmi_state_test_suite = {
++	.name = "ps5_hdmi_state",
++	.test_cases = hdmi_state_test_cases,
++};
++
++kunit_test_suite(hdmi_state_test_suite);
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 7a1eae89e..aeb7c61b4 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -40,6 +40,7 @@
+ #include <drm/drm_modeset_lock.h>
+ 
+ #include "hdmi-prog.h"
++#include "hdmi-state.h"
+ 
+ /* The HDMI child: its ICC handle, and the device consumers link to once the chip is set up. */
+ static struct ps5_icc_client *hdmi_icc;
+@@ -59,6 +60,74 @@ static unsigned int sink_tmds_khz;	/* the sink's TMDS limit at the last probe (p
+ 
+ static u8 last_edid_id[10];
+ 
++/*
++ * One state for the output (hdmi-state.c) instead of a re-arm with limits of its
++ * own, a second setup from amdgpu and a counter for each kind of delayed work.
++ * Off, all of those are back, for one release.
++ */
++static bool state_machine = true;
++module_param(state_machine, bool, 0444);
++MODULE_PARM_DESC(state_machine, "One state machine for HDMI hotplug, setup and sleep (default on, 0 = as up to v3.5.23)");
++
++static bool hdmi_sm;			/* in use, set at probe */
++static struct hdmi_state hdmi_state;
++static DEFINE_SPINLOCK(hdmi_state_lock);
++
++/*
++ * Held over each sequence sent to the chip, from its first program to the last,
++ * so that no other lands in between. Work that sleeps between its steps takes it
++ * for each one and then looks whether it is still wanted. Taken inside the
++ * modeset locks: nothing that holds it may take those.
++ */
++static DEFINE_MUTEX(hdmi_chip_mutex);
++
++static void hdmi_chip_lock(void)
++{
++	if (hdmi_sm)
++		mutex_lock(&hdmi_chip_mutex);
++}
++
++static void hdmi_chip_unlock(void)
++{
++	if (hdmi_sm)
++		mutex_unlock(&hdmi_chip_mutex);
++}
++
++DEFINE_LOCK_GUARD_0(hdmi_chip, hdmi_chip_lock(), hdmi_chip_unlock())
++
++static s64 hdmi_now(void)
++{
++	return ktime_to_ms(ktime_get());
++}
++
++/* The setup that delayed work belongs to; @count without the state machine. */
++static unsigned int hdmi_gen(atomic_t *count)
++{
++	if (!hdmi_sm)
++		return atomic_read(count);
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	return hdmi_state.gen;
++}
++
++static bool hdmi_gen_over(atomic_t *count, unsigned int gen)
++{
++	if (!hdmi_sm)
++		return (unsigned int)atomic_read(count) != gen;
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	return hdmi_state_over(&hdmi_state, gen);
++}
++
++/* The delayed work of the setup so far is void. */
++static void hdmi_gen_next(atomic_t *count)
++{
++	if (!hdmi_sm) {
++		atomic_inc(count);
++		return;
++	}
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	hdmi_state.gen++;
++}
++
+ /*
+  * Number of EDID extension blocks. A display with more than one can report 1 in
+  * the base block and the real number in the HDMI Forum EDID Extension Override
+@@ -860,7 +929,13 @@ static bool sink_gone;
+ /* The mode stays: the display announces its EDID when it's back, and the re-arm sets it up. */
+ static bool frl_sink_gone(void)
+ {
+-	if (!READ_ONCE(sink_gone))
++	bool gone = READ_ONCE(sink_gone);
++
++	if (hdmi_sm) {
++		guard(spinlock_irqsave)(&hdmi_state_lock);
++		gone = !hdmi_state.present;
++	}
++	if (!gone)
+ 		return false;
+ 	pr_info("4K120 link didn't come up, the display is gone: kept for when it's back\n");
+ 	return true;
+@@ -993,22 +1068,24 @@ static void flava3_audio_again(void)
+ 
+ static void frl_check_fn(struct work_struct *work)
+ {
+-	int seq = atomic_read(&frl_check_seq), i;
++	unsigned int seq = hdmi_gen(&frl_check_seq), i;
+ 	void (*cb)(void);
+ 	u8 v = 0;
+ 
+ 	for (i = 0; i < 20; i++) {
+-		if (atomic_read(&frl_check_seq) != seq)
+-			return;		/* a new setup started */
+-		if (!hdmi_reg_read(0x7019, &v) && (v & 0x40)) {
+-			pr_info("hdmi: 4K120 link up (0x7019=%02x)\n", v);
+-			flava3_audio_again();
+-			vrr_follow_after_link();
+-			return;
++		scoped_guard(hdmi_chip) {
++			if (hdmi_gen_over(&frl_check_seq, seq))
++				return;		/* a new setup started, or the display is gone */
++			if (!hdmi_reg_read(0x7019, &v) && (v & 0x40)) {
++				pr_info("hdmi: 4K120 link up (0x7019=%02x)\n", v);
++				flava3_audio_again();
++				vrr_follow_after_link();
++				return;
++			}
+ 		}
+ 		msleep(250);
+ 	}
+-	if (atomic_read(&frl_check_seq) != seq || frl_sink_gone())
++	if (hdmi_gen_over(&frl_check_seq, seq) || frl_sink_gone())
+ 		return;
+ 	WRITE_ONCE(frl_failed, true);
+ 	pr_warn("hdmi: 4K120 link didn't come up (0x7019=%02x): not offered for this display any more, falling back\n", v);
+@@ -1027,18 +1104,18 @@ static DECLARE_DELAYED_WORK(frl_check_work, frl_check_fn);
+  */
+ static atomic_t verde_link_events = ATOMIC_INIT(0);
+ static int verde_link_base;
+-static void verde_frl_resend_infoframes(int seq);
++static void verde_frl_resend_infoframes(unsigned int seq);
+ static void verde_vrr_fail(u32 crc, const char *why);
+ static bool verde_vrr_kick(void);
+ 
+ static void verde_frl_check_fn(struct work_struct *work)
+ {
+-	int seq = atomic_read(&frl_check_seq), i;
++	unsigned int seq = hdmi_gen(&frl_check_seq), i;
+ 	void (*cb)(void);
+ 
+ 	for (i = 0; i < 20; i++) {
+-		if (atomic_read(&frl_check_seq) != seq)
+-			return;		/* a new setup started */
++		if (hdmi_gen_over(&frl_check_seq, seq))
++			return;		/* a new setup started, or the display is gone */
+ 		if (atomic_read(&verde_link_events) != READ_ONCE(verde_link_base)) {
+ 			pr_info("hdmi: VERDE FRL link up (bridge notification 0x03)\n");
+ 			verde_frl_resend_infoframes(seq);
+@@ -1046,7 +1123,7 @@ static void verde_frl_check_fn(struct work_struct *work)
+ 		}
+ 		msleep(250);
+ 	}
+-	if (atomic_read(&frl_check_seq) != seq || frl_sink_gone())
++	if (hdmi_gen_over(&frl_check_seq, seq) || frl_sink_gone())
+ 		return;
+ 	/* With VRR on the link is not FRL's failure yet: the same setup again at fixed refresh, once. */
+ 	if (READ_ONCE(verde_frl_vrr)) {
+@@ -1073,7 +1150,7 @@ void ps5_hdmi_set_vrr_fallback(void (*cb)(void))
+ {
+ 	WRITE_ONCE(verde_vrr_fallback_cb, cb);
+ 	if (!cb && READ_ONCE(verde_vrr)) {
+-		atomic_inc(&frl_check_seq);	/* the check leaves at its next poll */
++		hdmi_gen_next(&frl_check_seq);	/* the check leaves at its next poll */
+ 		cancel_delayed_work_sync(&verde_frl_check_work);
+ 	}
+ }
+@@ -1082,7 +1159,7 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_vrr_fallback);
+ /* a video setup or mute starts: whatever link check is pending belongs to the old one */
+ static void verde_frl_check_cancel(void)
+ {
+-	atomic_inc(&frl_check_seq);
++	hdmi_gen_next(&frl_check_seq);
+ 	cancel_delayed_work(&verde_frl_check_work);
+ }
+ 
+@@ -1710,6 +1787,15 @@ static u16 vrr_vsync(void)
+ 	return vrr_follow_lines == 1080 ? FLAVA3_VRR_VSYNC_1080P : FLAVA3_VRR_VSYNC_OFF;
+ }
+ 
++/*
++ * The setup this block belongs to is no more: the next one has its own block and
++ * unmute. Without the state machine the block unmutes even then.
++ */
++static bool vrr_follow_over(unsigned int gen)
++{
++	return hdmi_sm && hdmi_gen_over(&vrr_follow_gen, gen);
++}
++
+ static void vrr_follow_fn(struct work_struct *work)
+ {
+ 	u16 vsync = vrr_vsync();
+@@ -1720,7 +1806,7 @@ static void vrr_follow_fn(struct work_struct *work)
+ 	u8 spd[30] = { 0x83, 0x01, 0x08, 0, 0x1a, 0, 0, 0, 0, 0x07 };
+ 	struct hdmi_prog p;
+ 	int i, ret, sum = 0;
+-	int gen = atomic_read(&vrr_follow_gen);
++	unsigned int gen = hdmi_gen(&vrr_follow_gen);
+ 
+ 	if (!READ_ONCE(vrr_follow))
+ 		goto out;
+@@ -1735,16 +1821,26 @@ static void vrr_follow_fn(struct work_struct *work)
+ 	hdmi_prog_mask(&p, FLAVA3_REG_PACKET_ENABLE, FLAVA3_PACKET_SPD, FLAVA3_PACKET_SPD);
+ 	hdmi_prog_write(&p, FLAVA3_REG_PACKET_SEND, FLAVA3_PACKET_SPD);
+ 	/* No wait-until-clear: when the chip isn't outputting it never clears and the console hangs. */
+-	ret = hdmi_send_checked(&p);
++	scoped_guard(hdmi_chip) {
++		if (vrr_follow_over(gen))
++			return;
++		ret = hdmi_send_checked(&p);
++	}
+ 	msleep(20);
+ 	for (i = 0; i < ARRAY_SIZE(steps) && !ret; i++) {
+ 		msleep(VRR_FOLLOW_STEP_MS);
++		guard(hdmi_chip)();
++		if (vrr_follow_over(gen))
++			return;
+ 		/* VRR switched off, or a newer setup started: that one runs its own follow block */
+-		if (!READ_ONCE(vrr_follow) || atomic_read(&vrr_follow_gen) != gen)
++		if (!READ_ONCE(vrr_follow) || hdmi_gen_over(&vrr_follow_gen, gen))
+ 			goto out;
+ 		ret = hdmi_write_reg(0x01, steps[i].reg, steps[i].v, steps[i].len);
+ 	}
+ 	if (!ret && vrr_hdmi_packet()) {
++		guard(hdmi_chip)();
++		if (vrr_follow_over(gen))
++			return;
+ 		ret = hdmi_write_reg(0x01, FLAVA3_REG_VRR_PACKET, (u8[]){ 0x80, 0x02 }, 2);
+ 		pr_info("VRR: HDMI VRR packet on (%d)\n", ret);
+ 	}
+@@ -1754,14 +1850,17 @@ static void vrr_follow_fn(struct work_struct *work)
+ 		pr_info("VRR: on, %u-%u Hz\n", spd[10], vrr_follow_hz);
+ 	msleep(VRR_FOLLOW_SETTLE_MS);
+ out:
+-	vrr_follow_unmute();
++	scoped_guard(hdmi_chip) {
++		if (!vrr_follow_over(gen))
++			vrr_follow_unmute();
++	}
+ }
+ 
+ static DECLARE_DELAYED_WORK(vrr_follow_work, vrr_follow_fn);
+ 
+ static void ps5_hdmi_set_vrr_mode(bool on)
+ {
+-	atomic_inc(&vrr_follow_gen);
++	hdmi_gen_next(&vrr_follow_gen);
+ 	vrr_requested = on;
+ 	WRITE_ONCE(vrr_follow, on && vrr_flava3());
+ 	/* VERDE has no follow block: the next video setup programs it */
+@@ -2201,11 +2300,12 @@ static void verde_if_update(void)
+  * announcement again: drop the cached AVI so verde_if_update() cannot match it. Nothing to do while
+  * neither HDR nor BT.2020 is set (what 0x8a wrote is then right).
+  */
+-static void verde_frl_resend_infoframes(int seq)
++static void verde_frl_resend_infoframes(unsigned int seq)
+ {
+ 	msleep(200);	/* let 0x8a finish after the notification */
++	guard(hdmi_chip)();
+ 	guard(mutex)(&verde_if_lock);
+-	if (atomic_read(&frl_check_seq) != seq || (!verde_if.hdr && !verde_if.bt2020))
++	if (hdmi_gen_over(&frl_check_seq, seq) || (!verde_if.hdr && !verde_if.bt2020))
+ 		return;
+ 	memset(verde_if.avi, 0, sizeof(verde_if.avi));
+ 	verde_if_update();
+@@ -2595,7 +2695,7 @@ static void ps5_hdmi_set_video_config(const struct drm_display_mode *mode, unsig
+ 	}
+ }
+ 
+-void ps5_hdmi_set_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
++static void hdmi_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ {
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+ 		setHdrConfigFlava3(frame, bt2020);
+@@ -2608,8 +2708,26 @@ void ps5_hdmi_set_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020
+ 		verde_if.frame = *frame;
+ 	verde_if_update();
+ }
++
++/* For the running picture. */
++void ps5_hdmi_set_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
++{
++	guard(hdmi_chip)();
++	hdmi_hdr_config(frame, bt2020);
++}
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_hdr_config);
+ 
++/* The chip has a running output: audio waits for one, and without it hangs the console. */
++static bool flava3_running(void)
++{
++	if (!READ_ONCE(flava3_started))
++		return false;
++	if (!hdmi_sm)
++		return true;
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	return hdmi_state_steady(&hdmi_state);
++}
++
+ static void ps5_hdmi_set_video_mute(int mute)
+ {
+ 	struct hdmi_prog p;
+@@ -2617,7 +2735,7 @@ static void ps5_hdmi_set_video_mute(int mute)
+ 	/* A modeset begins: the link a 4K120 check was started for is taken down, with or without a setup after it. */
+ 	if (mute == 1) {
+ 		cancel_delayed_work(&frl_check_work);
+-		atomic_inc(&frl_check_seq);
++		hdmi_gen_next(&frl_check_seq);
+ 		/* a wanted mute: an event 0x04 still on its way must not undo it */
+ 		WRITE_ONCE(flava3_started, 0);
+ 	}
+@@ -2658,6 +2776,9 @@ static int audio_channels_set(const char *val, const struct kernel_param *kp)
+ 	if (ret || !audio_channels || hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 ||
+ 	    !READ_ONCE(flava3_started))
+ 		return ret;
++	guard(hdmi_chip)();
++	if (!flava3_running())
++		return ret;
+ 	ps5_hdmi_set_audio_config(audio_channels);
+ 	pr_info("hdmi: audio set up again\n");
+ 	return 0;
+@@ -2685,6 +2806,7 @@ void ps5_hdmi_set_stream_channels(int channels)
+ {
+ 	int ret;
+ 
++	guard(hdmi_chip)();
+ 	guard(mutex)(&flava3_audio_lock);
+ 	channels = clamp(channels, 2, 8);
+ 	if (channels == stream_channels)
+@@ -2697,7 +2819,7 @@ void ps5_hdmi_set_stream_channels(int channels)
+ 	 * Only with a running output, its waits would hang the console; else the next video
+ 	 * setup does it.
+ 	 */
+-	if (channels > 2 && flava3_stereo_setup && READ_ONCE(flava3_started)) {
++	if (channels > 2 && flava3_stereo_setup && flava3_running()) {
+ 		flava3_setup_audio(channels);
+ 		pr_info("hdmi: audio set up again for %d channels\n", channels);
+ 		return;
+@@ -3265,6 +3387,13 @@ void ps5_hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_cec_handler);
+ 
++static void hdmi_notify_cec(const struct icc_msg *msg)
++{
++	guard(mutex)(&cec_lock);
++	if (cec_handler)
++		cec_handler(cec_data, msg);
++}
++
+ /*
+  * A display re-announcing (waking, input switch) wipes the bridge output, and a compositor keeping
+  * the mode never sets it up again: force an inactive/active commit pair, or blank/unblank fbcon
+@@ -3332,6 +3461,7 @@ static int rearm_commit_active(struct drm_device *dev, struct drm_modeset_acquir
+ 	return ret;
+ }
+ 
++/* Switch the output off and on again, which sets the DP link and the chip up. */
+ static int rearm_output(struct drm_device *dev)
+ {
+ 	struct drm_modeset_acquire_ctx ctx;
+@@ -3424,20 +3554,125 @@ static void rearm_work_fn(struct work_struct *work)
+ 	mutex_unlock(&rearm_dev_lock);
+ }
+ 
++static void hdmi_request_fn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(hdmi_request_work, hdmi_request_fn);
++static bool hdmi_held;		/* asleep or on the way there: the state only takes notes */
++static bool hdmi_drm_up;	/* the display driver can be asked for a setup */
++static struct workqueue_struct *hdmi_events;
++
++/* Have hdmi_request_work run when the state next wants something. Under hdmi_state_lock. */
++static void hdmi_request_kick(void)
++{
++	s64 when = hdmi_state_due(&hdmi_state);
++
++	if (hdmi_held || !hdmi_drm_up || when == HDMI_NEVER)
++		return;
++	mod_delayed_work(system_dfl_wq, &hdmi_request_work,
++			 msecs_to_jiffies(max(when - hdmi_now(), 0LL)));
++}
++
++static void hdmi_request_setup_now(void)
++{
++	s64 quiet;
++	int ret;
++
++	guard(mutex)(&rearm_dev_lock);
++	if (!rearm_dev)
++		return;
++
++	/* a console that was only just set up may be a session switch, which this would block */
++	quiet = REARM_QUIET_MS - ktime_ms_delta(ktime_get(), READ_ONCE(last_video_setup));
++	if (quiet > 0 && rearm_fbcon_screen(rearm_dev)) {
++		guard(spinlock_irqsave)(&hdmi_state_lock);
++		hdmi_state_postpone(&hdmi_state, hdmi_now(), quiet);
++		hdmi_request_kick();
++		return;
++	}
++	ret = rearm_output(rearm_dev);
++	if (ret) {
++		pr_err("setting the output up again failed: %d\n", ret);
++		guard(spinlock_irqsave)(&hdmi_state_lock);
++		hdmi_state_failed(&hdmi_state, hdmi_now());
++		hdmi_request_kick();
++	}
++}
++
++static void hdmi_request_fn(struct work_struct *work)
++{
++	enum hdmi_action action;
++	unsigned int tries;
++
++	scoped_guard(spinlock_irqsave, &hdmi_state_lock) {
++		if (hdmi_held || !hdmi_drm_up)
++			return;
++		action = hdmi_state_next(&hdmi_state, hdmi_now());
++		tries = hdmi_state.tries;
++		hdmi_request_kick();
++	}
++	switch (action) {
++	case HDMI_DO_HOTPLUG:
++		drm_bridge_hpd_notify(hdmi_bridge, connector_status_connected);
++		break;
++	case HDMI_DO_SETUP:
++		pr_info("output is set up again (%u since the display was last calm)\n", tries);
++		hdmi_request_setup_now();
++		break;
++	case HDMI_DO_NOTHING:
++		break;
++	}
++}
++
++/**
++ * ps5_hdmi_state_machine() - the HDMI driver decides when the output is set up again
++ *
++ * Without it amdgpu has work of its own for that.
++ */
++bool ps5_hdmi_state_machine(void)
++{
++	return hdmi_sm;
++}
++EXPORT_SYMBOL_GPL(ps5_hdmi_state_machine);
++
++/**
++ * ps5_hdmi_request_setup() - have the running output set up again
++ * @delay: in ms from now
++ *
++ * For what the chip only takes with a setup. Returns false if a setup is coming
++ * anyway, or if there is no output or display.
++ */
++bool ps5_hdmi_request_setup(unsigned int delay)
++{
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	if (!hdmi_sm || !hdmi_state_request(&hdmi_state, hdmi_now(), delay))
++		return false;
++	hdmi_request_kick();
++	return true;
++}
++EXPORT_SYMBOL_GPL(ps5_hdmi_request_setup);
++
+ /* The display driver is up: from now on a re-arm can reach it. */
+ static void hdmi_bridge_hpd_enable(struct drm_bridge *bridge)
+ {
+ 	mutex_lock(&rearm_dev_lock);
+ 	rearm_dev = bridge->dev;
+ 	mutex_unlock(&rearm_dev_lock);
++
++	/* it has just looked for a display itself, and sets up what it found */
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	hdmi_state.hotplug_at = HDMI_NEVER;
++	hdmi_state.setup_at = HDMI_NEVER;
++	hdmi_drm_up = true;
+ }
+ 
+ static void hdmi_bridge_hpd_disable(struct drm_bridge *bridge)
+ {
++	scoped_guard(spinlock_irqsave, &hdmi_state_lock)
++		hdmi_drm_up = false;
+ 	mutex_lock(&rearm_dev_lock);
+ 	rearm_dev = NULL;
+ 	mutex_unlock(&rearm_dev_lock);
+ 	cancel_delayed_work_sync(&rearm_work);
++	cancel_delayed_work_sync(&hdmi_request_work);
+ }
+ 
+ static u32 last_edid_crc;
+@@ -3543,18 +3778,80 @@ static bool wake_announcement(void)
+ 	       ktime_ms_delta(ktime_get(), READ_ONCE(wake_done)) < WAKE_ANNOUNCE_MS;
+ }
+ 
+-static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
++/* What an unplug stopped after a setup, when the picture is back without another one. */
++static void hdmi_finish_setup(void)
+ {
+-	u32 crc;
+-	bool other, first, same_tv, woke;
+-
+-	/* PR #57: validate the ICC message before touching its payload */
+-	if (msg->length < sizeof(*msg) + 4 || msg->length > ICC_MSG_MAX_SIZE)
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3)
+ 		return;
++	if (setup_frl)
++		mod_delayed_work(system_dfl_wq, &frl_check_work, 0);
++	if (READ_ONCE(vrr_follow_pending) && !READ_ONCE(vrr_follow_waits))
++		mod_delayed_work(system_dfl_wq, &vrr_follow_work,
++				 msecs_to_jiffies(VRR_FOLLOW_STEP_MS));
++}
+ 
+-	/* an EDID announcement is long and logged elsewhere; the other events carry a few bytes worth reading */
+-	pr_debug("notify: 0x%02x (%*ph)\n", msg->data[1],
+-		 msg->data[1] == 0x02 ? 4 : (int)min_t(size_t, msg->length - sizeof(*msg), 16), msg->data);
++static void hdmi_state_event_edid(enum hdmi_display display)
++{
++	static const char * const what[] = {
++		[HDMI_SAME] = "same display", [HDMI_CHANGED] = "same display, changed EDID",
++		[HDMI_OTHER] = "new display",
++	};
++	const char *was;
++	s64 now = hdmi_now(), when;
++
++	scoped_guard(spinlock_irqsave, &hdmi_state_lock) {
++		was = hdmi_state_name(&hdmi_state);
++		hdmi_state_announced(&hdmi_state, display, now);
++		when = hdmi_state.setup_at;
++		hdmi_request_kick();
++	}
++	if (when != HDMI_NEVER)
++		pr_info("%s announced while %s: setup in %lld ms unless one comes before\n",
++			what[display], was, when - now);
++}
++
++static void hdmi_state_event_unplug(void)
++{
++	const char *was;
++
++	scoped_guard(spinlock_irqsave, &hdmi_state_lock) {
++		was = hdmi_state_name(&hdmi_state);
++		hdmi_state_unplugged(&hdmi_state);
++	}
++	pr_info("display unplugged while %s\n", was);
++}
++
++static void hdmi_state_event_picture(void)
++{
++	enum hdmi_picture picture;
++	const char *was;
++
++	scoped_guard(spinlock_irqsave, &hdmi_state_lock) {
++		was = hdmi_state_name(&hdmi_state);
++		picture = hdmi_state_picture(&hdmi_state, hdmi_now());
++		hdmi_request_kick();
++	}
++	if (picture == HDMI_PICTURE_BACK)
++		hdmi_finish_setup();
++	pr_info("picture %s, was %s\n",
++		picture == HDMI_PICTURE_STALE ? "of an earlier setup" : "up", was);
++}
++
++static void hdmi_state_event_hdcp(void)
++{
++	bool ours;
++
++	guard(hdmi_chip)();
++	scoped_guard(spinlock_irqsave, &hdmi_state_lock)
++		ours = hdmi_state_hdcp_failed(&hdmi_state);
++	if (ours)
++		flava3_hdcp_failed();
++}
++
++static void hdmi_event(struct icc_msg *msg)
++{
++	u32 crc;
++	bool other, first, same_tv, woke;
+ 
+ 		if (msg->data[1] == 0x02) {
+ 			const struct drm_edid *edid, *old;
+@@ -3602,7 +3899,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+ 			WRITE_ONCE(sink_hf_vrr, edid_hf_vrr(&msg->data[4], length));
+ 			ps5_vrr_save_edid(msg);
+ 			pr_info("got real edid\n");
+-			ps5_hdmi_output_mode();
++			if (!hdmi_sm)
++				ps5_hdmi_output_mode();
+ 			rearm_note_replug();
+ 			woke = wake_announcement();
+ 
+@@ -3617,6 +3915,15 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+ 			last_edid_crc = crc;
+ 			have_edid_crc = true;
+ 
++			if (hdmi_sm) {
++				hdmi_state_event_edid(!other && !first ? HDMI_SAME :
++						      same_tv ? HDMI_CHANGED : HDMI_OTHER);
++				/* last: it waits while a setup runs */
++				scoped_guard(hdmi_chip)
++					ps5_hdmi_output_mode();
++				goto notify_cec;
++			}
++
+ 			/*
+ 			 * A new or different sink: hotplug. Not for the same one: the compositor's
+ 			 * re-probe and modeset would make the TV re-announce again (a storm at
+@@ -3649,13 +3956,23 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+ 			verde_same_edids = 0;
+ 			if (!unplugged_at)
+ 				unplugged_at = ktime_get();
+-			WRITE_ONCE(flava3_started, 0);
++			if (hdmi_sm)
++				hdmi_state_event_unplug();
++			else
++				WRITE_ONCE(flava3_started, 0);
+ 		} else if (msg->data[1] == 0x03 ||
+ 			   (msg->data[1] == 0x04 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)) {
+ 			/* VERDE 0x03: link up. FLAVA3 0x04: HDCP gave up, the picture is there once unmuted. Nothing to re-arm */
+ 			if (msg->data[1] == 0x03)
+ 				atomic_inc(&verde_link_events);	/* verde_frl_check_fn() */
+-			else
++			if (hdmi_sm) {
++				if (msg->data[1] == 0x03)
++					hdmi_state_event_picture();
++				else
++					hdmi_state_event_hdcp();
++				goto notify_cec;
++			}
++			if (msg->data[1] == 0x04)
+ 				flava3_hdcp_failed();
+ 			if (cancel_delayed_work(&rearm_work))
+ 				pr_info("picture up (0x%02x), re-arm cancelled\n", msg->data[1]);
+@@ -3663,10 +3980,53 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+ 
+ notify_cec:
+ 	/* every message, EDID or not, also goes to CEC (as before #57) */
+-	mutex_lock(&cec_lock);
+-	if (cec_handler)
+-		cec_handler(cec_data, msg);
+-	mutex_unlock(&cec_lock);
++	hdmi_notify_cec(msg);
++}
++
++struct hdmi_event_work {
++	struct work_struct work;
++	struct icc_msg msg;
++};
++
++static void hdmi_event_fn(struct work_struct *work)
++{
++	struct hdmi_event_work *event = container_of(work, struct hdmi_event_work, work);
++
++	hdmi_event(&event->msg);
++	kfree(event);
++}
++
++/*
++ * One event after the other, as GameOS does, and on a queue of their own: an
++ * event can wait for a setup of about two seconds, and SPCIE's queue also
++ * carries the buttons and the thermal alerts.
++ */
++static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
++{
++	struct hdmi_event_work *event;
++
++	/* PR #57: validate the ICC message before touching its payload */
++	if (msg->length < sizeof(*msg) + 4 || msg->length > ICC_MSG_MAX_SIZE)
++		return;
++
++	/* an EDID announcement is long and logged elsewhere; the other events carry a few bytes worth reading */
++	pr_debug("notify: 0x%02x (%*ph)\n", msg->data[1],
++		 msg->data[1] == 0x02 ? 4 : (int)min_t(size_t, msg->length - sizeof(*msg), 16), msg->data);
++
++	if (!hdmi_sm) {
++		hdmi_event(msg);
++		return;
++	}
++	if (msg->data[1] < 0x01 || msg->data[1] > 0x04) {
++		hdmi_notify_cec(msg);	/* CEC traffic has its own timing */
++		return;
++	}
++	event = kmalloc(offsetof(struct hdmi_event_work, msg) + msg->length, GFP_KERNEL);
++	if (!event)
++		return;
++	memcpy(&event->msg, msg, msg->length);
++	INIT_WORK(&event->work, hdmi_event_fn);
++	queue_work(hdmi_events, &event->work);
+ }
+ 
+ /**
+@@ -3743,6 +4103,11 @@ static int hdmi_bridge_attach(struct drm_bridge *bridge, struct drm_encoder *enc
+  */
+ static void hdmi_bridge_disable(struct drm_bridge *bridge, struct drm_atomic_commit *commit)
+ {
++	guard(hdmi_chip)();
++	if (hdmi_sm) {
++		guard(spinlock_irqsave)(&hdmi_state_lock);
++		hdmi_state_down(&hdmi_state);
++	}
+ 	ps5_hdmi_set_audio_mute(1);
+ 	ps5_hdmi_set_video_mute(1);
+ }
+@@ -3750,7 +4115,8 @@ static void hdmi_bridge_disable(struct drm_bridge *bridge, struct drm_atomic_com
+ /* Output going down: stay muted and leave HDR, or the TV flickers until the picture returns. */
+ static void hdmi_bridge_post_disable(struct drm_bridge *bridge, struct drm_atomic_commit *commit)
+ {
+-	ps5_hdmi_set_hdr_config(NULL, false);
++	guard(hdmi_chip)();
++	hdmi_hdr_config(NULL, false);
+ }
+ 
+ /* Before the DP stream starts. */
+@@ -3760,11 +4126,32 @@ static void hdmi_bridge_pre_enable(struct drm_bridge *bridge, struct drm_atomic_
+ 
+ 	if (WARN_ON_ONCE(!state))
+ 		return;
++	guard(hdmi_chip)();
++	if (hdmi_sm) {
++		/* what is left of the setup before: this one has its own */
++		cancel_delayed_work(&vrr_follow_work);
++		WRITE_ONCE(vrr_follow_pending, false);
++		scoped_guard(spinlock_irqsave, &hdmi_state_lock)
++			hdmi_state_setup_begins(&hdmi_state);
++	}
+ 	/* the chip goes to follow mode after this setup, if VRR is on */
+ 	ps5_hdmi_set_vrr_mode(to_ps5_hdmi_bridge_state(state)->vrr);
+ 	ps5_hdmi_init_video_config();
+ }
+ 
++/* Unplugged since this setup began: the rest of it is for the next connection's. */
++static bool hdmi_setup_cut(void)
++{
++	if (!hdmi_sm)
++		return false;
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	if (!hdmi_state.lost)
++		return false;
++	hdmi_state_setup_cut(&hdmi_state);
++	pr_info("unplugged during the setup, the rest is left out\n");
++	return true;
++}
++
+ /* The DP stream runs. */
+ static void hdmi_bridge_enable(struct drm_bridge *bridge, struct drm_atomic_commit *commit)
+ {
+@@ -3776,13 +4163,24 @@ static void hdmi_bridge_enable(struct drm_bridge *bridge, struct drm_atomic_comm
+ 		return;
+ 	state = to_ps5_hdmi_bridge_state(base);
+ 
++	guard(hdmi_chip)();
++	if (hdmi_setup_cut())
++		return;
+ 	ps5_hdmi_set_video_config(&drm_atomic_get_new_crtc_state(commit, crtc)->mode,
+ 				  state->bpc, state->yuv422);
++	if (hdmi_setup_cut())
++		return;
+ 	ps5_hdmi_set_video_mute(0);
+ 	ps5_hdmi_set_audio_config(state->channels);
+ 	ps5_hdmi_set_audio_mute(0);
+ 	/* the setup clears HDR */
+-	ps5_hdmi_set_hdr_config(state->hdr ? &state->hdr_frame : NULL, state->bt2020);
++	hdmi_hdr_config(state->hdr ? &state->hdr_frame : NULL, state->bt2020);
++
++	if (hdmi_sm) {
++		guard(spinlock_irqsave)(&hdmi_state_lock);
++		hdmi_state_setup_done(&hdmi_state, hdmi_now());
++		hdmi_request_kick();
++	}
+ }
+ 
+ static const struct drm_bridge_funcs hdmi_bridge_funcs = {
+@@ -3813,13 +4211,15 @@ static void hdmi_chip_stop(void)
+ {
+ 	struct hdmi_prog p;
+ 
+-	hdmi_set_events(0);
++	scoped_guard(hdmi_chip)
++		hdmi_set_events(0);
+ 	WRITE_ONCE(flava3_started, 0);
+-	atomic_inc(&frl_check_seq);	/* the link checks leave at their next poll */
++	hdmi_gen_next(&frl_check_seq);	/* the link checks leave at their next poll */
+ 	cancel_delayed_work_sync(&frl_check_work);
+ 	cancel_delayed_work_sync(&verde_frl_check_work);
+ 	cancel_delayed_work_sync(&vrr_follow_work);
+ 
++	guard(hdmi_chip)();
+ 	ps5_hdmi_set_audio_mute(1);
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
+ 		hdmi_prog_flava3_stop(&p);
+@@ -3832,6 +4232,12 @@ static void hdmi_chip_stop(void)
+ static int ps5_hdmi_prepare(struct device *dev)
+ {
+ 	cancel_delayed_work_sync(&rearm_work);
++	if (!hdmi_sm)
++		return 0;
++	scoped_guard(spinlock_irqsave, &hdmi_state_lock)
++		hdmi_held = true;
++	flush_workqueue(hdmi_events);
++	cancel_delayed_work_sync(&hdmi_request_work);
+ 	return 0;
+ }
+ 
+@@ -3840,6 +4246,10 @@ static bool stopped_for_sleep;
+ static int ps5_hdmi_suspend(struct device *dev)
+ {
+ 	stopped_for_sleep = READ_ONCE(lifecycle);
++	if (hdmi_sm) {
++		guard(spinlock_irqsave)(&hdmi_state_lock);
++		hdmi_state_sleep(&hdmi_state);
++	}
+ 	if (stopped_for_sleep)
+ 		hdmi_chip_stop();
+ 	return 0;
+@@ -3848,10 +4258,15 @@ static int ps5_hdmi_suspend(struct device *dev)
+ /* Before amdgpu, which sets the output up. */
+ static int ps5_hdmi_resume(struct device *dev)
+ {
++	if (hdmi_sm) {
++		guard(spinlock_irqsave)(&hdmi_state_lock);
++		hdmi_state_wake(&hdmi_state, stopped_for_sleep);
++	}
+ 	if (!stopped_for_sleep)
+ 		return 0;
+ 	stopped_for_sleep = false;
+-	hdmi_chip_setup();
++	scoped_guard(hdmi_chip)
++		hdmi_chip_setup();
+ 	WRITE_ONCE(wake_announce_due, true);
+ 	return 0;
+ }
+@@ -3859,6 +4274,13 @@ static int ps5_hdmi_resume(struct device *dev)
+ static void ps5_hdmi_complete(struct device *dev)
+ {
+ 	WRITE_ONCE(wake_done, ktime_get());
++	if (!hdmi_sm)
++		return;
++	/* also after a suspend that was given up before the chip's turn */
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	hdmi_state_awake(&hdmi_state, hdmi_now());
++	hdmi_held = false;
++	hdmi_request_kick();
+ }
+ 
+ static const struct dev_pm_ops ps5_hdmi_pm_ops = {
+@@ -3873,6 +4295,13 @@ static void ps5_hdmi_shutdown(struct auxiliary_device *adev)
+ 	if (!READ_ONCE(lifecycle))
+ 		return;
+ 	disable_delayed_work(&rearm_work);
++	if (hdmi_sm) {
++		scoped_guard(spinlock_irqsave, &hdmi_state_lock) {
++			hdmi_held = true;
++			hdmi_state_sleep(&hdmi_state);
++		}
++		disable_delayed_work(&hdmi_request_work);
++	}
+ 	hdmi_chip_stop();
+ 	pr_info("output stopped\n");
+ }
+@@ -3895,6 +4324,11 @@ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_
+ 		return ret;
+ 	hdmi_bridge = &hdmi->bridge;
+ 
++	hdmi_state_init(&hdmi_state);
++	hdmi_events = devm_alloc_ordered_workqueue(&adev->dev, "ps5_hdmi", 0);
++	if (!hdmi_events)
++		return -ENOMEM;
++
+ 	/* Notifications during the setup count, as they did when SPCIE ran it. */
+ 	icc = devm_ps5_icc_client(adev, ps5_hdmi_notify, NULL);
+ 	if (IS_ERR(icc))
+@@ -3902,6 +4336,7 @@ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_
+ 	WRITE_ONCE(hdmi_icc, icc);
+ 
+ 	ps5_hdmi_get_configuration();
++	hdmi_sm = state_machine;
+ 	hdmi_chip_setup();
+ 	ps5_hdmi_init_video_config();
+ 
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 7906c44b2..177e08e72 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -74,6 +74,8 @@ bool ps5_hdmi_vrr_possible(void);
+ bool ps5_hdmi_ic_is_flava3(void);
+ int ps5_hdmi_vrr_range(int *min_hz, int *max_hz, const char **src);
+ bool ps5_hdmi_get_vrr_mode(void);
++bool ps5_hdmi_state_machine(void);
++bool ps5_hdmi_request_setup(unsigned int delay);
+ void ps5_hdmi_set_frl_fallback(void (*cb)(void));
+ /* VERDE VRR (hdmi.verde_vrr): amdgpu sets the callback that withdraws VRR and sets the same mode up again */
+ void ps5_hdmi_set_vrr_fallback(void (*cb)(void));

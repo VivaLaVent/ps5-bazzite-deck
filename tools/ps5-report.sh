@@ -695,7 +695,7 @@ sudo -n cat /sys/kernel/debug/ps5_mp1/clock_policy 2>/dev/null | awk '
   }'
 MCLK=${GCLK%freq1_input}freq2_input
 if [ ! -e "$MCLK" ]; then echo "  Memory clock: no measured value exposed"
-elif HZ=$(timeout 2 cat "$MCLK" 2>/dev/null) && [[ "$HZ" =~ ^[0-9]+$ ]]; then echo "  Memory clock: $((HZ / 1000000)) MHz, measured (1750 nominal)"
+elif HZ=$(timeout 2 cat "$MCLK" 2>/dev/null) && [[ "$HZ" =~ ^[0-9]+$ ]]; then echo "  Memory clock: $((HZ / 1000000)) MHz, measured ($([ "$(cat /sys/firmware/ps5/model 2>/dev/null)" = pro ] && echo 2250 || echo 1750) nominal)"
 else echo "  Memory clock: no reading (counter not running)"; fi
 # What the memory controllers moved in one second: two counters per channel, 32 bytes a count (PS5_UMC_PERFMON_EVENT_* in
 # <linux/ps5/soc.h>). A channel can't reach 2^32 counts in that time, so the low words are enough.
@@ -715,7 +715,8 @@ umc_traffic() {
   else printf '  Memory traffic: %d.%d GB/s read, %d.%d GB/s written, over 1 s on %d channels (about 446 GB/s at most in all)\n' \
     $((rd / 1000)) $((rd % 1000 / 100)) $((wr / 1000)) $((wr % 1000 / 100)) $n; fi
 }
-[ -e "$MCLK" ] && umc_traffic
+# the Pro's counters sit elsewhere and what one count stands for is not known there
+[ -e "$MCLK" ] && [ "$(cat /sys/firmware/ps5/model 2>/dev/null)" != pro ] && umc_traffic
 if [ -n "$FH" ]; then
   PWM=$(timeout 2 cat "$FH/pwm1" 2>/dev/null)
   if [[ "$PWM" =~ ^[0-9]{1,3}$ ]] && (( 10#$PWM <= 255 )); then
