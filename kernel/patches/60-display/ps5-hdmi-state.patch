@@ -34,8 +34,8 @@ up to 10 s, or 2.4 s after an unplug. None is left out.
 A mode set sends the chip the same bytes as before.
 
 hdmi.state_machine=0 brings the old code back; it is to go one release
-later. VERDE keeps the old code until this has run on one:
-hdmi.state_machine=2 switches it on there.
+later. It is on for both chips. On VERDE it has only run against a simulated
+chip so far.
 
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
 index b1d126d36..197041a15 100644
@@ -817,7 +817,7 @@ index 000000000..7df392ba1
 +
 +kunit_test_suite(hdmi_state_test_suite);
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 7a1eae89e..f40132101 100755
+index 7a1eae89e..aeb7c61b4 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -40,6 +40,7 @@
@@ -828,21 +828,20 @@ index 7a1eae89e..f40132101 100755
  
  /* The HDMI child: its ICC handle, and the device consumers link to once the chip is set up. */
  static struct ps5_icc_client *hdmi_icc;
-@@ -59,6 +60,75 @@ static unsigned int sink_tmds_khz;	/* the sink's TMDS limit at the last probe (p
+@@ -59,6 +60,74 @@ static unsigned int sink_tmds_khz;	/* the sink's TMDS limit at the last probe (p
  
  static u8 last_edid_id[10];
  
 +/*
 + * One state for the output (hdmi-state.c) instead of a re-arm with limits of its
 + * own, a second setup from amdgpu and a counter for each kind of delayed work.
-+ * Off, all of those are back, for one release. VERDE keeps them until the state
-+ * machine has run on one.
++ * Off, all of those are back, for one release.
 + */
-+static unsigned int state_machine = 1;
-+module_param(state_machine, uint, 0444);
-+MODULE_PARM_DESC(state_machine, "One state machine for HDMI hotplug, setup and sleep: 1 on FLAVA3 (default), 2 on VERDE too, 0 off (as up to v3.5.23)");
++static bool state_machine = true;
++module_param(state_machine, bool, 0444);
++MODULE_PARM_DESC(state_machine, "One state machine for HDMI hotplug, setup and sleep (default on, 0 = as up to v3.5.23)");
 +
-+static bool hdmi_sm;			/* in use, set once the chip is known */
++static bool hdmi_sm;			/* in use, set at probe */
 +static struct hdmi_state hdmi_state;
 +static DEFINE_SPINLOCK(hdmi_state_lock);
 +
@@ -904,7 +903,7 @@ index 7a1eae89e..f40132101 100755
  /*
   * Number of EDID extension blocks. A display with more than one can report 1 in
   * the base block and the real number in the HDMI Forum EDID Extension Override
-@@ -860,7 +930,13 @@ static bool sink_gone;
+@@ -860,7 +929,13 @@ static bool sink_gone;
  /* The mode stays: the display announces its EDID when it's back, and the re-arm sets it up. */
  static bool frl_sink_gone(void)
  {
@@ -919,7 +918,7 @@ index 7a1eae89e..f40132101 100755
  		return false;
  	pr_info("4K120 link didn't come up, the display is gone: kept for when it's back\n");
  	return true;
-@@ -993,22 +1069,24 @@ static void flava3_audio_again(void)
+@@ -993,22 +1068,24 @@ static void flava3_audio_again(void)
  
  static void frl_check_fn(struct work_struct *work)
  {
@@ -953,7 +952,7 @@ index 7a1eae89e..f40132101 100755
  		return;
  	WRITE_ONCE(frl_failed, true);
  	pr_warn("hdmi: 4K120 link didn't come up (0x7019=%02x): not offered for this display any more, falling back\n", v);
-@@ -1027,18 +1105,18 @@ static DECLARE_DELAYED_WORK(frl_check_work, frl_check_fn);
+@@ -1027,18 +1104,18 @@ static DECLARE_DELAYED_WORK(frl_check_work, frl_check_fn);
   */
  static atomic_t verde_link_events = ATOMIC_INIT(0);
  static int verde_link_base;
@@ -976,7 +975,7 @@ index 7a1eae89e..f40132101 100755
  		if (atomic_read(&verde_link_events) != READ_ONCE(verde_link_base)) {
  			pr_info("hdmi: VERDE FRL link up (bridge notification 0x03)\n");
  			verde_frl_resend_infoframes(seq);
-@@ -1046,7 +1124,7 @@ static void verde_frl_check_fn(struct work_struct *work)
+@@ -1046,7 +1123,7 @@ static void verde_frl_check_fn(struct work_struct *work)
  		}
  		msleep(250);
  	}
@@ -985,7 +984,7 @@ index 7a1eae89e..f40132101 100755
  		return;
  	/* With VRR on the link is not FRL's failure yet: the same setup again at fixed refresh, once. */
  	if (READ_ONCE(verde_frl_vrr)) {
-@@ -1073,7 +1151,7 @@ void ps5_hdmi_set_vrr_fallback(void (*cb)(void))
+@@ -1073,7 +1150,7 @@ void ps5_hdmi_set_vrr_fallback(void (*cb)(void))
  {
  	WRITE_ONCE(verde_vrr_fallback_cb, cb);
  	if (!cb && READ_ONCE(verde_vrr)) {
@@ -994,7 +993,7 @@ index 7a1eae89e..f40132101 100755
  		cancel_delayed_work_sync(&verde_frl_check_work);
  	}
  }
-@@ -1082,7 +1160,7 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_vrr_fallback);
+@@ -1082,7 +1159,7 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_vrr_fallback);
  /* a video setup or mute starts: whatever link check is pending belongs to the old one */
  static void verde_frl_check_cancel(void)
  {
@@ -1003,7 +1002,7 @@ index 7a1eae89e..f40132101 100755
  	cancel_delayed_work(&verde_frl_check_work);
  }
  
-@@ -1710,6 +1788,15 @@ static u16 vrr_vsync(void)
+@@ -1710,6 +1787,15 @@ static u16 vrr_vsync(void)
  	return vrr_follow_lines == 1080 ? FLAVA3_VRR_VSYNC_1080P : FLAVA3_VRR_VSYNC_OFF;
  }
  
@@ -1019,7 +1018,7 @@ index 7a1eae89e..f40132101 100755
  static void vrr_follow_fn(struct work_struct *work)
  {
  	u16 vsync = vrr_vsync();
-@@ -1720,7 +1807,7 @@ static void vrr_follow_fn(struct work_struct *work)
+@@ -1720,7 +1806,7 @@ static void vrr_follow_fn(struct work_struct *work)
  	u8 spd[30] = { 0x83, 0x01, 0x08, 0, 0x1a, 0, 0, 0, 0, 0x07 };
  	struct hdmi_prog p;
  	int i, ret, sum = 0;
@@ -1028,7 +1027,7 @@ index 7a1eae89e..f40132101 100755
  
  	if (!READ_ONCE(vrr_follow))
  		goto out;
-@@ -1735,16 +1822,26 @@ static void vrr_follow_fn(struct work_struct *work)
+@@ -1735,16 +1821,26 @@ static void vrr_follow_fn(struct work_struct *work)
  	hdmi_prog_mask(&p, FLAVA3_REG_PACKET_ENABLE, FLAVA3_PACKET_SPD, FLAVA3_PACKET_SPD);
  	hdmi_prog_write(&p, FLAVA3_REG_PACKET_SEND, FLAVA3_PACKET_SPD);
  	/* No wait-until-clear: when the chip isn't outputting it never clears and the console hangs. */
@@ -1057,7 +1056,7 @@ index 7a1eae89e..f40132101 100755
  		ret = hdmi_write_reg(0x01, FLAVA3_REG_VRR_PACKET, (u8[]){ 0x80, 0x02 }, 2);
  		pr_info("VRR: HDMI VRR packet on (%d)\n", ret);
  	}
-@@ -1754,14 +1851,17 @@ static void vrr_follow_fn(struct work_struct *work)
+@@ -1754,14 +1850,17 @@ static void vrr_follow_fn(struct work_struct *work)
  		pr_info("VRR: on, %u-%u Hz\n", spd[10], vrr_follow_hz);
  	msleep(VRR_FOLLOW_SETTLE_MS);
  out:
@@ -1077,7 +1076,7 @@ index 7a1eae89e..f40132101 100755
  	vrr_requested = on;
  	WRITE_ONCE(vrr_follow, on && vrr_flava3());
  	/* VERDE has no follow block: the next video setup programs it */
-@@ -2201,11 +2301,12 @@ static void verde_if_update(void)
+@@ -2201,11 +2300,12 @@ static void verde_if_update(void)
   * announcement again: drop the cached AVI so verde_if_update() cannot match it. Nothing to do while
   * neither HDR nor BT.2020 is set (what 0x8a wrote is then right).
   */
@@ -1092,7 +1091,7 @@ index 7a1eae89e..f40132101 100755
  		return;
  	memset(verde_if.avi, 0, sizeof(verde_if.avi));
  	verde_if_update();
-@@ -2595,7 +2696,7 @@ static void ps5_hdmi_set_video_config(const struct drm_display_mode *mode, unsig
+@@ -2595,7 +2695,7 @@ static void ps5_hdmi_set_video_config(const struct drm_display_mode *mode, unsig
  	}
  }
  
@@ -1101,7 +1100,7 @@ index 7a1eae89e..f40132101 100755
  {
  	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
  		setHdrConfigFlava3(frame, bt2020);
-@@ -2608,8 +2709,26 @@ void ps5_hdmi_set_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020
+@@ -2608,8 +2708,26 @@ void ps5_hdmi_set_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020
  		verde_if.frame = *frame;
  	verde_if_update();
  }
@@ -1128,7 +1127,7 @@ index 7a1eae89e..f40132101 100755
  static void ps5_hdmi_set_video_mute(int mute)
  {
  	struct hdmi_prog p;
-@@ -2617,7 +2736,7 @@ static void ps5_hdmi_set_video_mute(int mute)
+@@ -2617,7 +2735,7 @@ static void ps5_hdmi_set_video_mute(int mute)
  	/* A modeset begins: the link a 4K120 check was started for is taken down, with or without a setup after it. */
  	if (mute == 1) {
  		cancel_delayed_work(&frl_check_work);
@@ -1137,7 +1136,7 @@ index 7a1eae89e..f40132101 100755
  		/* a wanted mute: an event 0x04 still on its way must not undo it */
  		WRITE_ONCE(flava3_started, 0);
  	}
-@@ -2658,6 +2777,9 @@ static int audio_channels_set(const char *val, const struct kernel_param *kp)
+@@ -2658,6 +2776,9 @@ static int audio_channels_set(const char *val, const struct kernel_param *kp)
  	if (ret || !audio_channels || hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 ||
  	    !READ_ONCE(flava3_started))
  		return ret;
@@ -1147,7 +1146,7 @@ index 7a1eae89e..f40132101 100755
  	ps5_hdmi_set_audio_config(audio_channels);
  	pr_info("hdmi: audio set up again\n");
  	return 0;
-@@ -2685,6 +2807,7 @@ void ps5_hdmi_set_stream_channels(int channels)
+@@ -2685,6 +2806,7 @@ void ps5_hdmi_set_stream_channels(int channels)
  {
  	int ret;
  
@@ -1155,7 +1154,7 @@ index 7a1eae89e..f40132101 100755
  	guard(mutex)(&flava3_audio_lock);
  	channels = clamp(channels, 2, 8);
  	if (channels == stream_channels)
-@@ -2697,7 +2820,7 @@ void ps5_hdmi_set_stream_channels(int channels)
+@@ -2697,7 +2819,7 @@ void ps5_hdmi_set_stream_channels(int channels)
  	 * Only with a running output, its waits would hang the console; else the next video
  	 * setup does it.
  	 */
@@ -1164,7 +1163,7 @@ index 7a1eae89e..f40132101 100755
  		flava3_setup_audio(channels);
  		pr_info("hdmi: audio set up again for %d channels\n", channels);
  		return;
-@@ -3265,6 +3388,13 @@ void ps5_hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *
+@@ -3265,6 +3387,13 @@ void ps5_hdmi_set_cec_handler(void (*handler)(void *data, const struct icc_msg *
  }
  EXPORT_SYMBOL_GPL(ps5_hdmi_set_cec_handler);
  
@@ -1178,7 +1177,7 @@ index 7a1eae89e..f40132101 100755
  /*
   * A display re-announcing (waking, input switch) wipes the bridge output, and a compositor keeping
   * the mode never sets it up again: force an inactive/active commit pair, or blank/unblank fbcon
-@@ -3332,6 +3462,7 @@ static int rearm_commit_active(struct drm_device *dev, struct drm_modeset_acquir
+@@ -3332,6 +3461,7 @@ static int rearm_commit_active(struct drm_device *dev, struct drm_modeset_acquir
  	return ret;
  }
  
@@ -1186,7 +1185,7 @@ index 7a1eae89e..f40132101 100755
  static int rearm_output(struct drm_device *dev)
  {
  	struct drm_modeset_acquire_ctx ctx;
-@@ -3424,20 +3555,125 @@ static void rearm_work_fn(struct work_struct *work)
+@@ -3424,20 +3554,125 @@ static void rearm_work_fn(struct work_struct *work)
  	mutex_unlock(&rearm_dev_lock);
  }
  
@@ -1312,7 +1311,7 @@ index 7a1eae89e..f40132101 100755
  }
  
  static u32 last_edid_crc;
-@@ -3543,18 +3779,80 @@ static bool wake_announcement(void)
+@@ -3543,18 +3778,80 @@ static bool wake_announcement(void)
  	       ktime_ms_delta(ktime_get(), READ_ONCE(wake_done)) < WAKE_ANNOUNCE_MS;
  }
  
@@ -1402,7 +1401,7 @@ index 7a1eae89e..f40132101 100755
  
  		if (msg->data[1] == 0x02) {
  			const struct drm_edid *edid, *old;
-@@ -3602,7 +3900,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+@@ -3602,7 +3899,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  			WRITE_ONCE(sink_hf_vrr, edid_hf_vrr(&msg->data[4], length));
  			ps5_vrr_save_edid(msg);
  			pr_info("got real edid\n");
@@ -1412,7 +1411,7 @@ index 7a1eae89e..f40132101 100755
  			rearm_note_replug();
  			woke = wake_announcement();
  
-@@ -3617,6 +3916,15 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+@@ -3617,6 +3915,15 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  			last_edid_crc = crc;
  			have_edid_crc = true;
  
@@ -1428,7 +1427,7 @@ index 7a1eae89e..f40132101 100755
  			/*
  			 * A new or different sink: hotplug. Not for the same one: the compositor's
  			 * re-probe and modeset would make the TV re-announce again (a storm at
-@@ -3649,13 +3957,23 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+@@ -3649,13 +3956,23 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  			verde_same_edids = 0;
  			if (!unplugged_at)
  				unplugged_at = ktime_get();
@@ -1454,7 +1453,7 @@ index 7a1eae89e..f40132101 100755
  				flava3_hdcp_failed();
  			if (cancel_delayed_work(&rearm_work))
  				pr_info("picture up (0x%02x), re-arm cancelled\n", msg->data[1]);
-@@ -3663,10 +3981,53 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+@@ -3663,10 +3980,53 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  
  notify_cec:
  	/* every message, EDID or not, also goes to CEC (as before #57) */
@@ -1512,7 +1511,7 @@ index 7a1eae89e..f40132101 100755
  }
  
  /**
-@@ -3743,6 +4104,11 @@ static int hdmi_bridge_attach(struct drm_bridge *bridge, struct drm_encoder *enc
+@@ -3743,6 +4103,11 @@ static int hdmi_bridge_attach(struct drm_bridge *bridge, struct drm_encoder *enc
   */
  static void hdmi_bridge_disable(struct drm_bridge *bridge, struct drm_atomic_commit *commit)
  {
@@ -1524,7 +1523,7 @@ index 7a1eae89e..f40132101 100755
  	ps5_hdmi_set_audio_mute(1);
  	ps5_hdmi_set_video_mute(1);
  }
-@@ -3750,7 +4116,8 @@ static void hdmi_bridge_disable(struct drm_bridge *bridge, struct drm_atomic_com
+@@ -3750,7 +4115,8 @@ static void hdmi_bridge_disable(struct drm_bridge *bridge, struct drm_atomic_com
  /* Output going down: stay muted and leave HDR, or the TV flickers until the picture returns. */
  static void hdmi_bridge_post_disable(struct drm_bridge *bridge, struct drm_atomic_commit *commit)
  {
@@ -1534,7 +1533,7 @@ index 7a1eae89e..f40132101 100755
  }
  
  /* Before the DP stream starts. */
-@@ -3760,11 +4127,32 @@ static void hdmi_bridge_pre_enable(struct drm_bridge *bridge, struct drm_atomic_
+@@ -3760,11 +4126,32 @@ static void hdmi_bridge_pre_enable(struct drm_bridge *bridge, struct drm_atomic_
  
  	if (WARN_ON_ONCE(!state))
  		return;
@@ -1567,7 +1566,7 @@ index 7a1eae89e..f40132101 100755
  /* The DP stream runs. */
  static void hdmi_bridge_enable(struct drm_bridge *bridge, struct drm_atomic_commit *commit)
  {
-@@ -3776,13 +4164,24 @@ static void hdmi_bridge_enable(struct drm_bridge *bridge, struct drm_atomic_comm
+@@ -3776,13 +4163,24 @@ static void hdmi_bridge_enable(struct drm_bridge *bridge, struct drm_atomic_comm
  		return;
  	state = to_ps5_hdmi_bridge_state(base);
  
@@ -1593,7 +1592,7 @@ index 7a1eae89e..f40132101 100755
  }
  
  static const struct drm_bridge_funcs hdmi_bridge_funcs = {
-@@ -3813,13 +4212,15 @@ static void hdmi_chip_stop(void)
+@@ -3813,13 +4211,15 @@ static void hdmi_chip_stop(void)
  {
  	struct hdmi_prog p;
  
@@ -1611,7 +1610,7 @@ index 7a1eae89e..f40132101 100755
  	ps5_hdmi_set_audio_mute(1);
  	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
  		hdmi_prog_flava3_stop(&p);
-@@ -3832,6 +4233,12 @@ static void hdmi_chip_stop(void)
+@@ -3832,6 +4232,12 @@ static void hdmi_chip_stop(void)
  static int ps5_hdmi_prepare(struct device *dev)
  {
  	cancel_delayed_work_sync(&rearm_work);
@@ -1624,7 +1623,7 @@ index 7a1eae89e..f40132101 100755
  	return 0;
  }
  
-@@ -3840,6 +4247,10 @@ static bool stopped_for_sleep;
+@@ -3840,6 +4246,10 @@ static bool stopped_for_sleep;
  static int ps5_hdmi_suspend(struct device *dev)
  {
  	stopped_for_sleep = READ_ONCE(lifecycle);
@@ -1635,7 +1634,7 @@ index 7a1eae89e..f40132101 100755
  	if (stopped_for_sleep)
  		hdmi_chip_stop();
  	return 0;
-@@ -3848,10 +4259,15 @@ static int ps5_hdmi_suspend(struct device *dev)
+@@ -3848,10 +4258,15 @@ static int ps5_hdmi_suspend(struct device *dev)
  /* Before amdgpu, which sets the output up. */
  static int ps5_hdmi_resume(struct device *dev)
  {
@@ -1652,7 +1651,7 @@ index 7a1eae89e..f40132101 100755
  	WRITE_ONCE(wake_announce_due, true);
  	return 0;
  }
-@@ -3859,6 +4275,13 @@ static int ps5_hdmi_resume(struct device *dev)
+@@ -3859,6 +4274,13 @@ static int ps5_hdmi_resume(struct device *dev)
  static void ps5_hdmi_complete(struct device *dev)
  {
  	WRITE_ONCE(wake_done, ktime_get());
@@ -1666,7 +1665,7 @@ index 7a1eae89e..f40132101 100755
  }
  
  static const struct dev_pm_ops ps5_hdmi_pm_ops = {
-@@ -3873,6 +4296,13 @@ static void ps5_hdmi_shutdown(struct auxiliary_device *adev)
+@@ -3873,6 +4295,13 @@ static void ps5_hdmi_shutdown(struct auxiliary_device *adev)
  	if (!READ_ONCE(lifecycle))
  		return;
  	disable_delayed_work(&rearm_work);
@@ -1680,7 +1679,7 @@ index 7a1eae89e..f40132101 100755
  	hdmi_chip_stop();
  	pr_info("output stopped\n");
  }
-@@ -3895,6 +4325,11 @@ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_
+@@ -3895,6 +4324,11 @@ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_
  		return ret;
  	hdmi_bridge = &hdmi->bridge;
  
@@ -1692,11 +1691,11 @@ index 7a1eae89e..f40132101 100755
  	/* Notifications during the setup count, as they did when SPCIE ran it. */
  	icc = devm_ps5_icc_client(adev, ps5_hdmi_notify, NULL);
  	if (IS_ERR(icc))
-@@ -3902,6 +4337,7 @@ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_
+@@ -3902,6 +4336,7 @@ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_
  	WRITE_ONCE(hdmi_icc, icc);
  
  	ps5_hdmi_get_configuration();
-+	hdmi_sm = state_machine >= (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 ? 1 : 2);
++	hdmi_sm = state_machine;
  	hdmi_chip_setup();
  	ps5_hdmi_init_video_config();
  
