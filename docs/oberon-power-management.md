@@ -75,6 +75,21 @@ The root-only `clock_policy` file under `/sys/kernel/debug/ps5_mp1/` exposes
 rejected frequency/recovery status. An acknowledged request does not itself
 constitute an independent hardware clock measurement.
 
+## CPU power in overlays
+
+MangoHud, btop and other tools read a processor's power from a RAPL energy
+counter. The PS5 has none, so the kernel adds up the CPU rail power from
+`oberon_rails` ten times a second and shows the sum in microjoules as
+`/sys/class/powercap/intel-rapl:0/energy_uj` (zone `package-0`). The name is
+where those tools look, on AMD processors too. A sample reads a few registers
+and sends no mailbox request.
+
+The counter covers the CPU rail only, not the whole chip, and has no power
+limits to set. It starts at zero at each boot, does not count time asleep, and
+gives an error while the console reports no CPU power. MangoHud rounds down to
+whole watts, so an idle CPU (0.1 to 0.3 W) shows as 0 W.
+`mp1.cpu_energy=0` turns the counter off.
+
 ## Fabric clock profiles
 
 The `oberon_rails` hwmon device on supported firmware exposes the existing

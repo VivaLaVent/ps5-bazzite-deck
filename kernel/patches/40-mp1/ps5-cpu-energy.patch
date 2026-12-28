@@ -1,0 +1,442 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:28:00 +0000
+Subject: [PATCH] PS5: a CPU energy counter for monitoring tools
+
+MangoHud showed no CPU power on the PS5: it reads a fixed list of sensors,
+and the CPU rail in oberon_rails is not on it. The last entry of that list
+is the RAPL energy counter, which other tools read too.
+
+The PS5 has no energy counter, so MP1's driver adds up the CPU rail power it
+already reports, ten times a second, and shows the sum as the powercap zone
+intel-rapl:0, "package-0". A sample is a few register reads and no mailbox
+message. Samples missed for up to a second are bridged; the time of a longer
+gap is not counted and reads give an error meanwhile. The zone sets no power
+limits and appears with the first valid CPU power reading, whatever the model.
+
+energy_uj is readable by everyone, unlike in the core's default: it is made
+from the same samples as the CPU power in hwmon, which everyone can read.
+
+powercap refused a zone without constraints; now it accepts one.
+mp1.cpu_energy=0 turns the counter off.
+
+diff --git a/drivers/powercap/powercap_sys.c b/drivers/powercap/powercap_sys.c
+index 9197fa20d..007463216 100644
+--- a/drivers/powercap/powercap_sys.c
++++ b/drivers/powercap/powercap_sys.c
+@@ -288,6 +288,10 @@ static int create_constraints(struct powercap_zone *power_zone,
+ 	int count;
+ 	struct powercap_zone_constraint *pconst;
+ 
++	/* A zone that only measures has no constraints and no ops for them. */
++	if (!nr_constraints)
++		return 0;
++
+ 	if (!power_zone || !const_ops || !const_ops->get_power_limit_uw ||
+ 					!const_ops->set_power_limit_uw ||
+ 					!const_ops->get_time_window_us ||
+diff --git a/drivers/ps5/Kconfig b/drivers/ps5/Kconfig
+index 39911bdf7..60f3b375e 100644
+--- a/drivers/ps5/Kconfig
++++ b/drivers/ps5/Kconfig
+@@ -34,6 +34,17 @@ config PS5_MP1
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called ps5_mp1.
+ 
++config PS5_MP1_ENERGY
++	bool "CPU energy counter for monitoring tools"
++	depends on PS5_MP1 && (HWMON=y || HWMON=PS5_MP1)
++	select POWERCAP
++	default y
++	help
++	  Adds up the CPU power that MP1 reports and shows it as the powercap
++	  zone package-0, where MangoHud, btop and other tools look for a
++	  processor's energy counter. It sets no power limits.
++	  mp1.cpu_energy=0 turns it off.
++
+ config PS5_GPUFREQ
+ 	tristate "PS5 GPU clock governor"
+ 	depends on PS5_MP1
+diff --git a/drivers/ps5/mp1/Makefile b/drivers/ps5/mp1/Makefile
+index 7830c7048..a09f68fad 100644
+--- a/drivers/ps5/mp1/Makefile
++++ b/drivers/ps5/mp1/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_PS5_MP1) += ps5_mp1.o
+ ps5_mp1-y := core.o transport.o clock.o telemetry.o bapm.o
++ps5_mp1-$(CONFIG_PS5_MP1_ENERGY) += energy.o
+diff --git a/drivers/ps5/mp1/energy.c b/drivers/ps5/mp1/energy.c
+new file mode 100644
+index 000000000..a74dcb97c
+--- /dev/null
++++ b/drivers/ps5/mp1/energy.c
+@@ -0,0 +1,192 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The CPU rail's energy as a powercap zone, for tools that read RAPL counters
++ * (MangoHud, btop). The PS5 has no energy counter of its own: this adds up the
++ * rail power MP1 reports, ten times a second. Each sample is a few register
++ * reads; no mailbox message is sent.
++ *
++ * The zone is "package-0" of the control type "intel-rapl" because that is
++ * where those tools look, on AMD machines too. It covers the CPU rail only,
++ * and has no power limits. It appears with the first valid CPU power reading,
++ * so a console that reports none has no zone.
++ */
++
++#define pr_fmt(fmt) "mp1: " fmt
++
++#include <linux/moduleparam.h>
++#ifndef MODULE
++/* Built in, the parameters keep the names they had before the ps5_ module name: mp1.<name>= */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "mp1."
++#endif
++
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/mutex.h>
++#include <linux/powercap.h>
++#include <linux/sysfs.h>
++#include <linux/workqueue.h>
++
++#include "internal.h"
++
++static bool cpu_energy = true;
++module_param(cpu_energy, bool, 0444);
++MODULE_PARM_DESC(cpu_energy,
++		 "CPU energy counter for monitoring tools, powercap zone package-0 (default Y)");
++
++#define ENERGY_TICK_MS	100
++/* Without a reading this long the counter stands still and gives an error. */
++#define ENERGY_GAP_MS	1000
++/* How often to look again then: sleep, a stopped report, no CPU power at all. */
++#define ENERGY_RETRY_MS	1000
++
++struct cpu_energy {
++	u64 uj;
++	u32 rest_pj;		/* below one microjoule */
++	u32 last_uw;
++	ktime_t last;
++	bool valid;		/* last and last_uw hold a reading */
++};
++
++/* Taken before mp1_state_mutex. */
++static DEFINE_MUTEX(energy_lock);
++static struct cpu_energy energy;
++
++static struct powercap_control_type *energy_type;
++static struct powercap_zone *energy_zone;
++
++static bool energy_recent(const struct cpu_energy *e, ktime_t now)
++{
++	return e->valid && ktime_ms_delta(now, e->last) <= ENERGY_GAP_MS;
++}
++
++/*
++ * Add the energy since the last reading, at the mean of the two powers. This
++ * bridges the few samples in a run that MP1 is caught updating; the time of a
++ * longer gap is not counted.
++ */
++static void energy_add(struct cpu_energy *e, ktime_t now, u32 uw)
++{
++	if (energy_recent(e, now)) {
++		u64 us = ktime_us_delta(now, e->last);
++		u64 pj = ((u64)e->last_uw + uw) / 2 * us + e->rest_pj;
++
++		e->uj += div_u64_rem(pj, USEC_PER_SEC, &e->rest_pj);
++	}
++	e->last = now;
++	e->last_uw = uw;
++	e->valid = true;
++}
++
++/* The clock is the one readers divide by, CLOCK_MONOTONIC. */
++static int energy_update_locked(void)
++{
++	ktime_t now;
++	long uw;
++	int ret;
++
++	lockdep_assert_held(&energy_lock);
++	ret = mp1_cpu_rail_power(&uw);
++	now = ktime_get();
++	if (!ret)
++		energy_add(&energy, now, uw);
++	return energy_recent(&energy, now) ? 0 : -ENODATA;
++}
++
++static int energy_get_uj(struct powercap_zone *zone, u64 *uj)
++{
++	int ret;
++
++	guard(mutex)(&energy_lock);
++	ret = energy_update_locked();
++	if (!ret)
++		*uj = energy.uj;
++	return ret;
++}
++
++/* The core prints a signed value. At 20 W this takes 14,000 years. */
++static int energy_get_max_uj(struct powercap_zone *zone, u64 *uj)
++{
++	*uj = S64_MAX;
++	return 0;
++}
++
++static const struct powercap_zone_ops energy_zone_ops = {
++	.get_max_energy_range_uj = energy_get_max_uj,
++	.get_energy_uj = energy_get_uj,
++};
++
++static int energy_register(void)
++{
++	/*
++	 * powercap keeps energy_uj for root, as a fast counter can leak what
++	 * other programs compute. This one tells no more than the CPU power
++	 * in hwmon, which everyone can read: both use the same samples.
++	 */
++	static const struct attribute energy_uj = { .name = "energy_uj" };
++	struct powercap_control_type *type;
++	struct powercap_zone *zone;
++	int ret;
++
++	type = powercap_register_control_type(NULL, "intel-rapl", NULL);
++	if (IS_ERR(type))
++		return PTR_ERR(type);
++	zone = powercap_register_zone(NULL, type, "package-0", NULL,
++				      &energy_zone_ops, 0, NULL);
++	if (IS_ERR(zone)) {
++		powercap_unregister_control_type(type);
++		return PTR_ERR(zone);
++	}
++	energy_type = type;
++	energy_zone = zone;
++	ret = sysfs_chmod_file(&zone->dev.kobj, &energy_uj, 0444);
++	if (ret)
++		pr_warn("CPU energy counter: readable by root only (%d)\n", ret);
++	pr_info("CPU energy counter: powercap zone package-0\n");
++	return 0;
++}
++
++static void energy_tick(struct work_struct *work)
++{
++	unsigned int next = ENERGY_TICK_MS;
++	int ret;
++
++	scoped_guard(mutex, &energy_lock)
++		ret = energy_update_locked();
++	if (ret) {
++		next = ENERGY_RETRY_MS;
++	} else if (!energy_zone) {
++		ret = energy_register();
++		if (ret) {
++			pr_warn("CPU energy counter: not registered (%d)\n", ret);
++			return;
++		}
++	}
++	/* Freezable: no register is read once devices start to suspend. */
++	queue_delayed_work(system_freezable_wq, to_delayed_work(work),
++			   msecs_to_jiffies(next));
++}
++
++static DECLARE_DELAYED_WORK(energy_work, energy_tick);
++
++void mp1_energy_init(void)
++{
++	if (cpu_energy)
++		queue_delayed_work(system_freezable_wq, &energy_work, 0);
++}
++
++void mp1_energy_exit(void)
++{
++	cancel_delayed_work_sync(&energy_work);
++	if (!energy_zone)
++		return;
++	powercap_unregister_zone(energy_type, energy_zone);
++	powercap_unregister_control_type(energy_type);
++	energy_zone = NULL;
++	energy_type = NULL;
++}
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "energy_test.c"
++#endif
+diff --git a/drivers/ps5/mp1/energy_test.c b/drivers/ps5/mp1/energy_test.c
+new file mode 100644
+index 000000000..08f5dbfc9
+--- /dev/null
++++ b/drivers/ps5/mp1/energy_test.c
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the CPU energy counter: power over time to microjoules, the
++ * part below one, and which gaps are counted. Built into energy.c: the helpers
++ * are static.
++ */
++
++#include <kunit/test.h>
++
++static ktime_t energy_test_ms(unsigned int ms)
++{
++	return ms_to_ktime(1000 + ms);
++}
++
++static void energy_test_constant(struct kunit *test)
++{
++	struct cpu_energy e = {};
++	unsigned int ms;
++
++	/* the first reading only starts the count */
++	energy_add(&e, energy_test_ms(0), 18600000);
++	KUNIT_EXPECT_EQ(test, e.uj, 0);
++	for (ms = 100; ms <= 10000; ms += 100)
++		energy_add(&e, energy_test_ms(ms), 18600000);
++	KUNIT_EXPECT_EQ(test, e.uj, 186000000);	/* 18.6 W for 10 s */
++}
++
++static void energy_test_rest(struct kunit *test)
++{
++	struct cpu_energy e = {};
++	ktime_t t = energy_test_ms(0);
++	unsigned int i;
++
++	/* 3 uW every 100 ms is 0.3 uJ a step: nothing may be lost */
++	energy_add(&e, t, 3);
++	for (i = 0; i < 1000; i++) {
++		t = ktime_add_ms(t, 100);
++		energy_add(&e, t, 3);
++	}
++	KUNIT_EXPECT_EQ(test, e.uj, 300);
++	KUNIT_EXPECT_EQ(test, e.rest_pj, 0);
++}
++
++static void energy_test_mean(struct kunit *test)
++{
++	struct cpu_energy e = {};
++
++	energy_add(&e, energy_test_ms(0), 1000000);
++	energy_add(&e, energy_test_ms(100), 3000000);
++	KUNIT_EXPECT_EQ(test, e.uj, 200000);	/* 2 W for 0.1 s */
++	/* a second reader at the same moment adds nothing */
++	energy_add(&e, energy_test_ms(100), 3000000);
++	KUNIT_EXPECT_EQ(test, e.uj, 200000);
++}
++
++static void energy_test_gap(struct kunit *test)
++{
++	struct cpu_energy e = {};
++
++	KUNIT_EXPECT_FALSE(test, energy_recent(&e, energy_test_ms(0)));
++	energy_add(&e, energy_test_ms(0), 5000000);
++	KUNIT_EXPECT_TRUE(test, energy_recent(&e, energy_test_ms(ENERGY_GAP_MS)));
++	KUNIT_EXPECT_FALSE(test, energy_recent(&e, energy_test_ms(ENERGY_GAP_MS + 1)));
++
++	/* missed samples are bridged up to the limit */
++	energy_add(&e, energy_test_ms(ENERGY_GAP_MS), 5000000);
++	KUNIT_EXPECT_EQ(test, e.uj, 5000000);
++	/* past it the count stands still, then goes on from the same value */
++	energy_add(&e, energy_test_ms(3 * ENERGY_GAP_MS), 5000000);
++	KUNIT_EXPECT_EQ(test, e.uj, 5000000);
++	energy_add(&e, energy_test_ms(3 * ENERGY_GAP_MS + 100), 5000000);
++	KUNIT_EXPECT_EQ(test, e.uj, 5500000);
++}
++
++static void energy_test_largest(struct kunit *test)
++{
++	struct cpu_energy e = {};
++
++	/* the most the rail decode accepts, over the longest bridged gap */
++	energy_add(&e, energy_test_ms(0), 250000000);
++	energy_add(&e, energy_test_ms(ENERGY_GAP_MS), 250000000);
++	KUNIT_EXPECT_EQ(test, e.uj, 250000000);
++}
++
++static struct kunit_case energy_test_cases[] = {
++	KUNIT_CASE(energy_test_constant),
++	KUNIT_CASE(energy_test_rest),
++	KUNIT_CASE(energy_test_mean),
++	KUNIT_CASE(energy_test_gap),
++	KUNIT_CASE(energy_test_largest),
++	{}
++};
++
++static struct kunit_suite energy_test_suite = {
++	.name = "ps5_mp1_energy",
++	.test_cases = energy_test_cases,
++};
++
++kunit_test_suite(energy_test_suite);
+diff --git a/drivers/ps5/mp1/internal.h b/drivers/ps5/mp1/internal.h
+index 7ebc465d5..b72181340 100644
+--- a/drivers/ps5/mp1/internal.h
++++ b/drivers/ps5/mp1/internal.h
+@@ -9,6 +9,8 @@
+  *                allowance and the demand exchange with cpufreq and gpufreq
+  *   telemetry.c  rail reporting, the cached GFX clock and the DF profile
+  *                diagnostics
++ *   energy.c     the CPU rail's energy, added up from the rail reports, as a
++ *                powercap zone
+  *   bapm.c       BAPM parameter sets chosen by CPU, the Pro's WGP count
+  *   core.c       module init and exit, /dev/mp1, the unchecked client API
+  *                and the sleep entry
+@@ -82,6 +84,16 @@ void mp1_telemetry_exit(void);
+ void mp1_telemetry_show(struct seq_file *m);
+ void mp1_df_invalidate_locked(void);
+ void mp1_gfx_clock_invalidate_locked(void);
++int mp1_cpu_rail_power(long *uw);
++
++/* energy.c */
++#if IS_ENABLED(CONFIG_PS5_MP1_ENERGY)
++void mp1_energy_init(void);
++void mp1_energy_exit(void);
++#else
++static inline void mp1_energy_init(void) { }
++static inline void mp1_energy_exit(void) { }
++#endif
+ 
+ /* bapm.c */
+ extern bool mp1_viola;
+diff --git a/drivers/ps5/mp1/telemetry.c b/drivers/ps5/mp1/telemetry.c
+index 71358d8f3..bb1e70606 100644
+--- a/drivers/ps5/mp1/telemetry.c
++++ b/drivers/ps5/mp1/telemetry.c
+@@ -536,6 +536,21 @@ int ps5_mp1_read_gfx_rail(long vals[3])
+ 	return telemetry_hwmon_sample_locked(0, vals);
+ }
+ 
++#if IS_ENABLED(CONFIG_PS5_MP1_ENERGY)
++/* The CPU rail's power in microwatts, from the sample hwmon shows. */
++int mp1_cpu_rail_power(long *uw)
++{
++	long vals[3];
++	int ret;
++
++	guard(mutex)(&mp1_state_mutex);
++	ret = telemetry_hwmon_sample_locked(1, vals);
++	if (!ret)
++		*uw = vals[0];
++	return ret;
++}
++#endif
++
+ static umode_t telemetry_visible(const void *data, enum hwmon_sensor_types type,
+ 				 u32 attr, int channel)
+ {
+@@ -1114,6 +1129,7 @@ void mp1_telemetry_init(struct device *parent)
+ 	pr_info("Oberon telemetry: admission result=registered smu=0x%08x interface=%u\n",
+ 		telemetry_smu_version, telemetry_driver_if);
+ 	mp1_power_policy_enable();
++	mp1_energy_init();
+ 	return;
+ fail:
+ 	/* Keep notifiers if state is ambiguous so suspend fails closed. */
+@@ -1129,6 +1145,7 @@ void mp1_telemetry_init(struct device *parent)
+ 
+ void mp1_telemetry_exit(void)
+ {
++	mp1_energy_exit();
+ 	if (telemetry_notifiers) {
+ 		unregister_reboot_notifier(&telemetry_reboot_nb);
+ 		unregister_pm_notifier(&telemetry_pm_nb);

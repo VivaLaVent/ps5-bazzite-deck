@@ -677,6 +677,12 @@ if [ -n "$RAILS" ]; then
     echo "  Firmware maximum candidates: explicit root-only diagnostic available; not sampled by ps5-report"
   else echo "  Firmware maximum candidates: not exposed"; fi
 else echo "  Electrical provider: unavailable (see admission above)"; fi
+# The CPU rail's energy counter, where MangoHud and btop read CPU power: its average over one second.
+ZONE=; for z in /sys/class/powercap/*; do [ "$(cat "$z/name" 2>/dev/null)" = package-0 ] && ZONE=$z && break; done
+if [ -z "$ZONE" ]; then echo "  CPU energy counter: not exposed"
+elif E0=$(cat "$ZONE/energy_uj" 2>/dev/null) && T0=$(date +%s%N) && sleep 1 && E1=$(cat "$ZONE/energy_uj" 2>/dev/null) && T1=$(date +%s%N); then
+  echo "  CPU energy counter: $(((E1 - E0) * 1000000 / (T1 - T0))) mW over one second"
+else echo "  CPU energy counter: no reading right now"; fi
 # The measured GPU clock (freq1_input), beside what Linux asked the SMU for. In boost the SMU picks the clock itself.
 GCLK=; for h in /sys/class/hwmon/hwmon*; do [ "$(cat "$h/name" 2>/dev/null)" = amdgpu ] && GCLK=$h/freq1_input && break; done
 if [ ! -e "$GCLK" ]; then echo "  GPU clock: no measured value exposed"
