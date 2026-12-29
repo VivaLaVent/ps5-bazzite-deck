@@ -1,0 +1,29 @@
+name: Bazzite base
+# Every Monday, after Bazzite's own weekly build (04:40 UTC): Beta moves to Bazzite's newest image, Stable to the one
+# Beta has had for a week. Both images are rebuilt if something moved.
+on:
+  schedule:
+    - cron: "41 10 * * 1"
+  workflow_dispatch:
+
+jobs:
+  pin:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NEWEST=$(skopeo inspect --no-tags --retry-times 3 --format '{{.Digest}}' docker://ghcr.io/ublue-os/bazzite-deck:stable)
+          tools/bazzite-base.sh "$NEWEST"
+          if git diff --quiet; then echo "pins unchanged, no rebuild"; exit 0; fi
+          git diff
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "pins: Bazzite's weekly image"
+          git pull -q --rebase && git push -q
+          gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref main

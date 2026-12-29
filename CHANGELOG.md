@@ -2,10 +2,11 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.26] – unreleased
+## [v3.6] – unreleased
 - `image/mesa`: RADV from Mesa 26.3.3, the version Bazzite ships since 28 December. Our six patches apply unchanged. Mesa fixes among others random GPU hangs and depth clipping there. DirectMesh stays on its own tree
 - `image/mesa/directmesh/0002-eop-fence-in-me.patch`: the same fix for random GPU hangs in DirectMesh, the driver games use on the original PS5 and the Slim. It is built on Mesa 26.2.1, which has the bug. Neither has run on a console
 - `60-display/ps5-hdmi-frl-rate3.patch` (#238): 4K120 on displays with HDMI 2.1 at 24 Gbit/s (`hdmi.frl_yuv420=1`, FLAVA3) is no longer switched off after 7 seconds of black. The driver only accepted a link at 32 Gbit/s or more as running, so it took the slower one for a failed one, and with VRR on it kept the picture muted until then. Follows from the log of a Gigabyte M28U. Not run on a console
+- `image/pins.env`, `bazzite-base.yml`: **Stable gets Bazzite's weekly updates a week after Beta.** Both channels took whatever was newest when they were built, so a mistake in Bazzite reached everyone at once. Beta's image is now pinned every Monday at 10:41 UTC, Stable's follows when Beta has had it for a week. Until now the build started at 04:41, thirteen minutes before Bazzite's own was ready, and so was a week behind. The image is named with its digest under `base=` in `VERSION`
 
 ## [v3.5.25] – 2026-12-29
 Pre-release on top of v3.5.24, with a new loader. Shorter black moments on FLAVA3, better colours at 4K120. Delta's part ran on his original PS5 (FLAVA3, 1440p120 monitor), the 4K120 colours on VMCpp's Slim (FLAVA3, LG C1). The combination has not run on a console, and nothing of it on a Pro or with VERDE.
