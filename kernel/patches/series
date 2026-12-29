@@ -106,6 +106,7 @@
 70-connectivity/ps5-bluetooth-contract.patch           # GameOS Bluetooth module values in <linux/ps5/bluetooth.h>, no code change (DEC-BT)
 70-connectivity/ps5-bluetooth-page-scan.patch          # the adapter always listens for a controller, as GameOS does (ps5_page_scan=0 off)
 70-connectivity/ps5-bluetooth-start.patch              # an event that arrives while btusb opens no longer ends reception: no more HCI Reset timeout at boot (WP-BT-CORE stage 1)
+70-connectivity/ps5-bluetooth-firmware.patch           # ps5_bt_fw: the IW620's Bluetooth half gets its firmware after a reset, from the console's own copy; ps5_bt_fw.enable=0 off (WP-BT-CORE stage 6)
 60-display/ps5-edid-extension-count.patch              # every EDID block is read when the count is in the HF-EEODB: VRR on some HDMI 2.1 TVs (#226)
 60-display/ps5-flava3-hdcp-auto.patch                  # HDCP mode 2 on old system software: picture on 4.03 and 4.50 (#189)
 60-display/ps5-usbc-dp-devices.patch                   # five more PD vendors and usbc_dp.extra_device= for the USB-C display output (#251)
@@ -159,3 +160,4 @@
 60-display/ps5-hdmi-hdr-live.patch                      # FLAVA3: HDR on and off in the running picture, without setting the display up again, except at 1080p60 and 4K60; amdgpu.ps5_live_hdr=0 off (WP-HDMI-WAIT)
 60-display/ps5-hdmi-hdr-no-hang.patch                   # FLAVA3: the kernel waits for an HDR packet, 100 ms at most, not the chip for ever: a TV switched off with HDR on could hang the console
 60-display/ps5-flava3-frl-yuv422.patch                  # FLAVA3: 4K120 as YCbCr 4:2:2 with 10 bits per colour instead of RGB with 6 (#326); hdmi.frl_yuv422=0: RGB
+30-salina/ps5-icc-allowlist.patch                      # only the 27 messages our drivers send reach the southbridge: others can erase what the console starts with
