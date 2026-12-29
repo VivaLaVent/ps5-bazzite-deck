@@ -36,7 +36,7 @@ release through Steam's Beta channel (or `sudo bootc upgrade`).
 | Fan | Idle, game, sleep and shutdown without ramps or cycling; `pwm1_enable` 3 after boot; PS5 Hardware Control curve, full speed and Thermal Guard apply, and the mode survives sleep; `ps5-fan curve` is still on after a restart, `ps5-fan auto` ends it, `ps5-fan target 70` shows in `ps5-fan` after a start with the loader; the PS5 OS fan behaves as before after a Linux session |
 | Input | DualSense pairs once and reconnects after switching between the PS5 OS and Linux; sleep and wake |
 | Network | Wi-Fi connects and survives sleep; a hidden network; Ethernet; `firewall-cmd --state` says `running`; a warm reboot (`ps5-warm-reboot on`) keeps Wi-Fi and Bluetooth |
-| Session | A fresh install starts in Game Mode; Switch to Desktop and back; Steam's own startup video when Game Mode starts; Steam's update check finds nothing |
+| Session | A fresh install starts in Game Mode; Switch to Desktop and back; Steam's own startup video when Game Mode starts; Steam's Settings, System offers an update when the channel has one, installs it, and the next start with the loader runs it; without the boot USB drive it finds nothing |
 | M.2 | `ps5-m2-install`, start from the M.2, `--back`; `--boot`, then a start without the USB drive; `ps5-m2-gpt.bin`, `ps5-m2-gpt-backup.bin` and `M2-RECOVERY.txt` in `/var/lib/ps5-m2` after the first start; `sudo ps5-m2-install --restore-steps` names them; `--restore-table` is for a lost table only (test on a disk image, never by damaging a real drive) |
 
 ## VERDE switches
@@ -48,7 +48,7 @@ HDR, the RGB range, deep colour, 4K above 60 Hz and VRR on consoles with the VER
 | `verde_infoframes` (live) | AVI with the stream's format, BT.2020 and RGB range, the HDR InfoFrame, and HDR offered (the EDID keeps its HDR block) | Steam's HDR switch; the TV's signal info says HDR; an HDR game is not washed out; HDR off again |
 | `verde_deep_colour` | HDR never at 8 bpc: 12 bpc YCbCr 4:2:2 over TMDS (1440p120, 2160p60 and below). SDR stays 8 bpc RGB (the driver holds max bpc at 8) | `dmesg \| grep 'setup:'` with HDR on at 1440p120 and 2160p60 says `12 bpc YCbCr 4:2:2`; the TV says HDR; a gradient without bands |
 | `frl_4k120` (was `verde_frl`) | 2160p100/120 over HDMI 2.1 FRL in YCbCr 4:2:2: 10 bpc with HDR, 8 bpc in SDR | 2160p120 from Steam's display settings; `dmesg` says `over VERDE FRL (VIC 118, format 2, 10-bit)` with HDR and "VERDE FRL link up"; picture and sound; a TV that can't do it falls back to 2160p60 |
-| `vrr` (was `verde_vrr`) | VRR for TVs with HDMI VRR and a FreeSync range; off by default on VERDE since v3.5.21, not yet seen working | on an LG C6 the TV drops the picture about 2 s after every VRR setup; over TMDS the screen stays black until Steam's VRR is off. Reports from other TVs: the mode, SDR or HDR, and `dmesg \| grep -E 'VRR\|notify: 0x0[13]'` (the notify lines need `dyndbg="file drivers/ps5/hdmi.c +p"` on the command line) |
+| `vrr` (was `verde_vrr`) | VRR for TVs with HDMI VRR and a FreeSync range; off by default on VERDE since v3.5.21, not yet seen working | on an LG C6 the TV drops the picture about 2 s after every VRR setup; over TMDS the screen stays black until Steam's VRR is off. Reports from other TVs: the mode, SDR or HDR, and `dmesg \| grep -E 'VRR\|notify: 0x0[13]'` (the notify lines need `dyndbg="file drivers/ps5/hdmi* +p"` on the command line) |
 
 Report per switch: console, TV model and its HDMI input, the mode, what the TV's signal info shows, and `ps5-report`'s SUMMARY line.
 

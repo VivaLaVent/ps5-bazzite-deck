@@ -1,0 +1,527 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:43:16 +0100
+Subject: [PATCH] PS5: CPU clock
+
+The CPU frequency driver.
+
+Up to v3.5.25 these were separate patches, in this order. Their messages,
+with the reasons, measurements and sources, are in the history of this
+repository under kernel/patches/:
+
+- ps5-cpufreq (VivaLaVent): schedutil rate limit 10 ms; off on the Pro
+- ps5-oberon-core-rank (hexadecimal-2048): Oberon core 0 ranked below cores
+  1-7 for scheduling (ITMT)
+
+Co-developed-by: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+---
+diff --git a/drivers/cpufreq/Kconfig.x86 b/drivers/cpufreq/Kconfig.x86
+index 3271ce90aec9..b7a60590603a 100644
+--- a/drivers/cpufreq/Kconfig.x86
++++ b/drivers/cpufreq/Kconfig.x86
+@@ -171,8 +171,8 @@ config X86_AMD_FREQ_SENSITIVITY
+ 	  If in doubt, say N.
+ 
+ config X86_PS5_CPUFREQ
+-	tristate "PlayStation 5 SMU cpufreq driver"
+-	depends on X86_PS5
++	bool "PlayStation 5 SMU cpufreq driver"
++	depends on PS5_MP1=y	# sched_set_itmt_core_prio() is not exported
+ 	help
+ 	  This adds the CPUFreq driver for the PlayStation 5 (Oberon SoC,
+ 	  AMD Custom Zen 2).
+diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
+index cfe6d09fd0f3..8186611e0368 100644
+--- a/drivers/cpufreq/ps5-cpufreq.c
++++ b/drivers/cpufreq/ps5-cpufreq.c
+@@ -6,23 +6,24 @@
+ #include <linux/module.h>
+ #include <linux/pci.h>
+ #include <linux/ps5.h>
+-
+-#define PS5_SMU_MSG_SET_PSTATE		0x0b
+-
+-#define PS5_PSTATE_MASK			GENMASK(19, 16)
+-#define PS5_CORE_MASK_ALL		0xff
++#include <linux/ps5/mp1_client.h>
++#include <linux/ps5/mp1.h>
++#include <linux/kernel_stat.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/slab.h>
++#include <linux/tick.h>
++#include <linux/workqueue.h>
++#include <asm/topology.h>
+ 
+ #define PS5_CPU_MHZ_FLOOR		3200
+ #define PS5_CPU_MHZ_CEIL		3500
+ 
+ #define PS5_GPU_MHZ_FLOOR		2000
+ #define PS5_GPU_MHZ_CEIL		2230
+-#define PS5PRO_GPU_MHZ_CEIL		2350
+ 
+ #define PS5_TRANSITION_LATENCY_NS	50000
+ 
+-static u32 ps5_gpu_mhz_ceil = PS5_GPU_MHZ_CEIL;
+-
+ static struct cpufreq_frequency_table ps5_freq_table[] = {
+ 	{ .flags = CPUFREQ_BOOST_FREQ, .driver_data = 0xff, .frequency = 3500000 },
+ 	{ .flags = CPUFREQ_BOOST_FREQ, .driver_data = 0xff, .frequency = 3400000 },
+@@ -38,27 +39,351 @@ static struct cpufreq_frequency_table ps5_freq_table[] = {
+ 	{ .frequency = CPUFREQ_TABLE_END },
+ };
+ 
++/* One ordinary cpufreq governor, not a second owner of policy->cur. Work
++ * holds policy->rwsem for the existing synchronous target/notification path.
++ * trylock is essential: governor stop can hold rwsem while cancelling work. */
++#define DEMAND_SAMPLE_MS 100
++#define DEMAND_LIGHT_DOWN_MS 400
++#define DEMAND_RETRY_MS 2500
++#define DEMAND_INVALID_MS 3000
++
++struct demand_cpu_sample {
++	u64 busy, wall;
++	bool valid;
++};
++
++struct demand_demand {
++	unsigned int peak, mean, gpu, valid_cpus, online_cpus;
++	bool valid;
++};
++
++struct demand_policy {
++	struct delayed_work work;
++	struct cpufreq_policy *policy;
++	bool running, last_valid;
++	u64 last_ms, high_ms, low_ms, down_ms, retry_after, invalid_since;
++	unsigned int light_khz;
++	struct demand_cpu_sample sample[];
++};
++
++static struct cpufreq_governor oberon_governor;
++static bool demand_registered;
++
++/* Use cumulative busy time over a shared interval; rebase invalid gaps. */
++static struct demand_demand demand_sample_cpu(struct demand_policy *g)
++{
++	struct demand_demand d = {};
++	unsigned int cpu, total = 0;
++	u64 wall = ktime_get_ns();
++
++	for_each_cpu(cpu, g->policy->cpus) {
++		struct demand_cpu_sample *s = &g->sample[cpu];
++		struct kernel_cpustat stats;
++		u64 busy, dt, db;
++		unsigned int pct;
++
++		if (!cpu_online(cpu)) {
++			s->valid = false;
++			continue;
++		}
++		d.online_cpus++;
++		kcpustat_cpu_fetch(&stats, cpu);
++		busy = stats.cpustat[CPUTIME_USER] + stats.cpustat[CPUTIME_NICE] +
++		       stats.cpustat[CPUTIME_SYSTEM] + stats.cpustat[CPUTIME_IRQ] +
++		       stats.cpustat[CPUTIME_SOFTIRQ] + stats.cpustat[CPUTIME_STEAL];
++		if (s->valid && wall > s->wall && busy >= s->busy &&
++		    wall - s->wall <= 500 * NSEC_PER_MSEC) {
++			dt = wall - s->wall;
++			db = min(busy - s->busy, dt);
++			pct = div64_u64(100 * db, dt);
++			d.peak = max(d.peak, pct);
++			total += pct;
++			d.valid_cpus++;
++		}
++		s->busy = busy;
++		s->wall = wall;
++		s->valid = true;
++	}
++	d.valid = d.online_cpus && d.valid_cpus == d.online_cpus;
++	d.mean = d.valid_cpus ? total / d.valid_cpus : 0;
++	return d;
++}
++
++/* Switch on the first valid qualifying sample, with hysteresis and fault backoff. */
++static unsigned int demand_choose(struct demand_policy *g, struct demand_demand d,
++			       struct ps5_demand_snapshot s, u64 now, bool allow)
++{
++	u64 dt = g->last_ms && now > g->last_ms ? now - g->last_ms : 0;
++	unsigned int light = 800000;
++	bool high, low, valid = d.valid && s.valid;
++	bool previous_valid = g->last_valid;
++
++	g->last_ms = now;
++	g->last_valid = valid;
++	if (valid)
++		g->invalid_since = 0;
++	else if (!g->invalid_since)
++		g->invalid_since = now;
++	if (dt > 500) {
++		g->high_ms = g->low_ms = g->down_ms = 0;
++		dt = 0;
++	} else if (!valid) {
++		/* Pause idle evidence for a short accounting gap. Never
++		 * count the missing interval or admit from it. */
++		g->high_ms = g->down_ms = 0;
++		dt = 0;
++	} else if (!previous_valid) {
++		dt = 0;
++	}
++	if (!allow || !s.ready) {
++		g->high_ms = g->low_ms = 0;
++		if (s.boost) {
++			g->retry_after = now + DEMAND_RETRY_MS;
++			g->light_khz = 1600000;
++			return g->light_khz;
++		}
++	}
++	if (!valid && g->invalid_since &&
++	    now - g->invalid_since >= DEMAND_INVALID_MS) {
++		g->low_ms = 0;
++		/* Unknown demand must not pin a high-power mode indefinitely.
++		 * This is a distinct fault fallback, NOT an inferred idle sample. */
++		g->retry_after = now + DEMAND_RETRY_MS;
++		g->light_khz = 1600000;
++		return g->light_khz;
++	}
++	if (s.boost && allow && s.ready && !valid)
++		return 3500000; /* tolerate a short missing sample */
++	if (d.valid) {
++		high = d.peak >= 75 || d.mean >= 35 || d.gpu >= 50;
++		low = d.peak < 35 && d.mean < 15 && d.gpu < 20;
++		g->high_ms = valid && high && allow && s.ready ? g->high_ms + dt : 0;
++		g->low_ms = valid && low ? g->low_ms + dt : 0;
++		if (s.boost && allow && s.ready) {
++			if (!low)
++				return 3500000;
++			/* Valid low demand: release directly to the idle HOST target.
++			 * No successful-exit cooldown. The checked MP1 path must
++			 * still acknowledge exit and restore HOST clock policy. */
++			g->high_ms = 0;
++			g->down_ms = 0;
++			g->light_khz = 800000;
++			return g->light_khz;
++		}
++		if (valid && high && allow && s.ready && now >= g->retry_after)
++			return 3500000;
++		if (d.peak >= 75 || d.mean >= 35 || d.gpu >= 50)
++			light = 3200000;
++		else if (d.peak >= 50 || d.mean >= 20 || d.gpu >= 30)
++			light = 2560000;
++		else if (d.peak >= 25 || d.mean >= 10 || d.gpu >= 15)
++			light = 1600000;
++	} else {
++		/* Do not infer low workload from a missing sample. */
++		light = g->light_khz;
++	}
++	if (light >= g->light_khz) {
++		g->light_khz = light;
++		g->down_ms = 0;
++	} else {
++		g->down_ms += dt;
++		if (g->down_ms >= DEMAND_LIGHT_DOWN_MS) {
++			g->light_khz = light;
++			g->down_ms = 0;
++		}
++	}
++	return g->light_khz;
++}
++
++static void demand_work(struct work_struct *work)
++{
++	struct demand_policy *g = container_of(to_delayed_work(work), struct demand_policy, work);
++	struct cpufreq_policy *p = g->policy;
++	struct ps5_demand_snapshot s;
++	struct demand_demand d;
++	unsigned int target, resolved;
++	u64 now;
++	bool allow;
++	int ret, idx;
++
++	if (!READ_ONCE(g->running))
++		return;
++	if (!down_write_trylock(&p->rwsem))
++		goto requeue;
++	if (!g->running || p->governor != &oberon_governor)
++		goto unlock;
++	ps5_mp1_demand_snapshot(&s);
++	if (s.suspended)
++		goto unlock;
++	if (p->min > 3200000) {
++		/* There is no host P-state for an explicit minimum above P0.
++		 * Do not use a nominal boost entry to evade safety admission. */
++		if (s.boost)
++			ps5_mp1_clock_disable_boost();
++		pr_warn_ratelimited("Oberon: unsupported minimum above P0\n");
++		goto unlock;
++	}
++	d = demand_sample_cpu(g);
++	/* GPU telemetry may be stale at boot or reset. Allow CPU-only host
++	 * scaling, but never admit autonomous mode without both samples. */
++	d.gpu = s.valid ? s.gpu_busy : 0;
++	allow = cpufreq_boost_enabled() && p->boost_enabled &&
++		p->max >= 3500000 && p->min <= 3200000;
++	now = div_u64(ktime_get_ns(), NSEC_PER_MSEC);
++	if (!s.boost && p->cur > 3200000) {
++		/* A thermal callback may have revoked ownership since the last
++		 * cpufreq transition. Reconcile the nominal policy before retry. */
++		g->retry_after = now + DEMAND_RETRY_MS;
++		g->high_ms = 0;
++		g->light_khz = 1600000;
++	}
++	target = demand_choose(g, d, s, now, allow);
++	ps5_mp1_cpu_demand(&(struct ps5_cpu_demand) {
++		.peak = d.peak, .mean = d.mean, .valid_cpus = d.valid_cpus,
++		.online_cpus = d.online_cpus, .valid = d.valid && s.valid,
++		.high_ms = g->high_ms, .low_ms = g->low_ms,
++		.invalid_ms = g->invalid_since ? now - g->invalid_since : 0,
++		.target_khz = target, .allow = allow,
++	});
++	/* Normal cpufreq bounds and synchronous ACK semantics are retained.
++	 * NEED_UPDATE_LIMITS ensures a stale nominal cur cannot hide a retry;
++	 * the MP1 layer suppresses already acknowledged duplicate requests. */
++	target = clamp(target, p->min, p->max);
++	resolved = cpufreq_driver_resolve_freq(p, target);
++	idx = cpufreq_frequency_table_get_index(p, resolved);
++	if (idx >= 0 && p->cur == resolved &&
++	    ((s.boost && p->freq_table[idx].driver_data == PS5_PSTATE_BOOST) ||
++	     (!s.boost && s.pstate >= 0 &&
++	      p->freq_table[idx].driver_data == s.pstate)))
++		goto unlock;
++	ret = __cpufreq_driver_target(p, target, CPUFREQ_RELATION_L);
++	if (ret && target > 3200000) {
++		g->retry_after = now + DEMAND_RETRY_MS;
++		g->high_ms = 0;
++		pr_info_ratelimited("Oberon: BOOST not admitted (%d)\n", ret);
++	}
++unlock:
++	up_write(&p->rwsem);
++requeue:
++	if (READ_ONCE(g->running))
++		queue_delayed_work(system_freezable_power_efficient_wq, &g->work,
++				   msecs_to_jiffies(DEMAND_SAMPLE_MS));
++}
++
++static int demand_init(struct cpufreq_policy *policy)
++{
++	struct demand_policy *g;
++
++	if (!ps5_mp1_autonomous_available() || policy->freq_table != ps5_freq_table)
++		return -ENODEV;
++	g = kzalloc(struct_size(g, sample, nr_cpu_ids), GFP_KERNEL);
++	if (!g)
++		return -ENOMEM;
++	g->policy = policy;
++	g->light_khz = 800000;
++	INIT_DELAYED_WORK(&g->work, demand_work);
++	policy->governor_data = g;
++	return 0;
++}
++
++static int demand_start(struct cpufreq_policy *policy)
++{
++	struct demand_policy *g = policy->governor_data;
++
++	memset(g->sample, 0, nr_cpu_ids * sizeof(*g->sample));
++	g->last_ms = g->high_ms = g->low_ms = g->down_ms = g->retry_after = 0;
++	g->invalid_since = 0;
++	g->last_valid = false;
++	g->light_khz = clamp(policy->cur, 800000U, 3200000U);
++	ps5_mp1_demand_set_governor(true);
++	WRITE_ONCE(g->running, true);
++	queue_delayed_work(system_freezable_power_efficient_wq, &g->work,
++			   msecs_to_jiffies(DEMAND_SAMPLE_MS));
++	return 0;
++}
++
++static void demand_stop(struct cpufreq_policy *policy)
++{
++	struct demand_policy *g = policy->governor_data;
++
++	WRITE_ONCE(g->running, false);
++	cancel_delayed_work_sync(&g->work);
++	ps5_mp1_demand_set_governor(false);
++	/* Governor handoff/suspend must never leave autonomous ownership in
++	 * place for an unrelated governor. Do not fake a successful exit. */
++	if (ps5_mp1_clock_disable_boost())
++		pr_warn("Oberon: governor stop could not release BOOST\n");
++}
++
++static void demand_free(struct cpufreq_policy *policy)
++{
++	kfree(policy->governor_data);
++	policy->governor_data = NULL;
++}
++
++static void demand_limits(struct cpufreq_policy *policy)
++{
++	/* Called with policy serialization by cpufreq; apply explicit caps
++	 * immediately instead of waiting for the demand sampling loop. */
++	if (policy->max < 3500000 || policy->min > 3200000) {
++		if (ps5_mp1_clock_disable_boost())
++			pr_warn("Oberon: could not apply CPU ceiling\n");
++		if (policy->min > 3200000)
++			return;
++		if (policy->cur > 3200000)
++			__cpufreq_driver_target(policy, min(policy->max, 3200000U),
++						CPUFREQ_RELATION_H);
++	}
++	cpufreq_policy_apply_limits(policy);
++}
++
++static struct cpufreq_governor oberon_governor = {
++	.name = "oberon",
++	.owner = THIS_MODULE,
++	.flags = CPUFREQ_GOV_DYNAMIC_SWITCHING,
++	.init = demand_init,
++	.start = demand_start,
++	.stop = demand_stop,
++	.exit = demand_free,
++	.limits = demand_limits,
++};
++
+ static int ps5_cpufreq_set_pstate(u32 pstate)
+ {
+-	u32 arg = PS5_CORE_MASK_ALL | FIELD_PREP(PS5_PSTATE_MASK, pstate);
++	u32 arg = MP1_CORE_PSTATE_MASK | FIELD_PREP(MP1_CORE_PSTATE_STATE, pstate);
+ 
+-	return ps5_mp1_send(PS5_SMU_MSG_SET_PSTATE, arg, NULL);
++	if (ps5_mp1_clock_active())
++		return ps5_mp1_clock_set_cpu(pstate);
++	return ps5_mp1_send(PS5_SMC_MSG_REQUEST_CORE_PSTATE, arg, NULL);
+ }
+ 
+ static int ps5_cpufreq_target_index(struct cpufreq_policy *policy,
+ 				    unsigned int index)
+ {
+-	u32 pstate = ps5_freq_table[index].driver_data;
++	u32 pstate = policy->freq_table[index].driver_data;
+ 
++	/* Every legacy boost OPP maps to the same 3500 MHz UM window. A
++	 * smaller explicit ceiling must not be silently exceeded. */
++	if (ps5_mp1_demand_active() && pstate == PS5_PSTATE_BOOST &&
++	    (policy->max < 3500000 || policy->min > 3200000))
++		return -EINVAL;
++	if (ps5_mp1_clock_active())
++		return ps5_mp1_clock_set_cpu(pstate);
+ 	if (pstate == 0xff)
+-		return mp1_boost_enter(PS5_CPU_MHZ_FLOOR, PS5_CPU_MHZ_CEIL,
+-					PS5_GPU_MHZ_FLOOR, ps5_gpu_mhz_ceil);
++		return ps5_mp1_boost_enter(PS5_CPU_MHZ_FLOOR, PS5_CPU_MHZ_CEIL,
++					PS5_GPU_MHZ_FLOOR, PS5_GPU_MHZ_CEIL);
+ 
+ 	return ps5_cpufreq_set_pstate(pstate);
+ }
+ 
+ static int ps5_cpufreq_set_boost(struct cpufreq_policy *policy, int state)
+ {
++	if (ps5_mp1_clock_active() && !state) {
++		int ret = ps5_mp1_clock_disable_boost();
++
++		if (ret)
++			return ret;
++	}
+ 	policy->cpuinfo.max_freq = (state ? PS5_CPU_MHZ_CEIL : PS5_CPU_MHZ_FLOOR) * 1000;
+ 
+ 	return 0;
+@@ -75,6 +400,11 @@ static int ps5_cpufreq_cpu_init(struct cpufreq_policy *policy)
+ 	cpumask_copy(policy->cpus, cpu_present_mask);
+ 	policy->freq_table = ps5_freq_table;
+ 	policy->cpuinfo.transition_latency = PS5_TRANSITION_LATENCY_NS;
++	/*
++	 * Every change is a mailbox request to MP1. From the latency alone schedutil would re-evaluate every
++	 * 75 us: hundreds of requests a second at idle, its kthread the busiest task, the cores never at the floor.
++	 */
++	policy->transition_delay_us = (ps5_mp1_clock_active() ? 50 : 10) * USEC_PER_MSEC;
+ 	policy->boost_supported = true;
+ 	policy->cur = PS5_CPU_MHZ_FLOOR * 1000;
+ 
+@@ -91,23 +421,84 @@ static struct cpufreq_driver ps5_cpufreq_driver = {
+ 	.boost_enabled	= false,
+ };
+ 
++/*
++ * Firmware holds core 0 (CPUs 0 and 1) below the others in Universal Mode, by
++ * Sony's design: GameOS keeps its own work there. Rank it lowest so the
++ * scheduler's preferred-core (ITMT) packing puts busy threads on cores 1-7
++ * first. Scheduler hint only: no SMU message, no clock or policy change.
++ * ps5_cpufreq.core_rank=0 leaves every core equal.
++ */
++#define PS5_CORE_PRIO_PREFERRED		100
++#define PS5_CORE_PRIO_CORE0		50
++
++static bool core_rank = true;
++module_param(core_rank, bool, 0444);
++MODULE_PARM_DESC(core_rank, "Rank core 0 below cores 1-7 for the scheduler (default: on)");
++
++static void ps5_core_rank_init(void)
++{
++	int cpu, ret;
++
++	if (!core_rank || !IS_ENABLED(CONFIG_SCHED_MC_PRIO))
++		return;
++	for_each_possible_cpu(cpu)
++		sched_set_itmt_core_prio(topology_core_id(cpu) == 0 ?
++					 PS5_CORE_PRIO_CORE0 : PS5_CORE_PRIO_PREFERRED, cpu);
++	ret = sched_set_itmt_support();
++	if (ret)
++		pr_warn("Oberon: core ranking unavailable: %d\n", ret);
++	else
++		pr_info("Oberon: core 0 ranked below cores 1-7 for scheduling\n");
++}
++
+ static int __init ps5_cpufreq_init(void)
+ {
+ 	struct pci_dev *pdev = NULL;
++	bool candidate = false;
++	int ret;
+ 
+-	while ((pdev = pci_get_class(PCI_CLASS_DISPLAY_VGA << 8, pdev))) {
+-		if (pdev->vendor == PCI_VENDOR_ID_ATI && ps5_is_viola(pdev->device))
+-			ps5_gpu_mhz_ceil = PS5PRO_GPU_MHZ_CEIL;
++	/* The Pro's MP1 never answers P-state requests: the mailbox stays busy, GPU clocks included */
++	if (ps5_is_pro()) {
++		pr_info("PS5 Pro: CPU clock control left to the firmware\n");
++		return -ENODEV;
++	}
++	candidate = ps5_is_oberon();
++	if (candidate) {
++		pdev = pci_get_device(PCI_VENDOR_ID_SONY,
++				      PCI_DEVICE_ID_SONY_PS5_SPCIE, NULL);
++		candidate = pdev != NULL;
++		pci_dev_put(pdev);
+ 	}
++	if (!candidate)
++		return cpufreq_register_driver(&ps5_cpufreq_driver);
+ 
+-	pr_info("Strawberry was here\n");
+-	return cpufreq_register_driver(&ps5_cpufreq_driver);
++	/* Register independently of MP1 probe order. demand_init() checks
++	 * readiness and the PS5 frequency table when selected. Keep boost
++	 * disabled until explicitly enabled after selecting the governor. */
++	ret = cpufreq_register_governor(&oberon_governor);
++	if (ret) {
++		pr_warn("Oberon: governor registration failed: %d\n", ret);
++	} else {
++		demand_registered = true;
++		ps5_cpufreq_driver.flags |= CPUFREQ_NEED_UPDATE_LIMITS;
++		pr_info("Oberon: demand governor registered; select oberon\n");
++	}
++	ret = cpufreq_register_driver(&ps5_cpufreq_driver);
++	if (ret && demand_registered) {
++		cpufreq_unregister_governor(&oberon_governor);
++		demand_registered = false;
++	}
++	if (!ret)
++		ps5_core_rank_init();
++	return ret;
+ }
+ module_init(ps5_cpufreq_init);
+ 
+ static void __exit ps5_cpufreq_exit(void)
+ {
+ 	cpufreq_unregister_driver(&ps5_cpufreq_driver);
++	if (demand_registered)
++		cpufreq_unregister_governor(&oberon_governor);
+ }
+ module_exit(ps5_cpufreq_exit);
+ 

@@ -1,9 +1,7 @@
 name: Image
-# Weekly and by hand: :stable from the stable release's tag and :beta from main, kernels pinned in main's pins.env.
-# Releases call it with their own kernel and push :<tag>.
+# By hand and from bazzite-base.yml and pin-kernel.yml: :stable from the stable release's tag and :beta from main, with
+# the kernels and the Bazzite images pinned in main's pins.env. Releases call it with their own kernel and push :<tag>.
 on:
-  schedule:
-    - cron: "41 4 * * 1"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -101,9 +99,11 @@ jobs:
           fi
           . loader/pins.env
           LOADER="$LOADER_REPO@${LOADER_COMMIT:0:12}+$(cat loader/patches/*.patch | sha256sum | cut -c1-12)"
+          . "$D/pins.env"
+          if [ "${{ matrix.channel }}" = stable ]; then BASE=$BASE_DIGEST; else BASE=$BETA_BASE_DIGEST; fi
           REF=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$IMAGE
           VERSION=$(date -u +%Y%m%d).$GITHUB_RUN_NUMBER
-          podman build --pull=newer --build-arg IMAGE_VERSION="$VERSION" --build-arg LOADER="$LOADER" \
+          podman build --pull=newer --build-arg IMAGE_VERSION="$VERSION" --build-arg LOADER="$LOADER" --build-arg BASE_TAG="stable@$BASE" \
             --build-arg DECK="$(git describe --tags --always)" --build-arg CHANNEL="$CHANNEL" -f "$D/Containerfile" -t "$REF:build" .
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"

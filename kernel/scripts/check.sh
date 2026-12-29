@@ -21,12 +21,12 @@ TAG=$(sed -n 's/^KERNEL_TAG=//p' "$B")
 echo "==> sources: Linux $TAG, base $BASE"
 [ -d "$W/linux" ] || git clone -q --depth 1 --branch "$TAG" "${LINUX_URL:-https://github.com/gregkh/linux.git}" "$W/linux"
 
-# assemble <name> <kernel dir>: Linux + patches/series, committed so the two trees can be compared. A kernel dir from
+# assemble <name> <kernel dir> <tag>: Linux + patches/series, committed so the two trees can be compared. A kernel dir from
 # before rmux's base was split into the series applies his linux.patch first, without the files its build.sh excluded.
 assemble() {
   local t=$W/$1 p=$2/patches excludes
   rm -rf "$t"; git -C "$W/linux" worktree prune
-  git -C "$W/linux" -c advice.detachedHead=false worktree add -q --detach "$t" "$TAG"
+  git -C "$W/linux" -c advice.detachedHead=false worktree add -q --detach "$t" "$3"
   if [ -f "$2/base/linux.patch" ]; then
     excludes=$(sed -n '/apply --exclude=/,/linux.patch$/p' "$2/build.sh" | grep -o -- '--exclude=[^ \\]*' |
                sed 's|\$AMD|drivers/gpu/drm/amd|')
@@ -46,17 +46,28 @@ if [ ! -f "$W/base-kernel/base/linux.patch" ] && ! ls "$W/base-kernel"/patches/*
   mkdir -p "$W/base-kernel/base"
   bash "$SRC/kernel/scripts/rmux-base.sh" "$W/base-kernel/base/linux.patch"
 fi
-assemble base "$W/base-kernel"
-assemble head "$SRC/kernel"
+BTAG=$(sed -n 's/^KERNEL_TAG=//p' "$W/base-kernel/build.sh")
+[ "$BTAG" = "$TAG" ] || git -C "$W/linux" fetch -q --depth 1 origin "refs/tags/$BTAG:refs/tags/$BTAG"
+assemble base "$W/base-kernel" "$BTAG"
+assemble head "$SRC/kernel" "$TAG"
 BT=$(git -C "$W/base" rev-parse HEAD); HT=$(git -C "$W/head" rev-parse HEAD)
 fail=0
 
 echo "==> checkpatch on what this change adds"
-git -C "$W/head" diff "$BT" "$HT" > "$W/change.diff"
+# On another Linux version the difference between the trees is mostly Linux's own: then every PS5 line is looked at, and
+# those BASE already had are left out below.
+: > "$W/before.diff"
+FROM=$BT
+if [ "$BTAG" != "$TAG" ]; then
+  echo "BASE is on Linux $BTAG"
+  git -C "$W/head" diff "$BTAG" "$BT" > "$W/before.diff"
+  FROM=$TAG
+fi
+git -C "$W/head" diff "$FROM" "$HT" > "$W/change.diff"
 if [ ! -s "$W/change.diff" ]; then
   echo "no kernel source change"
 else
-  git -C "$W/head" diff --stat "$BT" "$HT" | tail -1
+  git -C "$W/head" diff --stat "$FROM" "$HT" | tail -1
   # new files need no MAINTAINERS entry here; the series carries no commit messages to check.
   # --root lets checkpatch learn the CamelCase names the kernel already has (idVendor and the like);
   # it keeps that list in a cache file in the current directory, so run it from $W.
@@ -65,10 +76,15 @@ else
   # a line that only moved or was re-indented (the same text, ignoring whitespace, is removed in the same file, or
   # in a file the change deletes, or anywhere if it is now in a file the change creates, as when a file is split) is
   # old code: not this change's to fix, so only findings on new lines count
-  python3 - "$W/change.diff" "$W/checkpatch.txt" > "$W/findings.txt" << 'EOF'
+  python3 - "$W/change.diff" "$W/checkpatch.txt" "$W/before.diff" > "$W/findings.txt" << 'EOF'
 import re, sys
 diff = open(sys.argv[1], errors="replace").read().split("\n")
 norm = lambda t: re.sub(r"\s+", "", t)
+old_diff = open(sys.argv[3], errors="replace").read().split("\n")
+before = {norm(l[1:]) for l in old_diff if l.startswith("+")}
+# a finding between two lines (an empty line, a file mode) is told apart by the lines around it
+near = lambda d, n: tuple(norm(x) for x in d[n - 1:n + 2])
+around = {near(old_diff, n) for n in range(1, len(old_diff))}
 removed, where, f, old, created = {}, {}, None, None, set()
 for n, l in enumerate(diff, 1):
     if l.startswith("--- a/") or l == "--- /dev/null":
@@ -94,7 +110,9 @@ for l in open(sys.argv[2], errors="replace"):
         continue
     f, text = where.get(int(m.group(1)), (None, None))
     if f and text and (text in removed.get(f, ()) or text in removed.get("*", ()) or
-                       f in created and text in everywhere):
+                       f in created and text in everywhere or text in before):
+        moved += 1
+    elif near(diff, int(m.group(1)) - 1) in around:
         moved += 1
     else:
         print(l, end="")
