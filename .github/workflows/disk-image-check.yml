@@ -21,8 +21,8 @@ jobs:
           probe() {
             export HOME=/tmp/h$1 XDG_RUNTIME_DIR=/tmp/r$1; mkdir -p $HOME $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR
             echo 'workspace.windowList().forEach(w => print("WIN", w.resourceClass, "above", w.keepAbove));' > /tmp/p.js
-            dbus-run-session bash -c '
-              export QT_LOGGING_RULES="kwin_*.debug=true;js.debug=true;qml.debug=true"
+            dbus-run-session bash 2>/dev/null -c '
+              export QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES="kwin_*.debug=true;js.debug=true;qml.debug=true"
               kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --socket w0 > /tmp/kwin.log 2>&1 &
               sleep 8; WAYLAND_DISPLAY=w0 QT_QPA_PLATFORM=wayland spectacle -l > /tmp/sp.log 2>&1 &
               sleep 12
