@@ -161,3 +161,4 @@
 60-display/ps5-hdmi-hdr-no-hang.patch                   # FLAVA3: the kernel waits for an HDR packet, 100 ms at most, not the chip for ever: a TV switched off with HDR on could hang the console
 60-display/ps5-flava3-frl-yuv422.patch                  # FLAVA3: 4K120 as YCbCr 4:2:2 with 10 bits per colour instead of RGB with 6 (#326); hdmi.frl_yuv422=0: RGB
 30-salina/ps5-icc-allowlist.patch                      # only the 27 messages our drivers send reach the southbridge: others can erase what the console starts with
+60-display/ps5-hpd-late.patch                          # a display the HDMI chip reports before the GPU sees it is looked for again, for up to 5 s (official #109)

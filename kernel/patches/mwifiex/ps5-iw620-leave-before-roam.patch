@@ -1,0 +1,64 @@
+IW620: leave the access point before joining another one
+
+Applies to nxp-imx/mwifiex lf-6.18.2_1.0.0 with ps5-linux-mwifiex's patches (build.sh adds it after theirs).
+
+Issue #60 (ziernaht): Wi-Fi is gone some time after the start, with "Timeout cmd id 802_11_REMAIN_ON_CHANNEL [0x10d]"
+and "ADMA reset failed", until the console is restarted. In both logs with the lines before it, the router had just
+asked the console to move to another access point, the 2.4 GHz one. wpa_supplicant then authenticates with the new one
+while the console is still connected to the old one. For that, woal_cfg80211_authenticate() clears the
+keys of the running connection and asks the firmware to stay on the other channel, and that request never got an
+answer. The same request works at every first join, when nothing is connected. With host_mlme=0 the firmware changes
+the access point itself, and Wi-Fi dropped once in about 13 of his starts.
+
+The driver now disconnects from the old access point first, so the request is the same as at a first join. The old
+connection was of no use from there on anyway, as its keys are gone. cfg80211 is not told, for it this stays a change
+of access point; if joining the new one fails, wpa_supplicant looks for a network again, as it did before.
+
+A fast transition (802.11r) is left as it was: it needs the old connection. moal.ps5_leave_before_roam=0 switches the
+patch off, also at runtime.
+
+moal_sta_cfg80211.o compiles against the PS5 kernel tree (7.3.9 + series) without warnings. Not run on a console.
+---
+diff --git a/mlinux/moal_sta_cfg80211.c b/mlinux/moal_sta_cfg80211.c
+index 3d24b52..2418eb4 100644
+--- a/mlinux/moal_sta_cfg80211.c
++++ b/mlinux/moal_sta_cfg80211.c
+@@ -159,6 +159,11 @@ static int ps5_fake_connected_scan = 1;
+ module_param(ps5_fake_connected_scan, int, 0644);
+ MODULE_PARM_DESC(ps5_fake_connected_scan, "1: Fake-complete scans while connected (default); 0: Pass them to the firmware");
+ 
++static int ps5_leave_before_roam = 1;
++module_param(ps5_leave_before_roam, int, 0644);
++MODULE_PARM_DESC(ps5_leave_before_roam,
++		 "1: Leave the access point before joining another one (default); 0: Stay connected until then");
++
+ static int woal_cfg80211_scan(struct wiphy *wiphy,
+ 			      struct cfg80211_scan_request *request);
+ #else
+@@ -2908,6 +2913,26 @@ static int woal_cfg80211_authenticate(struct wiphy *wiphy,
+ 	}
+ #endif
+ 
++	/* The remain-on-channel below never got an answer when the console was
++	 * still connected to another access point, and the chip only came back
++	 * after a restart. The keys of that connection are cleared here
++	 * anyway. cfg_disconnect keeps the driver from reporting it: for
++	 * cfg80211 this is still a change of access point. A fast transition
++	 * needs the old connection.
++	 */
++	if (ps5_leave_before_roam && priv->media_connected &&
++	    req->auth_type != NL80211_AUTHTYPE_FT) {
++		PRINTM(MMSG, "wlan: leaving " MACSTR " before joining " MACSTR
++			     "\n",
++		       MAC2STR(priv->cfg_bssid), MAC2STR(req->bss->bssid));
++		priv->cfg_disconnect = MTRUE;
++		if (woal_disconnect(priv, MOAL_IOCTL_WAIT_TIMEOUT, NULL,
++				    DEF_DEAUTH_REASON_CODE) !=
++		    MLAN_STATUS_SUCCESS)
++			PRINTM(MERROR, "Fail to leave the access point\n");
++		priv->cfg_disconnect = MFALSE;
++	}
++
+ 	/*enable auth register frame*/
+ 	if (priv->auth_flag == 0) {
+ 		woal_mgmt_frame_register(priv, IEEE80211_STYPE_AUTH, MTRUE);
