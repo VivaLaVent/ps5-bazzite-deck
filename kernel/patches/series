@@ -163,3 +163,4 @@
 30-salina/ps5-icc-allowlist.patch                      # only the 27 messages our drivers send reach the southbridge: others can erase what the console starts with
 60-display/ps5-hpd-late.patch                          # a display the HDMI chip reports before the GPU sees it is looked for again, for up to 5 s (official #109)
 60-display/ps5-hdmi-hdr-no-output.patch                # FLAVA3: HDR the chip could not send is kept until the picture is back; tests against a chip that hangs (VMCpp)
+60-display/ps5-hdmi-frl-rate3.patch                    # FLAVA3: a 4K120 link at 24 Gbit/s (hdmi.frl_yuv420=1) is no longer taken for a failed one (#238)
