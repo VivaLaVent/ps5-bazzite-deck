@@ -98,6 +98,7 @@ if [ ! -e /usr/sbin/kexec ]; then
 fi
 bash "$CTX/build_files/bt-mainconf.sh" /etc/bluetooth/main.conf
 bash "$CTX/build_files/automount-skip-mounted.sh"
+bash "$CTX/build_files/kwin-rules.sh"
 
 # --- the PS5 files, one folder per feature (features/README.md): each one's files/ is laid over /, and the
 #     units listed in its units file are enabled
