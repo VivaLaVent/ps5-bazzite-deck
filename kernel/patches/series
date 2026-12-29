@@ -154,5 +154,5 @@
 60-display/ps5-hdmi-settings.patch                      # hdmi.vrr, hdmi.frl_4k120 and hdmi.hdcp for both chips; verde_vrr, verde_frl, verde_hdcp and flava3_hdcp work one release longer (WP-HDMI-CORE stage 4)
 60-display/amdgpu-vrr-same-refresh.patch                # 4K60 with VRR no longer goes black after 1080p60: a new mode at the same refresh rate gets its own frame limits (WP-D1V)
 60-display/ps5-hdmi-wait.patch                          # FLAVA3: a mode change waits as long as the state of the display calls for, as GameOS does, and no longer than until it reports the new signal; hdmi.short_setup=1 without the last, 0 off (WP-HDMI-WAIT)
-60-display/ps5-hdmi-vrr-live.patch                      # FLAVA3: VRR on and off in the running picture, without setting the display up again; hdmi.vrr_live=0 off (WP-HDMI-WAIT)
+60-display/ps5-hdmi-vrr-live.patch                      # FLAVA3: VRR on in the running picture, without setting the display up again (off keeps the setup), and 20 ms instead of 250 between its steps; hdmi.vrr_live=0 off, hdmi.vrr_step_ms=250 (WP-HDMI-WAIT)
 60-display/ps5-hdmi-hdr-live.patch                      # FLAVA3: HDR on and off in the running picture, without setting the display up again, except at 1080p60 and 4K60; amdgpu.ps5_live_hdr=0 off (WP-HDMI-WAIT)

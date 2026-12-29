@@ -76,7 +76,7 @@ index 1e6d7ca33..91723fc3f 100644
  
  	return 0;
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
-index a28c6c129..17f849b24 100644
+index a99bbb769..202c9eb03 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
 @@ -598,6 +598,30 @@ static void dm_ps5_hdmi_failed(void *data, enum ps5_hdmi_failure what)
@@ -173,7 +173,7 @@ index a18acccd7..5635f0e59 100644
  	KUNIT_EXPECT_EQ(test, caps.max_bpc, 8);
  	KUNIT_EXPECT_EQ(test, caps.dp_audio_n, 0x80000);
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index ca5497912..36d2f7a8f 100755
+index 001cf8a5f..6e595aa2f 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -272,6 +272,14 @@ static void edid_list_bt2020_rgb(u8 *e, int len)
@@ -191,7 +191,7 @@ index ca5497912..36d2f7a8f 100755
  /*
   * Every bridge notification and picture setup, for finding where a black screen starts:
   * dyndbg="file drivers/ps5/hdmi.c +p" (boot) or via /sys/kernel/debug/dynamic_debug/control.
-@@ -1892,6 +1900,17 @@ static int hdmi_mask_reg(u8 class, u16 reg, u8 value, u8 mask)
+@@ -1898,6 +1906,17 @@ static int hdmi_mask_reg(u8 class, u16 reg, u8 value, u8 mask)
  	return hdmi_send_checked(&p);
  }
  
@@ -209,7 +209,7 @@ index ca5497912..36d2f7a8f 100755
  /* the unmute the setup left to the follow block (same code as ps5_hdmi_set_video_mute) */
  static void vrr_follow_unmute(void)
  {
-@@ -1999,8 +2018,10 @@ static void vrr_follow_fn(struct work_struct *work)
+@@ -1979,8 +1998,10 @@ static void vrr_follow_fn(struct work_struct *work)
  	msleep(VRR_FOLLOW_SETTLE_MS);
  out:
  	scoped_guard(hdmi_chip) {
@@ -221,7 +221,7 @@ index ca5497912..36d2f7a8f 100755
  	}
  }
  
-@@ -2120,6 +2141,15 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
+@@ -2100,6 +2121,15 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
  	bt2020_enabled = bt2020;
  }
  
@@ -237,7 +237,7 @@ index ca5497912..36d2f7a8f 100755
  static void setHdmiAudioConfigBasic(int channels)
  {
  	struct hdmi_prog *p = &flava3_audio[0];
-@@ -2851,6 +2881,7 @@ static void ps5_hdmi_set_video_config(const struct drm_display_mode *mode, unsig
+@@ -2831,6 +2861,7 @@ static void ps5_hdmi_set_video_config(const struct drm_display_mode *mode, unsig
  
  static void hdmi_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
  {
@@ -245,7 +245,7 @@ index ca5497912..36d2f7a8f 100755
  	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
  		setHdrConfigFlava3(frame, bt2020);
  		return;
-@@ -2863,11 +2894,37 @@ static void hdmi_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+@@ -2843,11 +2874,37 @@ static void hdmi_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
  	verde_if_update();
  }
  
@@ -285,7 +285,7 @@ index ca5497912..36d2f7a8f 100755
  }
  EXPORT_SYMBOL_GPL(ps5_hdmi_set_hdr_config);
  
-@@ -2957,15 +3014,10 @@ static int flava3_send_channels(void)
+@@ -2937,15 +2994,10 @@ static int flava3_send_channels(void)
  
  static int sink_channels = 2;	/* the most the display takes, from the last setup */
  
@@ -303,7 +303,7 @@ index ca5497912..36d2f7a8f 100755
  }
  
  static void flava3_sound_again(void)
-@@ -3802,9 +3854,12 @@ static void hdmi_finish_setup(void)
+@@ -3781,9 +3833,12 @@ static void hdmi_finish_setup(void)
  		return;
  	if (setup_frl)
  		mod_delayed_work(system_dfl_wq, &frl_check_work, 0);
@@ -311,14 +311,14 @@ index ca5497912..36d2f7a8f 100755
 +	guard(hdmi_chip)();
 +	if (vrr_follow_busy())
  		mod_delayed_work(system_dfl_wq, &vrr_follow_work,
- 				 msecs_to_jiffies(VRR_FOLLOW_STEP_MS));
+ 				 msecs_to_jiffies(VRR_FOLLOW_START_MS));
 +	else
 +		hdr_catch_up();
  }
  
  static void hdmi_state_event_edid(enum hdmi_display display)
 diff --git a/include/linux/ps5.h b/include/linux/ps5.h
-index 22afefede..8f5b8ff5e 100644
+index 08f5a5e40..1e543196d 100644
 --- a/include/linux/ps5.h
 +++ b/include/linux/ps5.h
 @@ -58,6 +58,7 @@ enum ps5_hdmi_format {
