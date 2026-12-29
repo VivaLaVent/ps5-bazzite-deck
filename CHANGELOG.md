@@ -2,6 +2,11 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.26] – unreleased
+Pre-release on top of v3.5.25.
+- `60-display/ps5-hdmi-hdr-no-output.patch` (VMCpp): on FLAVA3, HDR that is switched while the TV is off or going off is kept and sent once the picture is back. v3.5.25 counted it as sent, and the TV could stay in the wrong HDR state. The kernel waits up to 500 ms for a packet instead of 100. Ten new tests run the driver against a simulated chip that hangs like the real one; two of them fail on v3.5.25, none hangs there. Not run on a console
+- 161 kernel patches
+
 ## [v3.5.25] – unreleased
 Pre-release on top of v3.5.24, with a new loader. Shorter black moments on FLAVA3, better colours at 4K120. Delta's part ran on his original PS5 (FLAVA3, 1440p120 monitor), the 4K120 colours on VMCpp's Slim (FLAVA3, LG C1). The combination has not run on a console, and nothing of it on a Pro or with VERDE.
 - `60-display/ps5-hdmi-wait.patch` (#336): a change of resolution waits as long as the display's state calls for, as the PS5's system does, and no longer than until the display reports the new signal. 4.0 s of black before, 2.2 s now with VRR on; 1.4 s without. `hdmi.short_setup=1` keeps the PS5 system's times alone, `0` the fixed ones of v3.5.24 (live)

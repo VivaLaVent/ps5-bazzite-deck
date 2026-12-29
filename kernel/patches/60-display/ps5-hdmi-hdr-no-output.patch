@@ -1,0 +1,646 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 08:11:44 +0000
+Subject: [PATCH] PS5: HDMI: HDR that the chip could not send is sent again
+
+The chip sends HDR and BT.2020 as packets, only with a running output.
+Since ps5-hdmi-hdr-no-hang.patch the kernel waits for them instead of the
+chip, but a packet that did not go out counted as sent: the display kept
+the HDR state it had. That happens when a display is gone before its
+notification is here, and when DRM switches the output off after the
+display, for sleep say.
+
+Keep HDR that was not sent, and send it once the picture is back, unless a
+setup comes first, which has its own. Do not send the end of HDR to a
+display that is gone. Wait up to 500 ms for a packet instead of 100: in a
+setup it took up to 80 ms for two of them on a console.
+
+The tests run the driver against a chip that only sends with an output and
+hangs in a program that waits for it without one. Two of the ten fail
+without this patch, none hangs.
+
+From VMCpp's fcfdf82, fitted to our driver. Not run on a console.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 9fd8d0f1b..a363553c9 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -2,6 +2,7 @@
+ 
+ #define pr_fmt(fmt) "hdmi: " fmt
+ 
++#include <kunit/static_stub.h>
+ #include <linux/moduleparam.h>
+ #ifndef MODULE
+ /* Built in, the parameters keep the names they had before the ps5_ module name: hdmi.<name>= */
+@@ -27,6 +28,7 @@
+ #include <linux/unaligned.h>
+ #include <linux/console.h>
+ #include <linux/fb.h>
++#include <linux/iopoll.h>
+ #include <linux/ktime.h>
+ #include <linux/workqueue.h>
+ #include <linux/delay.h>
+@@ -269,6 +271,7 @@ static void edid_list_bt2020_rgb(u8 *e, int len)
+ 	pr_info_once("EDID lists BT.2020 YCC without RGB: RGB added so Game Mode offers HDR\n");
+ }
+ 
++/* what the display was told last; true if it may not have heard of the end */
+ static bool hdr_enabled;
+ static bool bt2020_enabled;
+ 
+@@ -293,6 +296,8 @@ static noinline_for_stack int hdmi_prog_exchange(const struct hdmi_prog *p, u8 *
+ 	struct icc_msg *msg;
+ 	int ret;
+ 
++	KUNIT_STATIC_STUB_REDIRECT(hdmi_prog_exchange, p, reply, payload, result);
++
+ 	msg = icc_msg_init(buf, ICC_SERVICE_ID_HDMI, ICC_CMD_HDMI_I2C_EXEC, p->len);
+ 	memcpy(msg->data, p->buf, p->len);
+ 	ret = ps5_icc_request(READ_ONCE(hdmi_icc), buf, payload);
+@@ -984,16 +989,18 @@ static atomic_t frl_check_seq = ATOMIC_INIT(0);
+  */
+ static bool sink_gone;
+ 
++static bool hdmi_sink_gone(void)
++{
++	if (!hdmi_sm)
++		return READ_ONCE(sink_gone);
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	return !hdmi_state.present;
++}
++
+ /* The mode stays: the display announces its EDID when it's back, and is set up then. */
+ static bool frl_sink_gone(void)
+ {
+-	bool gone = READ_ONCE(sink_gone);
+-
+-	if (hdmi_sm) {
+-		guard(spinlock_irqsave)(&hdmi_state_lock);
+-		gone = !hdmi_state.present;
+-	}
+-	if (!gone)
++	if (!hdmi_sink_gone())
+ 		return false;
+ 	pr_info("4K120 link didn't come up, the display is gone: kept for when it's back\n");
+ 	return true;
+@@ -2098,24 +2105,36 @@ static void setHdmiVideoConfigFlava3(const struct drm_display_mode *mode,
+ 	vrr_follow_after_setup(mode);
+ }
+ 
+-#define FLAVA3_PACKET_SENT_MS	100
++/* In a setup it took up to 80 ms, for two packets. */
++#define FLAVA3_PACKET_MS	500
+ 
+-static void flava3_wait_sent(u8 packet)
++/*
++ * End a program with sending a packet, and wait until the chip has done that. It only does with a
++ * running output. The EMC's own wait has no limit and would hang the console without one, and a
++ * display can be gone before Linux hears of it.
++ */
++static int flava3_send_packet(struct hdmi_prog *p, u8 packet)
+ {
+-	ktime_t start = ktime_get();
+-	u8 pending;
++	u8 pending = 0;
++	int ret, err;
+ 
+-	while (!hdmi_reg_read(FLAVA3_REG_PACKET_SEND, &pending) && pending & packet &&
+-	       ktime_ms_delta(ktime_get(), start) < FLAVA3_PACKET_SENT_MS)
+-		fsleep(2 * USEC_PER_MSEC);
++	hdmi_prog_write(p, FLAVA3_REG_PACKET_SEND, packet);
++	ret = hdmi_send(p);
++	if (ret)
++		return ret;
++	ret = read_poll_timeout(hdmi_reg_read, err, err || !(pending & packet),
++				2 * USEC_PER_MSEC, FLAVA3_PACKET_MS * USEC_PER_MSEC, false,
++				FLAVA3_REG_PACKET_SEND, &pending);
++	return err ?: ret;
+ }
+ 
+-static void flava3_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
++static int flava3_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ {
+ 	struct hdmi_prog p;
+ 	struct hdmi_drm_infoframe sdr;
+ 	u8 data[HDMI_INFOFRAME_SIZE(DRM)];
+ 	bool hdr = frame != NULL;
++	int ret = 0;
+ 
+ 	/* Sinks keep the last InfoFrame, send EOTF 0 when leaving HDR. */
+ 	if (!frame && hdr_enabled) {
+@@ -2123,39 +2142,27 @@ static void flava3_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt202
+ 		frame = &sdr;
+ 	}
+ 	if (!frame && bt2020 == bt2020_enabled)
+-		return;
++		return 0;
+ 	if (frame && hdmi_drm_infoframe_pack_only(frame, data, sizeof(data)) != sizeof(data))
+-		return;
++		return 0;
+ 
+ 	if (frame) {
+ 		/* Send DRM InfoFrame */
+ 		hdmi_prog_init(&p, 1);
+ 		hdmi_prog_write_data(&p, 0x7e40, data, sizeof(data));
+ 		hdmi_prog_mask(&p, 0x7203, 0x01, 0x01);
+-		hdmi_prog_write(&p, 0x7204, 0x01);
+-		hdmi_send(&p);
+-		flava3_wait_sent(0x01);
++		ret = flava3_send_packet(&p, FLAVA3_PACKET_DRM);
+ 	}
+-	if (bt2020 || bt2020_enabled) {
++	if (!ret && (bt2020 || bt2020_enabled)) {
+ 		/* Set colorimetry */
+ 		hdmi_prog_init(&p, 1);
+ 		hdmi_prog_mask(&p, 0x7225, bt2020 ? 0xc0 : avi_rgb ? 0x00 : 0x80, 0xc0);
+ 		hdmi_prog_mask(&p, 0x7226, bt2020 ? 0x60 : 0x00, 0x70);
+-		hdmi_prog_write(&p, 0x7204, 0x40);
+-		hdmi_send(&p);
+-		flava3_wait_sent(0x40);
++		ret = flava3_send_packet(&p, FLAVA3_PACKET_AVI);
+ 	}
+-	hdr_enabled = hdr;
+-	bt2020_enabled = bt2020;
+-}
+-
+-/* Once the chip can take it: the HDR ps5_hdmi_set_hdr_config() put off. */
+-static void hdr_catch_up(void)
+-{
+-	if (!late_hdr.due)
+-		return;
+-	late_hdr.due = false;
+-	flava3_hdr_config(late_hdr.hdr ? &late_hdr.frame : NULL, late_hdr.bt2020);
++	hdr_enabled = hdr || (ret && hdr_enabled);
++	bt2020_enabled = bt2020 || (ret && bt2020_enabled);
++	return ret;
+ }
+ 
+ static void setHdmiAudioConfigBasic(int channels)
+@@ -2887,11 +2894,27 @@ static void ps5_hdmi_set_video_config(const struct drm_display_mode *mode, unsig
+ 	}
+ }
+ 
++static void hdr_put_off(const struct hdmi_drm_infoframe *frame, bool bt2020)
++{
++	late_hdr.due = true;
++	late_hdr.hdr = frame;
++	if (frame)
++		late_hdr.frame = *frame;
++	late_hdr.bt2020 = bt2020;
++}
++
+ static void hdmi_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ {
++	int ret;
++
+ 	late_hdr.due = false;
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+-		flava3_hdr_config(frame, bt2020);
++		ret = flava3_hdr_config(frame, bt2020);
++		if (ret) {
++			pr_info("HDR %s: not sent (%d), kept until the picture is back\n",
++				frame ? "values" : "off", ret);
++			hdr_put_off(frame, bt2020);
++		}
+ 		return;
+ 	}
+ 	guard(mutex)(&verde_if_lock);
+@@ -2924,18 +2947,20 @@ static bool hdr_sendable(void)
+ void ps5_hdmi_set_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ {
+ 	guard(hdmi_chip)();
+-	if (hdr_sendable()) {
++	if (hdr_sendable())
+ 		hdmi_hdr_config(frame, bt2020);
+-		return;
+-	}
+-	late_hdr.due = true;
+-	late_hdr.hdr = frame;
+-	if (frame)
+-		late_hdr.frame = *frame;
+-	late_hdr.bt2020 = bt2020;
++	else
++		hdr_put_off(frame, bt2020);
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_hdr_config);
+ 
++/* Under the chip lock: the HDR put off, now that there is an output. */
++static void hdr_catch_up(void)
++{
++	if (late_hdr.due)
++		hdmi_hdr_config(late_hdr.hdr ? &late_hdr.frame : NULL, late_hdr.bt2020);
++}
++
+ /* The chip has a running output: audio waits for one, and without it hangs the console. */
+ static bool flava3_running(void)
+ {
+@@ -3876,6 +3901,16 @@ static void hdmi_finish_setup(void)
+ 		hdr_catch_up();
+ }
+ 
++/* The picture is up, maybe without a setup. The steps that switch VRR do this at their end. */
++static void hdmi_finish_hdr(void)
++{
++	if (!READ_ONCE(late_hdr.due))
++		return;		/* most often: then don't wait for a setup that is running */
++	guard(hdmi_chip)();
++	if (!vrr_follow_busy())
++		hdr_catch_up();
++}
++
+ static void hdmi_state_event_edid(enum hdmi_display display)
+ {
+ 	static const char * const what[] = {
+@@ -3917,13 +3952,10 @@ static void hdmi_state_event_picture(void)
+ 		picture = hdmi_state_picture(&hdmi_state, hdmi_now());
+ 		hdmi_request_kick();
+ 	}
+-	if (picture == HDMI_PICTURE_BACK) {
++	if (picture == HDMI_PICTURE_BACK)
+ 		hdmi_finish_setup();
+-	} else if (picture == HDMI_PICTURE_UP && READ_ONCE(late_hdr.due)) {
+-		guard(hdmi_chip)();
+-		if (!vrr_follow_busy())
+-			hdr_catch_up();
+-	}
++	else if (picture == HDMI_PICTURE_UP)
++		hdmi_finish_hdr();
+ 	pr_info("picture %s, was %s\n",
+ 		picture == HDMI_PICTURE_STALE ? "of an earlier setup" : "up", was);
+ }
+@@ -3932,11 +3964,14 @@ static void hdmi_state_event_hdcp(void)
+ {
+ 	bool ours;
+ 
+-	guard(hdmi_chip)();
+-	scoped_guard(spinlock_irqsave, &hdmi_state_lock)
+-		ours = hdmi_state_hdcp_failed(&hdmi_state);
++	scoped_guard(hdmi_chip) {
++		scoped_guard(spinlock_irqsave, &hdmi_state_lock)
++			ours = hdmi_state_hdcp_failed(&hdmi_state);
++		if (ours)
++			flava3_hdcp_failed();
++	}
+ 	if (ours)
+-		flava3_hdcp_failed();
++		hdmi_finish_hdr();
+ }
+ 
+ static void hdmi_event(struct icc_msg *msg)
+@@ -4171,11 +4206,15 @@ static void hdmi_bridge_disable(struct drm_bridge *bridge, struct drm_atomic_com
+ 	ps5_hdmi_set_video_mute(1);
+ }
+ 
+-/* Output going down: stay muted and leave HDR, or the TV flickers until the picture returns. */
++/*
++ * Output going down: stay muted and leave HDR, or the TV flickers until the picture returns. A
++ * display that is gone hears of it with the next setup: FLAVA3 has no output to send it with.
++ */
+ static void hdmi_bridge_post_disable(struct drm_bridge *bridge, struct drm_atomic_commit *commit)
+ {
+ 	guard(hdmi_chip)();
+-	hdmi_hdr_config(NULL, false);
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || !hdmi_sink_gone())
++		hdmi_hdr_config(NULL, false);
+ }
+ 
+ /* Before the DP stream starts. */
+@@ -4436,3 +4475,7 @@ subsys_initcall(ps5_hdmi_init);
+ 
+ MODULE_DESCRIPTION("PlayStation 5 HDMI chip (FLAVA3/VERDE) driver");
+ MODULE_LICENSE("GPL");
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "hdmi_test.c"
++#endif
+diff --git a/drivers/ps5/hdmi_test.c b/drivers/ps5/hdmi_test.c
+new file mode 100644
+index 000000000..035a5d0e7
+--- /dev/null
++++ b/drivers/ps5/hdmi_test.c
+@@ -0,0 +1,324 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for what the HDMI driver sends in the running picture, against a
++ * chip that is only as good as the real one: it sends a packet when it has an
++ * output, and a program that waits for that without one never ends. Built into
++ * hdmi.c for its static helpers.
++ */
++
++#include <kunit/static_stub.h>
++#include <kunit/test.h>
++
++struct hdmi_test_chip {
++	u8 *reg;
++	bool output;		/* it sends */
++	bool hung;		/* a program waits for ever: nothing gets through any more */
++	unsigned int frames;	/* reads until it has sent what is due */
++	unsigned int due;
++	unsigned int sent;	/* packets */
++	u8 eotf;		/* what the display was told */
++	bool bt2020;
++};
++
++static void hdmi_test_send(struct hdmi_test_chip *c)
++{
++	u8 *send = &c->reg[FLAVA3_REG_PACKET_SEND];
++
++	if (!c->output)
++		return;
++	if (*send & FLAVA3_PACKET_DRM)
++		c->eotf = c->reg[FLAVA3_REG_DRM + HDMI_INFOFRAME_HEADER_SIZE];
++	if (*send & FLAVA3_PACKET_AVI)
++		c->bt2020 = (c->reg[0x7225] & 0xc0) == 0xc0;
++	c->sent += hweight8(*send);
++	*send = 0;
++}
++
++static void hdmi_test_write(struct hdmi_test_chip *c, u16 reg, const u8 *data, u8 len, u8 mask)
++{
++	int i;
++
++	for (i = 0; i < len; i++, reg++) {
++		if (reg == FLAVA3_REG_PACKET_SEND) {
++			c->reg[reg] |= data[i] & mask;
++			c->due = c->frames;
++		} else {
++			c->reg[reg] = (c->reg[reg] & ~mask) | (data[i] & mask);
++		}
++	}
++}
++
++/* The EMC: runs the program's commands on the registers. */
++static int hdmi_test_exchange(const struct hdmi_prog *p, u8 *reply, size_t payload, u16 *result)
++{
++	struct hdmi_test_chip *c = kunit_get_current_test()->priv;
++	const u8 *cmd = p->buf + 4, *item;
++	int n, i;
++
++	if (c->hung)
++		return -ETIMEDOUT;
++	for (n = 0; n < p->buf[3]; n++, cmd += cmd[1]) {
++		u16 reg;
++
++		item = cmd + 4;
++		reg = item[1] << 8 | item[2];
++		switch (HDMI_OP(cmd[0], cmd[2])) {
++		case HDMI_OP_WRITE:
++			for (i = 0; i < cmd[3]; i++, item += 3 + item[0])
++				hdmi_test_write(c, item[1] << 8 | item[2], item + 3, item[0], 0xff);
++			break;
++		case HDMI_OP_MASK:
++			hdmi_test_write(c, reg, item + 3, 1, item[4]);
++			break;
++		case HDMI_OP_WAIT_CLEAR:
++			hdmi_test_send(c);
++			if (c->reg[reg] & item[3]) {
++				c->hung = true;
++				return -ETIMEDOUT;
++			}
++			break;
++		case HDMI_OP_READ:
++			if (!c->due || !--c->due)
++				hdmi_test_send(c);
++			memset(reply, 0, payload);
++			reply[6] = c->reg[reg];
++			break;
++		}
++	}
++	return 0;
++}
++
++static void hdmi_test_hdr(bool on)
++{
++	struct hdmi_drm_infoframe frame;
++
++	hdmi_drm_infoframe_init(&frame);
++	frame.eotf = HDMI_EOTF_SMPTE_ST2084;
++	ps5_hdmi_set_hdr_config(on ? &frame : NULL, on);
++}
++
++/* A whole setup, as DRM does it, with @hdr. */
++static void hdmi_test_setup(struct hdmi_test_chip *c, bool hdr)
++{
++	struct hdmi_drm_infoframe frame;
++
++	hdmi_drm_infoframe_init(&frame);
++	frame.eotf = HDMI_EOTF_SMPTE_ST2084;
++	hdmi_state_down(&hdmi_state);
++	hdmi_state_setup_begins(&hdmi_state);
++	c->output = true;
++	flava3_started = ktime_get();
++	hdmi_hdr_config(hdr ? &frame : NULL, hdr);
++	hdmi_state_setup_done(&hdmi_state, hdmi_now(), false);
++}
++
++/* The display goes: the chip has no output, and the driver hears of it. */
++static void hdmi_test_unplug(struct hdmi_test_chip *c)
++{
++	c->output = false;
++	hdmi_state_event_unplug();
++}
++
++/* The display announces itself, which takes the output down too. */
++static void hdmi_test_announce(struct hdmi_test_chip *c)
++{
++	c->output = false;
++	hdmi_state_event_edid(HDMI_SAME);
++}
++
++/* The chip has a picture, with or without a setup. */
++static void hdmi_test_picture(struct hdmi_test_chip *c)
++{
++	c->output = true;
++	hdmi_state_event_picture();
++}
++
++static void hdmi_test_told(struct kunit *test, bool hdr, const char *when)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	KUNIT_EXPECT_FALSE_MSG(test, c->hung, "%s: the console hangs", when);
++	KUNIT_EXPECT_EQ_MSG(test, c->eotf, hdr ? HDMI_EOTF_SMPTE_ST2084 : 0, "%s", when);
++	KUNIT_EXPECT_EQ_MSG(test, c->bt2020, hdr, "%s", when);
++}
++
++static void hdmi_test_running(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	hdmi_test_hdr(true);
++	hdmi_test_told(test, true, "on");
++	KUNIT_EXPECT_EQ(test, c->sent, 2);
++	hdmi_test_hdr(false);
++	hdmi_test_told(test, false, "off");
++	KUNIT_EXPECT_EQ(test, c->sent, 4);
++}
++
++static void hdmi_test_away_then_setup(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	hdmi_test_hdr(true);
++	hdmi_test_unplug(c);
++	hdmi_test_hdr(false);
++	hdmi_test_told(test, true, "display away");
++	hdmi_test_announce(c);
++	hdmi_test_setup(c, false);
++	hdmi_test_told(test, false, "set up");
++	hdmi_test_picture(c);
++	KUNIT_EXPECT_EQ(test, c->sent, 4);
++}
++
++static void hdmi_test_away_then_back(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	hdmi_test_unplug(c);
++	hdmi_test_hdr(true);
++	hdmi_test_told(test, false, "display away");
++	hdmi_test_picture(c);
++	hdmi_test_told(test, true, "back");
++}
++
++/* Only the last of the changes counts. */
++static void hdmi_test_away_and_nothing(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	hdmi_test_unplug(c);
++	hdmi_test_hdr(true);
++	hdmi_test_hdr(false);
++	hdmi_test_picture(c);
++	hdmi_test_told(test, false, "back");
++	KUNIT_EXPECT_EQ(test, c->sent, 0);
++}
++
++static void hdmi_test_announced(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	hdmi_test_picture(c);
++	hdmi_test_announce(c);
++	hdmi_test_hdr(true);
++	hdmi_test_told(test, false, "announced");
++	hdmi_test_setup(c, true);
++	hdmi_test_told(test, true, "set up");
++}
++
++/* Set up while the display was off: it comes up without another setup. */
++static void hdmi_test_up_without_setup(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	hdmi_test_unplug(c);
++	hdmi_test_setup(c, false);
++	c->output = false;
++	hdmi_test_hdr(true);
++	hdmi_test_told(test, false, "display away");
++	hdmi_test_announce(c);
++	hdmi_test_picture(c);
++	hdmi_test_told(test, true, "up");
++}
++
++/* The display is gone, and the driver doesn't know yet. */
++static void hdmi_test_just_gone(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	c->output = false;
++	hdmi_test_hdr(true);
++	hdmi_test_told(test, false, "just gone");
++	hdmi_test_unplug(c);
++	hdmi_test_picture(c);
++	hdmi_test_told(test, true, "back");
++}
++
++/* DRM switches the output off, for sleep say, after the display. */
++static void hdmi_test_output_off(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	hdmi_test_hdr(true);
++	hdmi_test_unplug(c);
++	hdmi_state_down(&hdmi_state);
++	hdmi_bridge_post_disable(NULL, NULL);
++	hdmi_test_told(test, true, "off, display away");
++	hdmi_test_announce(c);
++	hdmi_test_setup(c, false);
++	hdmi_test_told(test, false, "set up");
++}
++
++/* With the display there, it hears of it at once. */
++static void hdmi_test_output_off_there(struct kunit *test)
++{
++	hdmi_test_hdr(true);
++	hdmi_state_down(&hdmi_state);
++	hdmi_bridge_post_disable(NULL, NULL);
++	hdmi_test_told(test, false, "off");
++}
++
++/* While the chip goes over to VRR, HDR waits for the end of that. */
++static void hdmi_test_vrr_steps(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	WRITE_ONCE(vrr_follow_pending, true);
++	hdmi_test_hdr(true);
++	KUNIT_EXPECT_EQ(test, c->sent, 0);
++	vrr_follow_fn(&vrr_follow_work.work);
++	hdmi_test_told(test, true, "VRR on");
++	KUNIT_EXPECT_FALSE(test, vrr_follow_pending);
++}
++
++static int hdmi_test_init(struct kunit *test)
++{
++	struct hdmi_test_chip *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, c);
++	c->reg = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, c->reg);
++	c->frames = 3;
++	test->priv = c;
++	kunit_activate_static_stub(test, hdmi_prog_exchange, hdmi_test_exchange);
++
++	hdmi_ic_type = HDMI_IC_TYPE_FLAVA3;
++	hdmi_sm = true;
++	hdr_enabled = false;
++	bt2020_enabled = false;
++	WRITE_ONCE(vrr_follow_pending, false);
++	hdmi_state_init(&hdmi_state);
++	hdmi_test_setup(c, false);
++	c->sent = 0;
++	return 0;
++}
++
++static void hdmi_test_exit(struct kunit *test)
++{
++	hdmi_state_init(&hdmi_state);
++	hdmi_ic_type = 0;
++	hdmi_sm = false;
++	flava3_started = 0;
++}
++
++static struct kunit_case hdmi_test_cases[] = {
++	KUNIT_CASE(hdmi_test_running),
++	KUNIT_CASE(hdmi_test_away_then_setup),
++	KUNIT_CASE(hdmi_test_away_then_back),
++	KUNIT_CASE(hdmi_test_away_and_nothing),
++	KUNIT_CASE(hdmi_test_announced),
++	KUNIT_CASE(hdmi_test_up_without_setup),
++	KUNIT_CASE(hdmi_test_just_gone),
++	KUNIT_CASE(hdmi_test_output_off),
++	KUNIT_CASE(hdmi_test_output_off_there),
++	KUNIT_CASE(hdmi_test_vrr_steps),
++	{}
++};
++
++static struct kunit_suite hdmi_test_suite = {
++	.name = "ps5_hdmi",
++	.init = hdmi_test_init,
++	.exit = hdmi_test_exit,
++	.test_cases = hdmi_test_cases,
++};
++
++kunit_test_suite(hdmi_test_suite);
