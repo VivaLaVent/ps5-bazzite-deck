@@ -6,18 +6,15 @@ permissions:
   contents: read
   packages: read
 jobs:
-  radv:
+  base:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - name: RADV in Bazzite's image
+      - name: Bazzite's image today, and FROM with a tag and a digest
         run: |
-          B=ghcr.io/ublue-os/bazzite-deck:stable; sudo podman pull -q $B; mkdir -p out
-          sudo podman run --rm -v "$PWD/t/mesa:/mesa:ro" -v "$PWD/out:/out" $B bash /mesa/build-radv.sh /out > build.log 2>&1 || { tail -60 build.log; exit 1; }
-          grep -E 'Bazzite ships Mesa|warning::' build.log | grep -v '^+' || echo "no version warning"; find out -type f | xargs ls -l; cat out/VERSION
-          sudo podman run --rm -i -v "$PWD/out:/out:ro" $B bash -s <<'S'
-          rpm -q mesa-vulkan-drivers
-          for d in lib64 lib; do ldd -r /out/$d/libvulkan_radeon.so 2>&1 | grep -E "not found|undefined symbol" || echo "$d loads"; done
-          ldd -r /out/directmesh/libvulkan_radeon.so 2>&1 | grep -E "not found|undefined symbol" || echo "directmesh loads"
-          S
+          podman --version; skopeo --version
+          I=ghcr.io/ublue-os/bazzite-deck
+          D=$(skopeo inspect --no-tags docker://$I:stable --format '{{.Digest}}'); echo "digest $D"
+          skopeo inspect --no-tags docker://$I:stable | jq '{Created, v: .Labels["org.opencontainers.image.version"]}'
+          printf 'ARG BASE_IMAGE\nARG BASE_TAG=stable\nFROM ${BASE_IMAGE}:${BASE_TAG}\nRUN uupd --version; bootc --version; cat /usr/libexec/uupd-update 2>/dev/null; cat /usr/bin/steamos-update; cat /usr/bin/steamos-polkit-helpers/steamos-update; grep -n -A12 -i update /usr/share/polkit-1/actions/org.valve.steamos.policy | head -60; cat /usr/share/polkit-1/rules.d/uupd.rules; ls -la /usr/lib/systemd/system/uupd* /etc/systemd/system/*.wants/ 2>/dev/null | grep -i uupd\n' > Containerfile
+          podman build --pull=newer --build-arg BASE_IMAGE=$I --build-arg "BASE_TAG=stable@$D" -f Containerfile . 2>&1 | tail -150
