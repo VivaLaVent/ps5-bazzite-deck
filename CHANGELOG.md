@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.25] – unreleased
+## [v3.5.25] – 2026-12-29
 Pre-release on top of v3.5.24, with a new loader. Shorter black moments on FLAVA3, better colours at 4K120. Delta's part ran on his original PS5 (FLAVA3, 1440p120 monitor), the 4K120 colours on VMCpp's Slim (FLAVA3, LG C1). The combination has not run on a console, and nothing of it on a Pro or with VERDE.
 - `60-display/ps5-hdmi-wait.patch` (#336): a change of resolution waits as long as the display's state calls for, as the PS5's system does, and no longer than until the display reports the new signal. 4.0 s of black before, 2.2 s now with VRR on; 1.4 s without. `hdmi.short_setup=1` keeps the PS5 system's times alone, `0` the fixed ones of v3.5.24 (live)
 - `60-display/ps5-hdmi-vrr-live.patch` (#336): VRR goes on in the running picture in 0.6 s, without a new setup, and the steps for it take 20 ms each instead of 250. Off still takes a setup, and so does 4K120. `hdmi.vrr_live=0`, `hdmi.vrr_step_ms=250` (live)
