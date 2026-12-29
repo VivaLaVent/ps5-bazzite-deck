@@ -1,0 +1,20 @@
+radv: clear the EOP fence in ME to fix random GPU hangs
+
+Mesa 26.3.3's fix for its DirectMesh copy (Mesa 26.2.1). A command buffer that runs again while an
+earlier run is still in flight let the prefetch parser set the fence back to 0 while the micro engine
+of the earlier run still waited for its value: the GPU hangs. Cleared by the micro engine, the write
+stays in order.
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 1a0a67b..9738c95 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -8242,7 +8242,7 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
+          radv_rmv_log_command_buffer_bo_create(device, cmd_buffer->gfx9_fence_bo_tmz, 0, 8, 0);
+       }
+ 
+-      radv_emit_clear_data(cmd_buffer, V_371_PREFETCH_PARSER, cmd_buffer->gfx9_fence_va, 8);
++      radv_emit_clear_data(cmd_buffer, V_371_MICRO_ENGINE, cmd_buffer->gfx9_fence_va, 8);
+ 
+       if (pdev->info.gfx_level == GFX9) {
+          const uint32_t eop_bug_bo_size = 16 * num_db;

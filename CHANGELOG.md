@@ -3,6 +3,7 @@
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.5.26] – unreleased
+- `image/mesa`: RADV from Mesa 26.3.3, the version Bazzite ships since 28 December. Our six patches apply unchanged. Mesa fixes among others random GPU hangs and depth clipping there. DirectMesh stays on its own tree
 - `60-display/ps5-hdmi-frl-rate3.patch` (#238): 4K120 on displays with HDMI 2.1 at 24 Gbit/s (`hdmi.frl_yuv420=1`, FLAVA3) is no longer switched off after 7 seconds of black. The driver only accepted a link at 32 Gbit/s or more as running, so it took the slower one for a failed one, and with VRR on it kept the picture muted until then. Follows from the log of a Gigabyte M28U. Not run on a console
 
 ## [v3.5.25] – 2026-12-29
