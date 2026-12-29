@@ -6,31 +6,34 @@ permissions:
   contents: read
   packages: read
 jobs:
-  kwin:
+  updater:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: A window rule for Spectacle, in the published image
+      - name: Steam's updater in the published image
         run: |
-          I=ghcr.io/vivalavent/ps5-bazzite-bootc:beta; sudo podman pull -q $I
-          sudo podman run --rm -i --cap-add=SYS_NICE -v "$PWD/t:/t:ro" $I bash -s <<'S'
-          rpm -q kwin spectacle kf6-kconfig; F=/etc/xdg/kwinrulesrc
-          echo "=== before"; cat $F; echo "=== script"; bash /t/kwin-rules.sh; echo "exit $?"; echo "=== after"; cat $F
-          # does KWin load the group and match Spectacle? keepAbove as a visible property in the same group, only here
-          probe() {
-            export HOME=/tmp/h$1 XDG_RUNTIME_DIR=/tmp/r$1; mkdir -p $HOME $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR
-            echo 'workspace.windowList().forEach(w => print("WIN", w.resourceClass, "above", w.keepAbove));' > /tmp/p.js
-            dbus-run-session bash 2>/dev/null -c '
-              export QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES="kwin_*.debug=true;js.debug=true;qml.debug=true"
-              kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --socket w0 > /tmp/kwin.log 2>&1 &
-              sleep 8; WAYLAND_DISPLAY=w0 QT_QPA_PLATFORM=wayland spectacle -l > /tmp/sp.log 2>&1 &
-              sleep 12
-              gdbus call --session --dest org.kde.KWin --object-path /Scripting --method org.kde.kwin.Scripting.loadScript /tmp/p.js probe
-              gdbus call --session --dest org.kde.KWin --object-path /Scripting --method org.kde.kwin.Scripting.start
-              sleep 3; grep -a WIN /tmp/kwin.log || { tail -20 /tmp/kwin.log; tail -10 /tmp/sp.log; }'
-          }
-          echo "=== KWin without the visible property"; probe 1
-          kwriteconfig6 --file $F --group ps5-spectacle --key above true; kwriteconfig6 --file $F --group ps5-spectacle --key aboverule 2
-          echo "=== KWin with it"; probe 2
+          I=ghcr.io/vivalavent/ps5-bazzite-bootc:stable; sudo podman pull -q $I
+          sudo podman run --rm -i $I bash -s <<'S'
+          rpm -q uupd mesa-vulkan-drivers bootc selinux-policy-targeted; command -v uupd jq wget runcon
+          echo "=== timers"; systemctl is-enabled uupd.timer rpm-ostreed-automatic.timer bootc-fetch-apply-updates.timer 2>&1
+          echo "=== os-update"; grep -nE 'uupd|exit 7' /usr/libexec/ogc/os-update
+          echo "=== uupd config"; cat /etc/uupd/config.json 2>/dev/null; uupd --help 2>&1 | head -40
+          echo "=== polkit"; grep -rlE 'uupd|os-update|steamos-update' /usr/share/polkit-1 /etc/polkit-1 /usr/bin /usr/libexec 2>/dev/null | head -20
+          echo "=== signature policy"; jq '.transports.docker' /etc/containers/policy.json; cat /usr/share/ps5-bazzite-bootc/VERSION
+          S
+  radv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: RADV in Bazzite's image
+        run: |
+          B=ghcr.io/ublue-os/bazzite-deck:stable; sudo podman pull -q $B; mkdir -p out
+          sudo podman run --rm -v "$PWD/t/mesa:/mesa:ro" -v "$PWD/out:/out" $B bash /mesa/build-radv.sh /out > build.log 2>&1 || { tail -60 build.log; exit 1; }
+          grep -E 'Bazzite ships Mesa|warning::' build.log | grep -v '^+' || echo "no version warning"; find out -type f | xargs ls -l; cat out/VERSION
+          sudo podman run --rm -i -v "$PWD/out:/out:ro" $B bash -s <<'S'
+          rpm -q mesa-vulkan-drivers
+          for d in lib64 lib; do ldd -r /out/$d/libvulkan_radeon.so 2>&1 | grep -E "not found|undefined symbol" || echo "$d loads"; done
+          ldd -r /out/directmesh/libvulkan_radeon.so 2>&1 | grep -E "not found|undefined symbol" || echo "directmesh loads"
           S
