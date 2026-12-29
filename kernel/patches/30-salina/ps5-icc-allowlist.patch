@@ -18,10 +18,10 @@ review sees it.
 This does not stop code that writes to the mailbox registers itself.
 
 diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
-index 51483dc4a..77857c3c7 100644
+index 51483dc4a..aa42c1b3a 100644
 --- a/drivers/ps5/spcie.c
 +++ b/drivers/ps5/spcie.c
-@@ -563,6 +563,50 @@ static int icc_transact(struct spcie_icc_dev *icc_dev, struct icc_msg *req, bool
+@@ -563,6 +563,51 @@ static int icc_transact(struct spcie_icc_dev *icc_dev, struct icc_msg *req, bool
  	return 0;
  }
  
@@ -64,7 +64,8 @@ index 51483dc4a..77857c3c7 100644
 +	unsigned int i;
 +
 +	for (i = 0; i < ARRAY_SIZE(icc_allowed); i++)
-+		if (icc_allowed[i].service == msg->service_id && icc_allowed[i].cmd == msg->msg_type)
++		if (icc_allowed[i].service == msg->service_id &&
++		    icc_allowed[i].cmd == msg->msg_type)
 +			return true;
 +	return false;
 +}
@@ -72,7 +73,7 @@ index 51483dc4a..77857c3c7 100644
  /*
   * Power-off and reboot run after shutdown masked the interrupt, and
   * emergency restart runs with IRQs off: poll for the reply there, and send
-@@ -580,6 +624,12 @@ static int spcie_icc_query(struct spcie_icc_dev *icc_dev, u8 *query, u8 *reply,
+@@ -580,6 +625,12 @@ static int spcie_icc_query(struct spcie_icc_dev *icc_dev, u8 *query, u8 *reply,
  	int ret, i, attempt;
  	u16 length = 0;
  
