@@ -1,6 +1,6 @@
 # The deck image's cmdline.txt, minus root=/rw (bootc sets it), plus the IW620 firmware path for its first load
 # tsc=nowatchdog: the PS5 has no HPET or ACPI PM timer to verify the TSC against, so without it there are no
-# high-resolution timers and no tickless idle (kernel/patches/60-display/ps5-black-screen-fix.patch fixes the black
+# high-resolution timers and no tickless idle (kernel/patches/60-display/ps5-display.patch fixes the black
 # screen it brought at boot)
 # plymouth.ignore-serial-consoles: console=ttyTitania0 counts as a serial console, so Plymouth showed boot text
 # instead of Bazzite's splash (dirtymisfit)

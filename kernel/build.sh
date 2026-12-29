@@ -15,7 +15,7 @@ PATCHES=$(cd "${PATCHES:-$SRC/patches}" && pwd)
 REPO="${REPO:-$HOME/ps5-build-7.3}"
 CCACHE_DIR="${CCACHE_DIR:-$HOME/.cache/ps5-kernel-ccache}"
 
-KERNEL_TAG=v7.3.9
+KERNEL_TAG=v7.3.11
 MWIFIEX_COMMIT=1ce8d66
 NXP_MWIFIEX_TAG=lf-6.18.2_1.0.0
 

@@ -3,8 +3,8 @@
 The kernel is Linux (`KERNEL_TAG` in `kernel/build.sh`) plus `kernel/patches/series`, which starts with rmux's
 PS5 patch set: his `linux.patch`, split by part of the console into the six `rmux-*.patch` files (`rmux-platform`,
 `rmux-salina`, `rmux-mp1`, `rmux-gpu`, `rmux-display`, `rmux-bluetooth`). Each file's section of his patch is in
-exactly one of them, byte for byte, except the five files `00-base/ps5-rmux.patch` re-anchors for Linux 7.3.9
-(btusb.c, vcn_v2_0.c, amdgpu_dm.c, amdgpu_dm_connector.c, xhci-ring.c). `kernel/scripts/rmux-verify.sh` checks
+exactly one of them, byte for byte, except the six files `00-base/ps5-rmux.patch` re-anchors for Linux 7.3.11
+(btusb.c, vcn_v2_0.c, amdgpu_dm.c, amdgpu_dm_connector.c, xhci-ring.c, amdgpu_ucode.c). `kernel/scripts/rmux-verify.sh` checks
 this against his original, which `kernel/scripts/rmux-base.sh` fetches and checks against its sha256 below; the
 Kernel check workflow runs it. Its author, rmux, withdrew the
 repository from GitHub in November 2026. The copy here keeps the build independent of

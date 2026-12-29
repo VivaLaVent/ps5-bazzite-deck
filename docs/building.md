@@ -10,7 +10,7 @@ Bazzite Deck's own.
 |---|---|---|
 | Kernel RPM `linux-ps5-*.rpm` | `kernel/build.sh`, `kernel/patches/` | `release.yml`, on the self-hosted runner |
 | Loader `bazzite-bootc-loader-vX.elf` | `loader/` | `release.yml` |
-| Image `ghcr.io/vivalavent/ps5-bazzite-bootc` (`:stable`, `:beta`, `:vX`) | `image/` and the kernel RPM | `image.yml`: each release, every Monday |
+| Image `ghcr.io/vivalavent/ps5-bazzite-bootc` (`:stable`, `:beta`, `:vX`) | `image/` and the kernel RPM | `image.yml`: each release, and every Monday through `bazzite-base.yml` |
 | Disk image `ps5-bazzite-deck-bootc-vX.img.7z.*` | the `:vX` image, `image/disk/` | `disk-image.yml` |
 | Release pages | `docs/release-notes/vX.md`, `tools/release_notes.py` | `release.yml` |
 | Wiki | [VivaLaVent/wiki.ps5-linux.eu](https://github.com/VivaLaVent/wiki.ps5-linux.eu) | updated with each release |
@@ -89,12 +89,12 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
 
 ## Pinned inputs
 
-Two builds of the same commit give the same system: nothing is fetched as "latest", and CI fails when a download
-doesn't match its checksum.
+What the image is made of is pinned, and CI fails when a download doesn't match its checksum. Only the compilers, the
+libraries the drivers are built against and `cloud-utils-growpart` are what Fedora's repositories have that day.
 
 | Pin | File |
 |---|---|
-| bootc-image-builder digest, kernel RPMs for Stable and Beta | `image/pins.env` |
+| Bazzite's image and the kernel RPM, each for Stable and Beta; bootc-image-builder | `image/pins.env` |
 | Mesa version and commit, DirectMesh | `image/mesa/pins.env` |
 | MangoHud version and commit | `image/mangohud/pins.env` |
 | Out-of-tree drivers | `image/kmods/modules.list` |
@@ -105,8 +105,8 @@ doesn't match its checksum.
 | Our kernel options | `kernel/config/ps5.config` |
 | The kernel's build environment (Debian trixie, pahole 1.31) | `kernel/builder/Dockerfile` |
 
-Promoting a release (`tools/release.sh --promote vX.Y`) runs `pin-kernel.yml`, which pins its kernel RPM. Move the
-bootc-image-builder pin on purpose, in its own commit:
+Promoting a release (`tools/release.sh --promote vX.Y`) runs `pin-kernel.yml`, which pins its kernel RPM. `bazzite-base.yml`
+moves the Bazzite pins every Monday ([releasing.md](releasing.md)). Move the bootc-image-builder pin on purpose, in its own commit:
 
 ```sh
 D=$(skopeo inspect docker://quay.io/centos-bootc/bootc-image-builder:latest --format '{{.Digest}}')

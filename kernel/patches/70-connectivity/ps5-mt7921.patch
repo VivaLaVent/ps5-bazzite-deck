@@ -1,0 +1,32 @@
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:43:16 +0100
+Subject: [PATCH] PS5: MediaTek Wi-Fi
+
+Firmware power saving off on the Slim's MT7921.
+
+Up to v3.5.25 these were separate patches, in this order. Their messages,
+with the reasons, measurements and sources, are in the history of this
+repository under kernel/patches/:
+
+- ps5-mt7921-no-fw-ps (VivaLaVent): MT7921 firmware power saving off on the
+  PS5 (official e59a883)
+---
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7921/init.c b/drivers/net/wireless/mediatek/mt76/mt7921/init.c
+index 49be2fa4e3fa..654bab37133d 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7921/init.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7921/init.c
+@@ -207,8 +207,13 @@ int mt7921_register_device(struct mt792x_dev *dev)
+ 	dev->pm.stats.last_wake_event = jiffies;
+ 	dev->pm.stats.last_doze_event = jiffies;
+ 
++	/*
++	 * The internal PCIe MT7921 can bring down the PS5 southbridge
++	 * when its firmware power saving is enabled.
++	 */
+ 	if (!mt76_is_usb(&dev->mt76) &&
+-	    !is_mt7902(&dev->mt76)) {
++	    !is_mt7902(&dev->mt76) &&
++	    !(IS_ENABLED(CONFIG_X86_PS5) && mt76_is_mmio(&dev->mt76))) {
+ 		dev->pm.enable_user = true;
+ 		dev->pm.enable = true;
+ 		dev->pm.ds_enable_user = true;
