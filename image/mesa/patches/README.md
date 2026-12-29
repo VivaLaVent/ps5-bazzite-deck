@@ -20,6 +20,8 @@ installed beside the system driver in `/usr/lib64/directmesh/`. From v3.0 it is 
   every GFX1013 draw is submitted and where buffers go, with or without Mesh shaders.
 - **v1.4, not the newest:** v1.4.1 is withdrawn upstream for GPU hangs on a BC-250. Move the pin only to a version its
   author's installer uses.
+- **Mesa's later fixes don't reach it by themselves:** `../directmesh/0002` is 26.3.3's fix for random GPU hangs. Look through
+  RADV's part of each new Mesa version for GFX10 fixes that this tree needs too.
 - `0004` isn't applied (PS5 Pro only, a chip DirectMesh doesn't cover), nor `0005` (DirectMesh opens the compute queue itself, so `AMD_PS5_COMPUTE_QUEUE=0` has no effect on it: users combine it with `ps5-directmesh --system`).
 - Its source asks for a kernel with the GFX1013 PASID TLB invalidation (ours: `kernel/patches/40-mp1/ps5-gpu.patch`) and "compute GFXOFF
   fixes" made for the BC-250; whether the PS5 needs the latter is not known.
