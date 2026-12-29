@@ -2,6 +2,9 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.26] – unreleased
+- `60-display/ps5-hdmi-frl-rate3.patch` (#238): 4K120 on displays with HDMI 2.1 at 24 Gbit/s (`hdmi.frl_yuv420=1`, FLAVA3) is no longer switched off after 7 seconds of black. The driver only accepted a link at 32 Gbit/s or more as running, so it took the slower one for a failed one, and with VRR on it kept the picture muted until then. Follows from the log of a Gigabyte M28U. Not run on a console
+
 ## [v3.5.25] – 2026-12-29
 Pre-release on top of v3.5.24, with a new loader. Shorter black moments on FLAVA3, better colours at 4K120. Delta's part ran on his original PS5 (FLAVA3, 1440p120 monitor), the 4K120 colours on VMCpp's Slim (FLAVA3, LG C1). The combination has not run on a console, and nothing of it on a Pro or with VERDE.
 - `60-display/ps5-hdmi-wait.patch` (#336): a change of resolution waits as long as the display's state calls for, as the PS5's system does, and no longer than until the display reports the new signal. 4.0 s of black before, 2.2 s now with VRR on; 1.4 s without. `hdmi.short_setup=1` keeps the PS5 system's times alone, `0` the fixed ones of v3.5.24 (live)
