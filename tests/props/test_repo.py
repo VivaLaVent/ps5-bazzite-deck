@@ -74,6 +74,13 @@ class GpuIds(unittest.TestCase):
         for unit in ("ps5-stage-firmware", "ps5-wifi-repair"):
             self.assertIn("ps5_has_iw620", read(f"image/features/wifi/files/etc/systemd/system/{unit}.service"), unit)
 
+    def test_moal_reload_keeps_cfg80211(self):
+        """modprobe -r moal takes cfg80211 along, and a running wpa_supplicant can't use Wi-Fi afterwards (btf-r04)."""
+        for script in ("ps5-stage-firmware", "ps5-wifi-repair"):
+            code = [line for line in read(f"image/features/wifi/files/usr/bin/{script}").splitlines()
+                    if not line.lstrip().startswith("#")]
+            self.assertNotIn("modprobe -r", "\n".join(code), script)
+
     def test_harvest(self):
         """ps5-harvest ships in the image and masks what it saves the way ps5-report does (#121)."""
         build = read("image/build_files/build.sh")

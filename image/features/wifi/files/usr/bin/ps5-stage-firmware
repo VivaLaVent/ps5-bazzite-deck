@@ -19,6 +19,7 @@ for FW in nxp/pcieuartiw620_combo_v1.bin ps5/iw620_bt.bin; do
     done
 done
 if [ -d /sys/module/moal ] && [ ! -e /sys/bus/pci/drivers/wlan_pcie/0000:40:00.7 ]; then
-    modprobe -r moal mlan 2>/dev/null || true
+    # not modprobe -r: a running wpa_supplicant needs cfg80211 to stay loaded (see ps5-wifi-repair)
+    rmmod moal mlan 2>/dev/null || true
 fi
 modprobe moal 2>/dev/null || true
