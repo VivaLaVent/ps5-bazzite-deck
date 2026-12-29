@@ -2,6 +2,8 @@
 
 1. Write the CHANGELOG entry (`## [vX.Y.Z] – unreleased`) and `docs/release-notes/vX.Y.Z.md`, cumulative since the
    release people actually run: **What's new** (Discord posts this part), **Known issues** and **What to test**.
+   Keep it short: at most five tests, and only the known issues of this version. Older ones go on the wiki's
+   [Known issues](https://wiki.ps5-linux.eu/troubleshooting/known-issues).
    `tools/release_notes.py` adds the same Install, Update, Problems and Files to every page. Plainly, without "we".
 2. `bash tools/release.sh vX.Y.Z` dates the entry, tags, and starts the self-hosted runner for the kernel (and
    stops it after the kernel job). `release.yml` does the rest: the pre-release is public with its notes at once, and
