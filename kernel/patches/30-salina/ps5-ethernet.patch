@@ -1,0 +1,4121 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:43:16 +0100
+Subject: [PATCH] PS5: Ethernet
+
+The driver for the console's Ethernet port, with recovery after a DMA or
+PHY failure (mts.recovery=0 off).
+
+Up to v3.5.25 these were separate patches, in this order. Their messages,
+with the reasons, measurements and sources, are in the history of this
+repository under kernel/patches/:
+
+- ps5-oberon-mts-lifecycle (hexadecimal-2048): Salina Ethernet lifecycle,
+  PHY and DMA ownership
+- ps5-mts-vlan-rx (hexadecimal-2048): Ethernet 802.1Q receive (upstream
+  #84)
+- ps5-mts-to-ethernet-sony (hexadecimal-2048): the Ethernet driver in
+  drivers/net/ethernet/sony
+- ps5-ethernet-recovery (hexadecimal-2048): Ethernet resets and restarts
+  itself after a DMA or PHY failure, never blocks sleep, ethtool link and
+  counters; mts.recovery=0 off (WP-SAL)
+- ps5-ethernet-gro (VMCpp): wired Ethernet: segments of one download go up
+  the network stack together (GRO)
+
+Co-developed-by: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Co-developed-by: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+---
+diff --git a/drivers/net/ethernet/Kconfig b/drivers/net/ethernet/Kconfig
+index 8581ccba1505..aff0d6f31d7d 100644
+--- a/drivers/net/ethernet/Kconfig
++++ b/drivers/net/ethernet/Kconfig
+@@ -174,6 +174,7 @@ source "drivers/net/ethernet/sis/Kconfig"
+ source "drivers/net/ethernet/sfc/Kconfig"
+ source "drivers/net/ethernet/smsc/Kconfig"
+ source "drivers/net/ethernet/socionext/Kconfig"
++source "drivers/net/ethernet/sony/Kconfig"
+ source "drivers/net/ethernet/spacemit/Kconfig"
+ source "drivers/net/ethernet/stmicro/Kconfig"
+ source "drivers/net/ethernet/sun/Kconfig"
+diff --git a/drivers/net/ethernet/Makefile b/drivers/net/ethernet/Makefile
+index 2b1153d35b52..6e39a0d9d2db 100644
+--- a/drivers/net/ethernet/Makefile
++++ b/drivers/net/ethernet/Makefile
+@@ -88,6 +88,7 @@ obj-$(CONFIG_NET_VENDOR_SOLARFLARE) += sfc/
+ obj-$(CONFIG_NET_VENDOR_SGI) += sgi/
+ obj-$(CONFIG_NET_VENDOR_SMSC) += smsc/
+ obj-$(CONFIG_NET_VENDOR_SOCIONEXT) += socionext/
++obj-$(CONFIG_NET_VENDOR_SONY) += sony/
+ obj-$(CONFIG_NET_VENDOR_SPACEMIT) += spacemit/
+ obj-$(CONFIG_NET_VENDOR_STMICRO) += stmicro/
+ obj-$(CONFIG_NET_VENDOR_SUN) += sun/
+diff --git a/drivers/net/ethernet/sony/Kconfig b/drivers/net/ethernet/sony/Kconfig
+new file mode 100644
+index 000000000000..db2cdec05714
+--- /dev/null
++++ b/drivers/net/ethernet/sony/Kconfig
+@@ -0,0 +1,26 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config NET_VENDOR_SONY
++	bool "Sony devices"
++	default y
++	depends on X86_PS5 || COMPILE_TEST
++	help
++	  If you have a network device from Sony, such as the PlayStation 5's
++	  Ethernet, say Y.
++
++	  Note that the answer to this question doesn't directly affect the
++	  kernel: saying N will just cause the configurator to skip all
++	  the questions about Sony devices.
++
++if NET_VENDOR_SONY
++
++config MTS
++	tristate "MediaTek Star Gigabit Ethernet"
++	depends on PCI && PS5_SPCIE
++	help
++	  Driver for the MediaTek Star based Gigabit Ethernet controller
++	  (104d:9104) found on the PlayStation 5.
++
++	  To compile this driver as a module, choose M here. The module
++	  will be called mts.
++
++endif # NET_VENDOR_SONY
+diff --git a/drivers/net/ethernet/sony/Makefile b/drivers/net/ethernet/sony/Makefile
+new file mode 100644
+index 000000000000..e01771be845b
+--- /dev/null
++++ b/drivers/net/ethernet/sony/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_MTS) += mts.o
++mts-y := mts_main.o mts_phy.o
+diff --git a/drivers/net/ethernet/sony/mts.h b/drivers/net/ethernet/sony/mts.h
+new file mode 100644
+index 000000000000..8516f7906b95
+--- /dev/null
++++ b/drivers/net/ethernet/sony/mts.h
+@@ -0,0 +1,220 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PlayStation 5 Gigabit Ethernet driver
++ *
++ * Based on the MediaTek Star Ethernet MAC (mtk_star_emac).
++ */
++
++#ifndef _MTS_H
++#define _MTS_H
++
++#include <linux/types.h>
++#include <linux/bits.h>
++#include <linux/io.h>
++#include <linux/spinlock.h>
++#include <linux/netdevice.h>
++#include <linux/workqueue.h>
++
++struct pci_dev;
++struct sk_buff;
++
++#define GBE_REG_SMI		0x00
++#define GBE_REG_LINK		0x04
++#define GBE_REG_CLK_CTRL	0x08
++#define GBE_REG_CTRL		0x0c
++#define GBE_REG_MODE		0x10
++#define GBE_REG_MAC_HI		0x14
++#define GBE_REG_MAC_LO		0x18
++#define GBE_REG_MC_HASH		0x1c
++#define GBE_REG_RXBUF		0x30
++#define GBE_REG_TX_DMA_CTRL	0x34
++#define GBE_REG_RX_DMA_CTRL	0x38
++#define GBE_REG_TX_RING_CUR	0x3c
++#define GBE_REG_RX_RING_CUR	0x40
++#define GBE_REG_TX_RING_BASE	0x44
++#define GBE_REG_RX_RING_BASE	0x48
++#define GBE_REG_ISR		0x50
++#define GBE_REG_IMR		0x54
++#define GBE_REG_SERDES		0x74
++#define GBE_REG_RX_PCODE	0x78
++#define GBE_REG_TXKICK		0x9c
++#define GBE_REG_RESET		0xac
++#define GBE_REG_TX_EN		0x1b8
++#define GBE_REG_FILT_CTRL	0x1c4
++#define GBE_REG_FILT_DATA	0x1c8
++#define GBE_REG_RX_EN		0x1d4
++#define GBE_REG_COAL		0x204
++#define GBE_REG_MIB_RX_DROP	0x110
++#define GBE_REG_MIB_RX_CRC	0x114
++
++/* Link register, as GameOS decodes it; the speed order is inferred (10, 100, 1000). */
++#define GBE_LINK_UP		BIT(0)
++#define GBE_LINK_SPEED		GENMASK(3, 2)
++#define GBE_LINK_FULL		BIT(4)
++
++#define GBE_PCS_BASE		0x4000
++
++#define GBE_CLK_ENABLE		0x7597c00
++
++#define GBE_SERDES_1G		0x303277
++#define GBE_SERDES_OTHER	0x304277
++
++#define GBE_ISR_LINK		BIT(2)
++#define GBE_ISR_TX_DONE		BIT(7)
++#define GBE_ISR_RX_DONE		BIT(6)
++#define GBE_ISR_RX_EMPTY	(BIT(1) | BIT(5))
++#define GBE_ISR_TIMER		BIT(18)
++#define GBE_ISR_WORK		(GBE_ISR_RX_DONE | GBE_ISR_RX_EMPTY | GBE_ISR_TX_DONE)
++#define GBE_ISR_ERRORS		0x7be600
++#define GBE_ISR_LSO_RECOVER	0x500000
++
++#define GBE_ST_LSO_RECOVER	0
++#define GBE_ST_RX_RESTART	1
++#define GBE_ST_DMA_FAILED	2	/* needs a MAC reset; TX stays stopped */
++
++#define GBE_ERR_LSO_FIFO	0x200000
++#define GBE_ERR_LSO_PROTO	0x80000
++#define GBE_ERR_RX_AXI		0x20000
++#define GBE_ERR_IP_CKSUM	0x8000
++#define GBE_ERR_TCP_CKSUM	0x4000
++#define GBE_ERR_UDP_CKSUM	0x2000
++#define GBE_ERR_RX_PCODE	0x400
++
++#define GBE_IMR_NORMAL		0x1418
++#define GBE_IMR_ALL		0x7fffff
++#define GBE_IMR_TIMER		(GBE_IMR_ALL & ~GBE_ISR_TIMER)
++
++#define GBE_COAL_EN		BIT(28)
++#define GBE_COAL_TICK		0x1388
++
++#define GBE_MODE_PROMISC	BIT(4)
++
++#define GBE_MC_HASH_CLEAR	BIT(31)
++#define GBE_MC_HASH_CLEARED	BIT(17)
++#define GBE_MC_HASH_BUSY	BIT(14)
++#define GBE_MC_HASH_SET		0x7000
++#define GBE_MC_HASH_BITS	256
++
++#define GBE_DMA_STOP		BIT(1)
++#define GBE_DMA_KICK		BIT(2)
++
++struct gbe_desc {
++	__le32	flags;
++	__le32	buf_addr;
++	__le32	word2;
++	__le32	word3;
++};
++
++#define GBE_DESC_DONE		BIT(31)
++#define GBE_DESC_WRAP		BIT(30)
++#define GBE_DESC_SOP		BIT(29)
++#define GBE_DESC_EOP		BIT(28)
++#define GBE_DESC_LEN_MASK	0xffff
++#define GBE_DESC_RX_LEN		0x600
++#define GBE_DESC_RX_LEN_MASK	0x7ff
++/* idle TX descriptor word2 - chip treats anything >= 0xffff0000 as free */
++#define GBE_DESC_W2_ARM		0xffff0000
++/* active TX descriptor word2 */
++#define GBE_DESC_W2_TX		0x4
++
++#define GBE_RING_SIZE		256
++#define GBE_DESC_RING_BYTES	(GBE_RING_SIZE * sizeof(struct gbe_desc))
++#define GBE_RX_RING_SIZE	1024
++#define GBE_RX_RING_BYTES	(GBE_RX_RING_SIZE * sizeof(struct gbe_desc))
++#define GBE_RX_BUF_LEN		1536
++
++#define GBE_TX_SCRATCH_SIZE	0xa0000
++#define GBE_RX_POOL_SIZE	(GBE_RX_RING_SIZE * GBE_DESC_RX_LEN)
++
++struct gbe_priv {
++	struct net_device	*netdev;
++	struct pci_dev		*pdev;
++	void __iomem		*base;
++	/* PCS/SerDes regs live in Salina Glue (104d:9107) BAR4, not BAR0 */
++	void __iomem		*glue_base;
++	struct pci_dev		*glue_pdev;
++
++	/* tx goes through a bounce scratch region, the chip wants contiguous buffers */
++	struct gbe_desc		*tx_ring;
++	dma_addr_t		tx_ring_dma;
++	void			*tx_scratch;
++	dma_addr_t		tx_scratch_dma;
++	unsigned int		tx_head;
++	unsigned int		tx_tail;
++	bool			coal_on;
++
++	/* rx just has the chip dma straight into a slotted pool */
++	struct gbe_desc		*rx_ring;
++	dma_addr_t		rx_ring_dma;
++	void			*rx_pool;
++	dma_addr_t		rx_pool_dma;
++	unsigned int		rx_head;
++
++	struct napi_struct	napi;
++	int			irq;
++	int			link_up;
++	unsigned long		state;
++	struct delayed_work	link_poll;
++	spinlock_t		lock;
++	/* Serialize IRQ handling and the post-NAPI-completion tail. */
++	spinlock_t		irq_lock;
++	bool			active;
++	bool			dma_uncertain; /* Full DMA stop not acknowledged. */
++	struct delayed_work	recovery_work;
++	unsigned int		recovery_tries;
++	unsigned long		last_recovery;
++	u32			timeout_tx_completed;
++
++	/* counters for ethtool -S, also dumped by the link poll work */
++	u32			cnt_irq;
++	u32			cnt_irq_link;
++	u32			cnt_irq_tx;
++	u32			cnt_irq_rx;
++	u32			cnt_irq_err;
++	u32			cnt_irq_lso;
++	u32			cnt_tx_pkts;
++	u32			cnt_tx_busy;
++	u32			cnt_tx_drop_big;
++	u32			cnt_tx_completed;
++	u32			cnt_rx_pkts;
++	u32			cnt_rx_bcast;
++	u32			cnt_rx_mcast;
++	u32			cnt_rx_bad_len;
++	u32			cnt_rx_nomem;
++	u32			cnt_lso_recover;
++	u32			cnt_link_up;
++	u32			cnt_link_down;
++	u32			cnt_tx_timeout;
++	u32			cnt_dma_stop_fail;
++	u32			cnt_phy_fail;
++	u32			cnt_stuck_dma_reset;
++	u32			cnt_recovered;
++	u32			cnt_recovery_fail;
++	unsigned int		poll_tick;
++	u32			irq_watchdog;
++};
++
++static inline u32 gbe_rd(struct gbe_priv *p, u32 reg)
++{
++	return readl(p->base + reg);
++}
++
++static inline void gbe_wr(struct gbe_priv *p, u32 reg, u32 val)
++{
++	writel(val, p->base + reg);
++}
++
++static inline void gbe_set(struct gbe_priv *p, u32 reg, u32 bits)
++{
++	gbe_wr(p, reg, gbe_rd(p, reg) | bits);
++}
++
++static inline void gbe_clr(struct gbe_priv *p, u32 reg, u32 bits)
++{
++	gbe_wr(p, reg, gbe_rd(p, reg) & ~bits);
++}
++
++int gbe_phy_init(struct gbe_priv *p);
++void gbe_phy_select_page0(struct gbe_priv *p);
++
++#endif /* _MTS_H */
+diff --git a/drivers/net/ethernet/sony/mts_main.c b/drivers/net/ethernet/sony/mts_main.c
+new file mode 100644
+index 000000000000..04d67e27ba41
+--- /dev/null
++++ b/drivers/net/ethernet/sony/mts_main.c
+@@ -0,0 +1,1345 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PlayStation 5 Gigabit Ethernet driver
++ *
++ * Based on the MediaTek Star Ethernet MAC (mtk_star_emac).
++ */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/module.h>
++#include <linux/pci.h>
++#include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
++#include <linux/etherdevice.h>
++#include <linux/if_vlan.h>
++#include <linux/ethtool.h>
++#include <linux/interrupt.h>
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++#include <linux/linkmode.h>
++#include <linux/crc32.h>
++#include <linux/bitfield.h>
++#include <linux/bitrev.h>
++#include <linux/ps5.h>
++
++#include "mts.h"
++
++/*
++ * GameOS never treats a DMA stop timeout as fatal: it ignores it and resets
++ * the MAC at the next start. The recovery does the same without waiting for
++ * a reboot, a few times and further apart each time.
++ */
++static bool recovery = true;
++module_param(recovery, bool, 0644);
++MODULE_PARM_DESC(recovery, "Reset and restart the MAC after a DMA or PHY failure (default: Y; N leaves the link down until the interface is set down and up)");
++
++#define GBE_START_TRIES		3
++#define GBE_RECOVERY_QUIET	(60 * HZ)
++
++/* Seconds before recovery attempt n (from 0), negative when it gives up. */
++static int gbe_recovery_delay(unsigned int n)
++{
++	static const u8 delay[] = { 0, 5, 30 };
++
++	return n < ARRAY_SIZE(delay) ? delay[n] : -1;
++}
++
++static int gbe_link_speed(u32 link_reg)
++{
++	switch (FIELD_GET(GBE_LINK_SPEED, link_reg)) {
++	case 0:
++		return SPEED_10;
++	case 1:
++		return SPEED_100;
++	case 2:
++		return SPEED_1000;
++	default:
++		return SPEED_UNKNOWN;
++	}
++}
++
++static void gbe_write_mac(struct gbe_priv *p, const u8 *addr)
++{
++	gbe_wr(p, GBE_REG_MAC_HI, (addr[0] << 8) | addr[1]);
++	gbe_wr(p, GBE_REG_MAC_LO,
++	       (addr[2] << 24) | (addr[3] << 16) | (addr[4] << 8) | addr[5]);
++}
++
++/* the glue is a seperate pci function, grab it too :) */
++static int gbe_glue_map(struct gbe_priv *p)
++{
++	struct pci_dev *glue;
++
++	glue = pci_get_device(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_SPCIE, NULL);
++	if (!glue)
++		return -ENODEV;
++
++	if (!(pci_resource_flags(glue, 4) & IORESOURCE_MEM)) {
++		pci_dev_put(glue);
++		return -ENODEV;
++	}
++
++	p->glue_base = ioremap(pci_resource_start(glue, 4),
++			       pci_resource_len(glue, 4));
++	if (!p->glue_base) {
++		pci_dev_put(glue);
++		return -ENOMEM;
++	}
++
++	p->glue_pdev = glue;
++	return 0;
++}
++
++static void gbe_glue_unmap(struct gbe_priv *p)
++{
++	if (p->glue_base) {
++		iounmap(p->glue_base);
++		p->glue_base = NULL;
++	}
++	if (p->glue_pdev) {
++		pci_dev_put(p->glue_pdev);
++		p->glue_pdev = NULL;
++	}
++}
++
++/* MAC address lives at offset 0x3000 in Salina Glue BAR4 scratchpad */
++static int gbe_read_glue_mac(struct gbe_priv *p, u8 *addr)
++{
++	int i;
++
++	if (!p->glue_base)
++		return -ENODEV;
++
++	for (i = 0; i < ETH_ALEN; i++)
++		addr[i] = readb(p->glue_base + 0x3000 + i);
++	return 0;
++}
++
++/* writing 9 to the reset reg pulses the whole MAC, needs a short settle */
++static void gbe_reset(struct gbe_priv *p)
++{
++	gbe_wr(p, GBE_REG_RESET, 9);
++	usleep_range(680, 1000);
++}
++
++/* mark every tx slot done+free so the chip leaves em alone till we arm one */
++static void gbe_init_tx_ring(struct gbe_priv *p)
++{
++	int i;
++
++	for (i = 0; i < GBE_RING_SIZE; i++) {
++		p->tx_ring[i].flags = cpu_to_le32(GBE_DESC_DONE |
++			(i == GBE_RING_SIZE - 1 ? GBE_DESC_WRAP : 0));
++		p->tx_ring[i].buf_addr = 0;
++		p->tx_ring[i].word2 = cpu_to_le32(GBE_DESC_W2_ARM);
++		p->tx_ring[i].word3 = 0;
++	}
++	p->tx_head = p->tx_tail = 0;
++}
++
++/* point each rx slot at its pool buffer and give it back to teh chip */
++static void gbe_rx_fill(struct gbe_priv *p)
++{
++	int i;
++
++	for (i = 0; i < GBE_RX_RING_SIZE; i++) {
++		p->rx_ring[i].buf_addr = cpu_to_le32(p->rx_pool_dma +
++						     i * GBE_DESC_RX_LEN);
++		p->rx_ring[i].word2 = 0;
++		p->rx_ring[i].word3 = 0;
++		dma_wmb();
++		p->rx_ring[i].flags = cpu_to_le32(GBE_DESC_RX_LEN |
++			(i == GBE_RX_RING_SIZE - 1 ? GBE_DESC_WRAP : 0));
++	}
++	p->rx_head = 0;
++}
++
++static void gbe_init_rings_hw(struct gbe_priv *p)
++{
++	gbe_init_tx_ring(p);
++
++	wmb();
++
++	gbe_wr(p, GBE_REG_TX_RING_BASE, p->tx_ring_dma);
++	gbe_wr(p, GBE_REG_TX_RING_CUR, p->tx_ring_dma);
++	gbe_wr(p, GBE_REG_RX_RING_BASE, p->rx_ring_dma);
++	gbe_wr(p, GBE_REG_RX_RING_CUR, p->rx_ring_dma);
++
++	/* toggle bit6 to clear any stale LSO cause latched from before init */
++	gbe_clr(p, GBE_REG_TXKICK, BIT(6));
++	gbe_set(p, GBE_REG_TXKICK, BIT(6));
++
++	gbe_set(p, GBE_REG_TX_DMA_CTRL, BIT(0));
++	gbe_set(p, GBE_REG_RX_DMA_CTRL, BIT(0));
++	gbe_wr(p, GBE_REG_ISR, gbe_rd(p, GBE_REG_ISR));
++}
++
++/*
++ * Reset a MAC whose DMA engines did not acknowledge a stop. Bus mastering
++ * stays off, so nothing reaches memory, until gbe_start() turns it on.
++ */
++static int gbe_reset_stuck_dma(struct gbe_priv *p)
++{
++	u32 val;
++	int ret;
++
++	pci_clear_master(p->pdev);
++	gbe_reset(p);
++	p->cnt_stuck_dma_reset++;
++	ret = readl_poll_timeout(p->base + GBE_REG_TX_DMA_CTRL, val,
++				 !(val & GBE_DMA_STOP), 10, 10000);
++	if (!ret)
++		ret = readl_poll_timeout(p->base + GBE_REG_RX_DMA_CTRL, val,
++					 !(val & GBE_DMA_STOP), 10, 10000);
++	p->dma_uncertain = ret;
++	return ret;
++}
++
++/* Process context only, after software producers have been quiesced. */
++static void gbe_stop_dma(struct gbe_priv *p)
++{
++	int tx, rx, ret;
++	u32 val;
++
++	gbe_set(p, GBE_REG_TX_DMA_CTRL, GBE_DMA_STOP);
++	tx = readl_poll_timeout(p->base + GBE_REG_TX_DMA_CTRL, val,
++				!(val & GBE_DMA_STOP), 10, 1000000);
++	gbe_set(p, GBE_REG_RX_DMA_CTRL, GBE_DMA_STOP);
++	rx = readl_poll_timeout(p->base + GBE_REG_RX_DMA_CTRL, val,
++				!(val & GBE_DMA_STOP), 10, 1000000);
++	if (!tx && !rx)
++		return;
++
++	p->cnt_dma_stop_fail++;
++	ret = gbe_reset_stuck_dma(p);
++	if (ret)
++		netdev_err(p->netdev, "DMA stop failed (TX %d RX %d) and a MAC reset did not clear it; bus mastering off\n",
++			   tx, rx);
++	else
++		netdev_warn(p->netdev, "DMA stop failed (TX %d RX %d), MAC reset\n",
++			    tx, rx);
++}
++
++/* full bringup: reset, clocks, phy, then the magic mode/serdes vaules */
++static int gbe_init_hw(struct gbe_priv *p)
++{
++	int ret;
++
++	gbe_reset(p);
++	gbe_set(p, GBE_REG_CLK_CTRL, GBE_CLK_ENABLE);
++	ret = gbe_phy_init(p);
++	if (ret)
++		return ret;
++	gbe_clr(p, GBE_REG_CTRL, BIT(7));
++	gbe_wr(p, GBE_REG_SERDES, GBE_SERDES_1G);
++	gbe_wr(p, GBE_REG_MODE, (gbe_rd(p, GBE_REG_MODE) & 0xffffff6e) | 0x81);
++	gbe_wr(p, GBE_REG_RXBUF, 0x10100);
++	gbe_write_mac(p, p->netdev->dev_addr);
++	gbe_wr(p, GBE_REG_COAL, 0);
++	p->coal_on = false;
++	gbe_rd(p, GBE_REG_MIB_RX_DROP);
++	gbe_rd(p, GBE_REG_MIB_RX_CRC);
++	return 0;
++}
++
++/* the two rings + tx bounce scratch + rx pool, all dma coherent */
++static int gbe_alloc_rings(struct gbe_priv *p)
++{
++	BUILD_BUG_ON(GBE_RING_SIZE * GBE_RX_BUF_LEN > GBE_TX_SCRATCH_SIZE);
++	BUILD_BUG_ON(GBE_RX_BUF_LEN % 128);
++
++	p->tx_ring = dma_alloc_coherent(&p->pdev->dev, GBE_DESC_RING_BYTES,
++					&p->tx_ring_dma, GFP_KERNEL);
++	if (!p->tx_ring)
++		return -ENOMEM;
++
++	p->rx_ring = dma_alloc_coherent(&p->pdev->dev, GBE_RX_RING_BYTES,
++					&p->rx_ring_dma, GFP_KERNEL);
++	if (!p->rx_ring)
++		goto err_rx;
++
++	p->tx_scratch = dma_alloc_coherent(&p->pdev->dev, GBE_TX_SCRATCH_SIZE,
++					   &p->tx_scratch_dma, GFP_KERNEL);
++	if (!p->tx_scratch)
++		goto err_scratch;
++
++	p->rx_pool = dma_alloc_coherent(&p->pdev->dev, GBE_RX_POOL_SIZE,
++					&p->rx_pool_dma, GFP_KERNEL);
++	if (!p->rx_pool)
++		goto err_pool;
++
++	return 0;
++
++err_pool:
++	dma_free_coherent(&p->pdev->dev, GBE_TX_SCRATCH_SIZE,
++			  p->tx_scratch, p->tx_scratch_dma);
++err_scratch:
++	dma_free_coherent(&p->pdev->dev, GBE_RX_RING_BYTES,
++			  p->rx_ring, p->rx_ring_dma);
++err_rx:
++	dma_free_coherent(&p->pdev->dev, GBE_DESC_RING_BYTES,
++			  p->tx_ring, p->tx_ring_dma);
++	return -ENOMEM;
++}
++
++static void gbe_free_rings(struct gbe_priv *p)
++{
++	if (p->tx_ring)
++		dma_free_coherent(&p->pdev->dev, GBE_DESC_RING_BYTES,
++				  p->tx_ring, p->tx_ring_dma);
++	if (p->rx_ring)
++		dma_free_coherent(&p->pdev->dev, GBE_RX_RING_BYTES,
++				  p->rx_ring, p->rx_ring_dma);
++	if (p->tx_scratch)
++		dma_free_coherent(&p->pdev->dev, GBE_TX_SCRATCH_SIZE,
++				  p->tx_scratch, p->tx_scratch_dma);
++	if (p->rx_pool)
++		dma_free_coherent(&p->pdev->dev, GBE_RX_POOL_SIZE,
++				  p->rx_pool, p->rx_pool_dma);
++}
++
++/* clean up the tx descriptors the chip finished, wake the queue if we stopped it */
++static void gbe_tx_complete(struct gbe_priv *p)
++{
++	unsigned int tail = p->tx_tail;
++
++	if (!READ_ONCE(p->active) ||
++	    test_bit(GBE_ST_DMA_FAILED, &p->state))
++		return;
++
++	while (tail != p->tx_head) {
++		struct gbe_desc *d = &p->tx_ring[tail];
++		u32 flags = le32_to_cpu(READ_ONCE(d->flags));
++		u32 w2;
++
++		if (!(flags & GBE_DESC_DONE))
++			break;
++		dma_rmb();
++		w2 = le32_to_cpu(READ_ONCE(d->word2));
++
++		/* chip reuses word2 < 0xffff0000 as ownership sentinel on ring wrap */
++		if (w2 >= 0xffff0000)
++			break;
++
++		/* re-arm it so the slot reads free next time round the ring */
++		WRITE_ONCE(d->word2, cpu_to_le32(w2 | 0xffff0000));
++
++		p->cnt_tx_completed++;
++		tail = (tail + 1) % GBE_RING_SIZE;
++	}
++	p->tx_tail = tail;
++
++	if (netif_queue_stopped(p->netdev) &&
++	    (p->tx_head + 1) % GBE_RING_SIZE != p->tx_tail)
++		netif_wake_queue(p->netdev);
++}
++
++/* grab whatever rx slots are done up to budget, copy em out and re-arm */
++static int gbe_rx_poll(struct gbe_priv *p, int budget)
++{
++	struct net_device *dev = p->netdev;
++	unsigned int i = p->rx_head;
++	int done = 0;
++
++	while (done < budget) {
++		u32 flags = le32_to_cpu(READ_ONCE(p->rx_ring[i].flags));
++		u32 len, min_len, w2;
++		bool vlan;
++
++		if (!(flags & GBE_DESC_DONE))
++			break;
++		dma_rmb();
++		len = flags & GBE_DESC_RX_LEN_MASK;
++		w2 = le32_to_cpu(p->rx_ring[i].word2);
++		/* The chip strips an 802.1Q tag into word2, leaving the
++		 * frame 4 bytes shorter.
++		 */
++		vlan = upper_16_bits(w2) == ETH_P_8021Q;
++		min_len = vlan ? ETH_ZLEN - VLAN_HLEN : ETH_ZLEN;
++
++		netdev_dbg(dev, "rx[%u] len=%u flags=%#x w2=%#x\n", i, len,
++			   flags, w2);
++
++		if (len >= min_len && len <= GBE_DESC_RX_LEN) {
++			struct sk_buff *skb;
++			const u8 *src = (const u8 *)p->rx_pool +
++					i * GBE_DESC_RX_LEN;
++
++			p->cnt_rx_pkts++;
++			if (is_broadcast_ether_addr(src))
++				p->cnt_rx_bcast++;
++			else if (is_multicast_ether_addr(src))
++				p->cnt_rx_mcast++;
++
++			skb = netdev_alloc_skb_ip_align(dev, len);
++			if (skb) {
++				skb_put_data(skb, src, len);
++				if (vlan)
++					__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
++							       lower_16_bits(w2));
++				skb->protocol = eth_type_trans(skb, dev);
++				napi_gro_receive(&p->napi, skb);
++				dev->stats.rx_packets++;
++				dev->stats.rx_bytes += len;
++			} else {
++				p->cnt_rx_nomem++;
++				dev->stats.rx_dropped++;
++			}
++		} else {
++			p->cnt_rx_bad_len++;
++			dev->stats.rx_errors++;
++		}
++
++		/* hand the slot back to the chip */
++		p->rx_ring[i].word2 = 0;
++		p->rx_ring[i].word3 = 0;
++		/* Finish CPU reads of the packet before returning ownership. */
++		dma_mb();
++		WRITE_ONCE(p->rx_ring[i].flags, cpu_to_le32(GBE_DESC_RX_LEN |
++			(i == GBE_RX_RING_SIZE - 1 ? GBE_DESC_WRAP : 0)));
++
++		done++;
++		i = (i + 1) % GBE_RX_RING_SIZE;
++	}
++	p->rx_head = i;
++
++	if (done)
++		gbe_set(p, GBE_REG_RX_DMA_CTRL, GBE_DMA_KICK);
++
++	return done;
++}
++
++static netdev_tx_t gbe_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	struct gbe_priv *p = netdev_priv(dev);
++	unsigned int head, off;
++	unsigned int len = skb->len;
++	unsigned long flags;
++
++	if (len < ETH_ZLEN)
++		len = ETH_ZLEN;
++	if (len > GBE_RX_BUF_LEN) {
++		p->cnt_tx_drop_big++;
++		dev->stats.tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	spin_lock_irqsave(&p->lock, flags);
++	if (!READ_ONCE(p->active) ||
++	    test_bit(GBE_ST_DMA_FAILED, &p->state)) {
++		netif_stop_queue(dev);
++		spin_unlock_irqrestore(&p->lock, flags);
++		return NETDEV_TX_BUSY;
++	}
++
++	/* free up whatever the chip already finished before we go looking for room */
++	gbe_tx_complete(p);
++
++	head = p->tx_head;
++	if (((head + 1) % GBE_RING_SIZE) == p->tx_tail) {
++		p->cnt_tx_busy++;
++		netif_stop_queue(dev);
++		spin_unlock_irqrestore(&p->lock, flags);
++		return NETDEV_TX_BUSY;
++	}
++
++	/* Each outstanding descriptor owns a distinct, aligned bounce slot. */
++	off = head * GBE_RX_BUF_LEN;
++	if (skb_copy_bits(skb, 0, (u8 *)p->tx_scratch + off, skb->len)) {
++		dev->stats.tx_dropped++;
++		spin_unlock_irqrestore(&p->lock, flags);
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++	p->cnt_tx_pkts++;
++	if (len > skb->len)
++		memset((u8 *)p->tx_scratch + off + skb->len, 0, len - skb->len);
++
++	p->tx_ring[head].buf_addr = cpu_to_le32(p->tx_scratch_dma + off);
++	p->tx_ring[head].word2 = cpu_to_le32(GBE_DESC_W2_TX);
++	p->tx_ring[head].word3 = 0;
++	dma_wmb();
++	WRITE_ONCE(p->tx_ring[head].flags, cpu_to_le32((len & GBE_DESC_LEN_MASK) |
++			GBE_DESC_SOP | GBE_DESC_EOP |
++			(head == GBE_RING_SIZE - 1 ? GBE_DESC_WRAP : 0)));
++
++	netdev_dbg(dev, "tx[%u] len=%u off=%#x flags=%#x\n", head, len,
++		   off, le32_to_cpu(p->tx_ring[head].flags));
++
++	p->tx_head = (head + 1) % GBE_RING_SIZE;
++
++	/* if the ring is filling up clean it again so we dont wedge under load :C */
++	if ((p->tx_head + GBE_RING_SIZE - p->tx_tail) % GBE_RING_SIZE > GBE_RING_SIZE / 2)
++		gbe_tx_complete(p);
++
++	gbe_set(p, GBE_REG_TX_DMA_CTRL, GBE_DMA_KICK);
++
++	dev->stats.tx_packets++;
++	dev->stats.tx_bytes += len;
++
++	spin_unlock_irqrestore(&p->lock, flags);
++	dev_consume_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++static int gbe_set_mac_address(struct net_device *dev, void *addr)
++{
++	struct gbe_priv *p = netdev_priv(dev);
++	struct sockaddr *sa = addr;
++
++	if (!is_valid_ether_addr(sa->sa_data))
++		return -EADDRNOTAVAIL;
++
++	eth_hw_addr_set(dev, sa->sa_data);
++	gbe_write_mac(p, dev->dev_addr);
++	return 0;
++}
++
++static u32 gbe_mc_hash(const u8 *addr)
++{
++	u8 rev[ETH_ALEN];
++	u32 crc;
++	int i;
++
++	for (i = 0; i < ETH_ALEN; i++)
++		rev[i] = bitrev8(addr[i]);
++
++	crc = crc32_be(~0, rev, ETH_ALEN);
++	return (crc & 7) + (crc >> 27) * 8;
++}
++
++static void gbe_set_rx_mode(struct net_device *dev)
++{
++	struct gbe_priv *p = netdev_priv(dev);
++	struct netdev_hw_addr *ha;
++	u32 val;
++	int i;
++
++	if (dev->flags & IFF_PROMISC) {
++		gbe_set(p, GBE_REG_MODE, GBE_MODE_PROMISC);
++		return;
++	}
++
++	gbe_clr(p, GBE_REG_MODE, GBE_MODE_PROMISC);
++
++	if (dev->flags & IFF_ALLMULTI) {
++		for (i = 0; i < GBE_MC_HASH_BITS; i++)
++			gbe_wr(p, GBE_REG_MC_HASH, GBE_MC_HASH_SET | i);
++		return;
++	}
++
++	gbe_wr(p, GBE_REG_MC_HASH, GBE_MC_HASH_CLEAR);
++	if (readl_poll_timeout_atomic(p->base + GBE_REG_MC_HASH, val,
++				      val & GBE_MC_HASH_CLEARED, 1, 10000))
++		netdev_warn(dev, "mc hash clear timeout\n");
++
++	netdev_for_each_mc_addr(ha, dev) {
++		gbe_wr(p, GBE_REG_MC_HASH, GBE_MC_HASH_SET | gbe_mc_hash(ha->addr));
++		if (readl_poll_timeout_atomic(p->base + GBE_REG_MC_HASH, val,
++					      !(val & GBE_MC_HASH_BUSY), 1, 10000))
++			netdev_warn(dev, "mc hash set timeout\n");
++	}
++}
++
++static void gbe_get_drvinfo(struct net_device *dev, struct ethtool_drvinfo *info)
++{
++	strscpy(info->driver, KBUILD_MODNAME, sizeof(info->driver));
++}
++
++static int gbe_get_link_ksettings(struct net_device *dev,
++				  struct ethtool_link_ksettings *cmd)
++{
++	struct gbe_priv *p = netdev_priv(dev);
++	u32 link_reg;
++
++	ethtool_convert_legacy_u32_to_link_mode(cmd->link_modes.supported,
++						SUPPORTED_10baseT_Half |
++						SUPPORTED_10baseT_Full |
++						SUPPORTED_100baseT_Half |
++						SUPPORTED_100baseT_Full |
++						SUPPORTED_1000baseT_Full |
++						SUPPORTED_Autoneg | SUPPORTED_TP);
++	/* gbe_phy_init() advertises all of them. */
++	linkmode_copy(cmd->link_modes.advertising, cmd->link_modes.supported);
++
++	cmd->base.port = PORT_TP;
++	cmd->base.autoneg = AUTONEG_ENABLE;
++	cmd->base.speed = SPEED_UNKNOWN;
++	cmd->base.duplex = DUPLEX_UNKNOWN;
++	if (!netif_carrier_ok(dev))
++		return 0;
++
++	link_reg = gbe_rd(p, GBE_REG_LINK);
++	cmd->base.speed = gbe_link_speed(link_reg);
++	cmd->base.duplex = link_reg & GBE_LINK_FULL ? DUPLEX_FULL : DUPLEX_HALF;
++	return 0;
++}
++
++static const struct {
++	char name[ETH_GSTRING_LEN];
++	size_t offset;
++} gbe_stats[] = {
++#define GBE_STAT(n)	{ #n, offsetof(struct gbe_priv, cnt_##n) }
++	GBE_STAT(irq),
++	GBE_STAT(irq_link),
++	GBE_STAT(irq_tx),
++	GBE_STAT(irq_rx),
++	GBE_STAT(irq_err),
++	GBE_STAT(irq_lso),
++	GBE_STAT(tx_busy),
++	GBE_STAT(tx_drop_big),
++	GBE_STAT(tx_completed),
++	GBE_STAT(rx_bcast),
++	GBE_STAT(rx_mcast),
++	GBE_STAT(rx_bad_len),
++	GBE_STAT(rx_nomem),
++	GBE_STAT(link_up),
++	GBE_STAT(link_down),
++	GBE_STAT(lso_recover),
++	GBE_STAT(tx_timeout),
++	GBE_STAT(dma_stop_fail),
++	GBE_STAT(phy_fail),
++	GBE_STAT(stuck_dma_reset),
++	GBE_STAT(recovered),
++	GBE_STAT(recovery_fail),
++#undef GBE_STAT
++};
++
++static int gbe_get_sset_count(struct net_device *dev, int sset)
++{
++	return sset == ETH_SS_STATS ? ARRAY_SIZE(gbe_stats) : -EOPNOTSUPP;
++}
++
++static void gbe_get_strings(struct net_device *dev, u32 sset, u8 *data)
++{
++	int i;
++
++	if (sset != ETH_SS_STATS)
++		return;
++	for (i = 0; i < ARRAY_SIZE(gbe_stats); i++)
++		ethtool_puts(&data, gbe_stats[i].name);
++}
++
++static void gbe_get_ethtool_stats(struct net_device *dev,
++				  struct ethtool_stats *stats, u64 *data)
++{
++	void *p = netdev_priv(dev);
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(gbe_stats); i++)
++		data[i] = READ_ONCE(*(u32 *)(p + gbe_stats[i].offset));
++}
++
++static const struct ethtool_ops gbe_ethtool_ops = {
++	.get_drvinfo		= gbe_get_drvinfo,
++	.get_link		= ethtool_op_get_link,
++	.get_link_ksettings	= gbe_get_link_ksettings,
++	.get_sset_count		= gbe_get_sset_count,
++	.get_strings		= gbe_get_strings,
++	.get_ethtool_stats	= gbe_get_ethtool_stats,
++};
++
++/* bit0 of the link reg is carrier, just mirror it into netdev */
++static void gbe_link_change(struct gbe_priv *p)
++{
++	u32 link_reg = gbe_rd(p, GBE_REG_LINK);
++	int up = link_reg & GBE_LINK_UP;
++
++	/* No carrier until the recovery has restarted the MAC. */
++	if (up == p->link_up || test_bit(GBE_ST_DMA_FAILED, &p->state))
++		return;
++
++	p->link_up = up;
++	if (up) {
++		p->cnt_link_up++;
++		netif_carrier_on(p->netdev);
++		netdev_info(p->netdev, "link up (reg=%#x)\n", link_reg);
++	} else {
++		p->cnt_link_down++;
++		netif_carrier_off(p->netdev);
++		netdev_info(p->netdev, "link down (reg=%#x)\n", link_reg);
++	}
++}
++
++static void gbe_dump_stats(struct gbe_priv *p)
++{
++	netdev_dbg(p->netdev,
++		"stats: irq=%u (link=%u tx=%u rx=%u err=%u lso=%u) "
++		"tx=%u (busy=%u drop_big=%u done=%u) "
++		"rx=%u (bcast=%u mcast=%u badlen=%u nomem=%u) "
++		"link_up=%u link_down=%u lso_recover=%u link_reg=%#x\n",
++		p->cnt_irq, p->cnt_irq_link, p->cnt_irq_tx, p->cnt_irq_rx,
++		p->cnt_irq_err, p->cnt_irq_lso,
++		p->cnt_tx_pkts, p->cnt_tx_busy, p->cnt_tx_drop_big,
++		p->cnt_tx_completed,
++		p->cnt_rx_pkts, p->cnt_rx_bcast, p->cnt_rx_mcast,
++		p->cnt_rx_bad_len, p->cnt_rx_nomem,
++		p->cnt_link_up, p->cnt_link_down, p->cnt_lso_recover,
++		gbe_rd(p, GBE_REG_LINK));
++}
++
++static void gbe_read_mib(struct gbe_priv *p)
++{
++	p->netdev->stats.rx_missed_errors += gbe_rd(p, GBE_REG_MIB_RX_DROP);
++	p->netdev->stats.rx_crc_errors += gbe_rd(p, GBE_REG_MIB_RX_CRC);
++}
++
++static void gbe_link_poll_work(struct work_struct *work)
++{
++	struct gbe_priv *p = container_of(to_delayed_work(work),
++					  struct gbe_priv, link_poll);
++
++	if (!READ_ONCE(p->active))
++		return;
++
++	gbe_link_change(p);
++	gbe_read_mib(p);
++
++	if (netif_running(p->netdev) && p->cnt_irq == p->irq_watchdog)
++		napi_schedule(&p->napi);
++	p->irq_watchdog = p->cnt_irq;
++
++	if (++p->poll_tick >= 10) {
++		gbe_dump_stats(p);
++		p->poll_tick = 0;
++	}
++
++	if (READ_ONCE(p->active))
++		schedule_delayed_work(&p->link_poll, HZ);
++}
++
++/*
++ * Take the link down and queue a full reset, or give up after the last
++ * attempt. Attempts count from the start of a run of failures: a minute of
++ * working network ends it.
++ */
++static void gbe_schedule_recovery(struct gbe_priv *p)
++{
++	int delay;
++
++	netif_carrier_off(p->netdev);
++	if (time_after(jiffies, p->last_recovery + GBE_RECOVERY_QUIET))
++		p->recovery_tries = 0;
++	delay = recovery ? gbe_recovery_delay(p->recovery_tries) : -1;
++	if (delay < 0) {
++		netdev_err(p->netdev, "Ethernet stopped after %u recovery attempts; set the interface down and up to try again\n",
++			   p->recovery_tries);
++		return;
++	}
++	p->recovery_tries++;
++	p->last_recovery = jiffies + delay * HZ;
++	mod_delayed_work(system_wq, &p->recovery_work, delay * HZ);
++}
++
++/* Called with p->lock held; keep all TX producers stopped on failure. */
++static bool gbe_tx_stop_for_recovery(struct gbe_priv *p)
++{
++	u32 val;
++	int ret;
++
++	netif_stop_queue(p->netdev);
++	if (!READ_ONCE(p->active) ||
++	    test_bit(GBE_ST_DMA_FAILED, &p->state))
++		return false;
++
++	gbe_set(p, GBE_REG_TX_DMA_CTRL, GBE_DMA_STOP);
++	ret = readl_poll_timeout_atomic(p->base + GBE_REG_TX_DMA_CTRL, val,
++				       !(val & GBE_DMA_STOP), 1, 1000);
++	if (ret) {
++		set_bit(GBE_ST_DMA_FAILED, &p->state);
++		p->cnt_dma_stop_fail++;
++		netdev_warn(p->netdev, "TX DMA stop timed out\n");
++		gbe_schedule_recovery(p);
++		return false;
++	}
++
++	return true;
++}
++
++/*
++ * the chip latches an lso error and then just sulks, wont tx until the
++ * ring gets rebuilt. so tear it down and stand it back up, same toggle as init.
++ */
++static void gbe_lso_recover(struct gbe_priv *p)
++{
++	spin_lock(&p->lock);
++	if (!gbe_tx_stop_for_recovery(p)) {
++		spin_unlock(&p->lock);
++		return;
++	}
++
++	p->cnt_lso_recover++;
++	netdev_warn(p->netdev, "LSO error, rebuilding TX ring (cnt=%u)\n",
++		    p->cnt_lso_recover);
++
++	gbe_clr(p, GBE_REG_TXKICK, BIT(6));
++	gbe_set(p, GBE_REG_TXKICK, BIT(6));
++
++	gbe_init_tx_ring(p);
++	dma_wmb();
++
++	gbe_wr(p, GBE_REG_TX_RING_BASE, p->tx_ring_dma);
++	gbe_wr(p, GBE_REG_TX_RING_CUR, p->tx_ring_dma);
++	gbe_set(p, GBE_REG_TX_DMA_CTRL, BIT(0));
++
++	netif_wake_queue(p->netdev);
++	spin_unlock(&p->lock);
++}
++
++static void gbe_handle_status(struct gbe_priv *p, u32 status)
++{
++	p->cnt_irq++;
++	if (status & GBE_ISR_LINK)
++		p->cnt_irq_link++;
++	if (status & GBE_ISR_TX_DONE)
++		p->cnt_irq_tx++;
++	if (status & (GBE_ISR_RX_DONE | GBE_ISR_RX_EMPTY))
++		p->cnt_irq_rx++;
++	if (status & GBE_ISR_ERRORS)
++		p->cnt_irq_err++;
++	if (status & GBE_ISR_LSO_RECOVER)
++		p->cnt_irq_lso++;
++
++	if (status & GBE_ISR_LINK)
++		gbe_link_change(p);
++
++	if (status & GBE_ISR_ERRORS) {
++		u32 err = status & GBE_ISR_ERRORS;
++
++		net_err_ratelimited("%s: HW error %#x%s%s%s%s%s%s%s\n",
++			netdev_name(p->netdev), err,
++			err & GBE_ERR_LSO_FIFO  ? " lso-fifo-empty" : "",
++			err & GBE_ERR_LSO_PROTO ? " lso-proto" : "",
++			err & GBE_ERR_RX_AXI    ? " rx-axi" : "",
++			err & GBE_ERR_IP_CKSUM  ? " ip-cksum" : "",
++			err & GBE_ERR_TCP_CKSUM ? " tcp-cksum" : "",
++			err & GBE_ERR_UDP_CKSUM ? " udp-cksum" : "",
++			err & GBE_ERR_RX_PCODE  ? " rx-pcode" : "");
++		p->netdev->stats.rx_errors++;
++	}
++
++	if (status & GBE_ISR_LSO_RECOVER)
++		set_bit(GBE_ST_LSO_RECOVER, &p->state);
++
++	if (status & GBE_ISR_RX_EMPTY)
++		set_bit(GBE_ST_RX_RESTART, &p->state);
++}
++
++static int gbe_poll(struct napi_struct *napi, int budget)
++{
++	struct gbe_priv *p = container_of(napi, struct gbe_priv, napi);
++	unsigned int tx_tail;
++	bool busy;
++	int rx_done;
++	u32 isr;
++	unsigned long flags;
++
++	if (test_and_clear_bit(GBE_ST_LSO_RECOVER, &p->state))
++		gbe_lso_recover(p);
++
++	spin_lock(&p->lock);
++	tx_tail = p->tx_tail;
++	gbe_tx_complete(p);
++	busy = tx_tail != p->tx_tail;
++	if (READ_ONCE(p->active) &&
++	    !test_bit(GBE_ST_DMA_FAILED, &p->state) &&
++	    p->tx_tail != p->tx_head)
++		gbe_set(p, GBE_REG_TX_DMA_CTRL, GBE_DMA_KICK);
++	spin_unlock(&p->lock);
++
++	rx_done = 0;
++	if (budget && READ_ONCE(p->active)) {
++		rx_done = gbe_rx_poll(p, budget);
++		if (test_and_clear_bit(GBE_ST_RX_RESTART, &p->state))
++			gbe_set(p, GBE_REG_RX_DMA_CTRL, GBE_DMA_KICK);
++	}
++
++	if (rx_done >= budget)
++		return budget;
++
++	/*
++	 * Not under irq_lock: this passes up what GRO still holds, and the stack
++	 * may answer from there.
++	 */
++	if (!napi_complete_done(napi, rx_done))
++		return rx_done;
++
++	spin_lock_irqsave(&p->irq_lock, flags);
++	if (!READ_ONCE(p->active))
++		goto out;
++
++	if (busy || rx_done) {
++		if (!p->coal_on) {
++			gbe_wr(p, GBE_REG_COAL, GBE_COAL_EN | GBE_COAL_TICK);
++			p->coal_on = true;
++		}
++		gbe_wr(p, GBE_REG_IMR, GBE_IMR_TIMER);
++		goto out;
++	}
++
++	if (p->coal_on) {
++		gbe_wr(p, GBE_REG_COAL, 0);
++		p->coal_on = false;
++		gbe_wr(p, GBE_REG_ISR, GBE_ISR_TIMER);
++	}
++	gbe_wr(p, GBE_REG_IMR, GBE_IMR_NORMAL);
++
++	isr = gbe_rd(p, GBE_REG_ISR);
++	if (isr == U32_MAX)
++		goto out;
++	isr &= ~(GBE_IMR_NORMAL | GBE_ISR_TIMER);
++	if (isr) {
++		gbe_wr(p, GBE_REG_ISR, isr);
++		gbe_handle_status(p, isr);
++		if ((isr & GBE_ISR_WORK) && napi_schedule_prep(&p->napi)) {
++			gbe_wr(p, GBE_REG_IMR, GBE_IMR_ALL);
++			__napi_schedule(&p->napi);
++		}
++	}
++
++out:
++	spin_unlock_irqrestore(&p->irq_lock, flags);
++	return rx_done;
++}
++
++static irqreturn_t gbe_isr(int irq, void *data)
++{
++	struct gbe_priv *p = data;
++	unsigned long flags;
++	irqreturn_t ret = IRQ_NONE;
++	u32 status;
++
++	spin_lock_irqsave(&p->irq_lock, flags);
++	if (!READ_ONCE(p->active))
++		goto out;
++
++	status = gbe_rd(p, GBE_REG_ISR);
++	if (status == U32_MAX || !(status & ~GBE_IMR_NORMAL))
++		goto out;
++
++	gbe_wr(p, GBE_REG_ISR, status);
++	gbe_handle_status(p, status);
++
++	if (napi_schedule_prep(&p->napi)) {
++		gbe_wr(p, GBE_REG_IMR, GBE_IMR_ALL);
++		__napi_schedule(&p->napi);
++	}
++	ret = IRQ_HANDLED;
++out:
++	spin_unlock_irqrestore(&p->irq_lock, flags);
++	return ret;
++}
++
++/*
++ * Bring the MAC and PHY up from any state: the reset in gbe_init_hw() makes
++ * an earlier failure harmless, and a PHY access that fails is tried again
++ * after another reset.
++ */
++static int gbe_start(struct gbe_priv *p, bool restore_rx_mode)
++{
++	unsigned long flags;
++	int ret, i;
++
++	p->link_up = 0;
++	netif_carrier_off(p->netdev);
++	if (p->dma_uncertain) {
++		ret = gbe_reset_stuck_dma(p);
++		if (ret) {
++			netdev_err(p->netdev, "DMA still busy after a MAC reset: %d\n",
++				   ret);
++			return ret;
++		}
++	}
++	for (i = 0; i < GBE_START_TRIES; i++) {
++		if (i) {
++			msleep(20);
++			gbe_phy_select_page0(p);
++		}
++		ret = gbe_init_hw(p);
++		gbe_wr(p, GBE_REG_IMR, GBE_IMR_ALL);
++		if (!ret)
++			break;
++		p->cnt_phy_fail++;
++		netdev_warn(p->netdev, "PHY initialization failed: %d (try %d of %d)\n",
++			    ret, i + 1, GBE_START_TRIES);
++	}
++	if (ret) {
++		pci_clear_master(p->pdev);
++		return ret;
++	}
++	clear_bit(GBE_ST_DMA_FAILED, &p->state);
++	pci_set_master(p->pdev);
++	gbe_rx_fill(p);
++	gbe_init_rings_hw(p);
++	if (restore_rx_mode) {
++		netif_addr_lock_bh(p->netdev);
++		gbe_set_rx_mode(p->netdev);
++		netif_addr_unlock_bh(p->netdev);
++	}
++	napi_enable(&p->napi);
++
++	spin_lock_irqsave(&p->irq_lock, flags);
++	WRITE_ONCE(p->active, true);
++	gbe_wr(p, GBE_REG_IMR, GBE_IMR_NORMAL);
++	spin_unlock_irqrestore(&p->irq_lock, flags);
++	return 0;
++}
++
++/* Stop software producers before requesting hardware DMA quiescence. */
++static void gbe_quiesce(struct gbe_priv *p)
++{
++	unsigned long flags;
++
++	if (!READ_ONCE(p->active))
++		return;
++
++	spin_lock_bh(&p->lock);
++	WRITE_ONCE(p->active, false);
++	spin_unlock_bh(&p->lock);
++	netif_tx_disable(p->netdev);
++	cancel_delayed_work_sync(&p->link_poll);
++
++	spin_lock_irqsave(&p->irq_lock, flags);
++	gbe_wr(p, GBE_REG_IMR, GBE_IMR_ALL);
++	gbe_rd(p, GBE_REG_IMR);
++	spin_unlock_irqrestore(&p->irq_lock, flags);
++	synchronize_irq(p->irq);
++	napi_disable(&p->napi);
++
++	/* napi_disable waits for ownership, not the post-completion tail. */
++	spin_lock_irqsave(&p->irq_lock, flags);
++	gbe_wr(p, GBE_REG_IMR, GBE_IMR_ALL);
++	gbe_wr(p, GBE_REG_COAL, 0);
++	p->coal_on = false;
++	spin_unlock_irqrestore(&p->irq_lock, flags);
++	clear_bit(GBE_ST_LSO_RECOVER, &p->state);
++	clear_bit(GBE_ST_RX_RESTART, &p->state);
++	netif_carrier_off(p->netdev);
++
++	gbe_stop_dma(p);
++}
++
++/* Restart the interface after gbe_quiesce(), or queue another attempt. */
++static int gbe_restart(struct gbe_priv *p)
++{
++	int ret;
++
++	ret = gbe_start(p, true);
++	if (ret) {
++		gbe_schedule_recovery(p);
++		return ret;
++	}
++	netif_wake_queue(p->netdev);
++	gbe_link_change(p);
++	schedule_delayed_work(&p->link_poll, HZ);
++	return 0;
++}
++
++/*
++ * Stop, reset and restart the whole MAC. Down or asleep there is nothing to
++ * do: open and resume start it from a reset anyway.
++ */
++static void gbe_recovery_work(struct work_struct *work)
++{
++	struct gbe_priv *p = container_of(to_delayed_work(work),
++					  struct gbe_priv, recovery_work);
++
++	rtnl_lock();
++	if (!netif_running(p->netdev) || !netif_device_present(p->netdev))
++		goto out;
++	/* Already restarted by a down and up or a sleep in the meantime. */
++	if (READ_ONCE(p->active) && !test_bit(GBE_ST_DMA_FAILED, &p->state))
++		goto out;
++
++	gbe_quiesce(p);
++	if (gbe_restart(p)) {
++		p->cnt_recovery_fail++;
++	} else {
++		p->cnt_recovered++;
++		netdev_info(p->netdev, "restarted after a MAC reset (attempt %u)\n",
++			    p->recovery_tries);
++	}
++out:
++	rtnl_unlock();
++}
++
++static int gbe_open(struct net_device *dev)
++{
++	struct gbe_priv *p = netdev_priv(dev);
++	int ret;
++
++	p->recovery_tries = 0;
++	ret = request_irq(p->irq, gbe_isr, IRQF_SHARED, dev->name, p);
++	if (ret)
++		return ret;
++
++	ret = gbe_start(p, false);
++	if (ret && !recovery) {
++		free_irq(p->irq, p);
++		return ret;
++	}
++	netif_start_queue(dev);
++	if (ret) {
++		/*
++		 * Up without a carrier until the recovery succeeds: network
++		 * managers set the interface up once, also after sleep, and
++		 * do not try again after an error.
++		 */
++		gbe_schedule_recovery(p);
++		return 0;
++	}
++
++	gbe_link_change(p);
++	schedule_delayed_work(&p->link_poll, HZ);
++
++	return 0;
++}
++
++static int gbe_stop(struct net_device *dev)
++{
++	struct gbe_priv *p = netdev_priv(dev);
++
++	/* A failed stop is logged; the next start resets the MAC first. */
++	gbe_quiesce(p);
++
++	free_irq(p->irq, p);
++	return 0;
++}
++
++/* stack gave up on us, stop tx dma and stand the ring back up */
++static void gbe_tx_timeout(struct net_device *dev, unsigned int txqueue)
++{
++	struct gbe_priv *p = netdev_priv(dev);
++	bool stuck;
++
++	spin_lock_bh(&p->lock);
++	/* Nothing sent since the last time: a new ring alone did not help. */
++	stuck = p->cnt_tx_timeout++ &&
++		p->timeout_tx_completed == p->cnt_tx_completed;
++	p->timeout_tx_completed = p->cnt_tx_completed;
++	if (!gbe_tx_stop_for_recovery(p)) {
++		spin_unlock_bh(&p->lock);
++		return;
++	}
++	if (stuck && recovery) {
++		set_bit(GBE_ST_DMA_FAILED, &p->state);
++		gbe_schedule_recovery(p);
++		spin_unlock_bh(&p->lock);
++		return;
++	}
++
++	gbe_init_tx_ring(p);
++	dma_wmb();
++
++	gbe_wr(p, GBE_REG_TX_RING_BASE, p->tx_ring_dma);
++	gbe_wr(p, GBE_REG_TX_RING_CUR, p->tx_ring_dma);
++
++	gbe_clr(p, GBE_REG_TXKICK, BIT(6));
++	gbe_set(p, GBE_REG_TXKICK, BIT(6));
++
++	gbe_set(p, GBE_REG_TX_DMA_CTRL, BIT(0) | GBE_DMA_KICK);
++
++	netif_wake_queue(dev);
++	spin_unlock_bh(&p->lock);
++}
++
++static const struct net_device_ops gbe_netdev_ops = {
++	.ndo_open		= gbe_open,
++	.ndo_stop		= gbe_stop,
++	.ndo_start_xmit		= gbe_xmit,
++	.ndo_tx_timeout		= gbe_tx_timeout,
++	.ndo_set_mac_address	= gbe_set_mac_address,
++	.ndo_set_rx_mode	= gbe_set_rx_mode,
++	.ndo_validate_addr	= eth_validate_addr,
++};
++
++static int gbe_probe(struct pci_dev *pdev, const struct pci_device_id *id)
++{
++	struct net_device *netdev;
++	struct gbe_priv *p;
++	u8 mac[ETH_ALEN];
++	u32 chip_id;
++	int ret;
++
++	ret = spcie_link_consumer(&pdev->dev, &chip_id);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "SPCIE supplier dependency unavailable\n");
++
++	ret = pcim_enable_device(pdev);
++	if (ret)
++		return ret;
++
++	/* GBE registers are in BAR0 */
++	ret = pcim_iomap_regions(pdev, BIT(0), KBUILD_MODNAME);
++	if (ret)
++		return ret;
++
++	pci_set_master(pdev);
++
++	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	netdev = alloc_etherdev(sizeof(*p));
++	if (!netdev)
++		return -ENOMEM;
++
++	SET_NETDEV_DEV(netdev, &pdev->dev);
++
++	p		= netdev_priv(netdev);
++	p->netdev	= netdev;
++	p->pdev		= pdev;
++	p->base		= pcim_iomap_table(pdev)[0];
++	spin_lock_init(&p->lock);
++	spin_lock_init(&p->irq_lock);
++
++	ret = gbe_alloc_rings(p);
++	if (ret)
++		goto err_free;
++
++	ret = gbe_glue_map(p);
++	if (ret) {
++		dev_err(&pdev->dev, "probe: glue BAR4 map failed: %d\n", ret);
++		goto err_rings;
++	}
++
++	if (gbe_read_glue_mac(p, mac) == 0 && is_valid_ether_addr(mac)) {
++		eth_hw_addr_set(netdev, mac);
++	} else {
++		eth_hw_addr_random(netdev);
++		dev_warn(&pdev->dev, "no MAC from Salina Glue, using random %pM\n",
++			 netdev->dev_addr);
++	}
++
++	netdev->netdev_ops	= &gbe_netdev_ops;
++	netdev->ethtool_ops	= &gbe_ethtool_ops;
++	netdev->watchdog_timeo	= 5 * HZ;
++	/* The chip always strips received 802.1Q tags; it cannot be turned off. */
++	netdev->features	|= NETIF_F_HW_VLAN_CTAG_RX;
++
++	/* Keep RX polling preemptible by latency-sensitive threads. */
++	netdev->threaded = true;
++	netif_napi_add(netdev, &p->napi, gbe_poll);
++	INIT_DELAYED_WORK(&p->link_poll, gbe_link_poll_work);
++	INIT_DELAYED_WORK(&p->recovery_work, gbe_recovery_work);
++	p->last_recovery = jiffies;
++
++	/* device has no intx pin so msi is the only optoin here */
++	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX);
++	if (ret < 0) {
++		dev_err(&pdev->dev, "probe: no IRQ vectors: %d\n", ret);
++		goto err_napi;
++	}
++	p->irq = pci_irq_vector(pdev, 0);
++
++	netif_carrier_off(netdev);
++	pci_set_drvdata(pdev, netdev);
++
++	ret = register_netdev(netdev);
++	if (ret) {
++		pci_set_drvdata(pdev, NULL);
++		goto err_napi;
++	}
++
++	dev_info(&pdev->dev, "Salina GBE (chip %#x)\n", chip_id);
++	return 0;
++err_napi:
++	netif_napi_del(&p->napi);
++	gbe_glue_unmap(p);
++err_rings:
++	gbe_free_rings(p);
++err_free:
++	free_netdev(netdev);
++	return ret;
++}
++
++static void gbe_remove(struct pci_dev *pdev)
++{
++	struct net_device *netdev = pci_get_drvdata(pdev);
++	struct gbe_priv *p = netdev_priv(netdev);
++
++	unregister_netdev(netdev);
++	cancel_delayed_work_sync(&p->recovery_work);
++	netif_napi_del(&p->napi);
++	pci_set_drvdata(pdev, NULL);
++	gbe_glue_unmap(p);
++	if (p->dma_uncertain)
++		dev_err(&pdev->dev, "Retaining DMA allocations after failed stop\n");
++	else
++		gbe_free_rings(p);
++	free_netdev(netdev);
++}
++
++static int gbe_suspend(struct device *dev)
++{
++	struct net_device *netdev = dev_get_drvdata(dev);
++	struct gbe_priv *p = netdev_priv(netdev);
++
++	rtnl_lock();
++	if (netif_running(netdev)) {
++		netif_device_detach(netdev);
++		/* Never holds up sleep: a MAC that would not stop is off the bus. */
++		gbe_quiesce(p);
++	}
++	rtnl_unlock();
++	return 0;
++}
++
++static int gbe_resume(struct device *dev)
++{
++	struct net_device *netdev = dev_get_drvdata(dev);
++	struct gbe_priv *p = netdev_priv(netdev);
++
++	rtnl_lock();
++	if (netif_running(netdev)) {
++		p->recovery_tries = 0;
++		/* A failed start is retried by the recovery work. */
++		gbe_restart(p);
++		netif_device_attach(netdev);
++	}
++	rtnl_unlock();
++	return 0;
++}
++
++static void gbe_shutdown(struct pci_dev *pdev)
++{
++	struct net_device *netdev = pci_get_drvdata(pdev);
++	struct gbe_priv *p = netdev_priv(netdev);
++
++	rtnl_lock();
++	if (netif_running(netdev)) {
++		netif_device_detach(netdev);
++		gbe_quiesce(p);
++	}
++	rtnl_unlock();
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(gbe_pm_ops, gbe_suspend, gbe_resume);
++
++static const struct pci_device_id gbe_pci_tbl[] = {
++	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_GBE) },
++	{ }
++};
++MODULE_DEVICE_TABLE(pci, gbe_pci_tbl);
++
++static struct pci_driver gbe_driver = {
++	.name		= KBUILD_MODNAME,
++	.id_table	= gbe_pci_tbl,
++	.probe		= gbe_probe,
++	.remove		= gbe_remove,
++	.shutdown	= gbe_shutdown,
++	.driver.pm	= pm_sleep_ptr(&gbe_pm_ops),
++};
++
++module_pci_driver(gbe_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("Armandas Kvietkus");
++MODULE_DESCRIPTION("PlayStation 5 Gigabit Ethernet driver");
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "mts_test.c"
++#endif
+diff --git a/drivers/net/ethernet/sony/mts_phy.c b/drivers/net/ethernet/sony/mts_phy.c
+new file mode 100644
+index 000000000000..910efb355feb
+--- /dev/null
++++ b/drivers/net/ethernet/sony/mts_phy.c
+@@ -0,0 +1,725 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PlayStation 5 Gigabit Ethernet driver
++ *
++ * Based on the MediaTek Star Ethernet MAC (mtk_star_emac).
++ */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/kernel.h>
++#include <linux/minmax.h>
++#include <linux/delay.h>
++#include <linux/mii.h>
++#include <linux/netdevice.h>
++#include <linux/ps5.h>
++#include <linux/ps5/salina.h>
++#include "mts.h"
++
++/* bit 15 is write-arm on write and done-flag on read */
++#define SMI_ARM		BIT(15)
++#define SMI_DONE	BIT(15)
++#define SMI_BUSY	BIT(15)
++#define SMI_TIMEOUT	10000
++
++/* A completed 16-bit PHY value may be 0xffff; an all-ones MMIO
++ * sample is not a valid SMI completion. Return the sampled data with DONE.
++ */
++static int gbe_smi_wait(struct gbe_priv *p, u32 *result)
++{
++	int i;
++
++	for (i = 0; i < SMI_TIMEOUT; i++) {
++		u32 val = gbe_rd(p, GBE_REG_SMI);
++
++		if (val == U32_MAX)
++			return -ENODEV;
++		if (val & SMI_DONE) {
++			*result = val;
++			return 0;
++		}
++		udelay(1);
++	}
++	return -ETIMEDOUT;
++}
++
++/* Read helpers return a non-negative 16-bit value or a negative errno. */
++static int gbe_cl22_read(struct gbe_priv *p, u8 reg)
++{
++	int ret;
++	u32 val;
++
++	gbe_wr(p, GBE_REG_SMI, SMI_BUSY);
++	gbe_wr(p, GBE_REG_SMI, ((reg & 0x1f) << 8) | 0x4000);
++	ret = gbe_smi_wait(p, &val);
++	return ret ? ret : (int)(val >> 16);
++}
++
++static int gbe_smi_write(struct gbe_priv *p, u8 reg, u16 val)
++{
++	u32 result;
++
++	gbe_wr(p, GBE_REG_SMI, SMI_BUSY);
++	gbe_wr(p, GBE_REG_SMI, ((u32)val << 16) | ((reg & 0x1f) << 8) | 0x2000);
++	return gbe_smi_wait(p, &result);
++}
++
++static int gbe_cl45_addr(struct gbe_priv *p, u32 sel)
++{
++	u32 result;
++
++	gbe_wr(p, GBE_REG_SMI, SMI_BUSY);
++	gbe_wr(p, GBE_REG_SMI, (sel & 0xffff0000) | ((sel & 0x1f) << 8) | 0x20);
++	return gbe_smi_wait(p, &result);
++}
++
++static int gbe_cl45_write(struct gbe_priv *p, u32 sel, u16 val)
++{
++	u32 result;
++	int ret;
++
++	ret = gbe_cl45_addr(p, sel);
++	if (ret)
++		return ret;
++	gbe_wr(p, GBE_REG_SMI, SMI_BUSY);
++	gbe_wr(p, GBE_REG_SMI, ((u32)val << 16) | ((sel & 0x1f) << 8) | 0x60);
++	return gbe_smi_wait(p, &result);
++}
++
++static int gbe_cl45_read(struct gbe_priv *p, u32 sel)
++{
++	u32 val;
++	int ret;
++
++	ret = gbe_cl45_addr(p, sel);
++	if (ret)
++		return ret;
++	gbe_wr(p, GBE_REG_SMI, SMI_BUSY);
++	gbe_wr(p, GBE_REG_SMI, ((sel & 0x1f) << 8) | 0xe0);
++	ret = gbe_smi_wait(p, &val);
++	return ret ? ret : (int)(val >> 16);
++}
++
++static int gbe_pcs_read(struct gbe_priv *p, u32 off, u32 *val)
++{
++	*val = readl(p->glue_base + GBE_PCS_BASE + off);
++	return *val == U32_MAX ? -ENODEV : 0;
++}
++
++/* maps a measured serdes field to its analog setting */
++static const u8 gbe_cal_lut[64] = {
++	0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
++	0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
++	0x7b, 0x7a, 0x75, 0x73, 0x70, 0x67, 0x64, 0x62,
++	0x57, 0x55, 0x53, 0x51, 0x48, 0x46, 0x44, 0x42,
++	0x40, 0x37, 0x35, 0x34, 0x32, 0x31, 0x30, 0x26,
++	0x24, 0x23, 0x22, 0x21, 0x20, 0x16, 0x15, 0x14,
++	0x13, 0x12, 0x11, 0x10, 0x07, 0x06, 0x05, 0x04,
++	0x03, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++
++static u8 gbe_cal_lut_idx(u32 field)
++{
++	field &= 0x7f;
++	if (field < 2)
++		field = 1;
++	if (field >= 0x40)
++		field = 0x40;
++	return gbe_cal_lut[field - 1];
++}
++
++/* shove a cal value into the high or low byte of a lane reg */
++static int gbe_cal_lane(struct gbe_priv *p, u32 sel, u8 cal, bool high)
++{
++	int cur = gbe_cl45_read(p, sel);
++
++	if (cur < 0)
++		return cur;
++	if (high)
++		return gbe_cl45_write(p, sel, (cur & 0x00ff) | (cal << 8) | 0x8000);
++	return gbe_cl45_write(p, sel, (cur & 0xff00) | cal | 0x80);
++}
++
++static u16 gbe_eq_preset(u32 field)
++{
++	return (min_t(u32, field & 0x3f, 0x3c) + 3) & 0xff;
++}
++
++/* feed the measured serdes status back into the analog tunning regs :) */
++static int gbe_phy_calibrate(struct gbe_priv *p)
++{
++	u32 v;
++	int ret, cur;
++
++	ret = gbe_pcs_read(p, 0x68, &v);
++	if (ret)
++		return ret;
++	ret = gbe_cl45_write(p, 0x000e001e, (v & 0x3f) << 8);
++	if (ret)
++		return ret;
++	ret = gbe_pcs_read(p, 0x68, &v);
++	if (ret)
++		return ret;
++	ret = gbe_cl45_write(p, 0x0115001f, (v >> 6) & 7);
++	if (ret)
++		return ret;
++
++	ret = gbe_pcs_read(p, 0x60, &v);
++	if (ret)
++		return ret;
++	ret = gbe_cal_lane(p, 0x0174001e, gbe_cal_lut_idx(v), true);
++	if (ret)
++		return ret;
++	ret = gbe_pcs_read(p, 0x60, &v);
++	if (ret)
++		return ret;
++	ret = gbe_cal_lane(p, 0x0174001e, gbe_cal_lut_idx(v >> 0x13), false);
++	if (ret)
++		return ret;
++	ret = gbe_pcs_read(p, 0x64, &v);
++	if (ret)
++		return ret;
++	ret = gbe_cal_lane(p, 0x0175001e, gbe_cal_lut_idx(v >> 6), true);
++	if (ret)
++		return ret;
++	ret = gbe_pcs_read(p, 0x64, &v);
++	if (ret)
++		return ret;
++	ret = gbe_cal_lane(p, 0x0175001e, gbe_cal_lut_idx(v >> 0x19), false);
++	if (ret)
++		return ret;
++
++	ret = gbe_pcs_read(p, 0x5c, &v);
++	if (ret)
++		return ret;
++	cur = gbe_cl45_read(p, 0x0172001e);
++	if (cur < 0)
++		return cur;
++	ret = gbe_cl45_write(p, 0x0172001e,
++		       (cur & 0xc0ff) | ((v >> 0xc) & 0x3f00));
++	if (ret)
++		return ret;
++	ret = gbe_pcs_read(p, 0x60, &v);
++	if (ret)
++		return ret;
++	cur = gbe_cl45_read(p, 0x0172001e);
++	if (cur < 0)
++		return cur;
++	ret = gbe_cl45_write(p, 0x0172001e,
++		       (cur & 0xffc0) | ((v >> 7) & 0x3f));
++	if (ret)
++		return ret;
++	ret = gbe_pcs_read(p, 0x60, &v);
++	if (ret)
++		return ret;
++	cur = gbe_cl45_read(p, 0x0173001e);
++	if (cur < 0)
++		return cur;
++	ret = gbe_cl45_write(p, 0x0173001e,
++		       (cur & 0xc0ff) | ((v >> 0x12) & 0x3f00));
++	if (ret)
++		return ret;
++	ret = gbe_pcs_read(p, 0x64, &v);
++	if (ret)
++		return ret;
++	cur = gbe_cl45_read(p, 0x0173001e);
++	if (cur < 0)
++		return cur;
++	ret = gbe_cl45_write(p, 0x0173001e,
++		       (cur & 0xffc0) | ((v >> 0xd) & 0x3f));
++	if (ret)
++		return ret;
++
++	ret = gbe_pcs_read(p, 0x5c, &v);
++	if (ret)
++		return ret;
++	v = v >> 0x1a;
++	ret = gbe_cl45_write(p, 0x0012001e, (v << 0xa) | v);
++	if (ret)
++		return ret;
++	ret = gbe_cl45_write(p, 0x0016001e, (gbe_eq_preset(v) << 0xa) | v);
++	if (ret)
++		return ret;
++	ret = gbe_pcs_read(p, 0x60, &v);
++	if (ret)
++		return ret;
++	v = v >> 0xd;
++	ret = gbe_cl45_write(p, 0x0017001e, ((v & 0x3f) << 8) | (v & 0x3f));
++	if (ret)
++		return ret;
++	ret = gbe_cl45_write(p, 0x0018001e, (gbe_eq_preset(v) << 8) | (v & 0x3f));
++	if (ret)
++		return ret;
++	ret = gbe_pcs_read(p, 0x64, &v);
++	if (ret)
++		return ret;
++	ret = gbe_cl45_write(p, 0x0019001e, ((v & 0x3f) << 8) | (v & 0x3f));
++	if (ret)
++		return ret;
++	ret = gbe_cl45_write(p, 0x0020001e, (gbe_eq_preset(v) << 8) | (v & 0x3f));
++	if (ret)
++		return ret;
++	ret = gbe_pcs_read(p, 0x64, &v);
++	if (ret)
++		return ret;
++	v = v >> 0x13;
++	ret = gbe_cl45_write(p, 0x0021001e, ((v & 0x3f) << 8) | (v & 0x3f));
++	if (ret)
++		return ret;
++	ret = gbe_cl45_write(p, 0x0022001e, (gbe_eq_preset(v) << 8) | (v & 0x3f));
++	if (ret)
++		return ret;
++
++	ret = gbe_cl45_write(p, 0x0096001e, 0x8000);
++	if (ret)
++		return ret;
++	ret = gbe_cl45_write(p, 0x0037001e, 0x0033);
++	if (ret)
++		return ret;
++	cur = gbe_cl45_read(p, 0x0039001e);
++	if (cur < 0)
++		return cur;
++	ret = gbe_cl45_write(p, 0x0039001e, cur & 0xb7ff);
++	if (ret)
++		return ret;
++	cur = gbe_cl45_read(p, 0x0107001f);
++	if (cur < 0)
++		return cur;
++	ret = gbe_cl45_write(p, 0x0107001f, cur & 0xefff);
++	if (ret)
++		return ret;
++	cur = gbe_cl45_read(p, 0x0171001e);
++	if (cur < 0)
++		return cur;
++	ret = gbe_cl45_write(p, 0x0171001e, cur | 0x0180);
++	if (ret)
++		return ret;
++	cur = gbe_cl45_read(p, 0x0039001e);
++	if (cur < 0)
++		return cur;
++	ret = gbe_cl45_write(p, 0x0039001e, cur | 0x2000);
++	if (ret)
++		return ret;
++	cur = gbe_cl45_read(p, 0x0039001e);
++	if (cur < 0)
++		return cur;
++	ret = gbe_cl45_write(p, 0x0039001e, cur & 0xdfff);
++	if (ret)
++		return ret;
++	udelay(50);
++	cur = gbe_cl45_read(p, 0x0171001e);
++	if (cur < 0)
++		return cur;
++	ret = gbe_cl45_write(p, 0x0171001e, cur & 0xfe7f);
++	if (ret)
++		return ret;
++	return 0;
++}
++
++/* On a failed transaction the PHY page may be unknown. Abort the entire
++ * initialization rather than issuing another write into an uncertain page.
++ */
++static int gbe_smi_paged(struct gbe_priv *p, u16 a, u16 b, u16 c)
++{
++	int page, ret;
++
++	page = gbe_cl22_read(p, 0x1f);
++	if (page < 0)
++		return page;
++	ret = gbe_smi_write(p, 0x1f, 0x52b5);
++	if (ret)
++		return ret;
++	ret = gbe_smi_write(p, 0x11, a);
++	if (ret)
++		return ret;
++	ret = gbe_smi_write(p, 0x12, b);
++	if (ret)
++		return ret;
++	ret = gbe_smi_write(p, 0x10, c);
++	if (ret)
++		return ret;
++	return gbe_smi_write(p, 0x1f, page);
++}
++
++/*
++ * Analog PHY tuning sequence - pile of magic values that make link work.
++ * 4-way branch on (chip_id, revision_id), not sure which ps5 rev is which:
++ *   0x110000 / 0x0100  path A  PS5
++ *   0x110000 / 0x0200  path C  PS5
++ *   0x110000 / other   path B  PS5 (other rev)
++ *   != 0x110000        path D  other chip
++ */
++static int gbe_phy_static_init(struct gbe_priv *p)
++{
++	u32 chip, rev;
++	int ret, cur;
++
++	ret = gbe_cl45_write(p, 0x003e001e, 0xf8f8);
++	if (ret)
++		return ret;
++	ret = gbe_cl45_write(p, 0x0189001e, 0x0110);
++	if (ret)
++		return ret;
++	ret = gbe_smi_paged(p, 0xb90a, 0x006f, 0x8f82);
++	if (ret)
++		return ret;
++	ret = gbe_smi_paged(p, 0xbaef, 0x002e, 0x968c);
++	if (ret)
++		return ret;
++
++	/* page-3 LED config */
++	ret = gbe_smi_write(p, 0x1f, 0x0003);
++	if (ret)
++		return ret;
++	ret = gbe_smi_write(p, 0x1c, 0x0c92);
++	if (ret)
++		return ret;
++	ret = gbe_smi_write(p, 0x1f, 0x0000);
++	if (ret)
++		return ret;
++
++	gbe_wr(p, GBE_REG_RX_PCODE + 4, 25000000);
++
++	ret = gbe_cl45_write(p, 0x0122001e, 0xffff);
++	if (ret)
++		return ret;
++	ret = gbe_cl45_write(p, 0x0234001e, 0x0180);
++	if (ret)
++		return ret;
++	ret = gbe_smi_paged(p, 0x2e00, 0x000e, 0x8fb0);
++	if (ret)
++		return ret;
++
++	ret = gbe_cl45_write(p, 0x0238001e, 0x0120);
++	if (ret)
++		return ret;
++	if (spcie_get_chip_id() == PS5_SALINA_CHIP_SALINA) {
++		ret = gbe_cl45_write(p, 0x0120001e, 0x9014);
++		if (ret)
++			return ret;
++	}
++	ret = gbe_cl45_write(p, 0x0239001e, 0x0117);
++	if (ret)
++		return ret;
++	ret = gbe_smi_paged(p, 0x0001, 0x0004, 0x96a2);
++	if (ret)
++		return ret;
++
++	gbe_clr(p, GBE_REG_RX_PCODE, BIT(0));
++
++	ret = gbe_cl45_write(p, 0x003c0007, 0x0000);
++	if (ret)
++		return ret;
++	cur = gbe_cl45_read(p, 0x0033001e);
++	if (cur < 0)
++		return cur;
++	ret = gbe_cl45_write(p, 0x0033001e, cur & 0xefff);
++	if (ret)
++		return ret;
++	ret = gbe_cl45_write(p, 0x0268001f, 0x07f4);
++	if (ret)
++		return ret;
++
++	ret = gbe_smi_paged(p, 0x0004, 0x0000, 0x9686);
++	if (ret)
++		return ret;
++	ret = gbe_smi_paged(p, 0x0671, 0x0006, 0x8fae);
++	if (ret)
++		return ret;
++	ret = gbe_smi_paged(p, 0x55a0, 0x0000, 0x83aa);
++	if (ret)
++		return ret;
++
++	ret = gbe_cl45_write(p, 0x0123001e, 0xffff);
++	if (ret)
++		return ret;
++
++	ret = gbe_smi_paged(p, 0x8670, 0x0001, 0x96a6);
++	if (ret)
++		return ret;
++	ret = gbe_smi_paged(p, 0x0072, 0x0000, 0x96b6);
++	if (ret)
++		return ret;
++	ret = gbe_smi_paged(p, 0x3210, 0x0000, 0x96b8);
++	if (ret)
++		return ret;
++	ret = gbe_smi_paged(p, 0x024a, 0x0000, 0x96a8);
++	if (ret)
++		return ret;
++
++	chip = spcie_get_chip_id();
++	rev = spcie_get_revision_id();
++	netdev_info(p->netdev, "PHY tune: chip=%#x rev=%#x\n", chip, rev);
++
++	if (chip == PS5_SALINA_CHIP_SALINA) {
++		if (rev == SALINA_STEP_A0) {
++			netdev_info(p->netdev, "PHY tune: path A (0x110100)\n");
++			ret = gbe_smi_paged(p, 0x704d, 0x0000, 0x9698);
++			if (ret)
++				return ret;
++			ret = gbe_smi_paged(p, 0x314f, 0x0002, 0x969a);
++			if (ret)
++				return ret;
++			ret = gbe_smi_paged(p, 0x4444, 0x0044, 0x8ecc);
++			if (ret)
++				return ret;
++		} else if (rev == SALINA_STEP_B0) {
++			netdev_info(p->netdev, "PHY tune: path C (0x110200)\n");
++			ret = gbe_smi_paged(p, 0x5010, 0x0000, 0x96a0);
++			if (ret)
++				return ret;
++			ret = gbe_smi_paged(p, 0x3028, 0x0000, 0x969e);
++			if (ret)
++				return ret;
++			ret = gbe_smi_paged(p, 0x504d, 0x0000, 0x9698);
++			if (ret)
++				return ret;
++			ret = gbe_smi_paged(p, 0x194f, 0x0002, 0x969a);
++			if (ret)
++				return ret;
++		} else {
++			/* path B: PS5 - this rev skips the final reg 0x10 write */
++			netdev_info(p->netdev, "PHY tune: path B (subsys %#x)\n", rev);
++			ret = gbe_smi_paged(p, 0x5010, 0x0000, 0x96a0);
++			if (ret)
++				return ret;
++			ret = gbe_smi_paged(p, 0x3028, 0x0000, 0x969e);
++			if (ret)
++				return ret;
++			ret = gbe_smi_paged(p, 0x504d, 0x0000, 0x9698);
++			if (ret)
++				return ret;
++			ret = gbe_smi_paged(p, 0x194f, 0x0002, 0x969a);
++			if (ret)
++				return ret;
++			ret = gbe_cl45_write(p, 0x014a001e, 0xee20);
++			if (ret)
++				return ret;
++			ret = gbe_cl45_write(p, 0x019b001e, 0x0111);
++			if (ret)
++				return ret;
++			goto skip_path_d_continuation;
++		}
++	} else {
++		netdev_info(p->netdev, "PHY tune: path D (chip %#x)\n", chip);
++		ret = gbe_smi_paged(p, 0x5010, 0x0000, 0x96a0);
++		if (ret)
++			return ret;
++		ret = gbe_smi_paged(p, 0x3028, 0x0000, 0x969e);
++		if (ret)
++			return ret;
++		ret = gbe_smi_paged(p, 0x504d, 0x0000, 0x9698);
++		if (ret)
++			return ret;
++		ret = gbe_smi_paged(p, 0x194f, 0x0002, 0x969a);
++		if (ret)
++			return ret;
++
++		ret = gbe_cl45_write(p, 0x014a001e, 0xee20);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x019b001e, 0x0111);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x0144001e, 0x0200);
++		if (ret)
++			return ret;
++
++		ret = gbe_smi_write(p, 0x1f, 0x0003);
++		if (ret)
++			return ret;
++		ret = gbe_smi_write(p, 0x1d, 0x03fb);
++		if (ret)
++			return ret;
++		ret = gbe_smi_write(p, 0x1f, 0x0000);
++		if (ret)
++			return ret;
++
++		ret = gbe_cl45_write(p, 0x0323001e, 0x0011);
++		if (ret)
++			return ret;
++		ret = gbe_smi_paged(p, 0x0036, 0x0000, 0x8f80);
++		if (ret)
++			return ret;
++
++		ret = gbe_cl45_write(p, 0x0120001e, 0x8014);
++		if (ret)
++			return ret;
++
++		ret = gbe_smi_paged(p, 0xff3f, 0x0000, 0x83ae);
++		if (ret)
++			return ret;
++
++		ret = gbe_cl45_write(p, 0x0000001e, 0x0186);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x0001001e, 0x01c5);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x0002001e, 0x01c8);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x0003001e, 0x010e);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x0004001e, 0x0202);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x0005001e, 0x0207);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x0006001e, 0x0386);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x0007001e, 0x03c5);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x0008001e, 0x03c8);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x0009001e, 0x030a);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x000a001e, 0x0005);
++		if (ret)
++			return ret;
++		ret = gbe_cl45_write(p, 0x000b001e, 0x0008);
++		if (ret)
++			return ret;
++	}
++
++skip_path_d_continuation:
++	ret = gbe_cl45_write(p, 0x003e001e, 0x0000);
++	if (ret)
++		return ret;
++	return 0;
++}
++
++/* A PHY access that failed half way may have left another page selected. */
++void gbe_phy_select_page0(struct gbe_priv *p)
++{
++	gbe_smi_write(p, 0x1f, 0);
++}
++
++int gbe_phy_init(struct gbe_priv *p)
++{
++	int bmcr, ret;
++	u32 pcs;
++
++	ret = gbe_cl22_read(p, MII_PHYSID1);
++	if (ret < 0)
++		return ret;
++	ret = gbe_cl22_read(p, MII_PHYSID2);
++	if (ret < 0)
++		return ret;
++
++	gbe_wr(p, GBE_REG_RESET, 9);
++	usleep_range(680, 1000);
++
++	/* both SerDes lanes must be locked before calibraton is valid */
++	ret = gbe_pcs_read(p, 0x6c, &pcs);
++	if (ret)
++		return ret;
++	if (~pcs & 0x80800000)
++		netdev_info(p->netdev, "SerDes not locked, skipping calibration\n");
++	else {
++		ret = gbe_phy_calibrate(p);
++		if (ret)
++			return ret;
++	}
++
++	ret = gbe_phy_static_init(p);
++	if (ret)
++		return ret;
++
++	{
++		int adv = gbe_cl22_read(p, MII_ADVERTISE);
++
++		if (adv < 0)
++			return adv;
++
++		ret = gbe_smi_write(p, MII_ADVERTISE, adv & 0xf3ff);
++		if (ret)
++			return ret;
++	}
++
++	/* clear bits 12-13 and bit 31 in LINK reg to let the link state machien settle */
++	{
++		u32 v = gbe_rd(p, GBE_REG_LINK);
++
++		gbe_wr(p, GBE_REG_LINK, v & 0x7fffcfff);
++	}
++
++	ret = gbe_cl22_read(p, MII_ADVERTISE);
++	if (ret < 0)
++		return ret;
++	ret = gbe_cl22_read(p, MII_CTRL1000);
++	if (ret < 0)
++		return ret;
++	ret = gbe_smi_write(p, MII_BMCR, BMCR_PDOWN);
++	if (ret)
++		return ret;
++
++	{
++		int adv = gbe_cl22_read(p, MII_ADVERTISE);
++
++		if (adv < 0)
++			return adv;
++
++		adv = (adv & 0xfe1f) | 0x01e0;
++		ret = gbe_smi_write(p, MII_ADVERTISE, adv);
++		if (ret)
++			return ret;
++	}
++	{
++		int c1000 = gbe_cl22_read(p, MII_CTRL1000);
++
++		if (c1000 < 0)
++			return c1000;
++
++		c1000 = (c1000 & 0xfcff) | 0x0200;
++		ret = gbe_smi_write(p, MII_CTRL1000, c1000);
++		if (ret)
++			return ret;
++	}
++	ret = gbe_smi_write(p, MII_BMCR, 0x1340);
++	if (ret)
++		return ret;
++
++	bmcr = gbe_cl22_read(p, MII_BMCR);
++	if (bmcr < 0)
++		return bmcr;
++	ret = gbe_smi_write(p, MII_BMCR, bmcr | (BMCR_ANENABLE | BMCR_ANRESTART));
++	if (ret)
++		return ret;
++
++	{
++		int id1, id2, b_bmcr, b_bmsr, b_adv, b_c1k;
++
++		id1 = gbe_cl22_read(p, MII_PHYSID1);
++		if (id1 < 0)
++			return id1;
++		id2 = gbe_cl22_read(p, MII_PHYSID2);
++		if (id2 < 0)
++			return id2;
++		b_bmcr = gbe_cl22_read(p, MII_BMCR);
++		if (b_bmcr < 0)
++			return b_bmcr;
++		b_bmsr = gbe_cl22_read(p, MII_BMSR);
++		if (b_bmsr < 0)
++			return b_bmsr;
++		b_adv = gbe_cl22_read(p, MII_ADVERTISE);
++		if (b_adv < 0)
++			return b_adv;
++		b_c1k = gbe_cl22_read(p, MII_CTRL1000);
++		if (b_c1k < 0)
++			return b_c1k;
++
++		netdev_info(p->netdev,
++			"phy id=%04x:%04x bmcr=%04x bmsr=%04x adv=%04x ctrl1000=%04x link_reg=%08x\n",
++			id1, id2, b_bmcr, b_bmsr, b_adv, b_c1k,
++			gbe_rd(p, GBE_REG_LINK));
++	}
++
++	return 0;
++}
+diff --git a/drivers/net/ethernet/sony/mts_test.c b/drivers/net/ethernet/sony/mts_test.c
+new file mode 100644
+index 000000000000..6117b6583193
+--- /dev/null
++++ b/drivers/net/ethernet/sony/mts_test.c
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the Ethernet driver's recovery schedule, link register
++ * decoding, ethtool counter table and receive path. Built into mts_main.c for
++ * the static helpers.
++ */
++
++#include <kunit/test.h>
++#include <linux/ip.h>
++#include <linux/tcp.h>
++#include <net/checksum.h>
++#include <net/ip.h>
++
++static void gbe_test_recovery_delay(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, gbe_recovery_delay(0), 0);
++	KUNIT_EXPECT_EQ(test, gbe_recovery_delay(1), 5);
++	KUNIT_EXPECT_EQ(test, gbe_recovery_delay(2), 30);
++	KUNIT_EXPECT_LT(test, gbe_recovery_delay(3), 0);
++	KUNIT_EXPECT_LT(test, gbe_recovery_delay(UINT_MAX), 0);
++}
++
++static void gbe_test_link(struct kunit *test)
++{
++	/* 0xb19 is the original PS5 on a gigabit switch */
++	KUNIT_EXPECT_TRUE(test, 0xb19 & GBE_LINK_UP);
++	KUNIT_EXPECT_TRUE(test, 0xb19 & GBE_LINK_FULL);
++	KUNIT_EXPECT_EQ(test, gbe_link_speed(0xb19), SPEED_1000);
++	KUNIT_EXPECT_EQ(test, gbe_link_speed(0xb15), SPEED_100);
++	KUNIT_EXPECT_EQ(test, gbe_link_speed(0xb11), SPEED_10);
++	KUNIT_EXPECT_EQ(test, gbe_link_speed(0xb1d), SPEED_UNKNOWN);
++}
++
++static void gbe_test_stats(struct kunit *test)
++{
++	int i, j;
++
++	for (i = 0; i < ARRAY_SIZE(gbe_stats); i++) {
++		KUNIT_EXPECT_LT(test, strnlen(gbe_stats[i].name, ETH_GSTRING_LEN),
++				ETH_GSTRING_LEN);
++		KUNIT_EXPECT_GE(test, gbe_stats[i].offset,
++				offsetof(struct gbe_priv, cnt_irq));
++		KUNIT_EXPECT_LE(test, gbe_stats[i].offset,
++				offsetof(struct gbe_priv, cnt_recovery_fail));
++		for (j = 0; j < i; j++)
++			KUNIT_EXPECT_NE(test, gbe_stats[i].offset,
++					gbe_stats[j].offset);
++	}
++}
++
++#define GBE_TEST_FRAMES		64
++#define GBE_TEST_PAYLOAD	1460
++
++static struct {
++	unsigned int packets;
++	unsigned int payload;
++	unsigned int irqs_off;
++} gbe_test_rx;
++
++static int gbe_test_receive(struct sk_buff *skb, struct net_device *dev,
++			    struct packet_type *pt, struct net_device *orig_dev)
++{
++	gbe_test_rx.packets++;
++	gbe_test_rx.payload += skb->len - sizeof(struct iphdr) - sizeof(struct tcphdr);
++	gbe_test_rx.irqs_off += irqs_disabled();
++	kfree_skb(skb);
++	return 0;
++}
++
++/* One segment of a TCP download, with valid checksums. */
++static void gbe_test_segment(u8 *buf, unsigned int n)
++{
++	struct ethhdr *eth = (struct ethhdr *)buf;
++	struct iphdr *ip = (struct iphdr *)(eth + 1);
++	struct tcphdr *tcp = (struct tcphdr *)(ip + 1);
++	unsigned int len = sizeof(*tcp) + GBE_TEST_PAYLOAD;
++
++	eth_broadcast_addr(eth->h_dest);
++	eth->h_proto = htons(ETH_P_IP);
++	ip->version = 4;
++	ip->ihl = 5;
++	ip->ttl = 64;
++	ip->protocol = IPPROTO_TCP;
++	ip->frag_off = htons(IP_DF);
++	ip->tot_len = htons(sizeof(*ip) + len);
++	ip->saddr = htonl(0x0a000001);
++	ip->daddr = htonl(0x0a000002);
++	ip->check = ip_fast_csum(ip, ip->ihl);
++	tcp->source = htons(443);
++	tcp->dest = htons(50000);
++	tcp->seq = htonl(n * GBE_TEST_PAYLOAD);
++	tcp->doff = 5;
++	tcp->ack = 1;
++	tcp->window = htons(1000);
++	tcp->check = csum_tcpudp_magic(ip->saddr, ip->daddr, len, IPPROTO_TCP,
++				       csum_partial(tcp, len, 0));
++}
++
++/*
++ * A burst of one download goes up the stack in a few large packets, nothing
++ * is lost, and interrupts are on: a protocol may answer from there.
++ */
++static void gbe_test_rx_gro(struct kunit *test)
++{
++	struct packet_type pt = {
++		.type = htons(ETH_P_IP),
++		.func = gbe_test_receive,
++	};
++	struct net_device *dev;
++	struct gbe_priv *p;
++	int i, done;
++
++	if (!IS_ENABLED(CONFIG_INET))
++		kunit_skip(test, "no TCP to group");
++
++	dev = alloc_etherdev(sizeof(*p));
++	KUNIT_ASSERT_NOT_NULL(test, dev);
++	p = netdev_priv(dev);
++	p->netdev = dev;
++	/* ordinary memory in place of the registers */
++	p->base = (void __iomem *)kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
++	p->rx_ring = kunit_kzalloc(test, GBE_RX_RING_BYTES, GFP_KERNEL);
++	p->rx_pool = kunit_kzalloc(test, GBE_RX_POOL_SIZE, GFP_KERNEL);
++	if (!p->base || !p->rx_ring || !p->rx_pool) {
++		free_netdev(dev);
++		KUNIT_FAIL_AND_ABORT(test, "no memory");
++	}
++	for (i = 0; i < GBE_TEST_FRAMES; i++) {
++		gbe_test_segment((u8 *)p->rx_pool + i * GBE_DESC_RX_LEN, i);
++		p->rx_ring[i].flags = cpu_to_le32(GBE_DESC_DONE |
++						  (ETH_HLEN + 40 + GBE_TEST_PAYLOAD));
++	}
++	spin_lock_init(&p->lock);
++	spin_lock_init(&p->irq_lock);
++	dev->features |= NETIF_F_GRO;
++	set_bit(__LINK_STATE_START, &dev->state);
++	netif_napi_add(dev, &p->napi, gbe_poll);
++	napi_enable(&p->napi);
++	p->active = true;
++	memset(&gbe_test_rx, 0, sizeof(gbe_test_rx));
++	dev_add_pack(&pt);
++
++	local_bh_disable();
++	set_bit(NAPI_STATE_SCHED, &p->napi.state);
++	done = gbe_poll(&p->napi, 2 * GBE_TEST_FRAMES);
++	local_bh_enable();
++
++	dev_remove_pack(&pt);
++	napi_disable(&p->napi);
++	netif_napi_del(&p->napi);
++	free_netdev(dev);
++
++	KUNIT_EXPECT_EQ(test, done, GBE_TEST_FRAMES);
++	KUNIT_EXPECT_EQ(test, gbe_test_rx.payload, GBE_TEST_FRAMES * GBE_TEST_PAYLOAD);
++	KUNIT_EXPECT_LE(test, gbe_test_rx.packets, 4);
++	KUNIT_EXPECT_EQ(test, gbe_test_rx.irqs_off, 0);
++}
++
++static struct kunit_case gbe_test_cases[] = {
++	KUNIT_CASE(gbe_test_recovery_delay),
++	KUNIT_CASE(gbe_test_link),
++	KUNIT_CASE(gbe_test_stats),
++	KUNIT_CASE(gbe_test_rx_gro),
++	{}
++};
++
++static struct kunit_suite gbe_test_suite = {
++	.name = "ps5-ethernet",
++	.test_cases = gbe_test_cases,
++};
++
++kunit_test_suite(gbe_test_suite);
+diff --git a/drivers/net/phy/Kconfig b/drivers/net/phy/Kconfig
+index 9f4d781abe34..b4ef927fd4a6 100644
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -492,4 +492,3 @@ config XILINX_GMII2RGMII
+ 	  Ethernet physical media devices and the Gigabit Ethernet controller.
+ 
+ endif # PHYLIB
+-source "drivers/net/phy/mts/Kconfig"
+diff --git a/drivers/net/phy/Makefile b/drivers/net/phy/Makefile
+index 63c2689d29a0..25c4a3c2429f 100644
+--- a/drivers/net/phy/Makefile
++++ b/drivers/net/phy/Makefile
+@@ -75,7 +75,6 @@ obj-$(CONFIG_MARVELL_88X2222_PHY)	+= marvell-88x2222.o
+ obj-$(CONFIG_MAXLINEAR_GPHY)	+= mxl-gpy.o
+ obj-$(CONFIG_MAXLINEAR_86110_PHY)	+= mxl-86110.o
+ obj-y				+= mediatek/
+-obj-$(CONFIG_MTS)		+= mts/
+ obj-$(CONFIG_MESON_GXL_PHY)	+= meson-gxl.o
+ obj-$(CONFIG_MICREL_PHY)	+= micrel.o
+ obj-$(CONFIG_MICROCHIP_PHY)	+= microchip.o
+diff --git a/drivers/net/phy/mts/Kconfig b/drivers/net/phy/mts/Kconfig
+deleted file mode 100644
+index 94cb839814cb..000000000000
+--- a/drivers/net/phy/mts/Kconfig
++++ /dev/null
+@@ -1,10 +0,0 @@
+-# SPDX-License-Identifier: GPL-2.0-only
+-config MTS
+-	tristate "MediaTek Star Gigabit Ethernet"
+-	depends on PCI && X86_PS5
+-	help
+-	  Driver for the MediaTek Star based Gigabit Ethernet controller
+-	  (104d:9104) found on the PlayStation 5.
+-
+-	  To compile this driver as a module, choose M here. The module
+-	  will be called mts.
+diff --git a/drivers/net/phy/mts/Makefile b/drivers/net/phy/mts/Makefile
+deleted file mode 100644
+index e01771be845b..000000000000
+--- a/drivers/net/phy/mts/Makefile
++++ /dev/null
+@@ -1,3 +0,0 @@
+-# SPDX-License-Identifier: GPL-2.0-only
+-obj-$(CONFIG_MTS) += mts.o
+-mts-y := mts_main.o mts_phy.o
+diff --git a/drivers/net/phy/mts/mts.h b/drivers/net/phy/mts/mts.h
+deleted file mode 100644
+index 119cdcd49a63..000000000000
+--- a/drivers/net/phy/mts/mts.h
++++ /dev/null
+@@ -1,200 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * PlayStation 5 Gigabit Ethernet driver
+- *
+- * Based on the MediaTek Star Ethernet MAC (mtk_star_emac).
+- */
+-
+-#ifndef _MTS_H
+-#define _MTS_H
+-
+-#include <linux/types.h>
+-#include <linux/bits.h>
+-#include <linux/io.h>
+-#include <linux/spinlock.h>
+-#include <linux/netdevice.h>
+-#include <linux/workqueue.h>
+-
+-struct pci_dev;
+-struct sk_buff;
+-
+-#define GBE_REG_SMI		0x00
+-#define GBE_REG_LINK		0x04
+-#define GBE_REG_CLK_CTRL	0x08
+-#define GBE_REG_CTRL		0x0c
+-#define GBE_REG_MODE		0x10
+-#define GBE_REG_MAC_HI		0x14
+-#define GBE_REG_MAC_LO		0x18
+-#define GBE_REG_MC_HASH		0x1c
+-#define GBE_REG_RXBUF		0x30
+-#define GBE_REG_TX_DMA_CTRL	0x34
+-#define GBE_REG_RX_DMA_CTRL	0x38
+-#define GBE_REG_TX_RING_CUR	0x3c
+-#define GBE_REG_RX_RING_CUR	0x40
+-#define GBE_REG_TX_RING_BASE	0x44
+-#define GBE_REG_RX_RING_BASE	0x48
+-#define GBE_REG_ISR		0x50
+-#define GBE_REG_IMR		0x54
+-#define GBE_REG_SERDES		0x74
+-#define GBE_REG_RX_PCODE	0x78
+-#define GBE_REG_TXKICK		0x9c
+-#define GBE_REG_RESET		0xac
+-#define GBE_REG_TX_EN		0x1b8
+-#define GBE_REG_FILT_CTRL	0x1c4
+-#define GBE_REG_FILT_DATA	0x1c8
+-#define GBE_REG_RX_EN		0x1d4
+-#define GBE_REG_COAL		0x204
+-#define GBE_REG_MIB_RX_DROP	0x110
+-#define GBE_REG_MIB_RX_CRC	0x114
+-
+-#define GBE_PCS_BASE		0x4000
+-
+-#define GBE_CLK_ENABLE		0x7597c00
+-
+-#define GBE_SERDES_1G		0x303277
+-#define GBE_SERDES_OTHER	0x304277
+-
+-#define GBE_ISR_LINK		BIT(2)
+-#define GBE_ISR_TX_DONE		BIT(7)
+-#define GBE_ISR_RX_DONE		BIT(6)
+-#define GBE_ISR_RX_EMPTY	(BIT(1) | BIT(5))
+-#define GBE_ISR_TIMER		BIT(18)
+-#define GBE_ISR_WORK		(GBE_ISR_RX_DONE | GBE_ISR_RX_EMPTY | GBE_ISR_TX_DONE)
+-#define GBE_ISR_ERRORS		0x7be600
+-#define GBE_ISR_LSO_RECOVER	0x500000
+-
+-#define GBE_ST_LSO_RECOVER	0
+-#define GBE_ST_RX_RESTART	1
+-
+-#define GBE_ERR_LSO_FIFO	0x200000
+-#define GBE_ERR_LSO_PROTO	0x80000
+-#define GBE_ERR_RX_AXI		0x20000
+-#define GBE_ERR_IP_CKSUM	0x8000
+-#define GBE_ERR_TCP_CKSUM	0x4000
+-#define GBE_ERR_UDP_CKSUM	0x2000
+-#define GBE_ERR_RX_PCODE	0x400
+-
+-#define GBE_IMR_NORMAL		0x1418
+-#define GBE_IMR_ALL		0x7fffff
+-#define GBE_IMR_TIMER		(GBE_IMR_ALL & ~GBE_ISR_TIMER)
+-
+-#define GBE_COAL_EN		BIT(28)
+-#define GBE_COAL_TICK		0x1388
+-
+-#define GBE_MODE_PROMISC	BIT(4)
+-
+-#define GBE_MC_HASH_CLEAR	BIT(31)
+-#define GBE_MC_HASH_CLEARED	BIT(17)
+-#define GBE_MC_HASH_BUSY	BIT(14)
+-#define GBE_MC_HASH_SET		0x7000
+-#define GBE_MC_HASH_BITS	256
+-
+-#define GBE_DMA_STOP		BIT(1)
+-#define GBE_DMA_KICK		BIT(2)
+-
+-struct gbe_desc {
+-	__le32	flags;
+-	__le32	buf_addr;
+-	__le32	word2;
+-	__le32	word3;
+-};
+-
+-#define GBE_DESC_DONE		BIT(31)
+-#define GBE_DESC_WRAP		BIT(30)
+-#define GBE_DESC_SOP		BIT(29)
+-#define GBE_DESC_EOP		BIT(28)
+-#define GBE_DESC_LEN_MASK	0xffff
+-#define GBE_DESC_RX_LEN		0x600
+-#define GBE_DESC_RX_LEN_MASK	0x7ff
+-/* idle TX descriptor word2 - chip treats anything >= 0xffff0000 as free */
+-#define GBE_DESC_W2_ARM		0xffff0000
+-/* active TX descriptor word2 */
+-#define GBE_DESC_W2_TX		0x4
+-
+-#define GBE_RING_SIZE		256
+-#define GBE_DESC_RING_BYTES	(GBE_RING_SIZE * sizeof(struct gbe_desc))
+-#define GBE_RX_RING_SIZE	1024
+-#define GBE_RX_RING_BYTES	(GBE_RX_RING_SIZE * sizeof(struct gbe_desc))
+-#define GBE_RX_BUF_LEN		1536
+-
+-#define GBE_TX_SCRATCH_SIZE	0xa0000
+-#define GBE_RX_POOL_SIZE	(GBE_RX_RING_SIZE * GBE_DESC_RX_LEN)
+-
+-struct gbe_priv {
+-	struct net_device	*netdev;
+-	struct pci_dev		*pdev;
+-	void __iomem		*base;
+-	/* PCS/SerDes regs live in Salina Glue (104d:9107) BAR4, not BAR0 */
+-	void __iomem		*glue_base;
+-	struct pci_dev		*glue_pdev;
+-
+-	/* tx goes through a bounce scratch region, the chip wants contiguous buffers */
+-	struct gbe_desc		*tx_ring;
+-	dma_addr_t		tx_ring_dma;
+-	void			*tx_scratch;
+-	dma_addr_t		tx_scratch_dma;
+-	unsigned int		tx_scratch_off;
+-	unsigned int		tx_head;
+-	unsigned int		tx_tail;
+-	bool			coal_on;
+-
+-	/* rx just has the chip dma straight into a slotted pool */
+-	struct gbe_desc		*rx_ring;
+-	dma_addr_t		rx_ring_dma;
+-	void			*rx_pool;
+-	dma_addr_t		rx_pool_dma;
+-	unsigned int		rx_head;
+-
+-	struct napi_struct	napi;
+-	int			irq;
+-	int			link_up;
+-	unsigned long		state;
+-	struct delayed_work	link_poll;
+-	spinlock_t		lock;
+-
+-	/* debug counters, dumped every now and then by the link poll work */
+-	u32			cnt_irq;
+-	u32			cnt_irq_link;
+-	u32			cnt_irq_tx;
+-	u32			cnt_irq_rx;
+-	u32			cnt_irq_err;
+-	u32			cnt_irq_lso;
+-	u32			cnt_tx_pkts;
+-	u32			cnt_tx_busy;
+-	u32			cnt_tx_drop_big;
+-	u32			cnt_tx_completed;
+-	u32			cnt_rx_pkts;
+-	u32			cnt_rx_bcast;
+-	u32			cnt_rx_mcast;
+-	u32			cnt_rx_bad_len;
+-	u32			cnt_rx_nomem;
+-	u32			cnt_lso_recover;
+-	u32			cnt_link_up;
+-	u32			cnt_link_down;
+-	unsigned int		poll_tick;
+-	u32			irq_watchdog;
+-};
+-
+-static inline u32 gbe_rd(struct gbe_priv *p, u32 reg)
+-{
+-	return readl(p->base + reg);
+-}
+-
+-static inline void gbe_wr(struct gbe_priv *p, u32 reg, u32 val)
+-{
+-	writel(val, p->base + reg);
+-}
+-
+-static inline void gbe_set(struct gbe_priv *p, u32 reg, u32 bits)
+-{
+-	gbe_wr(p, reg, gbe_rd(p, reg) | bits);
+-}
+-
+-static inline void gbe_clr(struct gbe_priv *p, u32 reg, u32 bits)
+-{
+-	gbe_wr(p, reg, gbe_rd(p, reg) & ~bits);
+-}
+-
+-int gbe_phy_init(struct gbe_priv *p);
+-
+-#endif /* _MTS_H */
+diff --git a/drivers/net/phy/mts/mts_main.c b/drivers/net/phy/mts/mts_main.c
+deleted file mode 100644
+index 70f6c970b955..000000000000
+--- a/drivers/net/phy/mts/mts_main.c
++++ /dev/null
+@@ -1,876 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * PlayStation 5 Gigabit Ethernet driver
+- *
+- * Based on the MediaTek Star Ethernet MAC (mtk_star_emac).
+- */
+-
+-#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+-
+-#include <linux/module.h>
+-#include <linux/pci.h>
+-#include <linux/netdevice.h>
+-#include <linux/etherdevice.h>
+-#include <linux/ethtool.h>
+-#include <linux/interrupt.h>
+-#include <linux/delay.h>
+-#include <linux/iopoll.h>
+-#include <linux/crc32.h>
+-#include <linux/bitrev.h>
+-#include <linux/ps5.h>
+-
+-#include "mts.h"
+-
+-#define PCI_DEVICE_ID_GBE	0x9104
+-#define PCI_DEVICE_ID_SPCIE	0x9107
+-
+-static void gbe_write_mac(struct gbe_priv *p, const u8 *addr)
+-{
+-	gbe_wr(p, GBE_REG_MAC_HI, (addr[0] << 8) | addr[1]);
+-	gbe_wr(p, GBE_REG_MAC_LO,
+-	       (addr[2] << 24) | (addr[3] << 16) | (addr[4] << 8) | addr[5]);
+-}
+-
+-/* the glue is a seperate pci function, grab it too :) */
+-static int gbe_glue_map(struct gbe_priv *p)
+-{
+-	struct pci_dev *glue;
+-
+-	glue = pci_get_device(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SPCIE, NULL);
+-	if (!glue)
+-		return -ENODEV;
+-
+-	if (!(pci_resource_flags(glue, 4) & IORESOURCE_MEM)) {
+-		pci_dev_put(glue);
+-		return -ENODEV;
+-	}
+-
+-	p->glue_base = ioremap(pci_resource_start(glue, 4),
+-			       pci_resource_len(glue, 4));
+-	if (!p->glue_base) {
+-		pci_dev_put(glue);
+-		return -ENOMEM;
+-	}
+-
+-	p->glue_pdev = glue;
+-	return 0;
+-}
+-
+-static void gbe_glue_unmap(struct gbe_priv *p)
+-{
+-	if (p->glue_base) {
+-		iounmap(p->glue_base);
+-		p->glue_base = NULL;
+-	}
+-	if (p->glue_pdev) {
+-		pci_dev_put(p->glue_pdev);
+-		p->glue_pdev = NULL;
+-	}
+-}
+-
+-/* MAC address lives at offset 0x3000 in Salina Glue BAR4 scratchpad */
+-static int gbe_read_glue_mac(struct gbe_priv *p, u8 *addr)
+-{
+-	int i;
+-
+-	if (!p->glue_base)
+-		return -ENODEV;
+-
+-	for (i = 0; i < ETH_ALEN; i++)
+-		addr[i] = readb(p->glue_base + 0x3000 + i);
+-	return 0;
+-}
+-
+-/* writing 9 to the reset reg pulses the whole MAC, needs a short settle */
+-static void gbe_reset(struct gbe_priv *p)
+-{
+-	gbe_wr(p, GBE_REG_RESET, 9);
+-	usleep_range(680, 1000);
+-}
+-
+-/* mark every tx slot done+free so the chip leaves em alone till we arm one */
+-static void gbe_init_tx_ring(struct gbe_priv *p)
+-{
+-	int i;
+-
+-	for (i = 0; i < GBE_RING_SIZE; i++) {
+-		p->tx_ring[i].flags = cpu_to_le32(GBE_DESC_DONE |
+-			(i == GBE_RING_SIZE - 1 ? GBE_DESC_WRAP : 0));
+-		p->tx_ring[i].buf_addr = 0;
+-		p->tx_ring[i].word2 = cpu_to_le32(GBE_DESC_W2_ARM);
+-		p->tx_ring[i].word3 = 0;
+-	}
+-	p->tx_head = p->tx_tail = 0;
+-	p->tx_scratch_off = 0;
+-}
+-
+-/* point each rx slot at its pool buffer and give it back to teh chip */
+-static void gbe_rx_fill(struct gbe_priv *p)
+-{
+-	int i;
+-
+-	for (i = 0; i < GBE_RX_RING_SIZE; i++) {
+-		p->rx_ring[i].buf_addr = cpu_to_le32(p->rx_pool_dma +
+-						     i * GBE_DESC_RX_LEN);
+-		p->rx_ring[i].word2 = 0;
+-		p->rx_ring[i].word3 = 0;
+-		dma_wmb();
+-		p->rx_ring[i].flags = cpu_to_le32(GBE_DESC_RX_LEN |
+-			(i == GBE_RX_RING_SIZE - 1 ? GBE_DESC_WRAP : 0));
+-	}
+-	p->rx_head = 0;
+-}
+-
+-static void gbe_init_rings_hw(struct gbe_priv *p)
+-{
+-	gbe_init_tx_ring(p);
+-
+-	wmb();
+-
+-	gbe_wr(p, GBE_REG_TX_RING_BASE, p->tx_ring_dma);
+-	gbe_wr(p, GBE_REG_TX_RING_CUR, p->tx_ring_dma);
+-	gbe_wr(p, GBE_REG_RX_RING_BASE, p->rx_ring_dma);
+-	gbe_wr(p, GBE_REG_RX_RING_CUR, p->rx_ring_dma);
+-
+-	/* toggle bit6 to clear any stale LSO cause latched from before init */
+-	gbe_clr(p, GBE_REG_TXKICK, BIT(6));
+-	gbe_set(p, GBE_REG_TXKICK, BIT(6));
+-
+-	gbe_set(p, GBE_REG_TX_DMA_CTRL, BIT(0));
+-	gbe_set(p, GBE_REG_RX_DMA_CTRL, BIT(0));
+-	gbe_wr(p, GBE_REG_ISR, gbe_rd(p, GBE_REG_ISR));
+-	gbe_wr(p, GBE_REG_IMR, GBE_IMR_NORMAL);
+-}
+-
+-/* tell both dma engines to stop, then jsut spin till the bit clears */
+-static void gbe_stop_dma(struct gbe_priv *p)
+-{
+-	int i;
+-
+-	gbe_wr(p, GBE_REG_IMR, GBE_IMR_ALL);
+-	gbe_wr(p, GBE_REG_COAL, 0);
+-	p->coal_on = false;
+-
+-	gbe_set(p, GBE_REG_TX_DMA_CTRL, GBE_DMA_STOP);
+-	for (i = 0; i < 1000000 &&
+-	     (gbe_rd(p, GBE_REG_TX_DMA_CTRL) & GBE_DMA_STOP); i++)
+-		udelay(1);
+-
+-	gbe_set(p, GBE_REG_RX_DMA_CTRL, GBE_DMA_STOP);
+-	for (i = 0; i < 1000000 &&
+-	     (gbe_rd(p, GBE_REG_RX_DMA_CTRL) & GBE_DMA_STOP); i++)
+-		udelay(1);
+-}
+-
+-/* full bringup: reset, clocks, phy, then the magic mode/serdes vaules */
+-static void gbe_init_hw(struct gbe_priv *p)
+-{
+-	gbe_reset(p);
+-	gbe_set(p, GBE_REG_CLK_CTRL, GBE_CLK_ENABLE);
+-	gbe_phy_init(p);
+-	gbe_clr(p, GBE_REG_CTRL, BIT(7));
+-	gbe_wr(p, GBE_REG_SERDES, GBE_SERDES_1G);
+-	gbe_wr(p, GBE_REG_MODE, (gbe_rd(p, GBE_REG_MODE) & 0xffffff6e) | 0x81);
+-	gbe_wr(p, GBE_REG_RXBUF, 0x10100);
+-	gbe_write_mac(p, p->netdev->dev_addr);
+-	gbe_wr(p, GBE_REG_COAL, 0);
+-	p->coal_on = false;
+-	gbe_rd(p, GBE_REG_MIB_RX_DROP);
+-	gbe_rd(p, GBE_REG_MIB_RX_CRC);
+-}
+-
+-/* the two rings + tx bounce scratch + rx pool, all dma coherent */
+-static int gbe_alloc_rings(struct gbe_priv *p)
+-{
+-	p->tx_ring = dma_alloc_coherent(&p->pdev->dev, GBE_DESC_RING_BYTES,
+-					&p->tx_ring_dma, GFP_KERNEL);
+-	if (!p->tx_ring)
+-		return -ENOMEM;
+-
+-	p->rx_ring = dma_alloc_coherent(&p->pdev->dev, GBE_RX_RING_BYTES,
+-					&p->rx_ring_dma, GFP_KERNEL);
+-	if (!p->rx_ring)
+-		goto err_rx;
+-
+-	p->tx_scratch = dma_alloc_coherent(&p->pdev->dev, GBE_TX_SCRATCH_SIZE,
+-					   &p->tx_scratch_dma, GFP_KERNEL);
+-	if (!p->tx_scratch)
+-		goto err_scratch;
+-
+-	p->rx_pool = dma_alloc_coherent(&p->pdev->dev, GBE_RX_POOL_SIZE,
+-					&p->rx_pool_dma, GFP_KERNEL);
+-	if (!p->rx_pool)
+-		goto err_pool;
+-
+-	return 0;
+-
+-err_pool:
+-	dma_free_coherent(&p->pdev->dev, GBE_TX_SCRATCH_SIZE,
+-			  p->tx_scratch, p->tx_scratch_dma);
+-err_scratch:
+-	dma_free_coherent(&p->pdev->dev, GBE_RX_RING_BYTES,
+-			  p->rx_ring, p->rx_ring_dma);
+-err_rx:
+-	dma_free_coherent(&p->pdev->dev, GBE_DESC_RING_BYTES,
+-			  p->tx_ring, p->tx_ring_dma);
+-	return -ENOMEM;
+-}
+-
+-static void gbe_free_rings(struct gbe_priv *p)
+-{
+-	if (p->tx_ring)
+-		dma_free_coherent(&p->pdev->dev, GBE_DESC_RING_BYTES,
+-				  p->tx_ring, p->tx_ring_dma);
+-	if (p->rx_ring)
+-		dma_free_coherent(&p->pdev->dev, GBE_RX_RING_BYTES,
+-				  p->rx_ring, p->rx_ring_dma);
+-	if (p->tx_scratch)
+-		dma_free_coherent(&p->pdev->dev, GBE_TX_SCRATCH_SIZE,
+-				  p->tx_scratch, p->tx_scratch_dma);
+-	if (p->rx_pool)
+-		dma_free_coherent(&p->pdev->dev, GBE_RX_POOL_SIZE,
+-				  p->rx_pool, p->rx_pool_dma);
+-}
+-
+-/* clean up the tx descriptors the chip finished, wake the queue if we stopped it */
+-static void gbe_tx_complete(struct gbe_priv *p)
+-{
+-	unsigned int tail = p->tx_tail;
+-
+-	while (tail != p->tx_head) {
+-		struct gbe_desc *d = &p->tx_ring[tail];
+-		u32 flags = le32_to_cpu(d->flags);
+-		u32 w2    = le32_to_cpu(d->word2);
+-
+-		if (!(flags & GBE_DESC_DONE))
+-			break;
+-
+-		/* chip reuses word2 < 0xffff0000 as ownership sentinel on ring wrap */
+-		if (w2 >= 0xffff0000)
+-			break;
+-
+-		/* re-arm it so the slot reads free next time round the ring */
+-		d->word2 = cpu_to_le32(w2 | 0xffff0000);
+-
+-		p->cnt_tx_completed++;
+-		tail = (tail + 1) % GBE_RING_SIZE;
+-	}
+-	p->tx_tail = tail;
+-
+-	if (netif_queue_stopped(p->netdev))
+-		netif_wake_queue(p->netdev);
+-}
+-
+-/* grab whatever rx slots are done up to budget, copy em out and re-arm */
+-static int gbe_rx_poll(struct gbe_priv *p, int budget)
+-{
+-	struct net_device *dev = p->netdev;
+-	unsigned int i = p->rx_head;
+-	int done = 0;
+-
+-	while (done < budget &&
+-	       (le32_to_cpu(p->rx_ring[i].flags) & GBE_DESC_DONE)) {
+-		u32 flags = le32_to_cpu(p->rx_ring[i].flags);
+-		u32 len = flags & GBE_DESC_RX_LEN_MASK;
+-
+-		netdev_dbg(dev, "rx[%u] len=%u flags=%#x w2=%#x\n", i, len,
+-			   flags, le32_to_cpu(p->rx_ring[i].word2));
+-
+-		if (len >= ETH_ZLEN && len <= GBE_DESC_RX_LEN) {
+-			struct sk_buff *skb;
+-			const u8 *src = (const u8 *)p->rx_pool +
+-					i * GBE_DESC_RX_LEN;
+-
+-			p->cnt_rx_pkts++;
+-			if (is_broadcast_ether_addr(src))
+-				p->cnt_rx_bcast++;
+-			else if (is_multicast_ether_addr(src))
+-				p->cnt_rx_mcast++;
+-
+-			skb = netdev_alloc_skb_ip_align(dev, len);
+-			if (skb) {
+-				skb_put_data(skb, src, len);
+-				skb->protocol = eth_type_trans(skb, dev);
+-				netif_rx(skb);
+-				dev->stats.rx_packets++;
+-				dev->stats.rx_bytes += len;
+-			} else {
+-				p->cnt_rx_nomem++;
+-				dev->stats.rx_dropped++;
+-			}
+-		} else {
+-			p->cnt_rx_bad_len++;
+-			dev->stats.rx_errors++;
+-		}
+-
+-		/* hand the slot back to the chip */
+-		p->rx_ring[i].word2 = 0;
+-		p->rx_ring[i].word3 = 0;
+-		dma_wmb();
+-		p->rx_ring[i].flags = cpu_to_le32(GBE_DESC_RX_LEN |
+-			(i == GBE_RX_RING_SIZE - 1 ? GBE_DESC_WRAP : 0));
+-
+-		done++;
+-		i = (i + 1) % GBE_RX_RING_SIZE;
+-	}
+-	p->rx_head = i;
+-
+-	if (done)
+-		gbe_set(p, GBE_REG_RX_DMA_CTRL, GBE_DMA_KICK);
+-
+-	return done;
+-}
+-
+-static netdev_tx_t gbe_xmit(struct sk_buff *skb, struct net_device *dev)
+-{
+-	struct gbe_priv *p = netdev_priv(dev);
+-	unsigned int head, off, aligned;
+-	unsigned int len = skb->len;
+-	unsigned long flags;
+-
+-	if (len < ETH_ZLEN)
+-		len = ETH_ZLEN;
+-	if (len > GBE_RX_BUF_LEN) {
+-		p->cnt_tx_drop_big++;
+-		dev->stats.tx_dropped++;
+-		dev_kfree_skb_any(skb);
+-		return NETDEV_TX_OK;
+-	}
+-
+-	spin_lock_irqsave(&p->lock, flags);
+-
+-	/* free up whatever the chip already finished before we go looking for room */
+-	gbe_tx_complete(p);
+-
+-	head = p->tx_head;
+-	if (((head + 1) % GBE_RING_SIZE) == p->tx_tail) {
+-		p->cnt_tx_busy++;
+-		netif_stop_queue(dev);
+-		spin_unlock_irqrestore(&p->lock, flags);
+-		return NETDEV_TX_BUSY;
+-	}
+-
+-	p->cnt_tx_pkts++;
+-
+-	/* wrap scratch offset if packet doesn't fit at the end */
+-	aligned = (len + 0x7f) & ~0x7fu;
+-	off = p->tx_scratch_off;
+-	if (off + aligned > GBE_TX_SCRATCH_SIZE)
+-		off = 0;
+-	p->tx_scratch_off = off + aligned;
+-	if (p->tx_scratch_off >= GBE_TX_SCRATCH_SIZE)
+-		p->tx_scratch_off = 0;
+-
+-	/* copy into the bounce region and zero-pad shrot frames */
+-	skb_copy_bits(skb, 0, (u8 *)p->tx_scratch + off, skb->len);
+-	if (len > skb->len)
+-		memset((u8 *)p->tx_scratch + off + skb->len, 0, len - skb->len);
+-
+-	p->tx_ring[head].buf_addr = cpu_to_le32(p->tx_scratch_dma + off);
+-	p->tx_ring[head].word2 = cpu_to_le32(GBE_DESC_W2_TX);
+-	p->tx_ring[head].word3 = 0;
+-	dma_wmb();
+-	p->tx_ring[head].flags = cpu_to_le32((len & GBE_DESC_LEN_MASK) |
+-			GBE_DESC_SOP | GBE_DESC_EOP |
+-			(head == GBE_RING_SIZE - 1 ? GBE_DESC_WRAP : 0));
+-
+-	netdev_dbg(dev, "tx[%u] len=%u off=%#x flags=%#x\n", head, len,
+-		   off, le32_to_cpu(p->tx_ring[head].flags));
+-
+-	p->tx_head = (head + 1) % GBE_RING_SIZE;
+-
+-	/* if the ring is filling up clean it again so we dont wedge under load :C */
+-	if ((p->tx_head + GBE_RING_SIZE - p->tx_tail) % GBE_RING_SIZE > GBE_RING_SIZE / 2)
+-		gbe_tx_complete(p);
+-
+-	gbe_set(p, GBE_REG_TX_DMA_CTRL, GBE_DMA_KICK);
+-
+-	dev->stats.tx_packets++;
+-	dev->stats.tx_bytes += len;
+-
+-	spin_unlock_irqrestore(&p->lock, flags);
+-	dev_consume_skb_any(skb);
+-	return NETDEV_TX_OK;
+-}
+-
+-static int gbe_set_mac_address(struct net_device *dev, void *addr)
+-{
+-	struct gbe_priv *p = netdev_priv(dev);
+-	struct sockaddr *sa = addr;
+-
+-	if (!is_valid_ether_addr(sa->sa_data))
+-		return -EADDRNOTAVAIL;
+-
+-	eth_hw_addr_set(dev, sa->sa_data);
+-	gbe_write_mac(p, dev->dev_addr);
+-	return 0;
+-}
+-
+-static u32 gbe_mc_hash(const u8 *addr)
+-{
+-	u8 rev[ETH_ALEN];
+-	u32 crc;
+-	int i;
+-
+-	for (i = 0; i < ETH_ALEN; i++)
+-		rev[i] = bitrev8(addr[i]);
+-
+-	crc = crc32_be(~0, rev, ETH_ALEN);
+-	return (crc & 7) + (crc >> 27) * 8;
+-}
+-
+-static void gbe_set_rx_mode(struct net_device *dev)
+-{
+-	struct gbe_priv *p = netdev_priv(dev);
+-	struct netdev_hw_addr *ha;
+-	u32 val;
+-	int i;
+-
+-	if (dev->flags & IFF_PROMISC) {
+-		gbe_set(p, GBE_REG_MODE, GBE_MODE_PROMISC);
+-		return;
+-	}
+-
+-	gbe_clr(p, GBE_REG_MODE, GBE_MODE_PROMISC);
+-
+-	if (dev->flags & IFF_ALLMULTI) {
+-		for (i = 0; i < GBE_MC_HASH_BITS; i++)
+-			gbe_wr(p, GBE_REG_MC_HASH, GBE_MC_HASH_SET | i);
+-		return;
+-	}
+-
+-	gbe_wr(p, GBE_REG_MC_HASH, GBE_MC_HASH_CLEAR);
+-	if (readl_poll_timeout_atomic(p->base + GBE_REG_MC_HASH, val,
+-				      val & GBE_MC_HASH_CLEARED, 1, 10000))
+-		netdev_warn(dev, "mc hash clear timeout\n");
+-
+-	netdev_for_each_mc_addr(ha, dev) {
+-		gbe_wr(p, GBE_REG_MC_HASH, GBE_MC_HASH_SET | gbe_mc_hash(ha->addr));
+-		if (readl_poll_timeout_atomic(p->base + GBE_REG_MC_HASH, val,
+-					      !(val & GBE_MC_HASH_BUSY), 1, 10000))
+-			netdev_warn(dev, "mc hash set timeout\n");
+-	}
+-}
+-
+-static void gbe_get_drvinfo(struct net_device *dev, struct ethtool_drvinfo *info)
+-{
+-	strscpy(info->driver, KBUILD_MODNAME, sizeof(info->driver));
+-}
+-
+-static const struct ethtool_ops gbe_ethtool_ops = {
+-	.get_drvinfo	= gbe_get_drvinfo,
+-	.get_link	= ethtool_op_get_link,
+-};
+-
+-/* bit0 of the link reg is carrier, just mirror it into netdev */
+-static void gbe_link_change(struct gbe_priv *p)
+-{
+-	u32 link_reg = gbe_rd(p, GBE_REG_LINK);
+-	int up = link_reg & BIT(0);
+-
+-	if (up == p->link_up)
+-		return;
+-
+-	p->link_up = up;
+-	if (up) {
+-		p->cnt_link_up++;
+-		netif_carrier_on(p->netdev);
+-		netdev_info(p->netdev, "link up (reg=%#x)\n", link_reg);
+-	} else {
+-		p->cnt_link_down++;
+-		netif_carrier_off(p->netdev);
+-		netdev_info(p->netdev, "link down (reg=%#x)\n", link_reg);
+-	}
+-}
+-
+-static void gbe_dump_stats(struct gbe_priv *p)
+-{
+-	netdev_dbg(p->netdev,
+-		"stats: irq=%u (link=%u tx=%u rx=%u err=%u lso=%u) "
+-		"tx=%u (busy=%u drop_big=%u done=%u) "
+-		"rx=%u (bcast=%u mcast=%u badlen=%u nomem=%u) "
+-		"link_up=%u link_down=%u lso_recover=%u link_reg=%#x\n",
+-		p->cnt_irq, p->cnt_irq_link, p->cnt_irq_tx, p->cnt_irq_rx,
+-		p->cnt_irq_err, p->cnt_irq_lso,
+-		p->cnt_tx_pkts, p->cnt_tx_busy, p->cnt_tx_drop_big,
+-		p->cnt_tx_completed,
+-		p->cnt_rx_pkts, p->cnt_rx_bcast, p->cnt_rx_mcast,
+-		p->cnt_rx_bad_len, p->cnt_rx_nomem,
+-		p->cnt_link_up, p->cnt_link_down, p->cnt_lso_recover,
+-		gbe_rd(p, GBE_REG_LINK));
+-}
+-
+-static void gbe_read_mib(struct gbe_priv *p)
+-{
+-	p->netdev->stats.rx_missed_errors += gbe_rd(p, GBE_REG_MIB_RX_DROP);
+-	p->netdev->stats.rx_crc_errors += gbe_rd(p, GBE_REG_MIB_RX_CRC);
+-}
+-
+-static void gbe_link_poll_work(struct work_struct *work)
+-{
+-	struct gbe_priv *p = container_of(to_delayed_work(work),
+-					  struct gbe_priv, link_poll);
+-
+-	gbe_link_change(p);
+-	gbe_read_mib(p);
+-
+-	if (netif_running(p->netdev) && p->cnt_irq == p->irq_watchdog)
+-		napi_schedule(&p->napi);
+-	p->irq_watchdog = p->cnt_irq;
+-
+-	if (++p->poll_tick >= 10) {
+-		gbe_dump_stats(p);
+-		p->poll_tick = 0;
+-	}
+-
+-	schedule_delayed_work(&p->link_poll, HZ);
+-}
+-
+-/*
+- * the chip latches an lso error and then just sulks, wont tx until the
+- * ring gets rebuilt. so tear it down and stand it back up, same toggle as init.
+- */
+-static void gbe_lso_recover(struct gbe_priv *p)
+-{
+-	p->cnt_lso_recover++;
+-	netdev_warn(p->netdev, "LSO error, rebuilding TX ring (cnt=%u)\n",
+-		    p->cnt_lso_recover);
+-
+-	spin_lock(&p->lock);
+-	netif_stop_queue(p->netdev);
+-
+-	gbe_clr(p, GBE_REG_TXKICK, BIT(6));
+-	gbe_set(p, GBE_REG_TXKICK, BIT(6));
+-
+-	gbe_init_tx_ring(p);
+-	dma_wmb();
+-
+-	gbe_wr(p, GBE_REG_TX_RING_BASE, p->tx_ring_dma);
+-	gbe_wr(p, GBE_REG_TX_RING_CUR, p->tx_ring_dma);
+-	gbe_set(p, GBE_REG_TX_DMA_CTRL, BIT(0));
+-
+-	netif_wake_queue(p->netdev);
+-	spin_unlock(&p->lock);
+-}
+-
+-static void gbe_handle_status(struct gbe_priv *p, u32 status)
+-{
+-	p->cnt_irq++;
+-	if (status & GBE_ISR_LINK)
+-		p->cnt_irq_link++;
+-	if (status & GBE_ISR_TX_DONE)
+-		p->cnt_irq_tx++;
+-	if (status & (GBE_ISR_RX_DONE | GBE_ISR_RX_EMPTY))
+-		p->cnt_irq_rx++;
+-	if (status & GBE_ISR_ERRORS)
+-		p->cnt_irq_err++;
+-	if (status & GBE_ISR_LSO_RECOVER)
+-		p->cnt_irq_lso++;
+-
+-	if (status & GBE_ISR_LINK)
+-		gbe_link_change(p);
+-
+-	if (status & GBE_ISR_ERRORS) {
+-		u32 err = status & GBE_ISR_ERRORS;
+-
+-		net_err_ratelimited("%s: HW error %#x%s%s%s%s%s%s%s\n",
+-			netdev_name(p->netdev), err,
+-			err & GBE_ERR_LSO_FIFO  ? " lso-fifo-empty" : "",
+-			err & GBE_ERR_LSO_PROTO ? " lso-proto" : "",
+-			err & GBE_ERR_RX_AXI    ? " rx-axi" : "",
+-			err & GBE_ERR_IP_CKSUM  ? " ip-cksum" : "",
+-			err & GBE_ERR_TCP_CKSUM ? " tcp-cksum" : "",
+-			err & GBE_ERR_UDP_CKSUM ? " udp-cksum" : "",
+-			err & GBE_ERR_RX_PCODE  ? " rx-pcode" : "");
+-		p->netdev->stats.rx_errors++;
+-	}
+-
+-	if (status & GBE_ISR_LSO_RECOVER)
+-		set_bit(GBE_ST_LSO_RECOVER, &p->state);
+-
+-	if (status & GBE_ISR_RX_EMPTY)
+-		set_bit(GBE_ST_RX_RESTART, &p->state);
+-}
+-
+-static int gbe_poll(struct napi_struct *napi, int budget)
+-{
+-	struct gbe_priv *p = container_of(napi, struct gbe_priv, napi);
+-	unsigned int tx_tail;
+-	bool busy;
+-	int rx_done;
+-	u32 isr;
+-
+-	if (test_and_clear_bit(GBE_ST_LSO_RECOVER, &p->state))
+-		gbe_lso_recover(p);
+-
+-	spin_lock(&p->lock);
+-	tx_tail = p->tx_tail;
+-	gbe_tx_complete(p);
+-	busy = tx_tail != p->tx_tail;
+-	if (p->tx_tail != p->tx_head)
+-		gbe_set(p, GBE_REG_TX_DMA_CTRL, GBE_DMA_KICK);
+-	spin_unlock(&p->lock);
+-
+-	rx_done = gbe_rx_poll(p, budget);
+-
+-	if (test_and_clear_bit(GBE_ST_RX_RESTART, &p->state))
+-		gbe_set(p, GBE_REG_RX_DMA_CTRL, GBE_DMA_KICK);
+-
+-	if (rx_done >= budget)
+-		return budget;
+-
+-	if (!napi_complete_done(napi, rx_done))
+-		return rx_done;
+-
+-	if (busy || rx_done) {
+-		if (!p->coal_on) {
+-			gbe_wr(p, GBE_REG_COAL, GBE_COAL_EN | GBE_COAL_TICK);
+-			p->coal_on = true;
+-		}
+-		gbe_wr(p, GBE_REG_IMR, GBE_IMR_TIMER);
+-		return rx_done;
+-	}
+-
+-	if (p->coal_on) {
+-		gbe_wr(p, GBE_REG_COAL, 0);
+-		p->coal_on = false;
+-		gbe_wr(p, GBE_REG_ISR, GBE_ISR_TIMER);
+-	}
+-	gbe_wr(p, GBE_REG_IMR, GBE_IMR_NORMAL);
+-
+-	isr = gbe_rd(p, GBE_REG_ISR) & ~(GBE_IMR_NORMAL | GBE_ISR_TIMER);
+-	if (isr) {
+-		gbe_wr(p, GBE_REG_ISR, isr);
+-		gbe_handle_status(p, isr);
+-		if ((isr & GBE_ISR_WORK) && napi_schedule_prep(&p->napi)) {
+-			gbe_wr(p, GBE_REG_IMR, GBE_IMR_ALL);
+-			__napi_schedule(&p->napi);
+-		}
+-	}
+-
+-	return rx_done;
+-}
+-
+-static irqreturn_t gbe_isr(int irq, void *data)
+-{
+-	struct gbe_priv *p = data;
+-	u32 status;
+-
+-	status = gbe_rd(p, GBE_REG_ISR);
+-	if (!(status & ~GBE_IMR_NORMAL))
+-		return IRQ_NONE;
+-
+-	gbe_wr(p, GBE_REG_ISR, status);
+-	gbe_handle_status(p, status);
+-
+-	if (napi_schedule_prep(&p->napi)) {
+-		gbe_wr(p, GBE_REG_IMR, GBE_IMR_ALL);
+-		__napi_schedule(&p->napi);
+-	}
+-
+-	return IRQ_HANDLED;
+-}
+-
+-static int gbe_open(struct net_device *dev)
+-{
+-	struct gbe_priv *p = netdev_priv(dev);
+-	int ret;
+-
+-	ret = request_irq(p->irq, gbe_isr, IRQF_SHARED, dev->name, p);
+-	if (ret)
+-		return ret;
+-
+-	p->link_up = 0;
+-	netif_carrier_off(dev);
+-
+-	gbe_init_hw(p);
+-	gbe_rx_fill(p);
+-	gbe_init_rings_hw(p);
+-	napi_enable(&p->napi);
+-	netif_start_queue(dev);
+-
+-	gbe_link_change(p);
+-	schedule_delayed_work(&p->link_poll, HZ);
+-
+-	return 0;
+-}
+-
+-static int gbe_stop(struct net_device *dev)
+-{
+-	struct gbe_priv *p = netdev_priv(dev);
+-
+-	netif_stop_queue(dev);
+-	netif_carrier_off(dev);
+-
+-	cancel_delayed_work_sync(&p->link_poll);
+-
+-	napi_disable(&p->napi);
+-	gbe_stop_dma(p);
+-
+-	free_irq(p->irq, p);
+-	return 0;
+-}
+-
+-/* stack gave up on us, stop tx dma and stand the ring back up */
+-static void gbe_tx_timeout(struct net_device *dev, unsigned int txqueue)
+-{
+-	struct gbe_priv *p = netdev_priv(dev);
+-	int i;
+-
+-	spin_lock_bh(&p->lock);
+-
+-	gbe_set(p, GBE_REG_TX_DMA_CTRL, GBE_DMA_STOP);
+-	for (i = 0; i < 1000 && (gbe_rd(p, GBE_REG_TX_DMA_CTRL) & GBE_DMA_STOP); i++)
+-		;
+-
+-	gbe_init_tx_ring(p);
+-	dma_wmb();
+-
+-	gbe_wr(p, GBE_REG_TX_RING_BASE, p->tx_ring_dma);
+-	gbe_wr(p, GBE_REG_TX_RING_CUR, p->tx_ring_dma);
+-
+-	gbe_clr(p, GBE_REG_TXKICK, BIT(6));
+-	gbe_set(p, GBE_REG_TXKICK, BIT(6));
+-
+-	gbe_set(p, GBE_REG_TX_DMA_CTRL, BIT(0) | GBE_DMA_KICK);
+-
+-	netif_wake_queue(dev);
+-	spin_unlock_bh(&p->lock);
+-}
+-
+-static const struct net_device_ops gbe_netdev_ops = {
+-	.ndo_open		= gbe_open,
+-	.ndo_stop		= gbe_stop,
+-	.ndo_start_xmit		= gbe_xmit,
+-	.ndo_tx_timeout		= gbe_tx_timeout,
+-	.ndo_set_mac_address	= gbe_set_mac_address,
+-	.ndo_set_rx_mode	= gbe_set_rx_mode,
+-	.ndo_validate_addr	= eth_validate_addr,
+-};
+-
+-static int gbe_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+-{
+-	struct net_device *netdev;
+-	struct gbe_priv *p;
+-	u8 mac[ETH_ALEN];
+-	int ret;
+-
+-	if (!spcie_is_initialized())
+-		return -EPROBE_DEFER;
+-
+-	ret = pcim_enable_device(pdev);
+-	if (ret)
+-		return ret;
+-
+-	/* GBE registers are in BAR0 */
+-	ret = pcim_iomap_regions(pdev, BIT(0), KBUILD_MODNAME);
+-	if (ret)
+-		return ret;
+-
+-	pci_set_master(pdev);
+-
+-	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+-	if (ret)
+-		return ret;
+-
+-	netdev = alloc_etherdev(sizeof(*p));
+-	if (!netdev)
+-		return -ENOMEM;
+-
+-	SET_NETDEV_DEV(netdev, &pdev->dev);
+-
+-	p		= netdev_priv(netdev);
+-	p->netdev	= netdev;
+-	p->pdev		= pdev;
+-	p->base		= pcim_iomap_table(pdev)[0];
+-	spin_lock_init(&p->lock);
+-
+-	ret = gbe_alloc_rings(p);
+-	if (ret)
+-		goto err_free;
+-
+-	ret = gbe_glue_map(p);
+-	if (ret) {
+-		dev_err(&pdev->dev, "probe: glue BAR4 map failed: %d\n", ret);
+-		goto err_rings;
+-	}
+-
+-	if (gbe_read_glue_mac(p, mac) == 0 && is_valid_ether_addr(mac)) {
+-		eth_hw_addr_set(netdev, mac);
+-	} else {
+-		eth_hw_addr_random(netdev);
+-		dev_warn(&pdev->dev, "no MAC from Salina Glue, using random %pM\n",
+-			 netdev->dev_addr);
+-	}
+-
+-	netdev->netdev_ops	= &gbe_netdev_ops;
+-	netdev->ethtool_ops	= &gbe_ethtool_ops;
+-	netdev->watchdog_timeo	= 5 * HZ;
+-
+-	/* Keep RX polling preemptible by latency-sensitive threads. */
+-	netdev->threaded = true;
+-	netif_napi_add(netdev, &p->napi, gbe_poll);
+-	INIT_DELAYED_WORK(&p->link_poll, gbe_link_poll_work);
+-
+-	/* device has no intx pin so msi is the only optoin here */
+-	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX);
+-	if (ret < 0) {
+-		dev_err(&pdev->dev, "probe: no IRQ vectors: %d\n", ret);
+-		goto err_napi;
+-	}
+-	p->irq = pci_irq_vector(pdev, 0);
+-
+-	pci_set_drvdata(pdev, netdev);
+-
+-	ret = register_netdev(netdev);
+-	if (ret)
+-		goto err_irq;
+-
+-	netif_carrier_off(netdev);
+-
+-	dev_info(&pdev->dev, "Salina GBE (chip %#x)\n", spcie_get_chip_id());
+-	return 0;
+-
+-err_irq:
+-	pci_free_irq_vectors(pdev);
+-err_napi:
+-	netif_napi_del(&p->napi);
+-	gbe_glue_unmap(p);
+-err_rings:
+-	gbe_free_rings(p);
+-err_free:
+-	free_netdev(netdev);
+-	return ret;
+-}
+-
+-static void gbe_remove(struct pci_dev *pdev)
+-{
+-	struct net_device *netdev = pci_get_drvdata(pdev);
+-	struct gbe_priv *p = netdev_priv(netdev);
+-
+-	unregister_netdev(netdev);
+-	netif_napi_del(&p->napi);
+-	pci_free_irq_vectors(pdev);
+-	gbe_glue_unmap(p);
+-	gbe_free_rings(p);
+-	free_netdev(netdev);
+-}
+-
+-static const struct pci_device_id gbe_pci_tbl[] = {
+-	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_GBE) },
+-	{ }
+-};
+-MODULE_DEVICE_TABLE(pci, gbe_pci_tbl);
+-
+-static struct pci_driver gbe_driver = {
+-	.name		= KBUILD_MODNAME,
+-	.id_table	= gbe_pci_tbl,
+-	.probe		= gbe_probe,
+-	.remove		= gbe_remove,
+-};
+-
+-module_pci_driver(gbe_driver);
+-
+-MODULE_LICENSE("GPL");
+-MODULE_AUTHOR("Armandas Kvietkus");
+-MODULE_DESCRIPTION("PlayStation 5 Gigabit Ethernet driver");
+diff --git a/drivers/net/phy/mts/mts_phy.c b/drivers/net/phy/mts/mts_phy.c
+deleted file mode 100644
+index 91fedcca4589..000000000000
+--- a/drivers/net/phy/mts/mts_phy.c
++++ /dev/null
+@@ -1,404 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * PlayStation 5 Gigabit Ethernet driver
+- *
+- * Based on the MediaTek Star Ethernet MAC (mtk_star_emac).
+- */
+-
+-#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+-
+-#include <linux/kernel.h>
+-#include <linux/minmax.h>
+-#include <linux/delay.h>
+-#include <linux/mii.h>
+-#include <linux/netdevice.h>
+-#include <linux/ps5.h>
+-#include "mts.h"
+-
+-/* bit 15 is write-arm on write and done-flag on read */
+-#define SMI_ARM		BIT(15)
+-#define SMI_DONE	BIT(15)
+-#define SMI_BUSY	BIT(15)
+-#define SMI_TIMEOUT	10000
+-
+-static int gbe_smi_wait(struct gbe_priv *p)
+-{
+-	int i;
+-
+-	for (i = 0; i < SMI_TIMEOUT; i++) {
+-		if (gbe_rd(p, GBE_REG_SMI) & SMI_DONE)
+-			return 0;
+-		udelay(1);
+-	}
+-	return -ETIMEDOUT;
+-}
+-
+-/* plain clause-22 mii read */
+-static u16 gbe_cl22_read(struct gbe_priv *p, u8 reg)
+-{
+-	gbe_wr(p, GBE_REG_SMI, SMI_BUSY);
+-	gbe_wr(p, GBE_REG_SMI, ((reg & 0x1f) << 8) | 0x4000);
+-	if (gbe_smi_wait(p))
+-		return 0;
+-	return gbe_rd(p, GBE_REG_SMI) >> 16;
+-}
+-
+-static void gbe_smi_write(struct gbe_priv *p, u8 reg, u16 val)
+-{
+-	gbe_wr(p, GBE_REG_SMI, SMI_BUSY);
+-	gbe_wr(p, GBE_REG_SMI, ((u32)val << 16) | ((reg & 0x1f) << 8) | 0x2000);
+-	gbe_smi_wait(p);
+-}
+-
+-/* clause-45 is indirect, set the adress first then read/write the data */
+-static int gbe_cl45_addr(struct gbe_priv *p, u32 sel)
+-{
+-	gbe_wr(p, GBE_REG_SMI, SMI_BUSY);
+-	gbe_wr(p, GBE_REG_SMI, (sel & 0xffff0000) | ((sel & 0x1f) << 8) | 0x20);
+-	return gbe_smi_wait(p);
+-}
+-
+-static void gbe_cl45_write(struct gbe_priv *p, u32 sel, u16 val)
+-{
+-	if (gbe_cl45_addr(p, sel))
+-		return;
+-	gbe_wr(p, GBE_REG_SMI, SMI_BUSY);
+-	gbe_wr(p, GBE_REG_SMI, ((u32)val << 16) | ((sel & 0x1f) << 8) | 0x60);
+-	gbe_smi_wait(p);
+-}
+-
+-static u16 gbe_cl45_read(struct gbe_priv *p, u32 sel)
+-{
+-	if (gbe_cl45_addr(p, sel))
+-		return 0;
+-	gbe_wr(p, GBE_REG_SMI, SMI_BUSY);
+-	gbe_wr(p, GBE_REG_SMI, ((sel & 0x1f) << 8) | 0xe0);
+-	if (gbe_smi_wait(p))
+-		return 0;
+-	return gbe_rd(p, GBE_REG_SMI) >> 16;
+-}
+-
+-/* PCS/SerDes regs live in Salina Glue BAR4 at offset GBE_PCS_BASE */
+-static u32 gbe_pcs_rd(struct gbe_priv *p, u32 off)
+-{
+-	return readl(p->glue_base + GBE_PCS_BASE + off);
+-}
+-
+-/* maps a measured serdes field to its analog setting */
+-static const u8 gbe_cal_lut[64] = {
+-	0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
+-	0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
+-	0x7b, 0x7a, 0x75, 0x73, 0x70, 0x67, 0x64, 0x62,
+-	0x57, 0x55, 0x53, 0x51, 0x48, 0x46, 0x44, 0x42,
+-	0x40, 0x37, 0x35, 0x34, 0x32, 0x31, 0x30, 0x26,
+-	0x24, 0x23, 0x22, 0x21, 0x20, 0x16, 0x15, 0x14,
+-	0x13, 0x12, 0x11, 0x10, 0x07, 0x06, 0x05, 0x04,
+-	0x03, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+-};
+-
+-static u8 gbe_cal_lut_idx(u32 field)
+-{
+-	field &= 0x7f;
+-	if (field < 2)
+-		field = 1;
+-	if (field >= 0x40)
+-		field = 0x40;
+-	return gbe_cal_lut[field - 1];
+-}
+-
+-/* shove a cal value into the high or low byte of a lane reg */
+-static void gbe_cal_lane(struct gbe_priv *p, u32 sel, u8 cal, bool high)
+-{
+-	u16 cur = gbe_cl45_read(p, sel);
+-
+-	if (high)
+-		gbe_cl45_write(p, sel, (cur & 0x00ff) | (cal << 8) | 0x8000);
+-	else
+-		gbe_cl45_write(p, sel, (cur & 0xff00) | cal | 0x80);
+-}
+-
+-static u16 gbe_eq_preset(u32 field)
+-{
+-	return (min_t(u32, field & 0x3f, 0x3c) + 3) & 0xff;
+-}
+-
+-/* feed the measured serdes status back into the analog tunning regs :) */
+-static void gbe_phy_calibrate(struct gbe_priv *p)
+-{
+-	u32 v;
+-
+-	v = gbe_pcs_rd(p, 0x68);
+-	gbe_cl45_write(p, 0x000e001e, (v & 0x3f) << 8);
+-	v = gbe_pcs_rd(p, 0x68);
+-	gbe_cl45_write(p, 0x0115001f, (v >> 6) & 7);
+-
+-	v = gbe_pcs_rd(p, 0x60);
+-	gbe_cal_lane(p, 0x0174001e, gbe_cal_lut_idx(v), true);
+-	v = gbe_pcs_rd(p, 0x60);
+-	gbe_cal_lane(p, 0x0174001e, gbe_cal_lut_idx(v >> 0x13), false);
+-	v = gbe_pcs_rd(p, 0x64);
+-	gbe_cal_lane(p, 0x0175001e, gbe_cal_lut_idx(v >> 6), true);
+-	v = gbe_pcs_rd(p, 0x64);
+-	gbe_cal_lane(p, 0x0175001e, gbe_cal_lut_idx(v >> 0x19), false);
+-
+-	v = gbe_pcs_rd(p, 0x5c);
+-	gbe_cl45_write(p, 0x0172001e,
+-		       (gbe_cl45_read(p, 0x0172001e) & 0xc0ff) | ((v >> 0xc) & 0x3f00));
+-	v = gbe_pcs_rd(p, 0x60);
+-	gbe_cl45_write(p, 0x0172001e,
+-		       (gbe_cl45_read(p, 0x0172001e) & 0xffc0) | ((v >> 7) & 0x3f));
+-	v = gbe_pcs_rd(p, 0x60);
+-	gbe_cl45_write(p, 0x0173001e,
+-		       (gbe_cl45_read(p, 0x0173001e) & 0xc0ff) | ((v >> 0x12) & 0x3f00));
+-	v = gbe_pcs_rd(p, 0x64);
+-	gbe_cl45_write(p, 0x0173001e,
+-		       (gbe_cl45_read(p, 0x0173001e) & 0xffc0) | ((v >> 0xd) & 0x3f));
+-
+-	v = gbe_pcs_rd(p, 0x5c) >> 0x1a;
+-	gbe_cl45_write(p, 0x0012001e, (v << 0xa) | v);
+-	gbe_cl45_write(p, 0x0016001e, (gbe_eq_preset(v) << 0xa) | v);
+-	v = gbe_pcs_rd(p, 0x60) >> 0xd;
+-	gbe_cl45_write(p, 0x0017001e, ((v & 0x3f) << 8) | (v & 0x3f));
+-	gbe_cl45_write(p, 0x0018001e, (gbe_eq_preset(v) << 8) | (v & 0x3f));
+-	v = gbe_pcs_rd(p, 0x64);
+-	gbe_cl45_write(p, 0x0019001e, ((v & 0x3f) << 8) | (v & 0x3f));
+-	gbe_cl45_write(p, 0x0020001e, (gbe_eq_preset(v) << 8) | (v & 0x3f));
+-	v = gbe_pcs_rd(p, 0x64) >> 0x13;
+-	gbe_cl45_write(p, 0x0021001e, ((v & 0x3f) << 8) | (v & 0x3f));
+-	gbe_cl45_write(p, 0x0022001e, (gbe_eq_preset(v) << 8) | (v & 0x3f));
+-
+-	gbe_cl45_write(p, 0x0096001e, 0x8000);
+-	gbe_cl45_write(p, 0x0037001e, 0x0033);
+-	gbe_cl45_write(p, 0x0039001e, gbe_cl45_read(p, 0x0039001e) & 0xb7ff);
+-	gbe_cl45_write(p, 0x0107001f, gbe_cl45_read(p, 0x0107001f) & 0xefff);
+-	gbe_cl45_write(p, 0x0171001e, gbe_cl45_read(p, 0x0171001e) | 0x0180);
+-	gbe_cl45_write(p, 0x0039001e, gbe_cl45_read(p, 0x0039001e) | 0x2000);
+-	gbe_cl45_write(p, 0x0039001e, gbe_cl45_read(p, 0x0039001e) & 0xdfff);
+-	udelay(50);
+-	gbe_cl45_write(p, 0x0171001e, gbe_cl45_read(p, 0x0171001e) & 0xfe7f);
+-}
+-
+-/* poking a paged register block needs this 3-write form, comes up alot */
+-static void gbe_smi_paged(struct gbe_priv *p, u16 a, u16 b, u16 c)
+-{
+-	u16 page = gbe_cl22_read(p, 0x1f);
+-
+-	gbe_smi_write(p, 0x1f, 0x52b5);
+-	gbe_smi_write(p, 0x11, a);
+-	gbe_smi_write(p, 0x12, b);
+-	gbe_smi_write(p, 0x10, c);
+-	gbe_smi_write(p, 0x1f, page);
+-}
+-
+-/* split version of the above for when the final reg 0x10 write is conditional */
+-static u16 gbe_paged_begin(struct gbe_priv *p, u16 r11, u16 r12)
+-{
+-	u16 page = gbe_cl22_read(p, 0x1f);
+-
+-	gbe_smi_write(p, 0x1f, 0x52b5);
+-	gbe_smi_write(p, 0x11, r11);
+-	gbe_smi_write(p, 0x12, r12);
+-	return page;
+-}
+-
+-static void gbe_paged_finish(struct gbe_priv *p, u16 r10, u16 page)
+-{
+-	gbe_smi_write(p, 0x10, r10);
+-	gbe_smi_write(p, 0x1f, page);
+-}
+-
+-/*
+- * Analog PHY tuning sequence - pile of magic values that make link work.
+- * 4-way branch on (chip_id, revision_id), not sure which ps5 rev is which:
+- *   0x110000 / 0x0100  path A  PS5
+- *   0x110000 / 0x0200  path C  PS5
+- *   0x110000 / other   path B  PS5 (other rev)
+- *   != 0x110000        path D  other chip
+- */
+-static void gbe_phy_static_init(struct gbe_priv *p)
+-{
+-	u32 chip, rev;
+-
+-	gbe_cl45_write(p, 0x003e001e, 0xf8f8);
+-	gbe_cl45_write(p, 0x0189001e, 0x0110);
+-	gbe_smi_paged(p, 0xb90a, 0x006f, 0x8f82);
+-	gbe_smi_paged(p, 0xbaef, 0x002e, 0x968c);
+-
+-	/* page-3 LED config */
+-	gbe_smi_write(p, 0x1f, 0x0003);
+-	gbe_smi_write(p, 0x1c, 0x0c92);
+-	gbe_smi_write(p, 0x1f, 0x0000);
+-
+-	gbe_wr(p, GBE_REG_RX_PCODE + 4, 25000000);
+-
+-	gbe_cl45_write(p, 0x0122001e, 0xffff);
+-	gbe_cl45_write(p, 0x0234001e, 0x0180);
+-	gbe_smi_paged(p, 0x2e00, 0x000e, 0x8fb0);
+-
+-	gbe_cl45_write(p, 0x0238001e, 0x0120);
+-	if (spcie_get_chip_id() == 0x110000)
+-		gbe_cl45_write(p, 0x0120001e, 0x9014);
+-	gbe_cl45_write(p, 0x0239001e, 0x0117);
+-	gbe_smi_paged(p, 0x0001, 0x0004, 0x96a2);
+-
+-	gbe_clr(p, GBE_REG_RX_PCODE, BIT(0));
+-
+-	gbe_cl45_write(p, 0x003c0007, 0x0000);
+-	gbe_cl45_write(p, 0x0033001e, gbe_cl45_read(p, 0x0033001e) & 0xefff);
+-	gbe_cl45_write(p, 0x0268001f, 0x07f4);
+-
+-	gbe_smi_paged(p, 0x0004, 0x0000, 0x9686);
+-	gbe_smi_paged(p, 0x0671, 0x0006, 0x8fae);
+-	gbe_smi_paged(p, 0x55a0, 0x0000, 0x83aa);
+-
+-	gbe_cl45_write(p, 0x0123001e, 0xffff);
+-
+-	gbe_smi_paged(p, 0x8670, 0x0001, 0x96a6);
+-	gbe_smi_paged(p, 0x0072, 0x0000, 0x96b6);
+-	gbe_smi_paged(p, 0x3210, 0x0000, 0x96b8);
+-	gbe_smi_paged(p, 0x024a, 0x0000, 0x96a8);
+-
+-	chip = spcie_get_chip_id();
+-	rev = spcie_get_revision_id();
+-	netdev_info(p->netdev, "PHY tune: chip=%#x rev=%#x\n", chip, rev);
+-
+-	if (chip == 0x110000) {
+-		if (rev == 0x0100) {
+-			u16 page;
+-
+-			netdev_info(p->netdev, "PHY tune: path A (0x110100)\n");
+-			gbe_smi_paged(p, 0x704d, 0x0000, 0x9698);
+-			gbe_smi_paged(p, 0x314f, 0x0002, 0x969a);
+-			page = gbe_paged_begin(p, 0x4444, 0x0044);
+-			gbe_paged_finish(p, 0x8ecc, page);
+-		} else if (rev == 0x0200) {
+-			u16 page;
+-
+-			netdev_info(p->netdev, "PHY tune: path C (0x110200)\n");
+-			gbe_smi_paged(p, 0x5010, 0x0000, 0x96a0);
+-			gbe_smi_paged(p, 0x3028, 0x0000, 0x969e);
+-			gbe_smi_paged(p, 0x504d, 0x0000, 0x9698);
+-			page = gbe_paged_begin(p, 0x194f, 0x0002);
+-			gbe_paged_finish(p, 0x969a, page);
+-		} else {
+-			/* path B: PS5 - this rev skips the final reg 0x10 write */
+-			netdev_info(p->netdev, "PHY tune: path B (subsys %#x)\n", rev);
+-			gbe_smi_paged(p, 0x5010, 0x0000, 0x96a0);
+-			gbe_smi_paged(p, 0x3028, 0x0000, 0x969e);
+-			gbe_smi_paged(p, 0x504d, 0x0000, 0x9698);
+-			gbe_smi_paged(p, 0x194f, 0x0002, 0x969a);
+-			gbe_cl45_write(p, 0x014a001e, 0xee20);
+-			gbe_cl45_write(p, 0x019b001e, 0x0111);
+-			goto skip_path_d_continuation;
+-		}
+-	} else {
+-		u16 page;
+-
+-		netdev_info(p->netdev, "PHY tune: path D (chip %#x)\n", chip);
+-		gbe_smi_paged(p, 0x5010, 0x0000, 0x96a0);
+-		gbe_smi_paged(p, 0x3028, 0x0000, 0x969e);
+-		gbe_smi_paged(p, 0x504d, 0x0000, 0x9698);
+-		gbe_smi_paged(p, 0x194f, 0x0002, 0x969a);
+-
+-		gbe_cl45_write(p, 0x014a001e, 0xee20);
+-		gbe_cl45_write(p, 0x019b001e, 0x0111);
+-		gbe_cl45_write(p, 0x0144001e, 0x0200);
+-
+-		gbe_smi_write(p, 0x1f, 0x0003);
+-		gbe_smi_write(p, 0x1d, 0x03fb);
+-		gbe_smi_write(p, 0x1f, 0x0000);
+-
+-		gbe_cl45_write(p, 0x0323001e, 0x0011);
+-		gbe_smi_paged(p, 0x0036, 0x0000, 0x8f80);
+-
+-		gbe_cl45_write(p, 0x0120001e, 0x8014);
+-
+-		page = gbe_paged_begin(p, 0xff3f, 0x0000);
+-		gbe_paged_finish(p, 0x83ae, page);
+-
+-		gbe_cl45_write(p, 0x0000001e, 0x0186);
+-		gbe_cl45_write(p, 0x0001001e, 0x01c5);
+-		gbe_cl45_write(p, 0x0002001e, 0x01c8);
+-		gbe_cl45_write(p, 0x0003001e, 0x010e);
+-		gbe_cl45_write(p, 0x0004001e, 0x0202);
+-		gbe_cl45_write(p, 0x0005001e, 0x0207);
+-		gbe_cl45_write(p, 0x0006001e, 0x0386);
+-		gbe_cl45_write(p, 0x0007001e, 0x03c5);
+-		gbe_cl45_write(p, 0x0008001e, 0x03c8);
+-		gbe_cl45_write(p, 0x0009001e, 0x030a);
+-		gbe_cl45_write(p, 0x000a001e, 0x0005);
+-		gbe_cl45_write(p, 0x000b001e, 0x0008);
+-	}
+-
+-skip_path_d_continuation:
+-	gbe_cl45_write(p, 0x003e001e, 0x0000);
+-}
+-
+-int gbe_phy_init(struct gbe_priv *p)
+-{
+-	u16 bmcr;
+-
+-	gbe_cl22_read(p, MII_PHYSID1);
+-	gbe_cl22_read(p, MII_PHYSID2);
+-
+-	gbe_wr(p, GBE_REG_RESET, 9);
+-	usleep_range(680, 1000);
+-
+-	/* both SerDes lanes must be locked before calibraton is valid */
+-	if (~gbe_pcs_rd(p, 0x6c) & 0x80800000)
+-		netdev_info(p->netdev, "SerDes not locked, skipping calibration\n");
+-	else
+-		gbe_phy_calibrate(p);
+-
+-	gbe_phy_static_init(p);
+-
+-	{
+-		u16 adv = gbe_cl22_read(p, MII_ADVERTISE);
+-
+-		gbe_smi_write(p, MII_ADVERTISE, adv & 0xf3ff);
+-	}
+-
+-	/* clear bits 12-13 and bit 31 in LINK reg to let the link state machien settle */
+-	{
+-		u32 v = gbe_rd(p, GBE_REG_LINK);
+-
+-		gbe_wr(p, GBE_REG_LINK, v & 0x7fffcfff);
+-	}
+-
+-	gbe_cl22_read(p, MII_ADVERTISE);
+-	gbe_cl22_read(p, MII_CTRL1000);
+-	gbe_smi_write(p, MII_BMCR, BMCR_PDOWN);
+-
+-	{
+-		u16 adv = gbe_cl22_read(p, MII_ADVERTISE);
+-
+-		adv = (adv & 0xfe1f) | 0x01e0;
+-		gbe_smi_write(p, MII_ADVERTISE, adv);
+-	}
+-	{
+-		u16 c1000 = gbe_cl22_read(p, MII_CTRL1000);
+-
+-		c1000 = (c1000 & 0xfcff) | 0x0200;
+-		gbe_smi_write(p, MII_CTRL1000, c1000);
+-	}
+-	gbe_smi_write(p, MII_BMCR, 0x1340);
+-
+-	bmcr = gbe_cl22_read(p, MII_BMCR);
+-	gbe_smi_write(p, MII_BMCR, bmcr | (BMCR_ANENABLE | BMCR_ANRESTART));
+-
+-	{
+-		u16 id1 = gbe_cl22_read(p, MII_PHYSID1);
+-		u16 id2 = gbe_cl22_read(p, MII_PHYSID2);
+-		u16 b_bmcr = gbe_cl22_read(p, MII_BMCR);
+-		u16 b_bmsr = gbe_cl22_read(p, MII_BMSR);
+-		u16 b_adv  = gbe_cl22_read(p, MII_ADVERTISE);
+-		u16 b_c1k  = gbe_cl22_read(p, MII_CTRL1000);
+-
+-		netdev_info(p->netdev,
+-			"phy id=%04x:%04x bmcr=%04x bmsr=%04x adv=%04x ctrl1000=%04x link_reg=%08x\n",
+-			id1, id2, b_bmcr, b_bmsr, b_adv, b_c1k,
+-			gbe_rd(p, GBE_REG_LINK));
+-	}
+-
+-	return 0;
+-}

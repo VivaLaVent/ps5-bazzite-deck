@@ -1,0 +1,251 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:43:16 +0100
+Subject: [PATCH] PS5: CEC
+
+Turns the TV on and switches it to the console (ps5_cec.one_touch_play).
+---
+diff --git a/drivers/ps5/ps5-cec.c b/drivers/ps5/ps5-cec.c
+index 79d4f8e5103d..c257934fe56c 100755
+--- a/drivers/ps5/ps5-cec.c
++++ b/drivers/ps5/ps5-cec.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+ #include <linux/module.h>
+-#include <linux/platform_device.h>
++#include <linux/auxiliary_bus.h>
+ #include <linux/input.h>
+ #include <linux/mutex.h>
+ #include <linux/spinlock.h>
+@@ -40,6 +40,7 @@ struct ps5_cec_frame {
+ 
+ struct ps5_cec {
+ 	struct device *dev;
++	struct ps5_icc_client *icc;
+ 	struct cec_adapter *adap;
+ 	struct input_dev *input;
+ 
+@@ -133,18 +134,26 @@ static const unsigned short ps5_cec_keymap[] = {
+ 	[CEC_OP_UI_CMD_F4_YELLOW]		= KEY_YELLOW,
+ };
+ 
+-static int ps5_cec_command(u8 code, u8 major, u8 minor,
++static int ps5_cec_command(struct ps5_cec *cec, u8 code, u8 major, u8 minor,
+ 			   const u8 *data, unsigned int len)
+ {
+ 	struct icc_msg *msg;
+ 	int ret;
+ 
+-	msg = kzalloc(ICC_MSG_MAX_SIZE, GFP_KERNEL);
++	if (len > ICC_MSG_MAX_SIZE - sizeof(*msg) - 8)
++		return -EMSGSIZE;
++	/* Preserve the existing 256-byte opcode-table wire encoding. */
++	if (len > 0xff - 4 &&
++	    !(code == 0x00 && major == 0x04 && minor == 0x06 &&
++	      len == 256))
++		return -EMSGSIZE;
++	if (len && !data)
++		return -EINVAL;
++	msg = kmalloc(ICC_MSG_MAX_SIZE, GFP_KERNEL);
+ 	if (!msg)
+ 		return -ENOMEM;
+ 
+-	msg->service_id = ICC_SERVICE_ID_HDMI;
+-	msg->length = max_t(u16, ICC_MSG_MIN_SIZE, sizeof(*msg) + 8 + len);
++	icc_msg_init(msg, ICC_SERVICE_ID_HDMI, ICC_CMD_HDMI_I2C_EXEC, 8 + len);
+ 	msg->data[0] = code;
+ 	put_unaligned_le16(8 + len, &msg->data[1]);
+ 	msg->data[3] = 1;
+@@ -152,42 +161,39 @@ static int ps5_cec_command(u8 code, u8 major, u8 minor,
+ 	msg->data[5] = (4 + len) & 0xff;
+ 	msg->data[6] = minor;
+ 	msg->data[7] = 1;
+-	memcpy(&msg->data[8], data, len);
++	if (len)
++		memcpy(&msg->data[8], data, len);
+ 
+-	ret = icc_query((u8 *)msg, (u8 *)msg);
+-	if (!ret && (msg->service_id != ICC_SERVICE_ID_HDMI ||
+-		     msg->length < sizeof(*msg) + 2 ||
+-		     msg->data[0] || msg->data[1]))
+-		ret = -EIO;
++	ret = ps5_icc_request(cec->icc, msg, 0);
+ 
+ 	kfree(msg);
+ 	return ret;
+ }
+ 
+-static int ps5_cec_set_enable(bool enable)
++static int ps5_cec_set_enable(struct ps5_cec *cec, bool enable)
+ {
+ 	u8 data = enable;
+ 
+-	return ps5_cec_command(0x04, 0x05, 0x02, &data, 1);
++	return ps5_cec_command(cec, 0x04, 0x05, 0x02, &data, 1);
+ }
+ 
+ /* Forward every opcode to the host. Without a table the bridge forwards nothing. */
+-static int ps5_cec_set_opcode_table(void)
++static int ps5_cec_set_opcode_table(struct ps5_cec *cec)
+ {
+ 	u8 table[256];
+ 
+ 	memset(table, 0x01, sizeof(table));
+-	return ps5_cec_command(0x00, 0x04, 0x06, table, sizeof(table));
++	return ps5_cec_command(cec, 0x00, 0x04, 0x06, table, sizeof(table));
+ }
+ 
+-static int ps5_cec_send_frame(const u8 *frame, unsigned int len)
++static int ps5_cec_send_frame(struct ps5_cec *cec, const u8 *frame, unsigned int len)
+ {
+ 	u8 data[4 + CEC_MAX_MSG_SIZE] = {};
+ 
+ 	data[0] = 1;
+ 	data[1] = len;
+ 	memcpy(&data[2], frame, len);
+-	return ps5_cec_command(0x04, 0x06, 0x01, data, 4 + len);
++	return ps5_cec_command(cec, 0x04, 0x06, 0x01, data, 4 + len);
+ }
+ 
+ static bool ps5_cec_is_power_off(const u8 *msg, unsigned int len)
+@@ -456,7 +462,7 @@ static void ps5_cec_query_work(struct work_struct *work)
+ 	if (!busy) {
+ 		unsigned long timeout = msecs_to_jiffies(PS5_CEC_TX_TIMEOUT_MS);
+ 
+-		if (!ps5_cec_send_frame(query, sizeof(query)))
++		if (!ps5_cec_send_frame(cec, query, sizeof(query)))
+ 			wait_for_completion_timeout(&cec->query_done, timeout);
+ 
+ 		spin_lock_irqsave(&cec->tx_lock, flags);
+@@ -677,11 +683,11 @@ static int ps5_cec_adap_enable(struct cec_adapter *adap, bool enable)
+ 	int ret;
+ 
+ 	mutex_lock(&cec->lock);
+-	ret = ps5_cec_set_enable(enable);
++	ret = ps5_cec_set_enable(cec, enable);
+ 	if (!ret && enable) {
+-		ret = ps5_cec_set_opcode_table();
++		ret = ps5_cec_set_opcode_table(cec);
+ 		if (ret)
+-			ps5_cec_set_enable(false);
++			ps5_cec_set_enable(cec, false);
+ 	}
+ 	if (!ret)
+ 		cec->enabled = enable;
+@@ -750,7 +756,7 @@ static int ps5_cec_adap_transmit(struct cec_adapter *adap, u8 attempts,
+ 
+ 	schedule_delayed_work(&cec->tx_timeout,
+ 			      msecs_to_jiffies(PS5_CEC_TX_TIMEOUT_MS));
+-	ret = ps5_cec_send_frame(frame, msg->len);
++	ret = ps5_cec_send_frame(cec, frame, msg->len);
+ 	if (ret) {
+ 		spin_lock_irqsave(&cec->tx_lock, flags);
+ 		cec->tx_pending = false;
+@@ -801,20 +807,25 @@ static void ps5_cec_setup_work(struct work_struct *work)
+ 		dev_warn(cec->dev, "failed to set logical addresses: %d\n", ret);
+ }
+ 
+-static int ps5_cec_probe(struct platform_device *pdev)
++static int ps5_cec_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
+ {
+-	struct device *dev = &pdev->dev;
++	struct device *dev = &adev->dev;
+ 	struct ps5_cec *cec;
+ 	int ret, i;
+ 
+-	if (!spcie_is_initialized())
+-		return -ENODEV;
++	/* CEC speaks through the HDMI chip: suspend before it, resume after it. */
++	ret = ps5_hdmi_link_consumer(dev);
++	if (ret)
++		return ret;
+ 
+ 	cec = devm_kzalloc(dev, sizeof(*cec), GFP_KERNEL);
+ 	if (!cec)
+ 		return -ENOMEM;
+ 
+ 	cec->dev = dev;
++	cec->icc = devm_ps5_icc_client(adev, NULL, NULL);
++	if (IS_ERR(cec->icc))
++		return PTR_ERR(cec->icc);
+ 	mutex_init(&cec->lock);
+ 	spin_lock_init(&cec->tx_lock);
+ 	spin_lock_init(&cec->rx_lock);
+@@ -863,8 +874,8 @@ static int ps5_cec_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
+-	platform_set_drvdata(pdev, cec);
+-	hdmi_set_cec_handler(ps5_cec_notify, cec);
++	auxiliary_set_drvdata(adev, cec);
++	ps5_hdmi_set_cec_handler(ps5_cec_notify, cec);
+ 	schedule_delayed_work(&cec->setup_work,
+ 			      msecs_to_jiffies(PS5_CEC_SETUP_DELAY_MS));
+ 
+@@ -872,50 +883,40 @@ static int ps5_cec_probe(struct platform_device *pdev)
+ }
+ 
+ /* Stop forwarding frames to a host that is going away */
+-static void ps5_cec_shutdown(struct platform_device *pdev)
++static void ps5_cec_shutdown(struct auxiliary_device *adev)
+ {
+-	struct ps5_cec *cec = platform_get_drvdata(pdev);
++	struct ps5_cec *cec = auxiliary_get_drvdata(adev);
+ 
+ 	WRITE_ONCE(cec->setup_done, true);
+ 	cancel_delayed_work_sync(&cec->setup_work);
+ 
+ 	mutex_lock(&cec->lock);
+ 	if (cec->enabled)
+-		ps5_cec_set_enable(false);
++		ps5_cec_set_enable(cec, false);
+ 	cec->enabled = false;
+ 	mutex_unlock(&cec->lock);
+ }
+ 
+-static struct platform_driver ps5_cec_driver = {
+-	.probe  = ps5_cec_probe,
+-	.shutdown = ps5_cec_shutdown,
+-	.driver = {
+-		.name = "ps5-cec",
+-		.suppress_bind_attrs = true,
+-	},
++static const struct auxiliary_device_id ps5_cec_ids[] = {
++	{ .name = "ps5_spcie.cec" },
++	{ }
+ };
++MODULE_DEVICE_TABLE(auxiliary, ps5_cec_ids);
+ 
+-static struct platform_device *ps5_cec_pdev;
++/* No remove: the adapter and its work stay until power-off. */
++static struct auxiliary_driver ps5_cec_driver = {
++	.name = "cec",
++	.probe = ps5_cec_probe,
++	.shutdown = ps5_cec_shutdown,
++	.id_table = ps5_cec_ids,
++	.driver.suppress_bind_attrs = true,
++};
+ 
+ static int __init ps5_cec_init(void)
+ {
+-	int ret = platform_driver_register(&ps5_cec_driver);
+-
+-	if (ret)
+-		return ret;
+-
+-	ps5_cec_pdev = platform_device_register_simple("ps5-cec", -1, NULL, 0);
+-	if (IS_ERR(ps5_cec_pdev)) {
+-		ret = PTR_ERR(ps5_cec_pdev);
+-		platform_driver_unregister(&ps5_cec_driver);
+-		ps5_cec_pdev = NULL;
+-		return ret;
+-	}
+-	return 0;
++	return auxiliary_driver_register(&ps5_cec_driver);
+ }
+-
+ module_init(ps5_cec_init);
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("PS5 HDMI CEC driver");
+-MODULE_ALIAS("platform:ps5-cec");

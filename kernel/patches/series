@@ -7,160 +7,28 @@
 50-gpu/rmux-gpu.patch
 60-display/rmux-display.patch
 70-connectivity/rmux-bluetooth.patch
-00-base/ps5-rmux.patch                             # his change to the files Linux 7.3.6 to 7.3.8 changed under his patch; the PS5 keeps CTA-861's RGB range default
-10-power/ps5-s2idle.patch                          # suspend-to-idle (Dasloh, PR #4)
-60-display/ps5-display.patch                       # the FLAVA3/VERDE display stack and HDMI chip: modes, 4K120, VRR, HDR, HDCP, EDID fixes, audio channels
-40-mp1/ps5-gpu.patch                               # GPU clock governor with a temperature limit; KFD TLB flush (#57, #77)
-20-platform/ps5-cpufreq.patch                      # schedutil rate limit 10 ms; off on the Pro
-40-mp1/ps5-fan.patch                               # the console's firmware fan control at an 80 °C target, the kernel curve on request
-70-connectivity/ps5-bluetooth.patch                # Pro, MediaTek (#71) and IW620 (#75) Bluetooth; Salina xHCI kept in D0 (#78) and not killed by a burst (#83)
-30-salina/ps5-rtc.patch                            # the console clock, read-only (official ps5_rtc, wired into our Salina driver): correct time at boot (#91, #111)
-70-connectivity/ps5-mt7921-no-fw-ps.patch          # MT7921 firmware power saving off on the PS5 (official e59a883)
-50-gpu/ps5-scanout-segment.patch                   # amdgpu.ps5_scanout_segment=256: a VRAM window framebuffer pins can always clear for themselves
-60-display/ps5-black-screen-fix.patch              # amdgpu.ps5_dentist_kick, amdgpu.ps5_underflow_recovery: the black screen at boot with tsc=nowatchdog
-50-gpu/ps5-vcn-hevc-chroma.patch                   # VCN 2.0.3: HEVC P-frame chroma with the VCN 2.0.2 SRAM layout (#115)
-50-gpu/ps5-gpu-reset.patch                         # no full GPU reset on PS5 (official #81); GFX10 soft recovery that keeps the display (#118)
-70-connectivity/ps5-s2idle-bt-wake.patch           # DualSense/Bluetooth PS-button wake from s2idle on Salina xHCI (#119)
-50-gpu/ps5-pt-gtt.patch                            # GPU page tables may use system memory when VRAM is full, with an identity IOMMU domain (#127)
-60-display/ps5-override-tmds.patch                 # hdmi.tmds_khz: a max TMDS clock in place of an EDID that under-reports it (niko86c, #133)
-60-display/ps5-hdmi-sink-modes.patch               # VERDE: the sink's own 1440p timings (1440p144); the EDID range limit without a max TMDS clock (PS5-CachyOS)
-# Consolidated Oberon experimental enablement (Linux 7.3.8)
-40-mp1/ps5-oberon-power-fan-hwmon.patch
-50-gpu/ps5-oberon-gpuvm-fence-memory.patch
-50-gpu/ps5-oberon-gfx-ip-lifecycle.patch
-10-power/ps5-oberon-acpi-idle.patch
-20-platform/ps5-oberon-acpi-match-hardening.patch
-30-salina/ps5-oberon-spcie-icc-lifetime.patch
-40-mp1/ps5-oberon-df-profile-context.patch         # cached DF clock profiles, ownership and lifecycle
-40-mp1/ps5-oberon-gfx-admission.patch              # acknowledge initial GFX request before admitting HOST policy
-50-gpu/ps5-oberon-ttm-dma-lifetime.patch           # SG coverage and backing DMA mapping lifetime
-50-gpu/ps5-oberon-gpuvm-kfd-completion.patch       # checked PASID invalidation and completion propagation
-30-salina/ps5-oberon-spcie-lifecycle.patch         # bounded initialization and ICC/consumer lifetime
-30-salina/ps5-oberon-salina-lifecycle.patch        # Salina SATA and xHCI lifecycle
-30-salina/ps5-oberon-mts-lifecycle.patch           # Salina Ethernet lifecycle, PHY and DMA ownership
-20-platform/ps5-oberon-pci-config.patch
-30-salina/ps5-oberon-icc-validation.patch
-30-salina/ps5-oberon-sata-applicability.patch
-40-mp1/ps5-oberon-telemetry-lifecycle.patch        # Oberon telemetry lifecycle and reporting
-40-mp1/ps5-oberon-telemetry-kexec.patch           # Oberon telemetry admission after a kexec warm reboot
-20-platform/ps5-tmr-reclaim.patch                  # early TMR discovery and E820 memory reclamation
-30-salina/ps5-oberon-ariel-lpm.patch               # Ariel USB3 link power management
-20-platform/ps5-oberon-core-rank.patch            # Oberon core 0 ranked below cores 1-7 for scheduling (ITMT)
-30-salina/ps5-mts-vlan-rx.patch                    # Ethernet 802.1Q receive (upstream #84)
-20-platform/ps5-viola-cpu-name.patch               # PS5 Pro CPU name (upstream #68)
-20-platform/ps5-platform-style.patch               # kernel coding style, no code change
-30-salina/ps5-salina-style.patch                   # xHCI helper reformatted, SPCIE whitespace, no code change
-40-mp1/ps5-mp1-style.patch                         # kernel coding style, no code change
-40-mp1/ps5-remove-devfreq-gpufreq.patch            # rmux's unused devfreq GPU clock driver
-60-display/ps5-hdmi-style.patch                    # kernel coding style, no code change
-20-platform/ps5-kconfig-optional.patch             # PS5_BUZZER, PS5_LED, PS5_CEC options (default y)
-30-salina/ps5-rtc-to-drivers-rtc.patch             # the clock driver in drivers/rtc as RTC_DRV_PS5
-30-salina/ps5-mts-to-ethernet-sony.patch           # the Ethernet driver in drivers/net/ethernet/sony
-30-salina/ps5-icc-catalog.patch                    # ICC format, services and command names in <linux/ps5/icc.h>, no code change
-20-platform/ps5-hardware-ids.patch                 # PCI, GPU and Salina IDs in <linux/ps5/ids.h>, no code change
-30-salina/ps5-salina-regs.patch                    # Salina glue register map in <linux/ps5/salina.h>, no code change
-20-platform/ps5-research-catalog.patch             # every decoded GameOS value in <linux/ps5/>, no code change
-20-platform/ps5-identity.patch                     # ps5_identity(): which console, set once at boot
-30-salina/ps5-icc-request.patch                    # icc_msg_init()/icc_exchange(): one ICC request builder
-30-salina/ps5-salina-iopoll.patch                  # Salina reset and SATA PHY waits on readl_poll_timeout_atomic()
-30-salina/ps5-icc-shutdown-poll.patch              # ICC polls at power-off/reboot, drops late replies (#83)
-30-salina/ps5-buzzer-stop.patch                    # buzzer pattern stop without deadlock (#83)
-50-gpu/ps5-gfx1013-pasid-flush.patch               # MMIO PASID flush on every GFX1013 ID (#83)
-70-connectivity/ps5-iw620-lk-cleanup.patch         # IW620 link key work cleanup (#83)
-20-platform/ps5-identity-sysfs.patch               # /sys/firmware/ps5: the identity for userspace
-30-salina/ps5-sata-empty-port.patch                # an empty SATA function probes as absent, not -110
-20-platform/ps5-kconfig-modules.patch                  # buzzer, LED and CEC can be modules (default still built in)
-20-platform/ps5-platform-cleanup.patch                 # rmux's core hooks: PCI config window, svm and tpcie names, no unreachable code
-30-salina/ps5-salina-cleanup.patch                     # rmux's xHCI PHY helper: static helpers, named registers, same programming
-30-salina/ps5-usb-efuse-mask.patch                     # USB eFuse trim masked to its 5-bit PHY field (rmux default 0x98 set bit 26)
-40-mp1/ps5-core-cleanup.patch                          # rmux's mp1, display and BT hooks: GPL exports, mp1 log prefix, BT quirks gated on X86_PS5
-60-display/ps5-hdmi-names.patch                        # HDMI chip API in kernel names (ps5_hdmi_*), comments wrapped
-20-platform/ps5-core-modules.patch                     # core drivers can be modules: SPCIE client, power and gpufreq hooks (default still built in)
-20-platform/ps5-module-names.patch                     # ps5_ module names (ps5_hdmi, ps5_mp1, ...); built-in parameter and log names unchanged
-20-platform/ps5-identity-gates.patch                   # PS5 drivers ask ps5_identity(); telemetry admitted by CPUID as GameOS does (F-031)
-50-gpu/ps5-amdgpu-identity.patch                       # amdgpu takes the console model from ps5_identity()
-10-power/ps5-oberon-c2-idle.patch                      # _CST C2 (core power-gating) on; processor.ps5_c2=0 keeps the CPU in C1 (DEC-IDLE)
-20-platform/ps5-dma-direct.patch                       # ps5_dma_direct(): one check that device DMA addresses are physical (DEC-DMA contract)
-30-salina/ps5-sata-shutdown.patch                      # Salina SATA DMA engines stopped at power-off, reboot and kexec
-20-platform/ps5-pcie-policy.patch                      # No Snoop off behind the Salina window, ASPM kept off, no bus reset of PS5 root ports; ps5.pcie_policy=0 off (DEC-PCIE)
-40-mp1/ps5-core-pstate-query.patch                     # /sys/kernel/debug/ps5_mp1/core_pstate: the SMU's P-state per core (DEC-CPUFREQ)
-40-mp1/ps5-mp1-split.patch                             # mp1.c split into transport, clock owner, telemetry, BAPM; mailbox classes and budget (WP-PM-SPLIT)
-40-mp1/ps5-mp1-transport.patch                         # MP1 hang latch after a 2 s timeout, transport lock apart from clock state, firmware time vs stalls, idle mailbox at kexec (WP-MP1)
-20-platform/ps5-kunit.patch                            # KUnit tests for TMR, identity, ICC, MP1 classes and budget, telemetry, BAPM (WP-KTEST)
-20-platform/ps5-settings-cleanup.patch                 # every PS5 parameter, device and sysfs file kept and documented or retired; MP1 client header; fan servo layout and table choice (WP-KNOBS)
-20-platform/ps5-host-bridge-windows.patch              # root bus gets the root ports' firmware windows instead of all address space; ps5.host_windows=0 off (WP-P4A, ROAD-070)
-30-salina/ps5-salina-poll-switch.patch                 # Salina xHCI on its MSI alone as under GameOS; xhci_hcd.salina_poll=1 brings the 1 ms poller back (WP-P4A, F-064/F-065)
-30-salina/ps5-device-model.patch                       # SPCIE parent with an auxiliary child per ICC client, ICC handles instead of singletons, HDMI device links (WP-KDEV)
-40-mp1/ps5-mp1-device.patch                            # MP1 binds to a ps5-mp1 platform device the platform code adds; /dev/mp1 and buzzer ioctls in uapi <linux/ps5.h> (WP-KDEV)
-20-platform/ps5-pro-platform.patch                     # ACPI compatibility on every PS5 model (Pro gets acpi_idle C1/C2); BAPM table by CPU as GameOS; Viola CG failure reason (WP-PROGPU)
-30-salina/ps5-icc-transport.patch                      # ICC replies matched on service, command and ID; lost doorbell interrupt found while waiting; GameOS mailbox reset and resend; timeout history and debugfs ps5_icc; notifications held while asleep (WP-P4F)
-30-salina/ps5-icc-result.patch                         # ICC requests fail on a non-zero result; every client but HDMI on the shared helper; USB-C busy resend (WP-P4F)
-20-platform/ps5-ras-umc.patch                          # corrected memory-controller machine checks at info level; ps5.ras=0 off (DEC-RAS)
-60-display/ps5-hdmi-registers.patch                    # <linux/ps5/hdmi.h>: the HDMI bridge programs and registers decoded from GameOS, no code change (DEC-HDMI)
-40-mp1/ps5-mp1-gfx-clock.patch                         # GFX clock readings apart from the clock policy: a bad sample is no fault, sample age, requested against measured (WP-T2B, CLK-02)
-40-mp1/ps5-umc-clock.patch                             # measured memory clock from the running UMC counter as amdgpu freq2_input; ps5_umc.enable=0 off (WP-CAL, CLK-03)
-50-gpu/ps5-gpu-busy.patch                              # gpu_busy_percent from the ring accounting the clock governor uses: compute work counts too (WP-CAL, TEL-05)
-30-salina/ps5-ethernet-recovery.patch                  # Ethernet resets and restarts itself after a DMA or PHY failure, never blocks sleep, ethtool link and counters; mts.recovery=0 off (WP-SAL)
-30-salina/ps5-sata-link-status.patch                   # Salina SATA: PHY not ready is judged by the link: absent drive, failed drive or attach (WP-SAL)
-30-salina/ps5-salina-usb-errors.patch                  # Salina xHCI: SPCIE link before the HCD, all-ones calibration rejected, whole event bursts without the poller (WP-SAL)
-70-connectivity/ps5-bluetooth-contract.patch           # GameOS Bluetooth module values in <linux/ps5/bluetooth.h>, no code change (DEC-BT)
-70-connectivity/ps5-bluetooth-page-scan.patch          # the adapter always listens for a controller, as GameOS does (ps5_page_scan=0 off)
-70-connectivity/ps5-bluetooth-start.patch              # an event that arrives while btusb opens no longer ends reception: no more HCI Reset timeout at boot (WP-BT-CORE stage 1)
-70-connectivity/ps5-bluetooth-firmware.patch           # ps5_bt_fw: the IW620's Bluetooth half gets its firmware after a reset, from the console's own copy; ps5_bt_fw.enable=0 off (WP-BT-CORE stage 6)
-60-display/ps5-edid-extension-count.patch              # every EDID block is read when the count is in the HF-EEODB: VRR on some HDMI 2.1 TVs (#226)
-60-display/ps5-flava3-hdcp-auto.patch                  # HDCP mode 2 on old system software: picture on 4.03 and 4.50 (#189)
-60-display/ps5-usbc-dp-devices.patch                   # five more PD vendors and usbc_dp.extra_device= for the USB-C display output (#251)
-60-display/ps5-no-rgba8888.patch                       # no plane offers a format amdgpu_dm cannot scan out
-60-display/ps5-flava3-frl-yuv420.patch                 # hdmi.frl_yuv420=1: 4K120 as YCbCr 4:2:0 on FRL rate 3 displays, off by default (#238)
-60-display/ps5-verde-audio-infoframe.patch              # VERDE: hdmi.audio_channels reaches the audio InfoFrame, for 5.1 and 7.1 LPCM (#132)
-60-display/ps5-flava3-frl-audio.patch                   # FLAVA3: 5.1 and 7.1 LPCM at 4K120, the audio setup again once the FRL link is up
-60-display/ps5-stale-cursor.patch                       # the desktop's cursor no longer stays on as a coloured block in Game Mode (#201)
-60-display/ps5-flava3-vrr-after-link.patch              # VRR at 4K120 switched on once the FRL link is up (#147); hdmi.vrr_after_link=0: 250 ms after the setup
-70-connectivity/ps5-pro-bluetooth.patch                 # the Pro starts its Bluetooth module as in v3.5.16: poller on, default page scan; an all-ones USB calibration is no longer fatal
-60-display/ps5-verde-freesync.patch                     # VERDE: hdmi.verde_freesync=1, VRR on displays with only a FreeSync range, off by default
-60-display/ps5-flava3-surround.patch                    # FLAVA3: 5.1 and 7.1 LPCM without an option, the chip follows the stream's channels (#132)
-70-connectivity/ps5-mediatek-page-scan.patch            # Slim: no permanent page scan on the MediaTek Bluetooth module, it starves a connected controller (#265)
-60-display/ps5-hdmi-commands.patch                      # HDMI programs built per caller instead of in one shared buffer, every EMC answer checked and refusals logged, no empty VERDE program (WP-HDMI-CORE stage 1)
-60-display/ps5-hdmi-config-reply.patch                  # a short HDMI configuration reply is logged and used, so a Slim or Pro cannot lose its picture over it
-60-display/ps5-verde-vrr-off.patch                     # VERDE: VRR off by default, switching it on gives no signal; hdmi.verde_vrr=1 for tests
-60-display/ps5-flava3-surround-again.patch             # FLAVA3: 5.1 and 7.1 also after a mode change made in stereo: the whole audio setup again (#132)
-20-platform/ps5-pro-usb-hotplug.patch                  # Pro: the front USB controllers stay awake, a device in an empty front port is found (official #103)
-60-display/ps5-hpd-suspend.patch                       # no errors and WARN traces for hotplug lines the PS5 doesn't have at every rest (official #102)
-60-display/ps5-flava3-vrr-packet.patch                 # FLAVA3: hdmi.vrr_ps5=1, VRR with the chip's own packet, for AV receivers (#278), off by default
-30-salina/ps5-rtc-two-years.patch                      # the clock on consoles whose PS5 corrects it by about a year (mugtaba0786, 10.01)
-30-salina/ps5-ethernet-gro.patch                      # wired Ethernet: segments of one download go up the network stack together (GRO)
-60-display/ps5-flava3-audio-at-once.patch              # hdmi.audio_channels applies while the picture runs, to test the silence above 340 MHz (#274)
-60-display/ps5-keep-packet4.patch                      # the picture stays after a mode change, screen saver or screen off: DP generic packet 4 is kept (official #105, #97)
-60-display/ps5-clock-switch-after-setup.patch          # no flat picture at 4K on a cold start: one display clock switch after each stream setup (official #104)
-60-display/ps5-hdmi-lifecycle.patch                     # the chip is stopped at power-off and sleep and set up again at wake as at boot, as GameOS does; replugs no longer use up the re-arm limit; hdmi.lifecycle=0 off (WP-HDMI-CORE stage 2)
-00-base/ftrace-module-symbols.patch                     # upstream for 7.5: a driver loads without a search through all its symbols for every function; amdgpu held up every start for 3 s
-60-display/ps5-hdmi-standby.patch                      # a TV that turns off while 4K120 is set up no longer loses 4K120 until the next start
-60-display/ps5-flava3-hdcp-vrr-unmute.patch           # FLAVA3: no black picture when HDCP fails just as VRR switches on (#294)
-70-connectivity/ps5-mediatek-search.patch              # Slim: searching for Bluetooth devices no longer drops the connected controller (drukqsr, #265)
-60-display/ps5-hdmi-it-content.patch                   # hdmi.it_content=0 for TVs that show everything blocky (skazzy3), on by default
-60-display/ps5-flava3-vrr-auto.patch                   # the HDMI VRR packet by itself for displays without FreeSync: AV receivers, Sony TVs (#278)
-50-gpu/ps5-viola-clock-gating.patch                     # Pro: GFX clock gating judged by the shader arrays, not by a selector readback that can be zero (WP-PROFIX, CG-01)
-40-mp1/ps5-umc-pro.patch                                # Pro: memory clock sensor, counter at 0xd04 of 8 single-channel controllers (WP-PROFIX, F-051)
-40-mp1/ps5-cpu-energy.patch                             # CPU power in MangoHud and btop: an energy counter from the CPU rail (powercap package-0), mp1.cpu_energy=0 off (WP-RAPL)
-50-gpu/ps5-pro-gpu-sensors.patch                        # Pro: one amdgpu hwmon with GPU clock, memory clock and temperature (WP-PROFIX, CLK-02)
-50-gpu/ps5-amdgpu-split.patch                           # amdgpu's PS5 code in amdgpu_ps5*.c and gfx_v10_0_ps5.c behind one header of hooks, no change in behaviour (WP-GPU-INT)
-60-display/ps5-amdgpu-dm-split.patch                    # the same for the display code: amdgpu_dm_ps5.c, amdgpu_dm_ps5_usbc.c and amdgpu_ps5_sensors.c (WP-GPU-INT)
-60-display/ps5-usbc-quiet-poll.patch                    # USB-C: the port controller is asked only when there is something to log, not every second (WP-GPU-INT)
-60-display/ps5-hdmi-bridge.patch                        # the HDMI chip is a DRM bridge behind amdgpu's encoder, no change in what is sent to it (WP-HDMI-CORE stage 3a)
-60-display/ps5-hdmi-state.patch                         # one state machine decides when the HDMI output is set up again, hdmi.state_machine=0 off (WP-HDMI-CORE stage 3b)
-60-display/ps5-hdmi-cleanup.patch                       # one test for the HDMI connector, one table of what each chip can do, one callback when 4K120 or VRR fails; hdmi.state_machine=0 stays, in a file of its own (WP-HDMI-CORE stage 3c)
-60-display/ps5-dcn201-takeover.patch                    # the loader's pending display clock change is finished once, not before every change; triple buffer flags on DCN 2.0.1 only (WP-HDMI-CORE stage 3c)
-60-display/ps5-hdmi-one-setup.patch                     # FLAVA3: a new display is set up once, by the compositor, then only its sound again; hdmi.one_setup=0 off
-60-display/ps5-bpc-cap.patch                            # colour stays at 8 bpc by the chip table, no longer by a cap in every DRM driver; the PS5's timing and depth checks in one place each (WP-HDMI-CORE stage 4)
-60-display/ps5-hdmi-rules.patch                         # modes, timings, VRR ranges and sound channels are decided by the chip table, no change in what is offered or sent (WP-HDMI-CORE stage 4)
-60-display/ps5-hdmi-settings.patch                      # hdmi.vrr, hdmi.frl_4k120 and hdmi.hdcp for both chips; verde_vrr, verde_frl, verde_hdcp and flava3_hdcp work one release longer (WP-HDMI-CORE stage 4)
-60-display/amdgpu-vrr-same-refresh.patch                # 4K60 with VRR no longer goes black after 1080p60: a new mode at the same refresh rate gets its own frame limits (WP-D1V)
-60-display/ps5-hdmi-wait.patch                          # FLAVA3: a mode change waits as long as the state of the display calls for, as GameOS does, and no longer than until it reports the new signal; hdmi.short_setup=1 without the last, 0 off (WP-HDMI-WAIT)
-60-display/ps5-hdmi-vrr-live.patch                      # FLAVA3: VRR on in the running picture, without setting the display up again (off keeps the setup), and 20 ms instead of 250 between its steps; hdmi.vrr_live=0 off, hdmi.vrr_step_ms=250 (WP-HDMI-WAIT)
-60-display/ps5-hdmi-hdr-live.patch                      # FLAVA3: HDR on and off in the running picture, without setting the display up again, except at 1080p60 and 4K60; amdgpu.ps5_live_hdr=0 off (WP-HDMI-WAIT)
-60-display/ps5-hdmi-hdr-no-hang.patch                   # FLAVA3: the kernel waits for an HDR packet, 100 ms at most, not the chip for ever: a TV switched off with HDR on could hang the console
-60-display/ps5-flava3-frl-yuv422.patch                  # FLAVA3: 4K120 as YCbCr 4:2:2 with 10 bits per colour instead of RGB with 6 (#326); hdmi.frl_yuv422=0: RGB
-30-salina/ps5-icc-allowlist.patch                      # only the 27 messages our drivers send reach the southbridge: others can erase what the console starts with
-60-display/ps5-hpd-late.patch                          # a display the HDMI chip reports before the GPU sees it is looked for again, for up to 5 s (official #109)
-60-display/ps5-hdmi-hdr-no-output.patch                # FLAVA3: HDR the chip could not send is kept until the picture is back; tests against a chip that hangs (VMCpp)
-60-display/ps5-hdmi-frl-rate3.patch                    # FLAVA3: a 4K120 link at 24 Gbit/s (hdmi.frl_yuv420=1) is no longer taken for a failed one (#238)
+00-base/ps5-rmux.patch                     # his change to the files the stable kernel changed under his patch; the PS5 keeps CTA-861's RGB range default
+# The PS5, one patch per part of the console: each file is in one of them. A new change is a patch after them, folded in
+# when the kernel moves on.
+00-base/ftrace-module-symbols.patch        # upstream for 7.5: a driver loads without a search through all its symbols for every function
+20-platform/ps5-headers.patch              # registers, IDs, firmware values and shared interfaces in <linux/ps5/>
+20-platform/ps5-platform.patch             # console identity, memory map, machine checks, core ranking, config options
+20-platform/ps5-pci.patch                  # config access, bus windows, power and snoop policy (ps5.pcie_policy=0 off)
+10-power/ps5-idle.patch                    # ACPI without a PC's firmware, C2 idle (processor.ps5_c2=0 off), sleep
+30-salina/ps5-southbridge.patch            # ICC mailbox with its list of allowed messages, beeper, light bar
+30-salina/ps5-ethernet.patch               # wired network, recovery (mts.recovery=0 off)
+30-salina/ps5-usb.patch                    # USB controllers: PHY, wake, power management, the Pro's front ports
+30-salina/ps5-sata.patch                   # the disc drive's SATA controller
+30-salina/ps5-rtc.patch                    # the console's clock, read only
+40-mp1/ps5-mp1.patch                       # SMU mailbox, GPU clock governor, sensors, CPU power
+40-mp1/ps5-cpufreq.patch                   # CPU frequency
+40-mp1/ps5-fan.patch                       # the console's fan control at a target temperature, or a curve
+40-mp1/ps5-umc.patch                       # memory clock sensor
+50-gpu/ps5-amdgpu.patch                    # the GPU: power, clock gating, memory, resets, video, sensors
+60-display/ps5-display.patch               # display engine, black-screen recovery, VRR, USB-C, HDMI sound
+60-display/ps5-hdmi.patch                  # the FLAVA3 and VERDE HDMI chips: modes, HDR, VRR, 4K120, sound, HDCP
+60-display/ps5-cec.patch                   # TV on and input switch over CEC
+60-display/ps5-usbc-dp.patch               # DisplayPort on the front USB-C port (usbc_dp.enable=1)
+70-connectivity/ps5-bluetooth.patch        # Bluetooth on the NXP and MediaTek modules
+70-connectivity/ps5-mt7921.patch           # MT7921 firmware power saving off
+60-display/amdgpu-vrr-same-refresh.patch   # any amdgpu: a new mode at the same refresh rate gets its own VRR frame limits, 4K60 no longer goes black after 1080p60

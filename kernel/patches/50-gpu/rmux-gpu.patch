@@ -4,8 +4,8 @@ Subject: [PATCH] PS5: rmux's base: amdgpu and amdkfd for Oberon/Viola
 
 Part of rmux's PS5 patch set (ps5-linux-patches, branch shitshow, commit 8de2aff; see
 kernel/base/PROVENANCE.md), unchanged: these files' sections of its linux.patch, byte for byte.
-btusb.c, vcn_v2_0.c, amdgpu_dm.c, amdgpu_dm_connector.c and xhci-ring.c are not in the base
-patches: 00-base/ps5-rmux.patch carries his change to them, re-anchored for Linux 7.3.9.
+btusb.c, vcn_v2_0.c, amdgpu_dm.c, amdgpu_dm_connector.c, xhci-ring.c and amdgpu_ucode.c are not in the base
+patches: 00-base/ps5-rmux.patch carries his change to them, re-anchored for Linux 7.3.11.
 
 Added lines by author in that repository's history: Borchev 394, Andy Nguyen 98, rmux 47, eeply 45, Tertium 16, sleirsgoevy 7, Slip 1.
 
@@ -637,109 +637,6 @@ index fbac732f3e01..d732be3c2be4 100644
  
  	header = (const struct common_firmware_header *)
  		adev->sdma.instance[instance].fw->data;
-diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.c
-index 4f1c711df5bd..c2f08ad57240 100644
---- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.c
-+++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.c
-@@ -24,6 +24,9 @@
- #include <linux/firmware.h>
- #include <linux/slab.h>
- #include <linux/module.h>
-+#ifdef CONFIG_X86_PS5
-+#include <linux/ps5.h>
-+#endif
- 
- #include "amdgpu.h"
- #include "amdgpu_ucode.h"
-@@ -1323,6 +1326,8 @@ static const char *amdgpu_ucode_legacy_naming(struct amdgpu_device *adev, int bl
- 		case IP_VERSION(5, 0, 0):
- 			return "navi10_sdma";
- 		case IP_VERSION(5, 0, 1):
-+			if (amdgpu_ps5_viola_fw(adev))
-+				return "viola_sdma";
- 			return "cyan_skillfish2_sdma";
- 		case IP_VERSION(5, 0, 2):
- 			return "navi14_sdma";
-@@ -1423,6 +1428,8 @@ static const char *amdgpu_ucode_legacy_naming(struct amdgpu_device *adev, int bl
- 			return "yellow_carp";
- 		case IP_VERSION(10, 1, 3):
- 		case IP_VERSION(10, 1, 4):
-+			if (amdgpu_ps5_viola_fw(adev))
-+				return "viola";
- 			return "cyan_skillfish2";
- 		}
- 	}
-@@ -1489,6 +1496,70 @@ void amdgpu_ucode_ip_version_decode(struct amdgpu_device *adev, int block_type,
- 	snprintf(ucode_prefix, len, "%s_%d_%d_%d", ip_name, maj, min, rev);
- }
- 
-+#ifdef CONFIG_X86_PS5
-+static int ps5_viola_fw = 1;
-+module_param(ps5_viola_fw, int, 0444);
-+MODULE_PARM_DESC(ps5_viola_fw, "PS5 Pro: use the Viola GPU firmware amdgpu/viola_*.bin when all of it is present (1 = enable (default), 0 = always use the Cyan Skillfish firmware)");
-+
-+/* The Viola counterparts of the cyan_skillfish2 GFX and SDMA files. */
-+static const char * const ps5_viola_fw_names[] = {
-+	"amdgpu/viola_ce.bin",
-+	"amdgpu/viola_me.bin",
-+	"amdgpu/viola_mec.bin",
-+	"amdgpu/viola_mec2.bin",
-+	"amdgpu/viola_pfp.bin",
-+	"amdgpu/viola_rlc.bin",
-+	"amdgpu/viola_sdma.bin",
-+	"amdgpu/viola_sdma1.bin",
-+};
-+MODULE_FIRMWARE("amdgpu/viola_ce.bin");
-+MODULE_FIRMWARE("amdgpu/viola_me.bin");
-+MODULE_FIRMWARE("amdgpu/viola_mec.bin");
-+MODULE_FIRMWARE("amdgpu/viola_mec2.bin");
-+MODULE_FIRMWARE("amdgpu/viola_pfp.bin");
-+MODULE_FIRMWARE("amdgpu/viola_rlc.bin");
-+MODULE_FIRMWARE("amdgpu/viola_sdma.bin");
-+MODULE_FIRMWARE("amdgpu/viola_sdma1.bin");
-+
-+/*
-+ * Runs before the IP blocks are added.  On a PS5 Pro, switch to the Viola
-+ * firmware if every file of it loads and has a valid header, along with the
-+ * Viola SMU setup and thermal sensors.  Otherwise keep the Cyan Skillfish
-+ * firmware.
-+ */
-+void amdgpu_ucode_ps5_viola_init(struct amdgpu_device *adev)
-+{
-+	const struct firmware *fw;
-+	bool valid;
-+	int i;
-+
-+	adev->ps5_viola_fw = false;
-+	if (!ps5_viola_fw || !amdgpu_is_viola(adev))
-+		return;
-+
-+	for (i = 0; i < ARRAY_SIZE(ps5_viola_fw_names); i++) {
-+		if (firmware_request_nowarn(&fw, ps5_viola_fw_names[i], adev->dev)) {
-+			dev_dbg(adev->dev, "PS5 Pro: %s not found\n",
-+				ps5_viola_fw_names[i]);
-+			return;
-+		}
-+		valid = fw->size >= sizeof(struct common_firmware_header) &&
-+			!amdgpu_ucode_validate(fw);
-+		release_firmware(fw);
-+		if (!valid) {
-+			dev_warn(adev->dev, "PS5 Pro: %s is invalid, using Cyan Skillfish firmware\n",
-+				 ps5_viola_fw_names[i]);
-+			return;
-+		}
-+	}
-+
-+	adev->ps5_viola_fw = true;
-+	dev_info(adev->dev, "PS5 Pro: using Viola firmware\n");
-+
-+	ps5_mp1_viola_init();
-+}
-+#endif
-+
- /*
-  * amdgpu_ucode_request - Fetch and validate amdgpu microcode
-  *
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h
 index f316776fe950..93a162641b36 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h
