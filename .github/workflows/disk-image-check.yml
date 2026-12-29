@@ -14,7 +14,7 @@ jobs:
       - name: A window rule for Spectacle, in the published image
         run: |
           I=ghcr.io/vivalavent/ps5-bazzite-bootc:beta; sudo podman pull -q $I
-          sudo podman run --rm -i -v "$PWD/t:/t:ro" $I bash -s <<'S'
+          sudo podman run --rm -i --cap-add=SYS_NICE -v "$PWD/t:/t:ro" $I bash -s <<'S'
           rpm -q kwin spectacle kf6-kconfig; F=/etc/xdg/kwinrulesrc
           echo "=== before"; cat $F; echo "=== script"; bash /t/kwin-rules.sh; echo "exit $?"; echo "=== after"; cat $F
           # does KWin load the group and match Spectacle? keepAbove as a visible property in the same group, only here
