@@ -11,14 +11,14 @@ and in the release notes.
 | Path | Read by | Contents |
 |---|---|---|
 | `bzImage` | loader | kernel of the default deployment |
-| `initrd.img` | loader | its initramfs. The loader appends what it dumps (below) to it in memory: the PS5 Pro GPU firmware where amdgpu loads it, the Wi-Fi firmware and the pairing export under `/ps5`. `ps5-dumps` copies all of it to `/run/ps5` before the initramfs ends, in this table's layout; a warm reboot (`ps5-kexec`) appends the GPU firmware from there, since it starts without the loader |
+| `initrd.img` | loader | its initramfs. The loader appends what it dumps (below) to it in memory: the PS5 Pro GPU firmware where amdgpu loads it, the Wi-Fi and Bluetooth firmware and the pairing export under `/ps5`. `ps5-dumps` copies all of it to `/run/ps5` before the initramfs ends, in this table's layout; a warm reboot (`ps5-kexec`) appends the GPU firmware from there, since it starts without the loader |
 | `cmdline.txt` | loader | one line: the boot entry's options, then any options you added; yours are kept across updates |
 | `vram.txt` | loader | VRAM size in hex bytes: 2 GB (`0x80000000`), from the disk image and once on existing installs (`ps5-first-boot`) |
 | `ostree/<id>/vmlinuz`, `initramfs.img`, `cmdline.txt` | you, for a manual rollback | the other deployments bootc keeps (normally the previous one); `<id>` is 12 hex characters |
 | `path-override.txt` | loader | absent normally. Its presence means a rollback, by hand or automatic: `bzImage=ostree/<id>/vmlinuz` and `initrd.img=ostree/<id>/initramfs.img`, and `ps5-bootc-sync` leaves the partition alone |
 | `ROLLBACK.txt` | you | how to start the previous deployment from a PC |
 | `ps5-auto-rollback.txt` | `ps5-rollback` (initramfs), `ps5-bootc-sync --confirm-boot` | absent normally. First line: `failed N` (N starts in a row ended in the emergency shell), `rolled-back <id>` (the second one wrote `path-override.txt` and `cmdline.txt.bak` as `ROLLBACK.txt` describes) or `gave-up` (the previous deployment failed too and the rollback was undone). Removed by the next start that reaches the system, which after a rollback also runs `bootc rollback` and removes `path-override.txt`. A deployment older than v3.4.10 does neither: the text below the first line gives the steps, and `rolled-back` without a `path-override.txt` counts as no record. A `path-override.txt` without this file is yours and is never touched |
-| `lib/` | Linux, after `/run/ps5` | Wi-Fi and PS5 Pro GPU firmware the loader dumps next to the `initrd.img` it loaded |
+| `lib/` | Linux, after `/run/ps5` | Wi-Fi, Bluetooth and PS5 Pro GPU firmware the loader dumps next to the `initrd.img` it loaded. The Bluetooth one (`lib/ps5/iw620_bt.bin`) is only used after a reset of the IW620 module and is missing if the loader doesn't find it in the PS5 system's kernel |
 | `ps5-bt-sync.json` | `ps5-bt-import`, after `/run/ps5` | written by the loader at every start next to the `initrd.img` it loaded: the PS5 system's active Bluetooth pairings, with their keys. Imported into BlueZ and deleted before Bluetooth starts; deleted without import while the Linux-only Bluetooth address is on |
 | `.ps5-bootc-sync.json` | `ps5-bootc-sync` | which deployment the root files belong to, and the options it wrote |
 
