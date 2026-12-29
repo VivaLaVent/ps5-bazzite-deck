@@ -1,0 +1,97 @@
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:07:56 +0100
+Subject: [PATCH] PS5: HDMI: a 4K120 link at FRL rate 3 fails again, with the
+ display's status
+
+0x7019 reads 0x33 on the Gigabyte M28U (rate 3, #238), and #342 took that
+for a running link whose picture was muted until the check passed. With
+VRR no longer waiting for the check (hdmi.vrr_after_link=0 on v3.5.24) the
+picture was on for five seconds and the monitor stayed black. So the mode
+has to fall back again, or hdmi.frl_yuv420=1 leaves a black screen.
+
+When a link fails, the log now has what the display itself says: the FRL
+rate it was asked for (SCDC 0x31) and its status flags (0x40 to 0x42).
+
+diff --git a/drivers/ps5/hdmi-flava3.c b/drivers/ps5/hdmi-flava3.c
+index 6d5d6f30b..808bac87e 100644
+--- a/drivers/ps5/hdmi-flava3.c
++++ b/drivers/ps5/hdmi-flava3.c
+@@ -634,6 +634,26 @@ static u8 flava3_scdc_read(u8 offset)
+ 	return val;
+ }
+ 
++/* HDMI 2.1's, not in drm_scdc.h */
++#define FLAVA3_SCDC_FRL_RATE	0x31
++#define FLAVA3_SCDC_FRL_STATUS	0x40
++
++/* For the log of a 4K120 link that failed: the FRL rate the display was asked for and its status */
++void flava3_log_frl_sink(void)
++{
++	struct hdmi_prog p;
++	u8 rate, status[3];
++	int i;
++
++	hdmi_prog_flava3_ddc_open(&p);
++	if (hdmi_send_checked(&p))
++		return;
++	rate = flava3_scdc_read(FLAVA3_SCDC_FRL_RATE);
++	for (i = 0; i < ARRAY_SIZE(status); i++)
++		status[i] = flava3_scdc_read(FLAVA3_SCDC_FRL_STATUS + i);
++	pr_info("hdmi: 4K120: the display's FRL rate %#04x, status %3ph\n", rate, status);
++}
++
+ #define HDMI_LOCK_POLL_MS	10
+ 
+ /*
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index e8370e4a7..72789f0b6 100644
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -385,8 +385,9 @@ MODULE_PARM_DESC(frl_yuv422, "FLAVA3: 2160p100/120 as YCbCr 4:2:2 at 10 bpc inst
+ 
+ /*
+  * 4K120 only where it can work: EDID Max_FRL_Rate >= 4 with 4:2:2, the chip's own FRL report not
+- * 1-3, and that rate in the high half of 0x7019 after the setup (0x43 at rate 4, 0x33 at rate 3,
+- * 0x00 without a link); otherwise it's withheld for this display and amdgpu falls back.
++ * 1-3, and the link's rate in the high half of 0x7019 after the setup (0x43 at rate 4, 0x00
++ * without a link); otherwise it's withheld for this display and amdgpu falls back. Rate 3 (0x33)
++ * does not count: the one display that got there stayed black (Gigabyte M28U).
+  */
+ static u8 frl_ic_rate;
+ static bool frl_edid_ok;
+@@ -536,8 +537,7 @@ static void frl_check_fn(struct work_struct *work)
+ 		scoped_guard(hdmi_chip) {
+ 			if (hdmi_gen_over(&hdmi_frl_check_seq, seq))
+ 				return;		/* a new setup started, or the display is gone */
+-			if (!hdmi_reg_read(0x7019, &v) &&
+-			    v >> 4 >= (READ_ONCE(hdmi_frl_420) ? 3 : 4)) {
++			if (!hdmi_reg_read(0x7019, &v) && v >> 4 >= 4) {
+ 				pr_info("hdmi: 4K120 link up (0x7019=%02x)\n", v);
+ 				flava3_audio_again();
+ 				vrr_follow_after_link();
+@@ -546,8 +546,11 @@ static void frl_check_fn(struct work_struct *work)
+ 		}
+ 		msleep(250);
+ 	}
+-	if (hdmi_gen_over(&hdmi_frl_check_seq, seq) || hdmi_frl_sink_gone())
+-		return;
++	scoped_guard(hdmi_chip) {
++		if (hdmi_gen_over(&hdmi_frl_check_seq, seq) || hdmi_frl_sink_gone())
++			return;
++		flava3_log_frl_sink();
++	}
+ 	WRITE_ONCE(hdmi_frl_failed, true);
+ 	pr_warn("hdmi: 4K120 link didn't come up (0x7019=%02x): not offered for this display any more, falling back\n", v);
+ 	hdmi_failed(PS5_HDMI_NO_FRL);
+diff --git a/drivers/ps5/hdmi.h b/drivers/ps5/hdmi.h
+index 566136ded..6ec0a6aca 100644
+--- a/drivers/ps5/hdmi.h
++++ b/drivers/ps5/hdmi.h
+@@ -115,6 +115,7 @@ void flava3_init_isr(void);
+ void flava3_init_dp(void);
+ void flava3_config_vsync(void);
+ void flava3_audio_again(void);
++void flava3_log_frl_sink(void);
+ void flava3_set_video_config(const struct drm_display_mode *mode, unsigned int bpc, bool yuv422);
+ int flava3_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020);
+ u8 hdmi_channel_allocation(int channels);
