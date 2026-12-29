@@ -1,0 +1,177 @@
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:55:00 +0100
+Subject: [PATCH] PS5: amdgpu: the CU unlock can be chosen per shader array
+
+ps5_cu_unlock=3 switches on every WGP that Sony left off. If one of them is
+really broken, the others can't be used either.
+
+Take 16 plus a mask of the shader arrays, so that a console with one broken
+WGP can still use the other one. Off by default, as before.
+
+A kexec doesn't reset the GPU, so the next kernel found the WGPs on, whether
+it asked for them or not. The registers get their old values back when the
+driver shuts down.
+
+diff --git a/Documentation/ABI/testing/sysfs-module-ps5 b/Documentation/ABI/testing/sysfs-module-ps5
+index c66760108..8a16d6fba 100644
+--- a/Documentation/ABI/testing/sysfs-module-ps5
++++ b/Documentation/ABI/testing/sysfs-module-ps5
+@@ -42,8 +42,10 @@ Description:
+ 		  from the command line for one release, with a warning.
+ 		amdgpu.ps5_cu_unlock
+ 		  Experimental, off by default: 2 unlocks the harvested CUs of
+-		  SE0/SH0, 3 of every SE/SH. Rendering correctness and
+-		  endurance are not qualified. 1 and 4 (probe) are retired.
++		  SE0/SH0, 3 of every SE/SH, 17 to 31 only the chosen ones: 16
++		  plus the sum of 1 (SE0/SH0), 2 (SE0/SH1), 4 (SE1/SH0) and 8
++		  (SE1/SH1). Rendering correctness and endurance are not
++		  qualified. The plain values 1 and 4 (probe) are retired.
+ 		amdgpu.ps5_smu, amdgpu.ps5_viola_fw
+ 		  PS5 Pro: 0 turns off the Viola SMU backend, or the Viola GPU
+ 		  firmware (back to Cyan Skillfish's).
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+index 460dc2cd7..84397f4d8 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -7717,6 +7717,8 @@ static int gfx_v10_0_hw_fini(struct amdgpu_ip_block *ip_block)
+ 	}
+ 	gfx_v10_0_cp_enable(adev, false);
+ 	gfx_v10_0_enable_gui_idle_interrupt(adev, false);
++	if (!adev->no_hw_access)
++		gfx_v10_0_ps5_cu_restore(adev);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0_ps5.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0_ps5.c
+index e379f4418..97131da75 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0_ps5.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0_ps5.c
+@@ -721,14 +721,24 @@ int gfx_v10_0_oberon_prepare(struct amdgpu_device *adev)
+  *   0 = off (default)
+  *   2 = unlock SE0/SH0 only
+  *   3 = unlock every SE/SH
+- * The probe-only values 1 and 4 are retired and leave the unlock off.
++ *   17 to 31 = unlock only the chosen ones: 16 plus the sum of 1 (SE0/SH0),
++ *       2 (SE0/SH1), 4 (SE1/SH0) and 8 (SE1/SH1), for a console on which one
++ *       of the WGPs that are off is really broken
++ * The probe-only plain values 1 and 4 are retired and leave the unlock off.
+  */
+ #define PS5_CU_UNLOCK_SE0_SH0	2
+ #define PS5_CU_UNLOCK_ALL	3
++#define PS5_CU_UNLOCK_CHOSEN	16
+ static int ps5_cu_unlock;
+ module_param(ps5_cu_unlock, int, 0444);
+ MODULE_PARM_DESC(ps5_cu_unlock,
+-	"PS5 harvested-CU unlock, experimental (0=off (default), 2=SE0/SH0, 3=all)");
++	"PS5 harvested-CU unlock, experimental (0=off (default), 2=SE0/SH0, 3=all, 17-31=16 plus the sum of 1 SE0/SH0, 2 SE0/SH1, 4 SE1/SH0, 8 SE1/SH1)");
++
++/* What the registers held before the unlock, for gfx_v10_0_ps5_cu_restore() */
++static struct ps5_cu_locked {
++	u32 cc, spi, rlc;
++	bool valid;
++} ps5_cu_locked[2][2];
+ 
+ /*
+  * Clear the harvest bits and enable every WGP. CC alone updates enumeration
+@@ -740,20 +750,41 @@ void gfx_v10_0_ps5_cu_unlock(struct amdgpu_device *adev)
+ 	u32 ps5_wgp_mask = amdgpu_ps5_viola_fw(adev) ? 0xff : 0x1f;
+ 	u32 ps5_cc_orig, ps5_cc_after, ps5_spi_orig, ps5_spi_after;
+ 	int ps5_se, ps5_sh;
++	u32 chosen;
+ 
+ 	if (!ps5_cu_unlock || !amdgpu_ps5_gpu(adev))
+ 		return;
+-	if (ps5_cu_unlock != PS5_CU_UNLOCK_SE0_SH0 && ps5_cu_unlock != PS5_CU_UNLOCK_ALL) {
+-		dev_warn(adev->dev, "ps5_cu_unlock=%d is not 2 or 3; unlock off\n", ps5_cu_unlock);
++	if (ps5_cu_unlock == PS5_CU_UNLOCK_SE0_SH0) {
++		chosen = BIT(0);
++	} else if (ps5_cu_unlock == PS5_CU_UNLOCK_ALL) {
++		chosen = U32_MAX;
++	} else if (ps5_cu_unlock > PS5_CU_UNLOCK_CHOSEN &&
++		   ps5_cu_unlock < 2 * PS5_CU_UNLOCK_CHOSEN) {
++		chosen = ps5_cu_unlock - PS5_CU_UNLOCK_CHOSEN;
++	} else {
++		dev_warn(adev->dev, "ps5_cu_unlock=%d is not 2, 3 or 17 to 31; unlock off\n",
++			 ps5_cu_unlock);
+ 		return;
+ 	}
+ 
++	if (adev->gfx.config.max_shader_engines > ARRAY_SIZE(ps5_cu_locked) ||
++	    adev->gfx.config.max_sh_per_se > ARRAY_SIZE(ps5_cu_locked[0]))
++		return;
++
+ 	for (ps5_se = 0; ps5_se < adev->gfx.config.max_shader_engines; ps5_se++) {
+ 		for (ps5_sh = 0; ps5_sh < adev->gfx.config.max_sh_per_se; ps5_sh++) {
+-			if (ps5_cu_unlock == PS5_CU_UNLOCK_SE0_SH0 && (ps5_se > 0 || ps5_sh > 0))
++			struct ps5_cu_locked *l = &ps5_cu_locked[ps5_se][ps5_sh];
++
++			if (!(chosen & BIT(ps5_se * adev->gfx.config.max_sh_per_se + ps5_sh)))
+ 				continue;
+ 			amdgpu_gfx_select_se_sh(adev, ps5_se, ps5_sh, 0xffffffff, 0);
+ 			ps5_cc_orig = RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG);
++			if (!l->valid) {
++				l->cc = ps5_cc_orig;
++				l->spi = RREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK);
++				l->rlc = RREG32_SOC15(GC, 0, mmRLC_PG_ALWAYS_ON_WGP_MASK);
++				l->valid = true;
++			}
+ 			if (amdgpu_ps5_viola_fw(adev))
+ 				/* Clear harvest bits for WGP0-7 only; WGP8-15 do not exist. */
+ 				WREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG,
+@@ -775,6 +806,36 @@ void gfx_v10_0_ps5_cu_unlock(struct amdgpu_device *adev)
+ 	amdgpu_gfx_select_se_sh(adev, 0xffffffff, 0xffffffff, 0xffffffff, 0);
+ }
+ 
++/*
++ * A kexec doesn't reset the GPU: without this the next kernel would find the
++ * unlocked WGPs still on, whether it asks for them or not. The last one that
++ * was unlocked comes first, because its values may hold what the others wrote.
++ */
++void gfx_v10_0_ps5_cu_restore(struct amdgpu_device *adev)
++{
++	int i;
++
++	if (!amdgpu_ps5_gpu(adev))
++		return;
++	mutex_lock(&adev->grbm_idx_mutex);
++	for (i = ARRAY_SIZE(ps5_cu_locked) * ARRAY_SIZE(ps5_cu_locked[0]) - 1; i >= 0; i--) {
++		u32 se = i / ARRAY_SIZE(ps5_cu_locked[0]), sh = i % ARRAY_SIZE(ps5_cu_locked[0]);
++		struct ps5_cu_locked *l = &ps5_cu_locked[se][sh];
++
++		if (!l->valid)
++			continue;
++		amdgpu_gfx_select_se_sh(adev, se, sh, 0xffffffff, 0);
++		WREG32_SOC15(GC, 0, mmRLC_PG_ALWAYS_ON_WGP_MASK, l->rlc);
++		WREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK, l->spi);
++		WREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG, l->cc);
++		l->valid = false;
++		dev_info(adev->dev, "ps5-cu-enable: se=%u sh=%u CC back to 0x%08x, reads 0x%08x\n",
++			 se, sh, l->cc, RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG));
++	}
++	amdgpu_gfx_select_se_sh(adev, 0xffffffff, 0xffffffff, 0xffffffff, 0);
++	mutex_unlock(&adev->grbm_idx_mutex);
++}
++
+ void gfx_v10_0_ps5_patch_ucode(const u8 *data)
+ {
+ 	struct common_firmware_header *hdr;
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0_ps5.h b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0_ps5.h
+index b4ce992f5..554afdcd5 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0_ps5.h
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0_ps5.h
+@@ -12,6 +12,7 @@ int gfx_v10_0_ps5_clockgating(struct amdgpu_device *adev, bool enable);
+ int gfx_v10_0_oberon_prepare(struct amdgpu_device *adev);
+ int gfx_v10_0_viola_prepare(struct amdgpu_device *adev);
+ void gfx_v10_0_ps5_cu_unlock(struct amdgpu_device *adev);
++void gfx_v10_0_ps5_cu_restore(struct amdgpu_device *adev);
+ void gfx_v10_0_ps5_patch_ucode(const u8 *data);
+ #else
+ static inline int gfx_v10_0_ps5_clockgating(struct amdgpu_device *adev, bool enable)
+@@ -30,6 +31,7 @@ static inline int gfx_v10_0_viola_prepare(struct amdgpu_device *adev)
+ }
+ 
+ static inline void gfx_v10_0_ps5_cu_unlock(struct amdgpu_device *adev) { }
++static inline void gfx_v10_0_ps5_cu_restore(struct amdgpu_device *adev) { }
+ static inline void gfx_v10_0_ps5_patch_ucode(const u8 *data) { }
+ #endif
+ 
