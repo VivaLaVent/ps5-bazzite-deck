@@ -14,8 +14,8 @@ RELEASES = f"https://github.com/{REPO}/releases"
 NO_PS5 = (f"> **I currently don't have a PS5 to test on.** Every release is tested by the community before it reaches Stable. "
           f"If PS5 Bazzite Deck is useful to you, a [donation on Ko-fi]({KOFI}) would help me get a console again. Thank you!\n")
 # the same on every page: written once here, not in each release's notes
-UPDATE = ("## Update\n`sudo bootc upgrade`, then start with the loader; Steam's update button doesn't update the PS5. The loader "
-          "isn't part of an update: change it when What's new says so.\n\n"
+UPDATE = ("## Update\n`sudo bootc upgrade`, then start with the loader. From v3.6 on, Steam's own update button does the same "
+          "(Settings → System). The loader isn't part of an update: change it when What's new says so.\n\n"
           "Stable follows the release marked **Latest**, Beta the newest pre-release: Steam → Settings → System → OS Update "
           "Channel, or `sudo bootc switch ghcr.io/vivalavent/ps5-bazzite-bootc:beta` (or `:stable`).\n")
 PROBLEMS = ("## Problems\n- `sudo bootc rollback`, then power off and start with the loader.\n"
