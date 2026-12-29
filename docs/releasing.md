@@ -22,8 +22,11 @@ Releases kept on GitHub: every stable release and the open pre-release; older pr
 Tests (`tests.yml`) run `tests/*.sh` and the property tests (`bash tests/props/run.sh`, about a minute) on every push
 and pull request.
 
-Both images are also rebuilt every Monday with Bazzite's updates (or `gh workflow run image.yml`): `:stable` from the
-stable release's tag with `main`'s pins, `:beta` from `main`. A fix reaches Stable with the next stable release.
+Bazzite's own updates come through `bazzite-base.yml`, every Monday: `:beta` moves to Bazzite's newest image, `:stable`
+to the one `:beta` has had for a week (`BASE_DIGEST` and `BETA_BASE_DIGEST` in `image/pins.env`), and both are rebuilt:
+`:stable` from the stable release's tag with `main`'s pins, `:beta` from `main`. A release is built on Beta's. For a
+Bazzite update that breaks something, revert the "pins:" commit and run `gh workflow run image.yml`: do it on Beta within
+the week, and Stable never gets it. A fix of our own reaches Stable with the next stable release.
 
 A failed part doesn't need a full rebuild: `gh workflow run release.yml -f tag=vX.Y.Z -f resume=true` reuses the
 kernel RPM and the `:vX.Y.Z` image and redoes the disk image and loader.
