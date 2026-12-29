@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:08:00 +0100
+Subject: [PATCH] PS5: ICC: only the messages the drivers send reach the EMC
+
+The southbridge's EMC takes any message on the ICC mailbox, and some of
+them erase or overwrite the console's NVS. A console without it does not
+start any more. None of our drivers sends such a message, but nothing
+stopped one either: ps5_icc_query() and ps5_icc_call() are exported, so a
+bug, a patch taken over from elsewhere or a module from outside the tree
+could.
+
+Every message goes through spcie_icc_query(). Refuse there what is not in
+a list of the 27 messages the drivers use, with -EPERM and a line in the
+log. A driver that needs another one has to add it to the list, where a
+review sees it.
+
+This does not stop code that writes to the mailbox registers itself.
+
+diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
+index 51483dc4a..77857c3c7 100644
+--- a/drivers/ps5/spcie.c
++++ b/drivers/ps5/spcie.c
+@@ -563,6 +563,50 @@ static int icc_transact(struct spcie_icc_dev *icc_dev, struct icc_msg *req, bool
+ 	return 0;
+ }
+ 
++/* All the drivers send. A message that is not in here does not reach the EMC. */
++static const struct {
++	u8 service;
++	u16 cmd;
++} icc_allowed[] = {
++	{ ICC_SERVICE_ID_GENERAL, ICC_CMD_GENERAL_CPU_INFO_SET },
++	{ ICC_SERVICE_ID_GENERAL, ICC_CMD_GENERAL_HDMI_CONFIG_GET },
++	{ ICC_SERVICE_ID_GENERAL, ICC_CMD_GENERAL_HDCP_STOP },
++	{ ICC_SERVICE_ID_NVS, ICC_CMD_NVS_READ },
++	{ ICC_SERVICE_ID_POWER, ICC_CMD_POWER_CONTROL },
++	{ ICC_SERVICE_ID_DEVICE, ICC_CMD_DEVICE_POWER_SET },
++	{ ICC_SERVICE_ID_DEVICE, ICC_CMD_DEVICE_POWER_GET },
++	{ ICC_SERVICE_ID_BUTTON, ICC_CMD_BUTTON_NOTIFY_ENABLE },
++	{ ICC_SERVICE_ID_INDICATOR, ICC_CMD_INDICATOR_BUZZER },
++	{ ICC_SERVICE_ID_INDICATOR, ICC_CMD_INDICATOR_LED_SET },
++	{ ICC_SERVICE_ID_FAN, ICC_CMD_FAN_DUTY_GET },
++	{ ICC_SERVICE_ID_FAN, ICC_CMD_FAN_MODE_SET },
++	{ ICC_SERVICE_ID_FAN, ICC_CMD_FAN_MODE_GET },
++	{ ICC_SERVICE_ID_FAN, ICC_CMD_FAN_DUTY_SET },
++	{ ICC_SERVICE_ID_FAN, ICC_CMD_FAN_CURSET_SET },
++	{ ICC_SERVICE_ID_FAN, ICC_CMD_FAN_CURSET_GET },
++	{ ICC_SERVICE_ID_FAN, ICC_CMD_FAN_SERVO_PATTERN_SET },
++	{ ICC_SERVICE_ID_FAN, ICC_CMD_FAN_PARAM_UPDATE },
++	{ ICC_SERVICE_ID_FAN, ICC_CMD_FAN_SERVO_TABLE_GET },
++	{ ICC_SERVICE_ID_THERMAL, ICC_CMD_THERMAL_TEMP_GET },
++	{ ICC_SERVICE_ID_THERMAL, ICC_CMD_THERMAL_NOTIFY_ENABLE },
++	{ ICC_SERVICE_ID_HDMI, ICC_CMD_HDMI_I2C_EXEC },
++	{ ICC_SERVICE_ID_USBC, ICC_CMD_USBC_GET_DEV_CONN_STATE },
++	{ ICC_SERVICE_ID_USBC, ICC_CMD_USBC_SET_PDCON_OP_MODE },
++	{ ICC_SERVICE_ID_USBC, ICC_CMD_USBC_GET_PDCON_OP_MODE },
++	{ ICC_SERVICE_ID_USBC, ICC_CMD_USBC_NOTIFY_SOC_WORKING },
++	{ ICC_SERVICE_ID_USBC, ICC_CMD_USBC_SET_SUPPORTED_DEVICES },
++};
++
++static bool icc_msg_allowed(const struct icc_msg *msg)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(icc_allowed); i++)
++		if (icc_allowed[i].service == msg->service_id && icc_allowed[i].cmd == msg->msg_type)
++			return true;
++	return false;
++}
++
+ /*
+  * Power-off and reboot run after shutdown masked the interrupt, and
+  * emergency restart runs with IRQs off: poll for the reply there, and send
+@@ -580,6 +624,12 @@ static int spcie_icc_query(struct spcie_icc_dev *icc_dev, u8 *query, u8 *reply,
+ 	int ret, i, attempt;
+ 	u16 length = 0;
+ 
++	if (!icc_msg_allowed(req)) {
++		pr_err("ICC service %#x command %#x is not in the list of known messages, not sent\n",
++		       req->service_id, req->msg_type);
++		return -EPERM;
++	}
++
+ 	poll = irqs_disabled() || READ_ONCE(icc_dev->polled);
+ 	if (!poll) {
+ 		mutex_lock(&icc_dev->query_lock);
+diff --git a/drivers/ps5/spcie_test.c b/drivers/ps5/spcie_test.c
+index 7a51edc39..bc3fc18c0 100644
+--- a/drivers/ps5/spcie_test.c
++++ b/drivers/ps5/spcie_test.c
+@@ -422,6 +422,39 @@ static void icc_test_reply_status(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ps5_icc_call(NULL, NULL, sizeof(query), buf, 0), -EINVAL);
+ }
+ 
++/* Nothing but the drivers' own messages is sent: some others erase what the console starts with. */
++static void icc_test_allowed(struct kunit *test)
++{
++	struct spcie_icc_dev *icc_dev = kunit_kzalloc(test, sizeof(*icc_dev), GFP_KERNEL);
++	u8 *buf = kunit_kzalloc(test, ICC_MSG_MAX_SIZE, GFP_KERNEL);
++	unsigned int service, cmd, allowed = 0;
++	struct icc_msg *msg;
++
++	KUNIT_ASSERT_NOT_NULL(test, icc_dev);
++	KUNIT_ASSERT_NOT_NULL(test, buf);
++	mutex_init(&icc_dev->query_lock);
++
++	for (service = 0; service <= U8_MAX; service++) {
++		for (cmd = 0; cmd <= U8_MAX; cmd++) {
++			msg = icc_msg_init(buf, service, cmd, 0);
++			allowed += icc_msg_allowed(msg);
++			if (service == ICC_SERVICE_ID_GENERAL &&
++			    cmd != ICC_CMD_GENERAL_CPU_INFO_SET &&
++			    cmd != ICC_CMD_GENERAL_HDMI_CONFIG_GET &&
++			    cmd != ICC_CMD_GENERAL_HDCP_STOP)
++				KUNIT_EXPECT_FALSE(test, icc_msg_allowed(msg));
++			if (service == ICC_SERVICE_ID_NVS && cmd != ICC_CMD_NVS_READ)
++				KUNIT_EXPECT_FALSE(test, icc_msg_allowed(msg));
++		}
++	}
++	KUNIT_EXPECT_EQ(test, allowed, ARRAY_SIZE(icc_allowed));
++
++	icc_msg_init(buf, ICC_SERVICE_ID_NVS, ICC_CMD_NVS_WRITE, 0);
++	KUNIT_EXPECT_EQ(test, spcie_icc_query(icc_dev, buf, buf, ICC_MSG_MAX_SIZE), -EPERM);
++	icc_msg_init(buf, ICC_SERVICE_ID_NVS, ICC_CMD_NVS_READ, 0);
++	KUNIT_EXPECT_EQ(test, spcie_icc_query(icc_dev, buf, buf, ICC_MSG_MAX_SIZE), -ENODEV);
++}
++
+ static struct kunit_case icc_test_cases[] = {
+ 	KUNIT_CASE(icc_test_layout),
+ 	KUNIT_CASE(icc_test_msg_init),
+@@ -436,6 +469,7 @@ static struct kunit_case icc_test_cases[] = {
+ 	KUNIT_CASE(icc_test_history),
+ 	KUNIT_CASE(icc_test_result),
+ 	KUNIT_CASE(icc_test_reply_status),
++	KUNIT_CASE(icc_test_allowed),
+ 	{}
+ };
+ 

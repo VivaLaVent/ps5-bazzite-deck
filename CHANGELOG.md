@@ -15,7 +15,8 @@ Pre-release on top of v3.5.24, with a new loader. Shorter black moments on FLAVA
 - `40-mp1/ps5-cpu-energy.patch` (#333): CPU power in MangoHud and btop, on consoles that report it (the original so far). `mp1.cpu_energy=0` switches it off
 - `image/features/session/files/usr/libexec/ps5/first-picture` (#330, VMCpp): Game Mode shows a black window until Steam has its own, so the TV switches to Game Mode's resolution while Steam is still starting. Steam's logo came 1.8 s sooner on his Slim with an LG C1 on v3.5.24. `PS5_FIRST_PICTURE=/usr/bin/true` in a file in `~/.config/environment.d/` switches it off
 - `loader/patches/0007-Dump-the-IW620-Bluetooth-firmware-too.patch`, `70-connectivity/ps5-bluetooth-firmware.patch` (#335, Delta): the loader copies the Bluetooth firmware of the NXP chip (IW620) from the PS5's system, and `ps5_bt_fw` sends it to the module after a reset. Groundwork: nothing in Linux resets the module yet, so the driver is idle. Found by its form, only mapped memory is read, and without a match there is no copy. Ran on Delta's original with 13.60 only; the download itself never ran against a real module. `ps5_bt_fw.enable=0` switches the driver off
-- 158 kernel patches
+- `30-salina/ps5-icc-allowlist.patch`: the kernel passes on only the 27 messages its own drivers send to the console's southbridge, and refuses any other with a line in the log. Some messages erase memory the console needs to start. None of the releases ever sent one: all 65 tags, the forks of this repository and the official patches were searched on 29 December
+- 159 kernel patches
 
 ## [v3.5.24] – 2026-12-28
 Pre-release on top of v3.5.23, with a new loader. Delta's rework of the display code and his clean rest, and one setup instead of three for a new display (VMCpp). The clean rest was tested by Delta on an original PS5 with 13.60 only. The display code ran on his original and on VMCpp's Slim (both FLAVA3), not on a Pro or with VERDE.
