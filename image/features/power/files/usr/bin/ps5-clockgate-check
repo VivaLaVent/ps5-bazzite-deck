@@ -11,7 +11,6 @@ import tempfile
 import time
 
 FAMILY = {'0x13fb':'Oberon','0x13fc':'Oberon','0x13db':'Oberon','0x13da':'Viola','0x13dc':'Viola'}
-# The one switch; the kernel folds the retired trial selectors into it.
 PARAMS = ('ps5_gfx_clock_gating',)
 
 def gating_mode(params):

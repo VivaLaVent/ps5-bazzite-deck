@@ -15,7 +15,8 @@ import glob, re, sys
 orig, patches = sys.argv[1:]
 LEFT_OUT = {"drivers/bluetooth/btusb.c", "drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c",
             "drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c",
-            "drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c", "drivers/usb/host/xhci-ring.c"}
+            "drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c", "drivers/usb/host/xhci-ring.c",
+            "drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.c"}
 
 def sections(text):
     """file -> its 'diff --git' section, up to the next one or the mail signature."""

@@ -1,0 +1,3089 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:43:16 +0100
+Subject: [PATCH] PS5: x86 platform
+
+Which console this is (ps5_identity(), /sys/firmware/ps5), memory the
+firmware keeps back and gives back, corrected memory errors, core 0 ranked
+last, the config options and the documentation of the PS5's sysfs files.
+
+Up to v3.5.25 these were separate patches, in this order. Their messages,
+with the reasons, measurements and sources, are in the history of this
+repository under kernel/patches/:
+
+- ps5-tmr-reclaim (hexadecimal-2048): early TMR discovery and E820 memory
+  reclamation
+- ps5-viola-cpu-name (hexadecimal-2048): PS5 Pro CPU name (upstream #68)
+- ps5-platform-style (hexadecimal-2048): kernel coding style, no code
+  change
+- ps5-kconfig-optional (hexadecimal-2048): PS5_BUZZER, PS5_LED, PS5_CEC
+  options (default y)
+- ps5-identity (hexadecimal-2048): ps5_identity(): which console, set once
+  at boot
+- ps5-identity-sysfs (hexadecimal-2048): /sys/firmware/ps5: the identity
+  for userspace
+- ps5-kconfig-modules (hexadecimal-2048): buzzer, LED and CEC can be
+  modules (default still built in)
+- ps5-core-modules (hexadecimal-2048): core drivers can be modules: SPCIE
+  client, power and gpufreq hooks (default still built in)
+- ps5-module-names (hexadecimal-2048): ps5_ module names (ps5_hdmi,
+  ps5_mp1, ...); built-in parameter and log names unchanged
+- ps5-ras-umc (hexadecimal-2048): corrected memory-controller machine
+  checks at info level; ps5.ras=0 off (DEC-RAS)
+
+Co-developed-by: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Co-developed-by: VMCpp <30407192+VMCpp@users.noreply.github.com>
+---
+diff --git a/Documentation/ABI/testing/dev-ps5 b/Documentation/ABI/testing/dev-ps5
+new file mode 100644
+index 000000000000..ffe3edde3cdb
+--- /dev/null
++++ b/Documentation/ABI/testing/dev-ps5
+@@ -0,0 +1,40 @@
++What:		/dev/mp1
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		The PS5 MP1 (SMU) driver. ioctls, magic 'M' (0x4d):
++
++		- MP1_BOOST_ENTER, _IO nr 1 (0x4d01), and MP1_BOOST_EXIT,
++		  _IO nr 2 (0x4d02): the console's own CPU boost (PS5 Pro).
++		- _IOWR struct mp1_query, PS5 Pro (Viola GPU firmware) only:
++		  MP1_GET_SMU_VERSION nr 3, MP1_QUERY_CORE_PSTATE nr 4,
++		  MP1_QUERY_ACTIVE_WGP nr 6, MP1_GET_GFX_FREQ nr 7,
++		  MP1_QUERY_VDDCR_SOC_CLOCK nr 8.
++
++		struct mp1_query { __u32 arg; __u32 val; }: arg goes to the
++		SMU, val is its reply. The numbers are fixed. Definitions:
++		<linux/ps5.h> (include/uapi/linux/ps5.h).
++Users:		ps5-perf
++
++What:		/dev/ps5_buzzer
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		The console buzzer. ioctls, magic 'B': PS5_BUZZER_BEEP (1,
++		_IOW __u8 level: 0 silent, 1 short, 2 error, 3 long),
++		PS5_BUZZER_PLAY (2, struct ps5_buzzer_pattern: __u32 nsteps,
++		then nsteps packed { __u8 value; __u16 hold_ms; }, at most
++		1024), PS5_BUZZER_STOP (3). Also takes the same steps by
++		write(). Definitions: <linux/ps5.h>
++		(include/uapi/linux/ps5.h).
++
++What:		/sys/class/misc/ps5_buzzer/beep
++What:		/sys/class/misc/ps5_buzzer/stop
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		(WO) beep: one level, 0-3, as PS5_BUZZER_BEEP. stop: any
++		write stops a pattern that is playing.
+diff --git a/Documentation/ABI/testing/sysfs-firmware-ps5 b/Documentation/ABI/testing/sysfs-firmware-ps5
+new file mode 100644
+index 000000000000..fe8eef7fad20
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-firmware-ps5
+@@ -0,0 +1,40 @@
++What:		/sys/firmware/ps5/model
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		Which PlayStation 5 the kernel runs on, worked out once at
++		boot from the SoC GPU at 0000:20:00.0: "original" (Oberon
++		GPU 13fb), "revised" (Oberon 13fc or 13db), "pro" (Viola
++		13da or 13dc) or "unknown". The directory exists only on a
++		recognised console.
++
++What:		/sys/firmware/ps5/gpu_device
++What:		/sys/firmware/ps5/gpu_revision
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		PCI device and revision ID of the SoC GPU, in hex
++		("0x13fb", "0x00").
++
++What:		/sys/firmware/ps5/cpu_model
++What:		/sys/firmware/ps5/cpuid
++What:		/sys/firmware/ps5/cpu_matches
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		CPUID model ("0x47"), CPUID signature without the stepping
++		("0x840f60"), and 1 if the CPU model is in the range expected
++		for the GPU family, else 0.
++
++What:		/sys/firmware/ps5/salina
++What:		/sys/firmware/ps5/smu_version
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		Southbridge platform ID ("0x110300") and SMU firmware version
++		("0x00335a00"), read by the SPCIE and MP1 drivers. Zero until
++		that driver has probed.
+diff --git a/Documentation/ABI/testing/sysfs-module-ps5 b/Documentation/ABI/testing/sysfs-module-ps5
+new file mode 100644
+index 000000000000..c66760108711
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-module-ps5
+@@ -0,0 +1,101 @@
++What:		/sys/module/*/parameters/ (PS5 parameters)
++Date:		December 2026
++KernelVersion:	7.3
++Contact:	hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
++Description:
++		Every module parameter the PS5 kernel adds, by module. On the
++		kernel command line built-in parameters are written
++		module.name=value, with the module names below; ps5_ drivers
++		built in keep their older prefixes (mp1., hdmi., spcie.,
++		usbc_dp.). Unless stated, a parameter is read at boot (0444).
++		The PS5 convention: a feature is on in the kernel and its
++		parameter turns it off.
++
++		Platform:
++
++		ps5.pcie_policy (early, no sysfs file)
++		  N leaves No Snoop, ASPM and secondary bus reset on PS5
++		  devices to Linux's defaults (DEC-PCIE). Default Y.
++		ps5.host_windows (early, no sysfs file)
++		  N gives the PCI root bus all address space again instead of
++		  the windows firmware programmed into the root ports.
++		  Default Y.
++		processor.ps5_c2
++		  N registers the _CST C2 (core power-gating) state disabled.
++		ps5_cpufreq.core_rank
++		  N stops ranking core 0 below cores 1-7 for the scheduler.
++		xhci_pci.ps5_ariel_lpm
++		  N turns Ariel USB3 link power management off.
++		xhci_hcd.salina_poll
++		  1 also polls the Salina xHCI event ring every 1 ms beside
++		  its MSI, 0 leaves it to the MSI alone, as under GameOS.
++		  Default -1: 1 on the Pro, 0 on the others.
++		btusb.ps5_tx_ep (0644)
++		  MediaTek Bluetooth bulk OUT endpoint (default 0x02).
++
++		amdgpu:
++
++		amdgpu.ps5_gfx_clock_gating
++		  N turns GFX clock gating off. Replaces ps5_gfx_coarse_trial,
++		  ps5_gfx_family_trial and
++		  ps5_gfx_clock_gating_extra_revisions, which are still read
++		  from the command line for one release, with a warning.
++		amdgpu.ps5_cu_unlock
++		  Experimental, off by default: 2 unlocks the harvested CUs of
++		  SE0/SH0, 3 of every SE/SH. Rendering correctness and
++		  endurance are not qualified. 1 and 4 (probe) are retired.
++		amdgpu.ps5_smu, amdgpu.ps5_viola_fw
++		  PS5 Pro: 0 turns off the Viola SMU backend, or the Viola GPU
++		  firmware (back to Cyan Skillfish's).
++		amdgpu.ps5_scanout_segment
++		  MiB of VRAM that framebuffer pins may always clear for
++		  themselves (default 256; 0 off).
++		amdgpu.ps5_underflow_recovery (0644)
++		  Display off and on again after a modeset that underflows:
++		  0 off, 1 when it underflows again (default), 2 at once.
++		amdgpu.ps5_dentist_kick (0644)
++		  Completes a pending display clock divider change first,
++		  against black-screen boots (default Y).
++		amdgpu.force_1080p
++		  1 offers only 1080p60.
++
++		Drivers:
++
++		ps5_fan.target
++		  See sysfs-driver-ps5-fan.
++		ps5_gpufreq.temp_limit (0644)
++		  GPU thermal regulation target, 50-95 °C (default 85).
++		ps5_cec.one_touch_play
++		  N stops turning the TV on and to the console at boot.
++		spcie.wake_beep, spcie.sleep_led (0644)
++		  Beep on wake; orange light while asleep.
++		hdmi.* (13 parameters, 0644 unless noted)
++		  verde_hdcp, flava3_hdcp, rgb_range, verde_infoframes,
++		  verde_deep_colour (0444), verde_frl (0444), frl_4k120,
++		  verde_vrr (0444), vrr (0444), audio_channels, range_clock,
++		  verde_1440p_high, tmds_khz: see each parameter's
++		  description (modinfo ps5_hdmi). Under review in
++		  WP-HDMI-AUDIT.
++		usbc_dp.enable
++		  Y prepares the USB-C port for DisplayPort; resets any USB
++		  device on the port. Default N.
++		usbc_dp.dp_lanes, usbc_dp.aux, usbc_dp.hpd,
++		usbc_dp.probe_without_hpd
++		  USB-C DisplayPort bring-up settings, to be settled by
++		  WP-USBC. pdcon_mode is retired (always NORMAL).
++		ps5_umc.enable
++		  N turns the memory clock sensor (freq2_input on amdgpu's
++		  hwmon) and debugfs ps5_umc off. It only reads. Default Y.
++		mp1.hang_latch (0644)
++		  N retries every MP1 request after a 2 s timeout instead of
++		  stopping (default Y).
++		mp1.mbox_budget (0644)
++		  MP1 clock transactions a second before discretionary CPU
++		  clock requests wait (default 200; 0 no limit).
++		mp1.oberon_mbox_stats
++		  Y adds mailbox statistics in debugfs.
++		mp1.ps5_bapm_set
++		  PS5 Pro: BAPM parameter set, 0 auto, 1-3.
++		mp1.oberon_*
++		  See sysfs-driver-ps5-mp1. oberon_adaptive_power and
++		  oberon_boost_target_c, which did nothing, are gone.
+diff --git a/arch/x86/include/asm/mce.h b/arch/x86/include/asm/mce.h
+index e575b702063d..0ef7ab00c8e7 100644
+--- a/arch/x86/include/asm/mce.h
++++ b/arch/x86/include/asm/mce.h
+@@ -173,6 +173,9 @@
+  */
+ #define MCE_CHECK_DFR_REGS	BIT_ULL(8)
+ 
++/* A PS5 memory-controller record the platform code printed (arch/x86/platform/ps5/ras.c). */
++#define MCE_HANDLED_PS5		BIT_ULL(9)
++
+ /*
+  * This structure contains all data related to the MCE log.  Also
+  * carries a signature to make it easier to find from external
+diff --git a/arch/x86/kernel/cpu/amd.c b/arch/x86/kernel/cpu/amd.c
+index cb541a15b23f..02bb0e8eef88 100644
+--- a/arch/x86/kernel/cpu/amd.c
++++ b/arch/x86/kernel/cpu/amd.c
+@@ -11,6 +11,7 @@
+ #include <linux/random.h>
+ #include <linux/topology.h>
+ #include <linux/platform_data/x86/amd-fch.h>
++#include <linux/ps5/ids.h>
+ #include <asm/processor.h>
+ #include <asm/apic.h>
+ #include <asm/cacheinfo.h>
+@@ -1177,10 +1178,17 @@ static void init_amd(struct cpuinfo_x86 *c)
+ 	/* AMD CPUs don't need fencing after x2APIC/TSC_DEADLINE MSR writes. */
+ 	clear_cpu_cap(c, X86_FEATURE_APIC_MSRS_FENCE);
+ 
+-	if (c->x86 == 0x17)
+-		if (c->x86_model >= 0x46 && c->x86_model <= 0x48)
++	if (c->x86 == 0x17) {
++		if (c->x86_model >= PS5_CPU_MODEL_OBERON_FIRST &&
++		    c->x86_model <= PS5_CPU_MODEL_OBERON_LAST)
+ 			strscpy(c->x86_model_id, "AMD Custom Zen 2 (Oberon)",
+ 				sizeof(c->x86_model_id));
++		/* PS5 Pro (Viola): family 0x17, models 0x4c-0x4d. */
++		else if (c->x86_model >= PS5_CPU_MODEL_VIOLA_FIRST &&
++			 c->x86_model <= PS5_CPU_MODEL_VIOLA_LAST)
++			strscpy(c->x86_model_id, "AMD Custom Zen 2 (Viola)",
++				sizeof(c->x86_model_id));
++	}
+ 
+ 	/* Enable Translation Cache Extension */
+ 	if (cpu_has(c, X86_FEATURE_TCE))
+diff --git a/arch/x86/kernel/i8253.c b/arch/x86/kernel/i8253.c
+index 5bfa788fe954..72a3d117981d 100644
+--- a/arch/x86/kernel/i8253.c
++++ b/arch/x86/kernel/i8253.c
+@@ -31,10 +31,9 @@ struct clock_event_device *global_clock_event;
+  */
+ static bool __init use_pit(void)
+ {
+-#ifdef CONFIG_X86_PS5
+-	/* PIT is not available. */
+-	return false;
+-#endif
++	/* The PS5 has no PIT. */
++	if (IS_ENABLED(CONFIG_X86_PS5))
++		return false;
+ 
+ 	if (!boot_cpu_has(X86_FEATURE_TSC))
+ 		return true;
+diff --git a/arch/x86/kernel/setup.c b/arch/x86/kernel/setup.c
+index cda6adb9f69c..60b2378c9fbf 100644
+--- a/arch/x86/kernel/setup.c
++++ b/arch/x86/kernel/setup.c
+@@ -21,6 +21,7 @@
+ #include <linux/memblock.h>
+ #include <linux/panic_notifier.h>
+ #include <linux/pci.h>
++#include <linux/ps5/model.h>
+ #include <linux/random.h>
+ #include <linux/root_dev.h>
+ #include <linux/static_call.h>
+@@ -956,6 +957,7 @@ void __init setup_arch(char **cmdline_p)
+ 	parse_boot_params();
+ 
+ 	x86_init.oem.arch_setup();
++	ps5_identity_init();
+ 
+ 	/*
+ 	 * Do some memory reservations *before* memory is added to memblock, so
+diff --git a/arch/x86/platform/ps5/Makefile b/arch/x86/platform/ps5/Makefile
+index 5263181876f8..8d22b69849ba 100644
+--- a/arch/x86/platform/ps5/Makefile
++++ b/arch/x86/platform/ps5/Makefile
+@@ -1 +1,4 @@
+-obj-$(CONFIG_X86_PS5) += ps5.o
++obj-$(CONFIG_X86_PS5) += identity.o ps5.o tmr.o
++ifdef CONFIG_X86_MCE_AMD
++obj-$(CONFIG_X86_PS5) += ras.o
++endif
+diff --git a/arch/x86/platform/ps5/identity.c b/arch/x86/platform/ps5/identity.c
+new file mode 100644
+index 000000000000..0abae185b203
+--- /dev/null
++++ b/arch/x86/platform/ps5/identity.c
+@@ -0,0 +1,225 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PS5 identity, set once in setup_arch() before ACPI and any driver runs.
++ */
++
++#include <linux/init.h>
++#include <linux/kobject.h>
++#include <linux/pci_ids.h>
++#include <linux/pci_regs.h>
++#include <linux/printk.h>
++#include <linux/processor.h>
++#include <linux/ps5.h>
++#include <linux/sysfs.h>
++
++#include <asm/cpuid/api.h>
++#include <asm/pci-direct.h>
++
++/* The SoC GPU's fixed address on every PS5 seen so far. */
++#define PS5_GPU_BUS	0x20
++#define PS5_GPU_SLOT	0
++#define PS5_GPU_FUNC	0
++
++/* Written once in setup_arch(), except salina and smu_version, set once later. */
++static struct ps5_identity ps5_ident;
++
++static enum ps5_model __init ps5_model_from_gpu(u16 device)
++{
++	switch (device) {
++	case PS5_GPU_ID_OBERON_13FB:
++		return PS5_MODEL_ORIGINAL;
++	case PS5_GPU_ID_OBERON_13FC:
++	case PS5_GPU_ID_OBERON_13DB:
++		return PS5_MODEL_REVISED;
++	case PS5_GPU_ID_VIOLA_13DA:
++	case PS5_GPU_ID_VIOLA_13DC:
++		return PS5_MODEL_PRO;
++	default:
++		return PS5_MODEL_UNKNOWN;
++	}
++}
++
++/* Is @cpu_model in the family 17h model range of @model's SoC? */
++static bool __init ps5_cpu_model_in_range(enum ps5_model model, u8 cpu_model)
++{
++	if (model == PS5_MODEL_PRO)
++		return cpu_model >= PS5_CPU_MODEL_VIOLA_FIRST &&
++		       cpu_model <= PS5_CPU_MODEL_VIOLA_LAST;
++	return cpu_model >= PS5_CPU_MODEL_OBERON_FIRST &&
++	       cpu_model <= PS5_CPU_MODEL_OBERON_LAST;
++}
++
++static bool __init ps5_cpu_matches(enum ps5_model model, u8 cpu_model)
++{
++	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD ||
++	    boot_cpu_data.x86 != PS5_CPU_FAMILY)
++		return false;
++	return ps5_cpu_model_in_range(model, cpu_model);
++}
++
++void __init ps5_identity_init(void)
++{
++	struct ps5_identity *id = &ps5_ident;
++
++	id->cpu_model = boot_cpu_data.x86_model;
++	id->cpuid = cpuid_eax(1) & ~0xfU;
++
++	if (IS_ENABLED(CONFIG_PCI_DIRECT) && early_pci_allowed() &&
++	    read_pci_config_16(PS5_GPU_BUS, PS5_GPU_SLOT, PS5_GPU_FUNC,
++			       PCI_VENDOR_ID) == PCI_VENDOR_ID_ATI) {
++		id->gpu_device = read_pci_config_16(PS5_GPU_BUS, PS5_GPU_SLOT,
++						    PS5_GPU_FUNC, PCI_DEVICE_ID);
++		id->gpu_revision = read_pci_config_byte(PS5_GPU_BUS, PS5_GPU_SLOT,
++							PS5_GPU_FUNC, PCI_REVISION_ID);
++		id->model = ps5_model_from_gpu(id->gpu_device);
++	}
++	id->cpu_matches = ps5_cpu_matches(id->model, id->cpu_model);
++
++	if (id->model == PS5_MODEL_UNKNOWN)
++		pr_info("PS5: not a recognised console (GPU %04x, CPUID %06x)\n",
++			id->gpu_device, id->cpuid);
++	else
++		pr_info("PS5: %s (GPU %04x rev %02x, CPUID %06x%s)\n",
++			ps5_model_name(id->model), id->gpu_device,
++			id->gpu_revision, id->cpuid,
++			id->cpu_matches ? "" : ", CPU model not in the expected range");
++}
++
++const struct ps5_identity *ps5_identity(void)
++{
++	return &ps5_ident;
++}
++EXPORT_SYMBOL_GPL(ps5_identity);
++
++void ps5_identity_set_salina(u32 chip_revision_id)
++{
++	if (cmpxchg(&ps5_ident.salina, 0, chip_revision_id) == 0)
++		pr_info("PS5: southbridge %s, platform ID %06x\n",
++			(chip_revision_id & PS5_SALINA_CHIP_MASK) ==
++			PS5_SALINA_CHIP_SALINA2 ? "Salina2" : "Salina",
++			chip_revision_id);
++}
++EXPORT_SYMBOL_GPL(ps5_identity_set_salina);
++
++void ps5_identity_set_smu_version(u32 version)
++{
++	if (version && cmpxchg(&ps5_ident.smu_version, 0, version) == 0)
++		pr_info("PS5: SMU firmware %08x\n", version);
++}
++EXPORT_SYMBOL_GPL(ps5_identity_set_smu_version);
++
++const char *ps5_model_name(enum ps5_model model)
++{
++	switch (model) {
++	case PS5_MODEL_ORIGINAL:
++		return "original (Oberon)";
++	case PS5_MODEL_REVISED:
++		return "revised (Oberon)";
++	case PS5_MODEL_PRO:
++		return "Pro (Viola)";
++	default:
++		return "unknown";
++	}
++}
++EXPORT_SYMBOL_GPL(ps5_model_name);
++
++/* Short names for userspace, stable: sysfs ABI. */
++static const char *const ps5_model_ids[] = {
++	[PS5_MODEL_UNKNOWN]	= "unknown",
++	[PS5_MODEL_ORIGINAL]	= "original",
++	[PS5_MODEL_REVISED]	= "revised",
++	[PS5_MODEL_PRO]		= "pro",
++};
++
++static ssize_t model_show(struct kobject *kobj, struct kobj_attribute *attr,
++			  char *buf)
++{
++	return sysfs_emit(buf, "%s\n", ps5_model_ids[ps5_ident.model]);
++}
++
++static ssize_t gpu_device_show(struct kobject *kobj, struct kobj_attribute *attr,
++			       char *buf)
++{
++	return sysfs_emit(buf, "0x%04x\n", ps5_ident.gpu_device);
++}
++
++static ssize_t gpu_revision_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "0x%02x\n", ps5_ident.gpu_revision);
++}
++
++static ssize_t cpu_model_show(struct kobject *kobj, struct kobj_attribute *attr,
++			      char *buf)
++{
++	return sysfs_emit(buf, "0x%02x\n", ps5_ident.cpu_model);
++}
++
++static ssize_t cpuid_show(struct kobject *kobj, struct kobj_attribute *attr,
++			  char *buf)
++{
++	return sysfs_emit(buf, "0x%06x\n", ps5_ident.cpuid);
++}
++
++static ssize_t cpu_matches_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", ps5_ident.cpu_matches);
++}
++
++/* Set once by SPCIE and MP1, possibly after the directory appears. */
++static ssize_t salina_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	return sysfs_emit(buf, "0x%06x\n", READ_ONCE(ps5_ident.salina));
++}
++
++static ssize_t smu_version_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "0x%08x\n", READ_ONCE(ps5_ident.smu_version));
++}
++
++static struct kobj_attribute model_attr = __ATTR_RO(model);
++static struct kobj_attribute gpu_device_attr = __ATTR_RO(gpu_device);
++static struct kobj_attribute gpu_revision_attr = __ATTR_RO(gpu_revision);
++static struct kobj_attribute cpu_model_attr = __ATTR_RO(cpu_model);
++static struct kobj_attribute cpuid_attr = __ATTR_RO(cpuid);
++static struct kobj_attribute cpu_matches_attr = __ATTR_RO(cpu_matches);
++static struct kobj_attribute salina_attr = __ATTR_RO(salina);
++static struct kobj_attribute smu_version_attr = __ATTR_RO(smu_version);
++
++static struct attribute *ps5_ident_attrs[] = {
++	&model_attr.attr,
++	&gpu_device_attr.attr,
++	&gpu_revision_attr.attr,
++	&cpu_model_attr.attr,
++	&cpuid_attr.attr,
++	&cpu_matches_attr.attr,
++	&salina_attr.attr,
++	&smu_version_attr.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(ps5_ident);
++
++/* /sys/firmware/ps5: the same identity for scripts and services. */
++static int __init ps5_identity_sysfs_init(void)
++{
++	struct kobject *kobj;
++	int ret;
++
++	if (!ps5_is_ps5())
++		return 0;
++	kobj = kobject_create_and_add("ps5", firmware_kobj);
++	if (!kobj)
++		return -ENOMEM;
++	ret = sysfs_create_groups(kobj, ps5_ident_groups);
++	if (ret)
++		kobject_put(kobj);
++	return ret;
++}
++late_initcall(ps5_identity_sysfs_init);
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "identity_test.c"
++#endif
+diff --git a/arch/x86/platform/ps5/identity_test.c b/arch/x86/platform/ps5/identity_test.c
+new file mode 100644
+index 000000000000..b8803501e15f
+--- /dev/null
++++ b/arch/x86/platform/ps5/identity_test.c
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the PS5 identity: GPU ID to model, CPU model ranges and
++ * the names userspace reads. Built into identity.c: these are __init helpers.
++ * Console values from the WP-VAR reports (original 0x840F60, Slim 0x840F80,
++ * Pro 0x840FD0).
++ */
++
++#include <kunit/test.h>
++
++static void __init ps5_identity_test_gpu(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(PS5_GPU_ID_OBERON_13FB), PS5_MODEL_ORIGINAL);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(PS5_GPU_ID_OBERON_13FC), PS5_MODEL_REVISED);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(PS5_GPU_ID_OBERON_13DB), PS5_MODEL_REVISED);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(PS5_GPU_ID_VIOLA_13DA), PS5_MODEL_PRO);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(PS5_GPU_ID_VIOLA_13DC), PS5_MODEL_PRO);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(0x0000), PS5_MODEL_UNKNOWN);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(0x13fd), PS5_MODEL_UNKNOWN);
++	KUNIT_EXPECT_EQ(test, ps5_model_from_gpu(0xffff), PS5_MODEL_UNKNOWN);
++}
++
++static void __init ps5_identity_test_cpu_range(struct kunit *test)
++{
++	/* original 0x46, Slim 0x48, Pro 0x4d */
++	KUNIT_EXPECT_TRUE(test, ps5_cpu_model_in_range(PS5_MODEL_ORIGINAL, 0x46));
++	KUNIT_EXPECT_TRUE(test, ps5_cpu_model_in_range(PS5_MODEL_REVISED, 0x48));
++	KUNIT_EXPECT_TRUE(test, ps5_cpu_model_in_range(PS5_MODEL_PRO, 0x4d));
++	KUNIT_EXPECT_TRUE(test, ps5_cpu_model_in_range(PS5_MODEL_PRO, 0x4c));
++
++	KUNIT_EXPECT_TRUE(test, ps5_cpu_model_in_range(PS5_MODEL_ORIGINAL, 0x44));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_ORIGINAL, 0x43));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_ORIGINAL, 0x49));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_ORIGINAL, 0x4d));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_PRO, 0x46));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_PRO, 0x4b));
++	KUNIT_EXPECT_FALSE(test, ps5_cpu_model_in_range(PS5_MODEL_PRO, 0x4e));
++}
++
++/* /sys/firmware/ps5/model is ABI: these strings never change. */
++static void __init ps5_identity_test_names(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, ARRAY_SIZE(ps5_model_ids), PS5_MODEL_PRO + 1);
++	KUNIT_EXPECT_STREQ(test, ps5_model_ids[PS5_MODEL_UNKNOWN], "unknown");
++	KUNIT_EXPECT_STREQ(test, ps5_model_ids[PS5_MODEL_ORIGINAL], "original");
++	KUNIT_EXPECT_STREQ(test, ps5_model_ids[PS5_MODEL_REVISED], "revised");
++	KUNIT_EXPECT_STREQ(test, ps5_model_ids[PS5_MODEL_PRO], "pro");
++
++	KUNIT_EXPECT_STREQ(test, ps5_model_name(PS5_MODEL_ORIGINAL), "original (Oberon)");
++	KUNIT_EXPECT_STREQ(test, ps5_model_name(PS5_MODEL_REVISED), "revised (Oberon)");
++	KUNIT_EXPECT_STREQ(test, ps5_model_name(PS5_MODEL_PRO), "Pro (Viola)");
++	KUNIT_EXPECT_STREQ(test, ps5_model_name(PS5_MODEL_UNKNOWN), "unknown");
++}
++
++/* Not __initdata: KUnit reads the suite after init (see kunit_test_init_section_suites). */
++static struct kunit_case __refdata ps5_identity_test_cases[] = {
++	KUNIT_CASE(ps5_identity_test_gpu),
++	KUNIT_CASE(ps5_identity_test_cpu_range),
++	KUNIT_CASE(ps5_identity_test_names),
++	{}
++};
++
++static struct kunit_suite __refdata ps5_identity_test_suite = {
++	.name = "ps5_identity",
++	.test_cases = ps5_identity_test_cases,
++};
++
++kunit_test_init_section_suites(&ps5_identity_test_suite);
+diff --git a/arch/x86/platform/ps5/ps5.c b/arch/x86/platform/ps5/ps5.c
+index acfbaf873315..5b9b0aec4acf 100644
+--- a/arch/x86/platform/ps5/ps5.c
++++ b/arch/x86/platform/ps5/ps5.c
+@@ -1,24 +1,71 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+ #include <linux/module.h>
++#include <linux/platform_device.h>
+ #include <linux/ps5.h>
++#include <linux/ps5/bootparam.h>
+ 
+ #include <asm/apic.h>
+ #include <asm/i8259.h>
+ #include <asm/reboot.h>
+ #include <asm/setup.h>
+ 
++#include "tmr.h"
++
+ #define PS5_DEFAULT_TSC_FREQ 1596300000
+ 
+-static __noreturn void ps5_power_off(void) {
+-	icc_power_shutdown();
++static void (*ps5_power_off_handler)(void);
++static void (*ps5_restart_handler)(void);
++
++/* SPCIE, which can be a module, sets the ICC power commands once it is up. */
++void ps5_set_power_handlers(void (*power_off)(void), void (*restart)(void))
++{
++	WRITE_ONCE(ps5_power_off_handler, power_off);
++	WRITE_ONCE(ps5_restart_handler, restart);
++}
++EXPORT_SYMBOL_GPL(ps5_set_power_handlers);
++
++/* boot_params is not exported; modules ask here whether kexec started us. */
++bool ps5_started_by_kexec(void)
++{
++	return boot_params.hdr.type_of_loader == PS5_LOADER_KEXEC;
++}
++EXPORT_SYMBOL_GPL(ps5_started_by_kexec);
++
++/* SoC functions no bus enumerates, for their drivers to bind to: MP1, the SMU mailbox. */
++static int __init ps5_platform_devices(void)
++{
++	struct platform_device *pdev;
++
++	if (!ps5_is_ps5())
++		return 0;
++	pdev = platform_device_register_simple("ps5-mp1", PLATFORM_DEVID_NONE, NULL, 0);
++	return PTR_ERR_OR_ZERO(pdev);
+ }
++arch_initcall(ps5_platform_devices);
+ 
+-static __noreturn void ps5_emergency_restart(void) {
+-	icc_power_reboot();
++static __noreturn void ps5_power_command(void (*command)(void))
++{
++	if (command)
++		command();
++	/* No ICC transport: nothing else can turn the console off. */
++	local_irq_disable();
++	for (;;)
++		native_halt();
++}
++
++static __noreturn void ps5_power_off(void)
++{
++	ps5_power_command(READ_ONCE(ps5_power_off_handler));
+ }
+ 
+-static __noreturn void ps5_restart(char *cmd) {
++static __noreturn void ps5_emergency_restart(void)
++{
++	ps5_power_command(READ_ONCE(ps5_restart_handler));
++}
++
++static __noreturn void ps5_restart(char *cmd)
++{
+ 	ps5_emergency_restart();
+ }
+ 
+@@ -39,6 +86,7 @@ static int ps5_set_wallclock(const struct timespec64 *now)
+ 
+ void __init x86_ps5_early_setup(void)
+ {
++	x86_init.resources.memory_setup = ps5_tmr_memory_setup;
+ 	x86_platform.calibrate_tsc = ps5_calibrate_tsc;
+ 	x86_platform.get_wallclock = ps5_get_wallclock;
+ 	x86_platform.set_wallclock = ps5_set_wallclock;
+diff --git a/arch/x86/platform/ps5/ras.c b/arch/x86/platform/ps5/ras.c
+new file mode 100644
+index 000000000000..15820cae0c4d
+--- /dev/null
++++ b/arch/x86/platform/ps5/ras.c
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PS5 machine-check reporting (DEC-RAS).
++ *
++ * The GDDR6 memory controllers (UMC banks, <linux/ps5/soc.h>) report a few
++ * corrected errors per boot at idle and about six per 10 minutes in a game:
++ * XEC 5 (write data CRC) and XEC 8 (not in AMD's public UMC table; same
++ * read-class code), never with an address and never uncorrected. Linux has no decoder
++ * claiming them here (EDAC is off: amd64_edac expects DDR DIMM controllers),
++ * so each one printed three emergency-level "[Hardware Error]" lines.
++ *
++ * Print those known, corrected UMC records as one info line instead, with
++ * the raw status and IPID. The record itself is unchanged for the
++ * mce_record tracepoint (rasdaemon), and the hardware's own counts stay in
++ * /sys/devices/system/machinecheck/machinecheck0/umc_*\/misc_umc/error_count.
++ * Nothing is masked. Any other record (uncorrected, deferred, poisoned, a
++ * new XEC, another bank type such as the Data Fabric's TMR violations)
++ * keeps Linux's default path.
++ */
++
++#include <linux/cpufeature.h>
++#include <linux/init.h>
++#include <linux/notifier.h>
++#include <linux/printk.h>
++#include <linux/ratelimit.h>
++#include <linux/ps5/model.h>
++#include <linux/ps5/soc.h>
++
++#include <asm/mce.h>
++
++static bool ps5_umc_known(const struct mce *m)
++{
++	u8 xec = XEC(m->status, 0x3f);
++
++	if (smca_get_bank_type(m->extcpu, m->bank) != SMCA_UMC)
++		return false;
++	if (m->status & (MCI_STATUS_UC | MCI_STATUS_PCC | MCI_STATUS_DEFERRED | MCI_STATUS_POISON))
++		return false;
++	return xec == PS5_UMC_XEC_WRITE_CRC || xec == PS5_UMC_XEC_READ_CLASS;
++}
++
++static DEFINE_RATELIMIT_STATE(ps5_ras_rs, DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
++
++static int ps5_ras_notify(struct notifier_block *nb, unsigned long val, void *data)
++{
++	struct mce *m = (struct mce *)data;
++
++	if (!m || !ps5_umc_known(m))
++		return NOTIFY_DONE;
++
++	if (__ratelimit(&ps5_ras_rs))
++		pr_info("PS5: corrected memory error, CPU %u bank %u status %#llx ipid %#llx\n",
++			m->extcpu, m->bank, m->status, m->ipid);
++	m->kflags |= MCE_HANDLED_PS5;
++	return NOTIFY_OK;
++}
++
++static struct notifier_block ps5_ras_nb = {
++	.notifier_call	= ps5_ras_notify,
++	.priority	= MCE_PRIO_EDAC,
++};
++
++static int __init ps5_ras_init(void)
++{
++	if (!ps5_is_ps5() || !cpu_feature_enabled(X86_FEATURE_SMCA))
++		return 0;
++	mce_register_decode_chain(&ps5_ras_nb);
++	pr_info("PS5: corrected memory-controller errors reported at info level\n");
++	return 0;
++}
++
++/* Before mcheck_late_init() processes the records found at boot. */
++device_initcall(ps5_ras_init);
+diff --git a/arch/x86/platform/ps5/tmr.c b/arch/x86/platform/ps5/tmr.c
+new file mode 100644
+index 000000000000..bc73c4d0a5c0
+--- /dev/null
++++ b/arch/x86/platform/ps5/tmr.c
+@@ -0,0 +1,487 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PS5 early-boot TMR-aware memory map.
++ * TMRs describe DRAM that the CPU can access but devices cannot.
++ * Never change protection registers. Publish only a complete E820 map.
++ */
++#define pr_fmt(fmt) "ps5: TMR: " fmt
++
++#include <linux/build_bug.h>
++#include <linux/init.h>
++#include <linux/initrd.h>
++#include <linux/kernel.h>
++#include <linux/panic.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++#include <asm/e820/api.h>
++#include <asm/early_ioremap.h>
++#include <asm/page.h>
++#include <asm/sections.h>
++#include <asm/setup.h>
++
++#include "tmr.h"
++
++/* SceSblHvShm layout, as handed off by the PS5 loader. */
++#define HPSM_MAGIC		0x4d535048
++#define TMR_COUNT		64
++#define TMR_OFFSET		0x288
++#define TMR_STRIDE		24
++#define TMR_LIMIT		0x1000000000ULL
++#define TMR_ALIGN		SZ_64K
++
++/* Retail base/Slim GDDR6 layout and the Pro DDR5 layout. */
++#define LOW_START		0x01000000ULL
++#define MOVING_LOW_START	0x00100000ULL
++#define LOW_END			0x40000000ULL
++#define LOW_TAIL		0x3fffc000ULL
++#define BASE_HV_START		0x62800000ULL
++#define BASE_HV_END		0x64000000ULL
++#define BASE_DRAM_TAIL		0x47f300000ULL
++#define BASE_DRAM_END		0x480000000ULL
++#define PRO_START		0x880000000ULL
++#define PRO_END			0x900000000ULL
++#define PRO_HV_START		0x8e0000000ULL
++#define PRO_HV_END		0x8e2000000ULL
++
++/* Fixed TMRs observed at handoff, independent of moving slot addresses. */
++#define VCN_TMR_START		0x60800000ULL
++#define MP3_TMR_START		0x64000000ULL
++#define PRO_HV_TMR_START	0x8e0800000ULL
++#define HV_TMR_SIZE		(24ULL * SZ_1M)
++
++enum ps5_tmr_layout {
++	TMR_LAYOUT_UNKNOWN,
++	TMR_LAYOUT_BASE,
++	TMR_LAYOUT_PRO,
++};
++
++struct ps5_tmr_range {
++	u64 start;
++	u64 end;
++};
++
++static struct ps5_tmr_range tmrs[TMR_COUNT] __initdata;
++static unsigned int nr_tmrs __initdata;
++/* Mutable init-only state; the reason strings themselves are immutable. */
++static struct {
++	const char *reject_reason;
++	const char *refuse_reason;
++	unsigned int map_failures;
++} tmr_diagnostics __initdata;
++static struct e820_table candidate __initdata;
++static struct e820_table scratch __initdata;
++
++static bool __init tmr_ranges_overlap(u64 a, u64 b, u64 c, u64 d)
++{
++	return a < d && c < b;
++}
++
++/*
++ * Match the known retail loader maps before probing reserved DRAM. A
++ * reserved E820 interval on its own is not proof of a backed address.
++ * In particular, the Pro has no DRAM in the hole below its DDR5.
++ */
++static enum ps5_tmr_layout __init tmr_detect_layout(void)
++{
++	if (e820__mapped_all(BASE_HV_START, BASE_HV_END, E820_TYPE_RAM) &&
++	    e820__mapped_all(PRO_HV_START, PRO_HV_END, E820_TYPE_RESERVED))
++		return TMR_LAYOUT_PRO;
++
++	if (e820__mapped_all(BASE_HV_START, BASE_HV_END, E820_TYPE_RESERVED) &&
++	    e820__mapped_all(BASE_DRAM_TAIL, BASE_DRAM_END,
++			     E820_TYPE_RESERVED) &&
++	    !e820__mapped_any(PRO_START, PRO_END, 0))
++		return TMR_LAYOUT_BASE;
++
++	return TMR_LAYOUT_UNKNOWN;
++}
++
++static bool __init tmr_has_anchor(u64 start, u64 size)
++{
++	unsigned int i;
++
++	for (i = 0; i < nr_tmrs; i++)
++		if (tmrs[i].start == start && tmrs[i].end == start + size)
++			return true;
++	return false;
++}
++
++/*
++ * Base/Slim: GameOS's moving TMRs (kernel text, event-log page, two pools) land
++ * anywhere in [1 MiB, 1 GiB); the kernel-text TMR has been seen wholly below
++ * 16 MiB, outside the release window. Pro: anywhere in the DDR5 outside the
++ * hypervisor carve-out.
++ */
++static bool __init tmr_is_moving(u64 addr, u64 end, bool pro)
++{
++	if (pro)
++		return tmr_ranges_overlap(addr, end, PRO_START, PRO_END) &&
++		       !tmr_ranges_overlap(addr, end, PRO_HV_START, PRO_HV_END);
++	return tmr_ranges_overlap(addr, end, MOVING_LOW_START, LOW_END);
++}
++
++/* Is this a genuine HPSM table? Decodes it into tmrs[]. */
++static bool __init tmr_decode_table(const u8 *p, bool pro)
++{
++	unsigned int i;
++
++	BUILD_BUG_ON(TMR_OFFSET + TMR_COUNT * TMR_STRIDE > PAGE_SIZE);
++
++	nr_tmrs = 0;
++	if (get_unaligned_le32(p) != HPSM_MAGIC)
++		return false;
++	if (get_unaligned_le32(p + 4) != 0) {
++		tmr_diagnostics.reject_reason = "version is not 0";
++		return false;
++	}
++
++	for (i = 0; i < TMR_COUNT; i++) {
++		const u8 *s = p + TMR_OFFSET + i * TMR_STRIDE;
++		u64 addr, size;
++
++		if (!(get_unaligned_le64(s) & 1))
++			continue;
++		addr = get_unaligned_le64(s + 8);
++		size = get_unaligned_le64(s + 16);
++		if (!size || !IS_ALIGNED(addr | size, TMR_ALIGN) ||
++		    addr >= TMR_LIMIT || size > TMR_LIMIT - addr) {
++			tmr_diagnostics.reject_reason = "malformed entry";
++			return false;
++		}
++		tmrs[nr_tmrs++] = (struct ps5_tmr_range) {
++			.start = addr,
++			.end = addr + size,
++		};
++	}
++
++	if (nr_tmrs < 4) {
++		tmr_diagnostics.reject_reason = "fewer than 4 active entries";
++		return false;
++	}
++	if (!tmr_has_anchor(VCN_TMR_START, SZ_4M) ||
++	    !tmr_has_anchor(MP3_TMR_START, SZ_8M) ||
++	    !tmr_has_anchor(pro ? PRO_HV_TMR_START : BASE_HV_START, HV_TMR_SIZE)) {
++		tmr_diagnostics.reject_reason = "fixed anchor TMR missing";
++		return false;
++	}
++	return true;
++}
++
++/* May the window around the TMRs be released? Only for a genuine table. */
++static bool __init tmr_release_allowed(bool pro)
++{
++	u64 lo = pro ? PRO_START : LOW_START;
++	u64 hi = pro ? PRO_END : LOW_END;
++	u64 total = 0;
++	unsigned int i, moving = 0;
++
++	for (i = 0; i < nr_tmrs; i++) {
++		u64 a = tmrs[i].start, b = tmrs[i].end;
++
++		if (tmr_is_moving(a, b, pro))
++			moving++;
++		if (tmr_ranges_overlap(a, b, lo, hi))
++			total += min(b, hi) - max(a, lo);
++	}
++	if (moving < 4) {
++		tmr_diagnostics.refuse_reason = "fewer than 4 moving TMRs";
++		return false;
++	}
++	if (!total) {
++		tmr_diagnostics.refuse_reason = "no TMR intersects the release window";
++		return false;
++	}
++	if (total > SZ_256M) {
++		tmr_diagnostics.refuse_reason = "TMRs cover more than 256 MiB of the window";
++		return false;
++	}
++	return true;
++}
++
++static bool __init tmr_probe_page(u64 pa, bool pro)
++{
++	const u8 *p;
++	bool valid;
++
++	if (!e820__mapped_all(pa, pa + PAGE_SIZE, E820_TYPE_RESERVED))
++		return false;
++	p = early_memremap(pa, PAGE_SIZE);
++	if (!p) {
++		tmr_diagnostics.map_failures++;
++		return false;
++	}
++	valid = tmr_decode_table(p, pro);
++	early_memunmap((void *)p, PAGE_SIZE);
++	return valid;
++}
++
++static u64 __init tmr_find_table(bool pro)
++{
++	static const u64 base_known[] __initconst = {
++		0x62a21000ULL, 0x62a22000ULL, 0x62a01000ULL,
++	};
++	u64 start = pro ? PRO_HV_START : BASE_HV_START;
++	u64 end = pro ? PRO_HV_END : BASE_HV_END;
++	u64 pa;
++	unsigned int i;
++
++	/* The caller has identified the matching retail loader layout. */
++	if (pro) {
++		if (tmr_probe_page(0x8e0a21000ULL, true))
++			return 0x8e0a21000ULL;
++	} else {
++		for (i = 0; i < ARRAY_SIZE(base_known); i++)
++			if (tmr_probe_page(base_known[i], false))
++				return base_known[i];
++	}
++	for (pa = start; pa < end; pa += PAGE_SIZE)
++		if (tmr_probe_page(pa, pro))
++			return pa;
++	return 0;
++}
++
++/* Append a sorted, non-overlapping entry; coalesce equal adjacent types. */
++static bool __init tmr_append_entry(u64 start, u64 end, enum e820_type type)
++{
++	struct e820_entry *e;
++	unsigned int n = scratch.nr_entries;
++
++	if (start == end)
++		return true;
++	if (start > end)
++		return false;
++	if (n) {
++		e = &scratch.entries[n - 1];
++		if (e->addr + e->size > start)
++			return false;
++		if (e->addr + e->size == start && e->type == type) {
++			e->size = end - e->addr;
++			return true;
++		}
++	}
++	if (n == ARRAY_SIZE(scratch.entries))
++		return false;
++	scratch.entries[n] = (struct e820_entry) {
++		.addr = start,
++		.size = end - start,
++		.type = type,
++	};
++	scratch.nr_entries++;
++	return true;
++}
++
++/* Split only existing entries of the requested type; never create RAM in gaps. */
++static bool __init tmr_rewrite_range(u64 lo, u64 hi, enum e820_type from,
++				     enum e820_type to, u64 *changed)
++{
++	unsigned int i;
++	u64 bytes = 0;
++
++	scratch.nr_entries = 0;
++	for (i = 0; i < candidate.nr_entries; i++) {
++		const struct e820_entry *e = &candidate.entries[i];
++		u64 a = e->addr, b = a + e->size, x, y;
++
++		if (b < a)
++			return false;
++		if (e->type != from || !tmr_ranges_overlap(a, b, lo, hi)) {
++			if (!tmr_append_entry(a, b, e->type))
++				return false;
++			continue;
++		}
++		x = max(a, lo);
++		y = min(b, hi);
++		if (!tmr_append_entry(a, x, from) ||
++		    !tmr_append_entry(x, y, to) ||
++		    !tmr_append_entry(y, b, from))
++			return false;
++		bytes += y - x;
++	}
++	memcpy(&candidate, &scratch, sizeof(candidate));
++	if (changed)
++		*changed += bytes;
++	return true;
++}
++
++static bool __init tmr_reserve_range(u64 lo, u64 hi)
++{
++	return tmr_rewrite_range(lo, hi, E820_TYPE_RAM, E820_TYPE_RESERVED, NULL);
++}
++
++/*
++ * Only release a complete stock reservation, not arbitrary reserved holes
++ * in an already modified/kexec memory map.
++ */
++static bool __init tmr_release_range(u64 lo, u64 hi, u64 *bytes)
++{
++	if (!e820__mapped_all(lo, hi, E820_TYPE_RESERVED)) {
++		pr_info("window [%#llx-%#llx) not wholly reserved; no release\n",
++			lo, hi);
++		return true;
++	}
++	return tmr_rewrite_range(lo, hi, E820_TYPE_RESERVED, E820_TYPE_RAM, bytes);
++}
++
++/*
++ * x86 re-adds the kernel image to E820 RAM later. Freed init pages and
++ * initrd pages can also reach the allocator. A detected overlap cannot
++ * be made safe by refusing to release the surrounding window.
++ */
++static void __init tmr_check_boot_range(u64 start, u64 end)
++{
++	u64 kernel_start = __pa_symbol(_text);
++	u64 kernel_end = __pa_symbol(_end);
++
++	if (tmr_ranges_overlap(start, end, kernel_start, kernel_end))
++		panic("ps5: TMR: protected range [%#llx-%#llx) overlaps kernel",
++		      start, end);
++
++#ifdef CONFIG_BLK_DEV_INITRD
++	if (boot_params.hdr.type_of_loader) {
++		u64 rd_start = boot_params.hdr.ramdisk_image |
++			       ((u64)boot_params.ext_ramdisk_image << 32);
++		u64 rd_size = boot_params.hdr.ramdisk_size |
++			      ((u64)boot_params.ext_ramdisk_size << 32);
++
++		if (!rd_start)
++			rd_start = phys_initrd_start;
++		if (!rd_size)
++			rd_size = phys_initrd_size;
++		if (rd_size > U64_MAX - rd_start)
++			panic("ps5: TMR: invalid initrd extent");
++		if (rd_start && rd_size &&
++		    tmr_ranges_overlap(start, end, rd_start, rd_start + rd_size))
++			panic("ps5: TMR: protected range [%#llx-%#llx) overlaps initrd",
++			      start, end);
++	}
++#endif
++}
++
++static void __init tmr_check_boot_objects(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < nr_tmrs; i++)
++		tmr_check_boot_range(tmrs[i].start, tmrs[i].end);
++}
++
++static bool __init tmr_protect_ranges(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < nr_tmrs; i++)
++		if (!tmr_reserve_range(tmrs[i].start, tmrs[i].end))
++			return false;
++	return true;
++}
++
++static u64 __init tmr_ram_bytes(const struct e820_table *table)
++{
++	unsigned int i;
++	u64 total = 0;
++
++	for (i = 0; i < table->nr_entries; i++)
++		if (table->entries[i].type == E820_TYPE_RAM)
++			total += table->entries[i].size;
++	return total;
++}
++
++/* Reset the transaction and keep the window reserved. */
++static void __init tmr_conservative_map(bool pro, bool valid)
++{
++	u64 start = pro ? PRO_START : LOW_START;
++	u64 end = pro ? PRO_END : LOW_END;
++
++	/*
++	 * Without a validated table, keep the loader's own map below 16 MiB.
++	 * Reserving 1--16 MiB empties ZONE_DMA, and drivers that allocate with
++	 * GFP_DMA (the PS5 Wi-Fi driver among them) then fail to probe. Only
++	 * a validated table can say where a moving TMR sits below 16 MiB.
++	 */
++	if (!valid)
++		tmr_check_boot_range(start, end);
++
++	memcpy(&candidate, e820_table, sizeof(candidate));
++	if (!tmr_reserve_range(start, end) || (valid && !tmr_protect_ranges()))
++		panic("ps5: TMR: cannot construct conservative E820 map");
++}
++
++static void __init tmr_publish(bool valid, u64 before, u64 released)
++{
++	u64 after = tmr_ram_bytes(&candidate);
++	unsigned int i;
++
++	memcpy(e820_table, &candidate, sizeof(candidate));
++	if (valid)
++		for (i = 0; i < nr_tmrs; i++)
++			pr_info("protected [%#llx-%#llx)\n",
++				tmrs[i].start, tmrs[i].end);
++
++	pr_info("reclaim: candidate release %llu MiB, net RAM change %lld MiB\n",
++		released >> 20, ((s64)after - (s64)before) / SZ_1M);
++}
++
++char *__init ps5_tmr_memory_setup(void)
++{
++	char *who = e820__memory_setup_default();
++	enum ps5_tmr_layout layout = tmr_detect_layout();
++	u64 before = tmr_ram_bytes(e820_table);
++	u64 released = 0, pa;
++	bool pro;
++
++	if (layout == TMR_LAYOUT_UNKNOWN) {
++		pr_warn("unrecognized loader E820 layout; no reclaim or probe\n");
++		return who;
++	}
++
++	pro = layout == TMR_LAYOUT_PRO;
++	pa = tmr_find_table(pro);
++	if (!pa) {
++		if (tmr_diagnostics.reject_reason)
++			pr_warn("HPSM table rejected: %s\n",
++				tmr_diagnostics.reject_reason);
++		else
++			pr_warn("no HPSM table found (%u mapping failures)\n",
++				tmr_diagnostics.map_failures);
++		goto conservative;
++	}
++
++	pr_info("table at %#llx, %u active, %s\n",
++		pa, nr_tmrs, pro ? "Pro DDR5" : "base/Slim");
++	tmr_check_boot_objects();
++
++	if (!tmr_release_allowed(pro)) {
++		pr_warn("reclaim refused: %s\n", tmr_diagnostics.refuse_reason);
++		goto conservative;
++	}
++
++	memcpy(&candidate, e820_table, sizeof(candidate));
++	if (pro) {
++		if (!tmr_release_range(PRO_START, PRO_HV_START, &released) ||
++		    !tmr_release_range(PRO_HV_END, PRO_END, &released) ||
++		    !tmr_reserve_range(PRO_HV_START, PRO_HV_END))
++			goto capacity;
++	} else {
++		if (!tmr_release_range(LOW_START, LOW_TAIL, &released) ||
++		    !tmr_reserve_range(LOW_TAIL, LOW_END))
++			goto capacity;
++	}
++	if (!tmr_protect_ranges())
++		goto capacity;
++
++	tmr_publish(true, before, released);
++	return who;
++
++capacity:
++	pr_warn("E820 entry capacity or range error\n");
++conservative:
++	pr_warn("conservative window retained\n");
++	tmr_conservative_map(pro, pa != 0);
++	tmr_publish(pa != 0, before, 0);
++	return who;
++}
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "tmr_test.c"
++#endif
+diff --git a/arch/x86/platform/ps5/tmr.h b/arch/x86/platform/ps5/tmr.h
+new file mode 100644
+index 000000000000..f429262b2aab
+--- /dev/null
++++ b/arch/x86/platform/ps5/tmr.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _X86_PS5_TMR_H
++#define _X86_PS5_TMR_H
++
++#include <linux/init.h>
++
++char *__init ps5_tmr_memory_setup(void);
++
++#endif
+diff --git a/arch/x86/platform/ps5/tmr_test.c b/arch/x86/platform/ps5/tmr_test.c
+new file mode 100644
+index 000000000000..94870d000cb2
+--- /dev/null
++++ b/arch/x86/platform/ps5/tmr_test.c
+@@ -0,0 +1,352 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the TMR-aware memory map: HPSM table decoding, the release
++ * checks and the E820 rewrite. Built into tmr.c: these are __init helpers on
++ * __initdata state, which nothing else uses outside a PS5 boot.
++ *
++ * The tables are the handoff tables of the TMR survey (evidence archive,
++ * "Slots" and "Survey data"): the 13 active slots, with the moving slots of
++ * the 13.60 base/Slim boot of 16 December and the first 13.60 Pro boot. Sizes
++ * are the survey's, rounded to the 64 KiB the table uses.
++ */
++
++#include <kunit/test.h>
++
++struct tmr_test_slot {
++	unsigned int slot;
++	u64 addr, size;
++};
++
++static const struct tmr_test_slot tmr_test_base[] __initconst = {
++	{ 7, 0x100e0000, 0xd50000 },	/* GameOS kernel text */
++	{ 10, 0x13630000, SZ_64K },	/* IOMMU event-log page */
++	{ 1, 0x13f20000, 0x20a0000 },
++	{ 6, 0x16200000, 0x2010000 },	/* ZCN/MP4 pool */
++	{ 24, 0x62ff0000, SZ_4M },	/* inside the hypervisor region */
++	{ 33, BASE_HV_START, HV_TMR_SIZE },
++	{ 12, 0x60000000, 0x5f0000 },	/* MP4 firmware */
++	{ 13, VCN_TMR_START, SZ_4M },	/* VCN firmware */
++	{ 11, MP3_TMR_START, SZ_8M },	/* MP3 firmware */
++	{ 20, 0x00070000, 0x30000 },	/* real-mode area */
++	{ 22, 0x7f9d0000, 0x630000 },	/* ACPI, end of low RAM */
++	{ 23, 0x7f9d0000, 0x3c0000 },
++	{ 25, 0x7fff0000, SZ_64K },
++};
++
++/* 78.0625 MiB: the four moving slots above */
++#define TMR_TEST_BASE_MOVING	(0xd50000 + SZ_64K + 0x20a0000 + 0x2010000)
++
++static const struct tmr_test_slot tmr_test_pro[] __initconst = {
++	{ 7, 0x887660000, 0xd50000 },
++	{ 10, 0x88abb0000, SZ_64K },
++	{ 1, 0x88b4a0000, 0x24a0000 },
++	{ 6, 0x88dc00000, 0x2420000 },
++	{ 24, 0x8e0a90000, SZ_4M },
++	{ 33, PRO_HV_TMR_START, HV_TMR_SIZE },
++	{ 12, PRO_HV_START, 0x5f0000 },
++	{ 13, VCN_TMR_START, SZ_4M },
++	{ 11, MP3_TMR_START, SZ_8M },
++	{ 20, 0x00070000, 0x30000 },
++	{ 22, 0x7f9d0000, 0x630000 },
++	{ 23, 0x7f9d0000, 0x3c0000 },
++	{ 25, 0x7fff0000, SZ_64K },
++};
++
++static u8 *__init tmr_test_table(struct kunit *test,
++				 const struct tmr_test_slot *slots,
++				 unsigned int n)
++{
++	u8 *p = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
++	unsigned int i;
++
++	KUNIT_ASSERT_NOT_NULL(test, p);
++	put_unaligned_le32(HPSM_MAGIC, p);
++	for (i = 0; i < n; i++) {
++		u8 *s = p + TMR_OFFSET + slots[i].slot * TMR_STRIDE;
++
++		put_unaligned_le64(1, s);
++		put_unaligned_le64(slots[i].addr, s + 8);
++		put_unaligned_le64(slots[i].size, s + 16);
++	}
++	return p;
++}
++
++static u8 *__init tmr_test_slot_entry(u8 *p, unsigned int slot)
++{
++	return p + TMR_OFFSET + slot * TMR_STRIDE;
++}
++
++static void __init tmr_test_decode_base(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_base, ARRAY_SIZE(tmr_test_base));
++
++	memset(&tmr_diagnostics, 0, sizeof(tmr_diagnostics));
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_EQ(test, nr_tmrs, 13);
++	/* decoded in slot order: slot 1 first */
++	KUNIT_EXPECT_EQ(test, tmrs[0].start, 0x13f20000);
++	KUNIT_EXPECT_EQ(test, tmrs[0].end, 0x13f20000 + 0x20a0000);
++	KUNIT_EXPECT_TRUE(test, tmr_has_anchor(BASE_HV_START, HV_TMR_SIZE));
++	KUNIT_EXPECT_NULL(test, tmr_diagnostics.reject_reason);
++
++	/* the base table is not a Pro table: the Pro hypervisor anchor is missing */
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, true));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.reject_reason, "fixed anchor TMR missing");
++}
++
++static void __init tmr_test_decode_pro(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_pro, ARRAY_SIZE(tmr_test_pro));
++
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, true));
++	KUNIT_EXPECT_EQ(test, nr_tmrs, 13);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++}
++
++static void __init tmr_test_decode_reject(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_base, ARRAY_SIZE(tmr_test_base));
++	u8 *s;
++
++	/* not HPSM: rejected without a reason (the scan moves on) */
++	memset(&tmr_diagnostics, 0, sizeof(tmr_diagnostics));
++	put_unaligned_le32(HPSM_MAGIC + 1, p);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_NULL(test, tmr_diagnostics.reject_reason);
++	put_unaligned_le32(HPSM_MAGIC, p);
++
++	put_unaligned_le32(1, p + 4);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.reject_reason, "version is not 0");
++	put_unaligned_le32(0, p + 4);
++
++	/* an active entry not 64 KiB aligned, empty, or past 64 GiB */
++	s = tmr_test_slot_entry(p, 10);
++	put_unaligned_le64(0x13630000 + SZ_4K, s + 8);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.reject_reason, "malformed entry");
++	put_unaligned_le64(0x13630000, s + 8);
++	put_unaligned_le64(0, s + 16);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	put_unaligned_le64(TMR_LIMIT, s + 8);
++	put_unaligned_le64(SZ_64K, s + 16);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	put_unaligned_le64(TMR_LIMIT - SZ_64K, s + 8);
++	put_unaligned_le64(SZ_128K, s + 16);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++
++	/* an inactive entry is not read, whatever it holds */
++	put_unaligned_le64(0, s);
++	KUNIT_EXPECT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_EQ(test, nr_tmrs, 12);
++
++	/* a fixed anchor of the wrong size */
++	s = tmr_test_slot_entry(p, 13);
++	put_unaligned_le64(SZ_8M, s + 16);
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.reject_reason, "fixed anchor TMR missing");
++}
++
++static void __init tmr_test_decode_few(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_base, 3);
++
++	KUNIT_EXPECT_FALSE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.reject_reason, "fewer than 4 active entries");
++}
++
++static void __init tmr_test_moving(struct kunit *test)
++{
++	/* base/Slim: anywhere in [1 MiB, 1 GiB), even wholly below 16 MiB (run 9 A) */
++	KUNIT_EXPECT_TRUE(test, tmr_is_moving(0x00920000, 0x01670000, false));
++	KUNIT_EXPECT_TRUE(test, tmr_is_moving(0x100e0000, 0x10e30000, false));
++	KUNIT_EXPECT_FALSE(test, tmr_is_moving(0x00070000, 0x000a0000, false));
++	KUNIT_EXPECT_FALSE(test, tmr_is_moving(BASE_HV_START, BASE_HV_END, false));
++	/* Pro: the DDR5 outside the hypervisor carve-out */
++	KUNIT_EXPECT_TRUE(test, tmr_is_moving(0x887660000, 0x8883b0000, true));
++	KUNIT_EXPECT_FALSE(test, tmr_is_moving(PRO_HV_START, PRO_HV_START + 0x5f0000, true));
++	KUNIT_EXPECT_FALSE(test, tmr_is_moving(0x100e0000, 0x10e30000, true));
++}
++
++static void __init tmr_test_release_allowed(struct kunit *test)
++{
++	struct tmr_test_slot slots[ARRAY_SIZE(tmr_test_base)];
++	u8 *p;
++
++	p = tmr_test_table(test, tmr_test_base, ARRAY_SIZE(tmr_test_base));
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_TRUE(test, tmr_release_allowed(false));
++
++	p = tmr_test_table(test, tmr_test_pro, ARRAY_SIZE(tmr_test_pro));
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, true));
++	KUNIT_EXPECT_TRUE(test, tmr_release_allowed(true));
++
++	/* three moving slots: refused */
++	p = tmr_test_table(test, tmr_test_base + 1, ARRAY_SIZE(tmr_test_base) - 1);
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_FALSE(test, tmr_release_allowed(false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.refuse_reason, "fewer than 4 moving TMRs");
++
++	/* all four moving slots below 16 MiB: none in the release window */
++	memcpy(slots, tmr_test_base, sizeof(slots));
++	slots[0] = (struct tmr_test_slot){ 7, 0x00100000, SZ_4M };
++	slots[1] = (struct tmr_test_slot){ 10, 0x00500000, SZ_64K };
++	slots[2] = (struct tmr_test_slot){ 1, 0x00600000, SZ_4M };
++	slots[3] = (struct tmr_test_slot){ 6, 0x00a00000, SZ_4M };
++	p = tmr_test_table(test, slots, ARRAY_SIZE(slots));
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_FALSE(test, tmr_release_allowed(false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.refuse_reason,
++			   "no TMR intersects the release window");
++
++	/* more than 256 MiB of the window covered */
++	memcpy(slots, tmr_test_base, sizeof(slots));
++	slots[3] = (struct tmr_test_slot){ 6, 0x16200000, SZ_256M };
++	p = tmr_test_table(test, slots, ARRAY_SIZE(slots));
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	KUNIT_EXPECT_FALSE(test, tmr_release_allowed(false));
++	KUNIT_EXPECT_STREQ(test, tmr_diagnostics.refuse_reason,
++			   "TMRs cover more than 256 MiB of the window");
++}
++
++/* A base/Slim loader map, as the survey boots handed it over. */
++static const struct e820_entry tmr_test_e820_base[] __initconst = {
++	{ 0x00000000, 0x0009f000, E820_TYPE_RAM },
++	{ 0x0009f000, 0x00061000, E820_TYPE_RESERVED },
++	{ 0x00100000, 0x00f00000, E820_TYPE_RAM },
++	{ LOW_START, LOW_END - LOW_START, E820_TYPE_RESERVED },
++	{ LOW_END, 0x20000000, E820_TYPE_RAM },
++	{ 0x60000000, 0x20000000, E820_TYPE_RESERVED },
++	{ 0x100000000, BASE_DRAM_TAIL - 0x100000000, E820_TYPE_RAM },
++	{ BASE_DRAM_TAIL, BASE_DRAM_END - BASE_DRAM_TAIL, E820_TYPE_RESERVED },
++};
++
++static void __init tmr_test_load(const struct e820_entry *e, unsigned int n)
++{
++	memset(&candidate, 0, sizeof(candidate));
++	memcpy(candidate.entries, e, n * sizeof(*e));
++	candidate.nr_entries = n;
++}
++
++/* Sorted, non-overlapping, and no RAM over any TMR. */
++static void __init tmr_test_check_map(struct kunit *test)
++{
++	unsigned int i, j;
++
++	for (i = 0; i < candidate.nr_entries; i++) {
++		const struct e820_entry *e = &candidate.entries[i];
++
++		KUNIT_EXPECT_GT(test, e->size, 0);
++		if (i)
++			KUNIT_EXPECT_GE(test, e->addr, candidate.entries[i - 1].addr +
++						       candidate.entries[i - 1].size);
++		if (e->type != E820_TYPE_RAM)
++			continue;
++		for (j = 0; j < nr_tmrs; j++)
++			KUNIT_EXPECT_FALSE_MSG(test,
++					       tmr_ranges_overlap(e->addr, e->addr + e->size,
++								  tmrs[j].start, tmrs[j].end),
++					       "RAM [%#llx-%#llx) over TMR [%#llx-%#llx)",
++					       e->addr, e->addr + e->size,
++					       tmrs[j].start, tmrs[j].end);
++	}
++}
++
++/* The reclaim transaction ps5_tmr_memory_setup() runs on base/Slim. */
++static void __init tmr_test_reclaim_base(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_base, ARRAY_SIZE(tmr_test_base));
++	u64 before, released = 0;
++
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	tmr_test_load(tmr_test_e820_base, ARRAY_SIZE(tmr_test_e820_base));
++	before = tmr_ram_bytes(&candidate);
++
++	KUNIT_ASSERT_TRUE(test, tmr_rewrite_range(LOW_START, LOW_TAIL, E820_TYPE_RESERVED,
++						  E820_TYPE_RAM, &released));
++	KUNIT_ASSERT_TRUE(test, tmr_reserve_range(LOW_TAIL, LOW_END));
++	KUNIT_ASSERT_TRUE(test, tmr_protect_ranges());
++
++	KUNIT_EXPECT_EQ(test, released, LOW_TAIL - LOW_START);
++	/*
++	 * Net gain: the window less the four moving TMRs (about 929.9 MiB, as
++	 * the reclaim boots measured), less the real-mode TMR's part of the
++	 * RAM below 640 KiB.
++	 */
++	KUNIT_EXPECT_EQ(test, tmr_ram_bytes(&candidate) - before,
++			released - TMR_TEST_BASE_MOVING - (0x9f000 - 0x70000));
++	tmr_test_check_map(test);
++}
++
++/* The conservative map: the window stays reserved, TMRs are still protected. */
++static void __init tmr_test_conservative_base(struct kunit *test)
++{
++	u8 *p = tmr_test_table(test, tmr_test_base, ARRAY_SIZE(tmr_test_base));
++	u64 before;
++
++	KUNIT_ASSERT_TRUE(test, tmr_decode_table(p, false));
++	tmr_test_load(tmr_test_e820_base, ARRAY_SIZE(tmr_test_e820_base));
++	before = tmr_ram_bytes(&candidate);
++	KUNIT_ASSERT_TRUE(test, tmr_reserve_range(LOW_START, LOW_END));
++	KUNIT_ASSERT_TRUE(test, tmr_protect_ranges());
++	KUNIT_EXPECT_EQ(test, before - tmr_ram_bytes(&candidate), 0x9f000 - 0x70000);
++	tmr_test_check_map(test);
++}
++
++/* A rewrite splits only entries of the requested type and never fills a hole. */
++static void __init tmr_test_rewrite(struct kunit *test)
++{
++	static const struct e820_entry map[] __initconst = {
++		{ 0x1000000, 0x1000000, E820_TYPE_RESERVED },
++		{ 0x3000000, 0x1000000, E820_TYPE_RESERVED },
++		{ 0x4000000, 0x1000000, E820_TYPE_ACPI },
++	};
++	u64 changed = 0;
++
++	tmr_test_load(map, ARRAY_SIZE(map));
++	KUNIT_ASSERT_TRUE(test, tmr_rewrite_range(0x1800000, 0x4800000, E820_TYPE_RESERVED,
++						  E820_TYPE_RAM, &changed));
++	KUNIT_EXPECT_EQ(test, changed, 0x800000 + 0x1000000);
++	KUNIT_ASSERT_EQ(test, candidate.nr_entries, 4);
++	KUNIT_EXPECT_EQ(test, candidate.entries[0].addr, 0x1000000);
++	KUNIT_EXPECT_EQ(test, candidate.entries[0].size, 0x800000);
++	KUNIT_EXPECT_EQ(test, candidate.entries[0].type, E820_TYPE_RESERVED);
++	KUNIT_EXPECT_EQ(test, candidate.entries[1].addr, 0x1800000);
++	KUNIT_EXPECT_EQ(test, candidate.entries[1].size, 0x800000);
++	KUNIT_EXPECT_EQ(test, candidate.entries[1].type, E820_TYPE_RAM);
++	/* the hole at 0x2000000 stays a hole */
++	KUNIT_EXPECT_EQ(test, candidate.entries[2].addr, 0x3000000);
++	KUNIT_EXPECT_EQ(test, candidate.entries[2].type, E820_TYPE_RAM);
++	KUNIT_EXPECT_EQ(test, candidate.entries[3].type, E820_TYPE_ACPI);
++
++	/* adjacent entries of one type merge back together */
++	KUNIT_ASSERT_TRUE(test, tmr_rewrite_range(0x1000000, 0x1800000, E820_TYPE_RESERVED,
++						  E820_TYPE_RAM, NULL));
++	KUNIT_EXPECT_EQ(test, candidate.nr_entries, 3);
++	KUNIT_EXPECT_EQ(test, candidate.entries[0].size, 0x1000000);
++
++	/* overlapping input is refused, not repaired */
++	candidate.entries[1].addr = 0x1800000;
++	KUNIT_EXPECT_FALSE(test, tmr_rewrite_range(0, 1, E820_TYPE_RAM, E820_TYPE_RAM, NULL));
++}
++
++/* Not __initdata: KUnit reads the suite after init (see kunit_test_init_section_suites). */
++static struct kunit_case __refdata tmr_test_cases[] = {
++	KUNIT_CASE(tmr_test_decode_base),
++	KUNIT_CASE(tmr_test_decode_pro),
++	KUNIT_CASE(tmr_test_decode_reject),
++	KUNIT_CASE(tmr_test_decode_few),
++	KUNIT_CASE(tmr_test_moving),
++	KUNIT_CASE(tmr_test_release_allowed),
++	KUNIT_CASE(tmr_test_reclaim_base),
++	KUNIT_CASE(tmr_test_conservative_base),
++	KUNIT_CASE(tmr_test_rewrite),
++	{}
++};
++
++static struct kunit_suite __refdata tmr_test_suite = {
++	.name = "ps5_tmr",
++	.test_cases = tmr_test_cases,
++};
++
++kunit_test_init_section_suites(&tmr_test_suite);
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index f2bed2ddeb66..ab4fccebbcf4 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -253,4 +253,6 @@ source "drivers/cdx/Kconfig"
+ 
+ source "drivers/resctrl/Kconfig"
+ 
++source "drivers/ps5/Kconfig"
++
+ endmenu
+diff --git a/drivers/firmware/dmi_scan.c b/drivers/firmware/dmi_scan.c
+index 77f616a11b1c..230ed472a472 100644
+--- a/drivers/firmware/dmi_scan.c
++++ b/drivers/firmware/dmi_scan.c
+@@ -962,7 +962,7 @@ void dmi_set_system_info(int field, const char *str)
+ {
+ 	dmi_ident[field] = str;
+ }
+-EXPORT_SYMBOL(dmi_set_system_info);
++EXPORT_SYMBOL_GPL(dmi_set_system_info);
+ #endif
+ 
+ /**
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+new file mode 100644
+index 000000000000..0ed0394feec0
+--- /dev/null
++++ b/drivers/ps5/.kunitconfig
+@@ -0,0 +1,28 @@
++CONFIG_KUNIT=y
++CONFIG_PCI=y
++CONFIG_X86_EXTENDED_PLATFORM=y
++CONFIG_X86_PS5=y
++CONFIG_PS5_SPCIE=y
++CONFIG_PS5_MP1=y
++CONFIG_PS5_UMC=y
++CONFIG_PS5_KUNIT_TEST=y
++CONFIG_HWMON=y
++CONFIG_PS5_FAN=y
++CONFIG_NET=y
++CONFIG_INET=y
++CONFIG_NETDEVICES=y
++CONFIG_ETHERNET=y
++CONFIG_NET_VENDOR_SONY=y
++CONFIG_MTS=y
++CONFIG_BLOCK=y
++CONFIG_SCSI=y
++CONFIG_ATA=y
++CONFIG_AHCI_SALINA=y
++CONFIG_BT=y
++CONFIG_BT_PS5_FW=y
++CONFIG_USB_SUPPORT=y
++CONFIG_USB=y
++CONFIG_USB_XHCI_HCD=y
++CONFIG_DRM=y
++CONFIG_PS5_HDMI=y
++CONFIG_FB=y
+diff --git a/drivers/ps5/Kconfig b/drivers/ps5/Kconfig
+new file mode 100644
+index 000000000000..60f3b375e566
+--- /dev/null
++++ b/drivers/ps5/Kconfig
+@@ -0,0 +1,168 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# The PS5's own devices. Each can be a module; all default to built in. The Titania glue
++# composes MSI messages, which the IRQ core does not export, so it is always built in with
++# X86_PS5. SPCIE, the ICC transport, is what most of the others talk through: it is their
++# parent, and each ICC client is an auxiliary device that SPCIE adds once ICC is up, so a
++# driver that needs it can only be built in if SPCIE is. The RTC driver is built in only.
++# amdgpu needs SPCIE, MP1, the GPU clock governor, the HDMI chip, the USB-C DP bridge and
++# SVM, at least as a module each when amdgpu is one.
++#
++menu "Sony PlayStation 5 devices"
++	depends on X86_PS5
++
++config PS5_SPCIE
++	tristate "PS5 Salina glue and ICC transport"
++	select AUXILIARY_BUS
++	default y
++	help
++	  The Salina SPCIE glue (PCI 104d:9107): the ICC channel to the
++	  console's system controller (power, buttons, fan, LED, HDMI and
++	  USB-C commands), the Salina PHY windows and eFuses, power-off
++	  and restart, and the power button.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_spcie.
++
++config PS5_MP1
++	tristate "PS5 MP1 (SMU) power management"
++	default y
++	help
++	  The MP1 mailbox: CPU and GPU clock policy, power limits, BAPM,
++	  telemetry and the sleep entry.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_mp1.
++
++config PS5_MP1_ENERGY
++	bool "CPU energy counter for monitoring tools"
++	depends on PS5_MP1 && (HWMON=y || HWMON=PS5_MP1)
++	select POWERCAP
++	default y
++	help
++	  Adds up the CPU power that MP1 reports and shows it as the powercap
++	  zone package-0, where MangoHud, btop and other tools look for a
++	  processor's energy counter. It sets no power limits.
++	  mp1.cpu_energy=0 turns it off.
++
++config PS5_GPUFREQ
++	tristate "PS5 GPU clock governor"
++	depends on PS5_MP1
++	default y
++	help
++	  Requests GPU clocks from MP1 by load, with a temperature limit.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_gpufreq.
++
++config PS5_UMC
++	tristate "PS5 memory clock sensor"
++	depends on AMD_NODE
++	default y
++	help
++	  Reads the measured GDDR6 clock from the memory controllers'
++	  running performance counter, for amdgpu's hwmon (freq2_input,
++	  "mclk"). Read-only: the counter is never started, stopped or
++	  changed.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_umc.
++
++config PS5_HDMI
++	tristate "PS5 HDMI chip"
++	depends on PS5_SPCIE && DRM
++	select DRM_KMS_HELPER
++	select FB_CORE
++	default y
++	help
++	  The FLAVA3/VERDE DP-to-HDMI chip, through ICC, as the DRM bridge
++	  behind amdgpu's DisplayPort encoder: video and audio setup, HDR,
++	  VRR, HDCP, FRL, EDID.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_hdmi.
++
++config PS5_USBC_DP
++	tristate "PS5 USB-C DisplayPort bridge"
++	depends on PS5_SPCIE
++	default y
++	help
++	  DisplayPort over the console's USB-C port, through ICC.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_usbc_dp.
++
++config PS5_SVM
++	tristate "PS5 SVM guest call"
++	default y
++	help
++	  Runs the VBIOS TransmitterControl table as an SVM guest, as the
++	  display code needs on the PS5.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_svm.
++
++config PS5_FAN
++	tristate "PS5 fan"
++	depends on PS5_SPCIE && HWMON
++	default y
++	help
++	  The fan, through ICC: the console's own fan control with its
++	  per-board tables, or a kernel curve, as a hwmon device.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_fan.
++
++config PS5_BUZZER
++	tristate "PS5 buzzer"
++	depends on PS5_SPCIE
++	default y
++	help
++	  The console's buzzer, through the Salina ICC, as an input device
++	  that plays the bell (EV_SND/SND_BELL).
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_buzzer.
++
++config PS5_LED
++	tristate "PS5 power indicator LED"
++	depends on PS5_SPCIE && LEDS_CLASS
++	default y
++	help
++	  The power indicator, through the Salina ICC, as LED class devices
++	  (ps5:<colour>:indicator) with the console's own colour and
++	  animation presets.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5_led.
++
++config PS5_CEC
++	tristate "PS5 HDMI CEC"
++	default y
++	depends on CEC_CORE && PS5_HDMI
++	help
++	  HDMI CEC through the console's HDMI chip, as the ps5-cec adapter.
++	  ps5-cec.one_touch_play turns the TV on and switches it to the
++	  console at boot.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ps5-cec.
++
++config PS5_KUNIT_TEST
++	bool "KUnit tests for the PS5 platform and drivers" if !KUNIT_ALL_TESTS
++	depends on KUNIT=y
++	select CRC32
++	default KUNIT_ALL_TESTS
++	help
++	  Unit tests for the PS5 code that needs no console: the TMR
++	  memory map, console identity, the ICC message codec, and the
++	  MP1 message classes, mailbox budget, telemetry decoding, DF
++	  profiles, BAPM tables and memory clock. Each test is built
++	  into the file it tests and runs at boot with the other KUnit
++	  tests; drivers built as modules run theirs when loaded. Run
++	  them all with
++	  tools/testing/kunit/kunit.py and drivers/ps5/.kunitconfig.
++
++	  If unsure, say N.
++
++endmenu
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index ca77af7018cb..b556a8598c8b 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -1,2 +1,23 @@
+-obj-y += spcie.o tpcie.o hdmi.o mp1.o buzzer.o svm.o vmenter.o fan.o ps5-cec.o usbc_dp.o
+-obj-y += led/
++# SPDX-License-Identifier: GPL-2.0-only
++obj-y += tpcie.o
++# Module names carry ps5_ so they cannot clash with other drivers (ACPI's fan, for one).
++obj-$(CONFIG_PS5_SPCIE) += ps5_spcie.o
++ps5_spcie-y := spcie.o
++obj-$(CONFIG_PS5_MP1) += mp1/
++obj-$(CONFIG_PS5_GPUFREQ) += ps5_gpufreq.o
++ps5_gpufreq-y := gpufreq.o
++obj-$(CONFIG_PS5_UMC) += ps5_umc.o
++ps5_umc-y := umc.o
++obj-$(CONFIG_PS5_HDMI) += ps5_hdmi.o
++ps5_hdmi-y := hdmi.o hdmi-bridge.o hdmi-caps.o hdmi-flava3.o hdmi-modes.o hdmi-output.o
++ps5_hdmi-y += hdmi-prog.o hdmi-rearm.o hdmi-scdc.o hdmi-state.o hdmi-verde.o hdmi-vrr.o
++obj-$(CONFIG_PS5_USBC_DP) += ps5_usbc_dp.o
++ps5_usbc_dp-y := usbc_dp.o
++obj-$(CONFIG_PS5_SVM) += ps5_svm.o
++ps5_svm-y := svm.o vmenter.o
++obj-$(CONFIG_PS5_FAN) += ps5_fan.o
++ps5_fan-y := fan.o
++obj-$(CONFIG_PS5_BUZZER) += ps5_buzzer.o
++ps5_buzzer-y := buzzer.o
++obj-$(CONFIG_PS5_CEC) += ps5-cec.o
++obj-$(CONFIG_PS5_LED) += led/
+diff --git a/drivers/ps5/frl-detect.inc b/drivers/ps5/frl-detect.inc
+deleted file mode 100644
+index e7f1b56d404a..000000000000
+--- a/drivers/ps5/frl-detect.inc
++++ /dev/null
+@@ -1,224 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-/*
+- * EDID inputs for the 4K120 decision, and the decision itself. No IC access.
+- */
+-
+-/* YCbCr 4:2:2 in any CTA block. DRM keeps only the last block's flags. */
+-static bool edid_cta_ycbcr422(const u8 *edid, size_t size)
+-{
+-	size_t off;
+-
+-	for (off = EDID_LENGTH; off + EDID_LENGTH <= size; off += EDID_LENGTH)
+-		if (edid[off] == 0x02 && edid[off + 3] & 0x10)
+-			return true;
+-	return false;
+-}
+-
+-static bool edid_cta_ycbcr444(const u8 *edid, size_t size)
+-{
+-	size_t off;
+-
+-	for (off = EDID_LENGTH; off + EDID_LENGTH <= size; off += EDID_LENGTH)
+-		if (edid[off] == 0x02 && edid[off + 3] & 0x20)
+-			return true;
+-	return false;
+-}
+-
+-#define Y420_ONLY BIT(0)
+-#define Y420_ALSO BIT(1)
+-#define Y420_NORMAL BIT(2)
+-
+-static u8 edid_svd_vic(u8 svd)
+-{
+-	return (svd <= 64 || (svd >= 129 && svd <= 192)) ? svd & 127 : svd;
+-}
+-
+-/* A capability map indexes the VDBs in its own CTA extension. */
+-static void edid_cta_y420(const u8 *edid, size_t size, u8 modes[256])
+-{
+-	size_t off, i, j;
+-
+-	memset(modes, 0, 256);
+-	if (size < EDID_LENGTH)
+-		return;
+-	size = min(size, (size_t)(edid[126] + 1) * EDID_LENGTH);
+-	for (off = EDID_LENGTH; off + EDID_LENGTH <= size; off += EDID_LENGTH) {
+-		const u8 *blk = edid + off;
+-		u8 vics[123], count = 0, sum = 0, end = blk[2];
+-
+-		if (blk[0] != 2 || blk[1] < 3 || end < 4 || end > 127)
+-			continue;
+-		for (i = 0; i < EDID_LENGTH; i++)
+-			sum += blk[i];
+-		if (sum)
+-			continue;
+-		/* Validate the complete collection before granting any capabilities. */
+-		for (i = 4; i < end; i += 1 + (blk[i] & 31))
+-			if (i + 1 + (blk[i] & 31) > end)
+-				break;
+-		if (i != end)
+-			continue;
+-		for (i = 4; i < end; i += 1 + (blk[i] & 31)) {
+-			u8 tag = blk[i] >> 5, len = blk[i] & 31;
+-
+-			if (tag == 2)
+-				for (j = 1; j <= len; j++) {
+-					u8 vic = edid_svd_vic(blk[i + j]);
+-
+-					vics[count++] = vic;
+-					modes[vic] |= Y420_NORMAL;
+-				}
+-			if (tag == 7 && len >= 1 && blk[i + 1] == 0x0e)
+-				for (j = 2; j <= len; j++)
+-					modes[edid_svd_vic(blk[i + j])] |= Y420_ONLY;
+-		}
+-		for (i = 4; i < end; i += 1 + (blk[i] & 31)) {
+-			u8 len = blk[i] & 31;
+-
+-			if (blk[i] >> 5 != 7 || len < 1 || blk[i + 1] != 0x0f)
+-				continue;
+-			for (j = 0; j < count; j++)
+-				if (len == 1 || (j / 8 < len - 1 &&
+-						blk[i + 2 + j / 8] & BIT(j % 8)))
+-					modes[vics[j]] |= Y420_ALSO;
+-		}
+-	}
+-	for (i = 0; i < 256; i++) {
+-		if (modes[i] & Y420_ONLY && modes[i] & Y420_NORMAL)
+-			modes[i] |= Y420_ALSO;
+-		modes[i] &= modes[i] & Y420_NORMAL ? Y420_ALSO : Y420_ONLY | Y420_ALSO;
+-	}
+-	modes[0] = 0;
+-}
+-
+-/* Max_FRL_Rate and DSC_Max_FRL_Rate of the HF-VSDB or HF-SCDB, for the log. */
+-static void edid_hf_frl(const u8 *edid, size_t size, u8 *max_frl, u8 *dsc_frl)
+-{
+-	size_t off, i;
+-
+-	*max_frl = *dsc_frl = 0;
+-	for (off = EDID_LENGTH; off + EDID_LENGTH <= size; off += EDID_LENGTH) {
+-		const u8 *blk = edid + off;
+-		u8 end = blk[2];
+-
+-		if (blk[0] != 0x02 || end > EDID_LENGTH - 1)
+-			continue;
+-		for (i = 4; i < end; i += 1 + (blk[i] & 0x1f)) {
+-			u8 tag = blk[i] >> 5, len = blk[i] & 0x1f;
+-			bool vsdb, scdb;
+-
+-			if (i + 1 + len > end)
+-				break;
+-			if (len < 7)
+-				continue;
+-			vsdb = tag == 3 && blk[i + 1] == 0xd8 && blk[i + 2] == 0x5d && blk[i + 3] == 0xc4;
+-			scdb = tag == 7 && blk[i + 1] == 0x79;
+-			if (!vsdb && !scdb)
+-				continue;
+-			/* Version is at +4 and Max_FRL_Rate at +7 in either block. */
+-			*max_frl = blk[i + 7] >> 4;
+-			if (len >= 12)
+-				*dsc_frl = blk[i + 12] >> 4;
+-			return;
+-		}
+-	}
+-}
+-
+-/* ALLM in the HF-VSDB or HF-SCDB: bit 1 of the byte at +8 in either block. */
+-static bool edid_hf_allm(const u8 *edid, size_t size)
+-{
+-	size_t off, i;
+-	bool found = false;
+-
+-	if (size < EDID_LENGTH)
+-		return false;
+-	size = min(size, (size_t)(edid[126] + 1) * EDID_LENGTH);
+-	for (off = EDID_LENGTH; off + EDID_LENGTH <= size; off += EDID_LENGTH) {
+-		const u8 *blk = edid + off;
+-		u8 end = blk[2], sum = 0;
+-
+-		if (blk[0] != 2 || blk[1] < 3 || end < 4 || end > 127)
+-			continue;
+-		for (i = 0; i < EDID_LENGTH; i++)
+-			sum += blk[i];
+-		if (sum)
+-			continue;
+-		/* Validate the whole collection before trusting any capability in it. */
+-		for (i = 4; i < end; i += 1 + (blk[i] & 31))
+-			if (i + 1 + (blk[i] & 31) > end)
+-				break;
+-		if (i != end)
+-			continue;
+-		for (i = 4; i < end; i += 1 + (blk[i] & 31)) {
+-			u8 tag = blk[i] >> 5, len = blk[i] & 31;
+-
+-			if ((tag == 3 && len >= 3 && blk[i + 1] == 0xd8 &&
+-			     blk[i + 2] == 0x5d && blk[i + 3] == 0xc4) ||
+-			    (tag == 7 && len >= 1 && blk[i + 1] == 0x79)) {
+-				if (len < 8 || !(blk[i + 8] & BIT(1)))
+-					return false;
+-				found = true;
+-			}
+-		}
+-	}
+-	return found;
+-}
+-
+-/* Manufacturer ID and product code, for the log. */
+-static void edid_vendor(const u8 *edid, char id[4], u16 *product)
+-{
+-	u16 v = edid[8] << 8 | edid[9];
+-
+-	id[0] = '@' + (v >> 10 & 0x1f);
+-	id[1] = '@' + (v >> 5 & 0x1f);
+-	id[2] = '@' + (v & 0x1f);
+-	id[3] = '\0';
+-	*product = edid[10] | edid[11] << 8;
+-}
+-
+-enum frl_reason {
+-	FRL_OK,
+-	FRL_NO_LANES,
+-	FRL_NO_422,
+-	FRL_FAILED,
+-	FRL_LOW_RATE,
+-};
+-
+-static const char *const frl_reasons[] = {
+-	[FRL_OK] = "offered",
+-	[FRL_NO_LANES] = "withheld: the EDID has no FRL at 4 lanes x 8 Gbps",
+-	[FRL_NO_422] = "withheld: the EDID has no YCbCr 4:2:2",
+-	[FRL_FAILED] = "withheld: FRL setup failed on this connection (frl_failed)",
+-	[FRL_LOW_RATE] = "withheld: the IC reports an FRL rate below 4",
+-};
+-
+-struct frl_inputs {
+-	u8 lanes, rate_per_lane;	/* from the EDID, as DRM parses it */
+-	bool ycbcr422, failed;
+-	u8 rate, rate_max;		/* EDID notification byte 0 bits 3:1, now and on this connection */
+-	u8 min_rate;		/* Zero keeps the original uncompressed rate-4 requirement. */
+-};
+-
+-/*
+- * The IC's reported FRL rate for this sink must be 4 or
+- * more. Failed connections are withheld until unplug or an explicit reset
+- * through frl_failed.
+- */
+-static enum frl_reason frl_4k120_reason(const struct frl_inputs *in)
+-{
+-	static const u8 lanes[] = {0, 3, 3, 4, 4, 4, 4};
+-	static const u8 gbps[] = {0, 3, 6, 6, 8, 10, 12};
+-	u8 minimum = in->min_rate ?: 4;
+-
+-	/* FLAVA3's uncompressed path is currently limited to FRL rate 4. */
+-	if (minimum > 4 || in->lanes > 4 || in->lanes < lanes[minimum] ||
+-	    in->rate_per_lane < gbps[minimum])
+-		return FRL_NO_LANES;
+-	if (!in->ycbcr422)
+-		return FRL_NO_422;
+-	if (in->failed)
+-		return FRL_FAILED;
+-	if (in->rate < minimum)
+-		return FRL_LOW_RATE;
+-	return FRL_OK;
+-}
+diff --git a/drivers/ps5/frl-native-msgs.h b/drivers/ps5/frl-native-msgs.h
+deleted file mode 100644
+index f7a470b62f5c..000000000000
+--- a/drivers/ps5/frl-native-msgs.h
++++ /dev/null
+@@ -1,112 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-/* Shared FLAVA3 FRL setup messages. */
+-static const u8 msg_audio_mute[] = {
+-	0x04, 0x0d, 0x00, 0x01, 0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xa8, 0x04,
+-	0x04,
+-};
+-
+-static const u8 msg_hdcp_mode[] = {
+-	0x04, 0x12, 0x00, 0x02, 0x05, 0x05, 0x01, 0x01, 0x02, 0x02, 0x09, 0x03,
+-	0x01, 0x01, 0x70, 0x21, 0x00, 0xf0,
+-};
+-
+-static const u8 msg_disable_encode[] = {
+-	0x04, 0x55, 0x00, 0x0a, 0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0x5f, 0x80,
+-	0x80, 0x05, 0x05, 0x03, 0x01, 0x00, 0x02, 0x09, 0x03, 0x01, 0x01, 0x70,
+-	0x21, 0x00, 0xf0, 0x02, 0x08, 0x01, 0x01, 0x01, 0x7a, 0x88, 0xff, 0x03,
+-	0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01, 0x02, 0x08, 0x01, 0x01, 0x01,
+-	0x74, 0x0a, 0xff, 0x03, 0x08, 0x03, 0x01, 0x00, 0x74, 0x0a, 0xff, 0x02,
+-	0x09, 0x03, 0x01, 0x01, 0x74, 0x19, 0x05, 0x07, 0x02, 0x09, 0x03, 0x01,
+-	0x01, 0x7a, 0x8b, 0x00, 0x07, 0x03, 0x08, 0x01, 0x01, 0x00, 0x64, 0x00,
+-	0x00,
+-};
+-
+-static const u8 msg_vsync[] = {
+-	0x01, 0x1e, 0x00, 0x01, 0x02, 0x1a, 0x02, 0x05, 0x01, 0x10, 0x47, 0x00,
+-	0x01, 0x60, 0x64, 0x01, 0x02, 0x60, 0x0c, 0x01, 0x00, 0x01, 0x6c, 0x07,
+-	0x00, 0x02, 0x72, 0x14, 0x00, 0x00,
+-};
+-
+-static const u8 msg_scdc_read_prep[] = {
+-	0x04, 0x57, 0x00, 0x09, 0x02, 0x0c, 0x02, 0x02, 0x01, 0x74, 0x19, 0x05,
+-	0x01, 0x74, 0x0a, 0xff, 0x03, 0x08, 0x03, 0x01, 0x00, 0x74, 0x0a, 0xff,
+-	0x02, 0x0c, 0x02, 0x02, 0x01, 0x74, 0x04, 0x00, 0x01, 0x7a, 0x88, 0xff,
+-	0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01, 0x02, 0x08, 0x02, 0x01,
+-	0x01, 0x7a, 0x8b, 0x05, 0x03, 0x08, 0x01, 0x01, 0x00, 0x14, 0x00, 0x00,
+-	0x02, 0x0b, 0x02, 0x01, 0x04, 0x7a, 0x80, 0xa9, 0x20, 0x00, 0x81, 0x03,
+-	0x08, 0x02, 0x01, 0x00, 0x7a, 0x84, 0xa0, 0x03, 0x08, 0x03, 0x01, 0x00,
+-	0x7a, 0x84, 0x01,
+-};
+-
+-static const u8 msg_pre[] = {
+-	0x01, 0x24, 0x00, 0x01, 0x02, 0x20, 0x02, 0x06, 0x02, 0x62, 0x24, 0x00,
+-	0x01, 0x01, 0x10, 0x47, 0x00, 0x04, 0x10, 0x50, 0x00, 0x00, 0x00, 0x00,
+-	0x01, 0x72, 0x15, 0x00, 0x01, 0x70, 0x77, 0x00, 0x01, 0x70, 0x79, 0x80,
+-};
+-
+-static const u8 msg_link_training[] = {
+-	0x01, 0x6d, 0x00, 0x0c, 0x02, 0x0f, 0x02, 0x02, 0x02, 0x60, 0x0c, 0x01,
+-	0x00, 0x03, 0x6c, 0x00, 0x1e, 0x84, 0x00, 0x02, 0x09, 0x03, 0x01, 0x01,
+-	0x60, 0x05, 0x01, 0x01, 0x03, 0x08, 0x01, 0x01, 0x00, 0x02, 0x00, 0x00,
+-	0x02, 0x09, 0x03, 0x01, 0x01, 0x60, 0x06, 0x04, 0x04, 0x03, 0x08, 0x01,
+-	0x01, 0x00, 0x02, 0x00, 0x00, 0x02, 0x08, 0x02, 0x01, 0x01, 0x6a, 0x03,
+-	0x47, 0x03, 0x08, 0x01, 0x01, 0x00, 0x0a, 0x00, 0x00, 0x03, 0x08, 0x02,
+-	0x01, 0x00, 0x60, 0xf8, 0xff, 0x03, 0x08, 0x02, 0x01, 0x00, 0x60, 0xf9,
+-	0x01, 0x02, 0x08, 0x02, 0x01, 0x01, 0x6a, 0x01, 0x4d, 0x03, 0x08, 0x02,
+-	0x01, 0x00, 0x60, 0xf9, 0x1a, 0x03, 0x08, 0x02, 0x01, 0x00, 0x60, 0x83,
+-	0x02,
+-};
+-
+-static const u8 msg_phy_1st[] = {
+-	0x00, 0x98, 0x00, 0x02, 0x02, 0x8f, 0x02, 0x21, 0x01, 0x70, 0x22, 0x03,
+-	0x01, 0x70, 0x30, 0x40, 0x02, 0x70, 0x24, 0x04, 0x54, 0x01, 0x70, 0x30,
+-	0x41, 0x02, 0x70, 0x24, 0x04, 0x54, 0x01, 0x70, 0x30, 0x42, 0x02, 0x70,
+-	0x24, 0x04, 0x34, 0x01, 0x70, 0x30, 0x43, 0x02, 0x70, 0x24, 0x04, 0x34,
+-	0x01, 0x70, 0x30, 0x04, 0x02, 0x70, 0x24, 0x04, 0x71, 0x01, 0x70, 0x30,
+-	0x14, 0x01, 0x70, 0x25, 0x71, 0x01, 0x70, 0x30, 0x24, 0x01, 0x70, 0x25,
+-	0x70, 0x01, 0x70, 0x30, 0x34, 0x01, 0x70, 0x25, 0x77, 0x01, 0x70, 0x30,
+-	0x05, 0x02, 0x70, 0x24, 0x04, 0x71, 0x01, 0x70, 0x30, 0x15, 0x01, 0x70,
+-	0x25, 0x71, 0x01, 0x70, 0x30, 0x25, 0x01, 0x70, 0x25, 0x70, 0x01, 0x70,
+-	0x30, 0x35, 0x01, 0x70, 0x25, 0x77, 0x01, 0x70, 0x30, 0x06, 0x02, 0x70,
+-	0x24, 0x04, 0x71, 0x01, 0x70, 0x30, 0x16, 0x01, 0x70, 0x25, 0x70, 0x01,
+-	0x70, 0x30, 0x26, 0x01, 0x70, 0x25, 0x70, 0x01, 0x70, 0x30, 0x36, 0x01,
+-	0x70, 0x25, 0x77, 0x05, 0x05, 0x03, 0x01, 0x00,
+-};
+-
+-static const u8 msg_phy_2nd[] = {
+-	0x00, 0xa0, 0x00, 0x01, 0x02, 0x9c, 0x02, 0x26, 0x01, 0x70, 0x30, 0x47,
+-	0x01, 0x70, 0x24, 0x04, 0x01, 0x70, 0x25, 0x37, 0x01, 0x70, 0x27, 0x17,
+-	0x01, 0x70, 0x30, 0x37, 0x01, 0x70, 0x25, 0x71, 0x01, 0x70, 0x27, 0x14,
+-	0x01, 0x70, 0x30, 0x48, 0x01, 0x70, 0x24, 0x04, 0x01, 0x70, 0x25, 0x37,
+-	0x01, 0x70, 0x27, 0x17, 0x01, 0x70, 0x30, 0x38, 0x01, 0x70, 0x25, 0x77,
+-	0x01, 0x70, 0x27, 0x14, 0x01, 0x70, 0x30, 0x49, 0x01, 0x70, 0x24, 0x01,
+-	0x01, 0x70, 0x30, 0x19, 0x01, 0x70, 0x26, 0xcc, 0x01, 0x70, 0x30, 0x29,
+-	0x01, 0x70, 0x26, 0xdd, 0x01, 0x70, 0x30, 0x39, 0x01, 0x70, 0x26, 0xef,
+-	0x01, 0x70, 0x30, 0x4a, 0x01, 0x70, 0x24, 0x01, 0x01, 0x70, 0x30, 0x1a,
+-	0x01, 0x70, 0x26, 0xcc, 0x01, 0x70, 0x30, 0x2a, 0x01, 0x70, 0x26, 0xdd,
+-	0x01, 0x70, 0x30, 0x3a, 0x01, 0x70, 0x26, 0xef, 0x01, 0x70, 0x30, 0x4b,
+-	0x01, 0x70, 0x24, 0x01, 0x01, 0x70, 0x30, 0x1b, 0x01, 0x70, 0x26, 0xcc,
+-	0x01, 0x70, 0x30, 0x2b, 0x01, 0x70, 0x26, 0xdd, 0x01, 0x70, 0x30, 0x3b,
+-	0x01, 0x70, 0x26, 0xef,
+-};
+-
+-static const u8 msg_spd[] = {
+-	0x01, 0x27, 0x00, 0x02, 0x02, 0x1b, 0x02, 0x04, 0x04, 0x72, 0x44, 0x53,
+-	0x43, 0x45, 0x49, 0x05, 0x72, 0x4c, 0x50, 0x53, 0x35, 0x00, 0x00, 0x01,
+-	0x72, 0x5c, 0x08, 0x01, 0x72, 0x04, 0x20, 0x03, 0x08, 0x03, 0x01, 0x00,
+-	0x72, 0x04, 0x80,
+-};
+-
+-static const u8 msg_mask_7203[] = {
+-	0x01, 0x0d, 0x00, 0x01, 0x02, 0x09, 0x03, 0x01, 0x01, 0x72, 0x03, 0x00,
+-	0x80,
+-};
+-
+-static const u8 msg_frl_start[] = {
+-	0x01, 0x3d, 0x00, 0x06, 0x02, 0x10, 0x02, 0x03, 0x01, 0x70, 0x5f, 0x80,
+-	0x01, 0x74, 0x19, 0x05, 0x01, 0x74, 0x0a, 0xff, 0x03, 0x08, 0x03, 0x01,
+-	0x00, 0x74, 0x0a, 0xff, 0x02, 0x0c, 0x02, 0x02, 0x01, 0x74, 0x04, 0x00,
+-	0x01, 0x7a, 0x88, 0xff, 0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01,
+-	0x02, 0x08, 0x02, 0x01, 0x01, 0x7a, 0x8b, 0x05, 0x05, 0x05, 0x03, 0x01,
+-	0x02,
+-};
+diff --git a/drivers/ps5/frl-native.inc b/drivers/ps5/frl-native.inc
+deleted file mode 100644
+index 5bb0dd8447bb..000000000000
+--- a/drivers/ps5/frl-native.inc
++++ /dev/null
+@@ -1,399 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-/* Native FRL setup for FLAVA3. */
+-#include "frl-native-msgs.h"
+-
+-static DEFINE_MUTEX(frl_setup_lock);
+-
+-static int frl_query(const u8 *body, size_t len, u8 *reply, size_t reply_len)
+-{
+-	struct icc_msg *msg;
+-	int ret;
+-
+-	if (len > ICC_MSG_MAX_SIZE - sizeof(*msg) ||
+-	    reply_len > ICC_MSG_MAX_SIZE - sizeof(*msg))
+-		return -EINVAL;
+-	msg = kzalloc(ICC_MSG_MAX_SIZE, GFP_KERNEL);
+-	if (!msg)
+-		return -ENOMEM;
+-	msg->service_id = ICC_SERVICE_ID_HDMI;
+-	msg->length = sizeof(*msg) + len;
+-	memcpy(msg->data, body, len);
+-	ret = icc_query((u8 *)msg, (u8 *)msg);
+-	if (!ret && (msg->service_id != ICC_SERVICE_ID_HDMI || msg->msg_type != 0x4000 ||
+-		     msg->length < sizeof(*msg) + max_t(size_t, reply_len, 2) ||
+-		     msg->length > ICC_MSG_MAX_SIZE))
+-		ret = -EPROTO;
+-	if (!ret && (msg->data[0] || msg->data[1]))
+-		ret = -EIO;
+-	if (!ret && reply)
+-		memcpy(reply, msg->data, reply_len);
+-	kfree(msg);
+-	return ret;
+-}
+-
+-#define FRL_SEND(name) frl_query(msg_##name, sizeof(msg_##name), NULL, 0)
+-#define FRL_STEP(expr) do { \
+-	if (generation != frl_get_sink_generation()) { \
+-		ret = -ENODEV; \
+-		goto fail; \
+-	} \
+-	ret = (expr); \
+-	if (ret) \
+-		goto fail; \
+-} while (0)
+-
+-static int frl_stop_hdcp(void)
+-{
+-	struct icc_msg *msg;
+-	int ret;
+-
+-	msg = kzalloc(ICC_MSG_MAX_SIZE, GFP_KERNEL);
+-	if (!msg)
+-		return -ENOMEM;
+-	msg->service_id = ICC_SERVICE_ID_GENERAL;
+-	msg->msg_type = 0x1f;
+-	msg->length = ICC_MSG_MIN_SIZE;
+-	ret = icc_query((u8 *)msg, (u8 *)msg);
+-	kfree(msg);
+-	return ret;
+-}
+-
+-/* Read converter registers without taking the sink DDC bus. */
+-static int frl_reg_read(u16 reg, u8 count, u8 *out)
+-{
+-	const u8 body[] = {
+-		0x04, 0x0c, 0x00, 0x01,
+-		0x01, 0x08, 0x01, 0x01, count, reg >> 8, reg & 0xff, 0x00,
+-	};
+-	u8 reply[8 + 32];
+-	int ret;
+-
+-	if (!count || count > 32)
+-		return -EINVAL;
+-	ret = frl_query(body, sizeof(body), reply, 8 + count);
+-	if (!ret)
+-		memcpy(out, reply + 8, count);
+-	return ret;
+-}
+-
+-static int frl_read_tmds_config(u8 *value)
+-{
+-	return frl_reg_read(0x7c00, 1, value);
+-}
+-
+-/* Write SCDC while the converter output is stopped. */
+-static int frl_scdc_write_stopped(u8 offset, u8 value)
+-{
+-	const u8 body[] = {
+-		0x04, 0x53, 0x00, 0x08,
+-		0x02, 0x0c, 0x02, 0x02, 0x01, 0x74, 0x19, 0x05, 0x01, 0x74, 0x0a, 0xff,
+-		0x03, 0x08, 0x03, 0x01, 0x00, 0x74, 0x0a, 0xff,
+-		0x02, 0x0c, 0x02, 0x02, 0x01, 0x74, 0x04, 0x00, 0x01, 0x7a, 0x88, 0xff,
+-		0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01,
+-		0x02, 0x08, 0x02, 0x01, 0x01, 0x7a, 0x8b, 0x05,
+-		0x03, 0x08, 0x01, 0x01, 0x00, 0x14, 0x00, 0x00,
+-		0x02, 0x0f, 0x02, 0x02, 0x01, 0x7c, 0x00, value,
+-		0x04, 0x7a, 0x80, 0xa8, offset, 0x00, 0x80,
+-		0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01,
+-	};
+-
+-	BUILD_BUG_ON(sizeof(body) != 0x53);
+-	return frl_query(body, sizeof(body), NULL, 0);
+-}
+-
+-/* 5/1 controls HDCP: bit 0 HDCP off, bit 1 HDCP 2.2. */
+-static int frl_send_hdcp_mode(u8 value)
+-{
+-	u8 body[sizeof(msg_hdcp_mode)];
+-
+-	memcpy(body, msg_hdcp_mode, sizeof(body));
+-	/* msg_hdcp_mode is the 5/1 command with its value at byte 8. */
+-	if (memcmp(body + 4, (u8[]){0x05, 0x05, 0x01, 0x01}, 4))
+-		return -EINVAL;
+-	body[8] = value;
+-	return frl_query(body, sizeof(body), NULL, 0);
+-}
+-
+-/* 5/3 = 02 lets the IC pick the FRL rate; a nonzero high nibble selects a rate. */
+-static int frl_send_start(u8 value)
+-{
+-	u8 body[sizeof(msg_frl_start)];
+-	size_t n = sizeof(body);
+-
+-	memcpy(body, msg_frl_start, n);
+-	/* msg_frl_start ends with the 5/3 command. */
+-	if (memcmp(body + n - 5, (u8[]){0x05, 0x05, 0x03, 0x01}, 4))
+-		return -EINVAL;
+-	body[n - 1] = value;
+-	return frl_query(body, n, NULL, 0);
+-}
+-
+-/*
+- * 0x7019 bit 6 is set while the IC sends FRL: 43 on a trained link, 00 or 01
+- * after a fallback to TMDS.
+- * Returns the ms waited, or -ETIMEDOUT.
+- */
+-static int frl_wait_link(unsigned int timeout_ms, u8 *value)
+-{
+-	unsigned int waited = 0;
+-	int ret;
+-
+-	for (;;) {
+-		ret = frl_reg_read(0x7019, 1, value);
+-		if (ret)
+-			return ret;
+-		if (*value & 0x40)
+-			return waited;
+-		if (waited >= timeout_ms)
+-			return -ETIMEDOUT;
+-		msleep(100);
+-		waited += 100;
+-	}
+-}
+-
+-/* Stop and mute the output and clear the sink's FRL_Rate. */
+-static int frl_cleanup(void)
+-{
+-	int ret, first;
+-
+-	allm_reset();
+-	first = frl_stop_hdcp();
+-	ret = FRL_SEND(disable_encode);
+-	if (!first)
+-		first = ret;
+-	if (!ret && READ_ONCE(frl_output_active)) {
+-		ret = frl_scdc_write_stopped(0x31, 0);
+-		if (!ret)
+-			WRITE_ONCE(frl_output_active, false);
+-		if (!first)
+-			first = ret;
+-	}
+-	WRITE_ONCE(hdcp_abort_until, jiffies);
+-	mutex_lock(&frl_state_lock);
+-	frl_cleanup_failed = first != 0;
+-	mutex_unlock(&frl_state_lock);
+-	return first;
+-}
+-
+-/* Passive IC status reads after startup. */
+-static int frl_verify_output(const struct ps5_hdmi_plan *plan)
+-{
+-	unsigned int i, good = 0, bad = 0;
+-	u8 link, mute;
+-	int ret;
+-
+-	if (!frl_reported_rate_valid(READ_ONCE(frl_trained_rate), plan->rate_mask))
+-		return -EIO;
+-	for (i = 0; i < 5; i++) {
+-		if (plan->generation != frl_get_sink_generation())
+-			return -ENODEV;
+-		ret = frl_reg_read(0x7019, 1, &link);
+-		if (ret)
+-			return ret;
+-		ret = frl_reg_read(0x705f, 1, &mute);
+-		if (ret)
+-			return ret;
+-		if (plan->generation != frl_get_sink_generation())
+-			return -ENODEV;
+-		if (link & 0x40 && !(mute & 0x80)) {
+-			bad = 0;
+-			if (++good == 2)
+-				return 0;
+-		} else {
+-			good = 0;
+-			if (++bad == 2)
+-				return -EIO;
+-		}
+-		msleep(100);
+-	}
+-	return -ETIMEDOUT;
+-}
+-
+-/* Register the video-latch sequence that firmware runs after FRL training. */
+-static int frl_set_video_sequence(const struct ps5_hdmi_frl_config *config, bool bt2020,
+-				  bool allm)
+-{
+-	u8 seq[128];
+-	size_t len;
+-
+-	i2c_init(0);
+-	i2c_write(0x7011, 0x07);
+-	i2c_waitclear(0x7011, 0xff);
+-	/* With ALLM, latch and resend the HF-VSIF after training. */
+-	i2c_begin_block();
+-	i2c_write(0x7204, allm ? 0xe0 : 0x60);
+-	i2c_write(0x7011, allm ? 0x0f : 0x07);
+-	i2c_end_block();
+-	i2c_waitclear(0x7011, 0xff);
+-	i2c_begin_block();
+-	i2c_write(0x7204, allm ? 0xe0 : 0x60);
+-	i2c_write_data(0x7231, (u8[]){0, 0}, 2);
+-	i2c_write(0x7227, config->vic);
+-	i2c_end_block();
+-	i2c_mask(0x7226, 0x00, 0x80);
+-	i2c_mask(0x7228, 0x00, 0x30);
+-	i2c_mask(0x7225, bt2020 ? 0xc0 : config->format == PS5_HDMI_RGB ? 0x00 : 0x80,
+-		 0xc0);
+-	i2c_mask(0x7226, bt2020 ? 0x60 : 0x00, 0x70);
+-	if (config->format == PS5_HDMI_RGB) {
+-		i2c_mask(0x7226, config->limited ? 0x04 : 0x08, 0x0c);
+-		i2c_mask(0x7228, config->limited ? 0x00 : 0x40, 0xc0);
+-	}
+-	i2c_write(0x7204, allm ? 0xc1 : 0x41);
+-	i2c_waitclear(0x7204, 0x41);
+-	len = i2c_ctx.msg_cur - i2c_ctx.msg_buf;
+-	if (len > sizeof(seq)) {
+-		mutex_unlock(&i2c_lock);
+-		return -E2BIG;
+-	}
+-	/* A registered sequence has an 8-bit length and its own header layout. */
+-	seq[0] = 0x30;
+-	seq[1] = len;
+-	seq[2] = i2c_ctx.msg_hdr->count;
+-	seq[3] = 0;
+-	memcpy(seq + 4, i2c_ctx.msg_buf + 4, len - 4);
+-	i2c_ctx.msg_cur = i2c_ctx.msg_buf + sizeof(*i2c_ctx.msg_hdr);
+-	i2c_ctx.msg_hdr->count = 0;
+-	i2c_cmd_4_16(seq, len);
+-	return i2c_exec();
+-}
+-
+-static int frl_upload_hdr(u8 data[], size_t len, unsigned int generation)
+-{
+-	i2c_init(1);
+-	i2c_write_data(0x7e40, data, len);
+-	if (generation != frl_get_sink_generation()) {
+-		mutex_unlock(&i2c_lock);
+-		return -ENODEV;
+-	}
+-	return i2c_exec();
+-}
+-
+-int ps5_hdmi_apply_plan(const struct ps5_hdmi_plan *plan)
+-{
+-	const struct drm_display_mode *mode = &plan->mode;
+-	struct ps5_hdmi_frl_config config = plan->config;
+-	const struct hdmi_drm_infoframe *frame = plan->hdr ? &plan->metadata : NULL;
+-	bool bt2020 = plan->bt2020;
+-	u8 tmds_config, link = 0, hdcp, start;
+-	u8 hdr_data[HDMI_INFOFRAME_SIZE(DRM)];
+-	struct hdmi_drm_infoframe sdr;
+-	unsigned int verify_ms = plan->verify_ms, generation = plan->generation;
+-	bool allm;
+-	int ret, cleanup;
+-
+-	if (!plan->frl || !frl_plan_valid(plan) ||
+-	    plan->rate_mask != BIT(4) || plan->hdcp < 1 || plan->hdcp > 3 ||
+-	    (plan->start != 0x02 && plan->start != 0x42) || plan->verify_ms > 10000)
+-		return -EINVAL;
+-	mutex_lock(&frl_setup_lock);
+-	if (!frl_output_safe()) {
+-		mutex_unlock(&frl_setup_lock);
+-		return -EIO;
+-	}
+-	if (generation != frl_get_sink_generation()) {
+-		mutex_unlock(&frl_setup_lock);
+-		return -ENODEV;
+-	}
+-	/* A hotplug recommit must not retrain a sink that already failed. */
+-	if (frl_sink_failed()) {
+-		pr_info("native FRL: not started, training failed earlier for this sink\n");
+-		mutex_unlock(&frl_setup_lock);
+-		return -EIO;
+-	}
+-	allm = allm_wanted();
+-	/* The basic setup rewrites 7203, which stops any ALLM packet. */
+-	allm_reset();
+-	hdcp = plan->hdcp;
+-	start = plan->start;
+-	pr_debug("native FRL: 5/1=%02x 5/3=%02x\n", hdcp, start);
+-	FRL_STEP(FRL_SEND(audio_mute));
+-	FRL_STEP(frl_send_hdcp_mode(hdcp));
+-	FRL_STEP(frl_stop_hdcp());
+-	FRL_STEP(FRL_SEND(disable_encode));
+-	/* Share the initialization that applies the firmware's lane configuration. */
+-	FRL_STEP(initIsrForFlava3());
+-	FRL_STEP(initDpForFlava3(10));
+-	FRL_STEP(FRL_SEND(vsync));
+-	FRL_STEP(FRL_SEND(audio_mute));
+-	FRL_STEP(FRL_SEND(scdc_read_prep));
+-	FRL_STEP(frl_read_tmds_config(&tmds_config));
+-	if (tmds_config)
+-		FRL_STEP(frl_scdc_write_stopped(0x20, 0x00));
+-	FRL_STEP(FRL_SEND(pre));
+-	FRL_STEP(FRL_SEND(link_training));
+-	FRL_STEP(setHdmiBasicVideoConfigFlava3(mode, config.bpc, config.format == PS5_HDMI_422, &config, bt2020));
+-	FRL_STEP(FRL_SEND(phy_1st));
+-	FRL_STEP(FRL_SEND(phy_2nd));
+-	/* Upload metadata before startup; latch waits require live output. */
+-	if (!frame) {
+-		hdmi_drm_infoframe_init(&sdr);
+-		ret = hdmi_drm_infoframe_pack_only(&sdr, hdr_data, sizeof(hdr_data));
+-	} else {
+-		ret = hdmi_drm_infoframe_pack_only(frame, hdr_data, sizeof(hdr_data));
+-	}
+-	if (ret != (int)sizeof(hdr_data)) {
+-		ret = -EINVAL;
+-		goto fail;
+-	}
+-	FRL_STEP(frl_upload_hdr(hdr_data, sizeof(hdr_data), generation));
+-	FRL_STEP(FRL_SEND(spd));
+-	FRL_STEP(frl_set_video_sequence(&config, bt2020, allm));
+-	FRL_STEP(allm ? setAllmFlava3(true) : FRL_SEND(mask_7203));
+-	/* Keep cleanup armed even if start partially succeeds. */
+-	WRITE_ONCE(frl_output_active, true);
+-	FRL_STEP(frl_send_start(start));
+-	WRITE_ONCE(hdcp_abort_until, jiffies + msecs_to_jiffies(HDCP_ABORT_MS));
+-	FRL_STEP(FRL_SEND(spd));
+-	msleep(1000);
+-	if (verify_ms) {
+-		ret = frl_wait_link(verify_ms, &link);
+-		if (ret == -ETIMEDOUT) {
+-			pr_warn("native FRL: no FRL link, 7019 = %02x %u ms after the start; withholding FRL for this sink\n",
+-				link, 1000 + verify_ms);
+-			/* amdgpu then falls back to a mode that is still offered. */
+-			ret = -EIO;
+-			goto fail;
+-		}
+-		if (ret < 0)
+-			goto fail;
+-		pr_debug("native FRL: link up, 7019 = %02x %d ms after the start\n", link, 1000 + ret);
+-	}
+-	if (generation != frl_get_sink_generation()) {
+-		ret = -ENODEV;
+-		goto fail;
+-	}
+-	/* An unmute error must take the same recovery path as training errors. */
+-	FRL_STEP(sceHdmiDeviceSetVideoMute(0));
+-	if (READ_ONCE(frl_recovery))
+-		FRL_STEP(frl_verify_output(plan));
+-	if (generation != frl_get_sink_generation()) {
+-		ret = -ENODEV;
+-		goto fail;
+-	}
+-	hdr_enabled = frame != NULL;
+-	bt2020_enabled = bt2020;
+-	if (!allm_record(generation, allm, true)) {
+-		ret = -ENODEV;
+-		goto fail;
+-	}
+-	if (allm)
+-		pr_debug("native FRL: ALLM on\n");
+-	pr_info("native FRL: VIC %u, format %u, %u-bit, DP %u kbps, minimum FRL rate %u\n",
+-		config.vic, config.format, config.bpc, config.dp_kbps, config.min_rate);
+-	mutex_unlock(&frl_setup_lock);
+-	return 0;
+-
+-fail:
+-	pr_err("native FRL setup failed: %d; leaving video muted\n", ret);
+-	/* Always stop the encoder; a failed stop must not permit another FRL start. */
+-	cleanup = frl_cleanup();
+-	if (generation == frl_get_sink_generation())
+-		frl_record_failure(plan, cleanup != 0);
+-	mutex_unlock(&frl_setup_lock);
+-	return ret;
+-}
+-EXPORT_SYMBOL(ps5_hdmi_apply_plan);
+-
+-#undef FRL_STEP
+-#undef FRL_SEND
+diff --git a/drivers/ps5/frl-plan.inc b/drivers/ps5/frl-plan.inc
+deleted file mode 100644
+index 060b4e15e194..000000000000
+--- a/drivers/ps5/frl-plan.inc
++++ /dev/null
+@@ -1,238 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-
+-struct frl_caps {
+-	u32 dp_kbps;
+-	u32 generation;
+-	u32 tmds_khz;
+-	u8 sink_rate;
+-	u8 converter_rate;
+-	u8 formats;
+-	u16 rgb_depths;
+-	u16 y444_depths;
+-	u16 y420_depths;
+-	u16 failed_candidates;
+-	bool prefer420;
+-	u8 preferred_format;
+-	bool limited;
+-	bool scrambling;
+-	bool enabled;
+-};
+-
+-/* Character/line accounting follows AMD's uncompressed FRL capacity model. */
+-static bool frl_capacity(const struct drm_display_mode *mode, u8 format, u8 bpc,
+-			 u8 rate, u32 *required_kbps, u32 *capacity_kbps)
+-{
+-	static const u8 lanes[] = { 0, 3, 3, 4, 4, 4, 4 };
+-	static const u8 gbps[] = { 0, 3, 6, 6, 8, 10, 12 };
+-	u64 clock, chars, available, overhead, audio, blank, active, free, savings;
+-	u64 capacity, active_ps, blank_ps, reference_ps, borrowed, average;
+-	u32 numerator, denominator;
+-
+-	if (!rate || rate > 6 || mode->clock <= 0 || mode->clock > 2000000 ||
+-	    mode->hdisplay <= 0 || mode->htotal <= mode->hdisplay ||
+-	    mode->htotal > 65535 || (bpc != 8 && bpc != 10 && bpc != 12))
+-		return false;
+-	switch (format) {
+-	case PS5_HDMI_RGB:
+-	case PS5_HDMI_444:
+-		numerator = bpc;
+-		denominator = 8;
+-		break;
+-	case PS5_HDMI_422:
+-		/* HDMI packs 4:2:2 in 12-bit containers even at 8/10 bpc. */
+-		numerator = denominator = 1;
+-		break;
+-	case PS5_HDMI_420:
+-		numerator = bpc;
+-		denominator = 16;
+-		break;
+-	default:
+-		return false;
+-	}
+-	/* Pixel +0.5%, link -300 ppm, superblock/FEC/map overhead +0.3%. */
+-	clock = DIV_ROUND_UP_ULL((u64)mode->clock * 1005, 1000);
+-	overhead = DIV_ROUND_UP_ULL((u64)(lanes[rate] * 10 + 345) * 1000000,
+-				   10 * (2040 + lanes[rate])) + 3000;
+-	chars = (u64)gbps[rate] * 1000000 * lanes[rate] * 9997;
+-	capacity = div64_u64(chars * (1000000 - overhead), 180000000000ULL);
+-	chars = div64_u64(chars * mode->htotal, clock * 180000);
+-	available = div64_u64(chars * (1000000 - overhead), 1000000);
+-	/* Reserve eight-channel 192 kHz LPCM plus ACR and audio tolerance. */
+-	audio = DIV_ROUND_UP_ULL(195195ULL * mode->htotal, clock * 1000);
+-	blank = DIV_ROUND_UP_ULL((u64)(mode->htotal - mode->hdisplay) * numerator,
+-				 denominator);
+-	active = DIV_ROUND_UP_ULL((u64)mode->hdisplay * numerator, denominator);
+-	if (blank < 32 * (1 + audio))
+-		return false;
+-	free = blank > 32 * (1 + audio) + 7 ? blank - 32 * (1 + audio) - 7 : 0;
+-	savings = free * 7 / 8;
+-	savings = savings > 4 ? savings - 4 : 0;
+-	chars = DIV_ROUND_UP_ULL(active * 3, 2) + blank - savings;
+-	if (!capacity || chars > available)
+-		return false;
+-	/* Check scheduling against the 400-tribyte borrowing limit. */
+-	active_ps = DIV_ROUND_UP_ULL(DIV_ROUND_UP_ULL(active * 3, 2) * 1000000000,
+-				    capacity);
+-	blank_ps = DIV_ROUND_UP_ULL(blank * 1000000000, capacity);
+-	reference_ps = div64_u64((u64)(mode->htotal - mode->hdisplay) * 1000000000, clock);
+-	if (blank_ps > reference_ps)
+-		return false;
+-	reference_ps = div64_u64((u64)mode->hdisplay * 1000000000, clock);
+-	average = DIV_ROUND_UP_ULL(clock * (active + blank), mode->htotal);
+-	borrowed = active_ps > reference_ps ? active_ps - reference_ps : 0;
+-	if (DIV_ROUND_UP_ULL(borrowed * average, 1000000000) > 400)
+-		return false;
+-	*required_kbps = DIV_ROUND_UP_ULL(chars * 16 * clock, mode->htotal);
+-	*capacity_kbps = capacity * 16;
+-	return true;
+-}
+-
+-static bool frl_profile_config(const struct drm_display_mode *mode,
+-			       struct ps5_hdmi_frl_config *config)
+-{
+-	if (drm_match_cea_mode(mode) == 97) {
+-		*config = (struct ps5_hdmi_frl_config) {
+-			.vic = 97, .selector = 6, .min_rate = 4,
+-		};
+-		return true;
+-	}
+-	return frl_mode_config(mode, 10, config);
+-}
+-
+-/* 4:2:0 carries one chroma pair for each 2x2 pixel block. */
+-static bool frl_420_aligned(const struct drm_display_mode *mode)
+-{
+-	return !(mode->hdisplay & 1) && !(mode->hsync_start & 1) &&
+-	       !(mode->hsync_end & 1) && !(mode->htotal & 1) &&
+-	       !(mode->vdisplay & 1);
+-}
+-
+-static u64 frl_dp_kbps(const struct drm_display_mode *mode, u8 format, u8 bpc)
+-{
+-	u64 bits = (u64)mode->clock * bpc;
+-
+-	if (format == PS5_HDMI_420)
+-		return DIV_ROUND_UP_ULL(bits * 3, 2);
+-	return bits * (format == PS5_HDMI_422 ? 2 : 3);
+-}
+-
+-static bool frl_plan_valid(const struct ps5_hdmi_plan *plan)
+-{
+-	struct ps5_hdmi_frl_config profile;
+-	const struct ps5_hdmi_frl_config *config = &plan->config;
+-	u64 dp;
+-
+-	if (plan->mode.clock <= 0 || !frl_profile_config(&plan->mode, &profile) ||
+-	    config->vic != profile.vic || config->selector != profile.selector ||
+-	    config->min_rate != profile.min_rate || config->format > PS5_HDMI_420 ||
+-	    plan->input_format != config->format || plan->output_format != config->format ||
+-	    (config->bpc != 8 && config->bpc != 10 && config->bpc != 12) ||
+-	    (plan->hdr && (config->bpc < 10 ||
+-			   plan->metadata.eotf != HDMI_EOTF_SMPTE_ST2084)) ||
+-	    (config->format != PS5_HDMI_RGB && !config->limited))
+-		return false;
+-	if (config->format == PS5_HDMI_420 && !frl_420_aligned(&plan->mode))
+-		return false;
+-	if (config->vic != 97 && config->format != PS5_HDMI_420 &&
+-	    (config->format != PS5_HDMI_422 || config->bpc > 10))
+-		return false;
+-	dp = frl_dp_kbps(&plan->mode, config->format, config->bpc);
+-	return dp <= 25920000 && dp == config->dp_kbps;
+-}
+-
+-/* Prefer full chroma and depth, retaining the existing legal TMDS paths. */
+-static enum ps5_hdmi_plan_status
+-frl_select_plan(const struct drm_display_mode *mode, const struct frl_caps *caps,
+-		unsigned int max_bpc, const struct hdmi_drm_infoframe *metadata,
+-		bool bt2020, struct ps5_hdmi_plan *plan)
+-{
+-	struct ps5_hdmi_plan candidate = { .mode = *mode };
+-	enum ps5_hdmi_plan_status reason = PS5_HDMI_PLAN_FORMAT;
+-	u64 dp;
+-	u8 rate, bpc, format, index, minimum = metadata ? 10 : 8;
+-	u8 order[4] = { PS5_HDMI_RGB, PS5_HDMI_444, PS5_HDMI_422, PS5_HDMI_420 };
+-
+-	if (!caps->enabled)
+-		return PS5_HDMI_PLAN_BACKEND;
+-	if (caps->sink_rate > 6 || caps->converter_rate > 4)
+-		return PS5_HDMI_PLAN_HDMI;
+-	if (mode->clock <= 0 || !frl_profile_config(mode, &candidate.config))
+-		return PS5_HDMI_PLAN_TIMING;
+-	if (max_bpc < minimum || (metadata && metadata->eotf != HDMI_EOTF_SMPTE_ST2084))
+-		return PS5_HDMI_PLAN_DEPTH;
+-	if (caps->preferred_format == PS5_HDMI_444) {
+-		order[0] = PS5_HDMI_444;
+-		order[1] = PS5_HDMI_422;
+-		order[2] = PS5_HDMI_RGB;
+-	}
+-	if (caps->prefer420) {
+-		memmove(order + 1, order, 3);
+-		order[0] = PS5_HDMI_420;
+-	}
+-	for (index = 0; index < ARRAY_SIZE(order); index++) {
+-		format = order[index];
+-		if (candidate.config.vic != 97 && format != PS5_HDMI_422 && format != PS5_HDMI_420)
+-			continue;
+-		if (format == PS5_HDMI_420 && !frl_420_aligned(mode))
+-			continue;
+-		if (!(caps->formats & BIT(format)))
+-			continue;
+-		reason = PS5_HDMI_PLAN_DEPTH;
+-		for (bpc = max_bpc >= 12 ? 12 : max_bpc >= 10 ? 10 : 8;
+-		     bpc >= minimum; bpc -= 2) {
+-			if (caps->failed_candidates & frl_failure_bit(format, bpc))
+-				continue;
+-			if (candidate.config.vic != 97 && format != PS5_HDMI_420 && bpc > 10)
+-				continue;
+-			if (format == PS5_HDMI_RGB && !(caps->rgb_depths & BIT(bpc)))
+-				continue;
+-			if (format == PS5_HDMI_444 && !(caps->y444_depths & BIT(bpc)))
+-				continue;
+-			if (format == PS5_HDMI_420 && !(caps->y420_depths & BIT(bpc)))
+-				continue;
+-			dp = frl_dp_kbps(mode, format, bpc);
+-			if (dp > caps->dp_kbps) {
+-				reason = PS5_HDMI_PLAN_DP;
+-				continue;
+-			}
+-			candidate.rate_mask = 0;
+-			candidate.frl = format == PS5_HDMI_420 || candidate.config.vic != 97 ||
+-					(format != PS5_HDMI_422 && (format != PS5_HDMI_RGB || bpc > 8));
+-			if ((u32)mode->clock > caps->tmds_khz || (mode->clock > 340000 && !caps->scrambling))
+-				candidate.frl = true;
+-			if (!candidate.frl)
+-				goto selected;
+-			for (rate = candidate.config.min_rate;
+-			     rate <= min(caps->sink_rate, caps->converter_rate); rate++) {
+-				u32 required, capacity;
+-
+-				if (!frl_capacity(mode, format, bpc, rate, &required, &capacity))
+-					continue;
+-				if (!candidate.rate_mask) {
+-					candidate.hdmi_kbps = required;
+-					candidate.hdmi_capacity_kbps = capacity;
+-				}
+-				candidate.rate_mask |= BIT(rate);
+-			}
+-			if (!candidate.rate_mask) {
+-				reason = PS5_HDMI_PLAN_HDMI;
+-				continue;
+-			}
+-selected:
+-			candidate.config.bpc = bpc;
+-			candidate.config.format = format;
+-			candidate.config.limited = format == PS5_HDMI_RGB ? caps->limited : true;
+-			candidate.config.dp_kbps = dp;
+-			candidate.input_format = format;
+-			candidate.output_format = format;
+-			candidate.generation = caps->generation;
+-			candidate.hdr = metadata != NULL;
+-			candidate.bt2020 = bt2020;
+-			if (metadata)
+-				candidate.metadata = *metadata;
+-			*plan = candidate;
+-			return PS5_HDMI_PLAN_OK;
+-		}
+-	}
+-	return reason;
+-}
+diff --git a/drivers/ps5/frl-recovery.inc b/drivers/ps5/frl-recovery.inc
+deleted file mode 100644
+index a2b12d65a71f..000000000000
+--- a/drivers/ps5/frl-recovery.inc
++++ /dev/null
+@@ -1,78 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-/* Pure candidate accounting; callers hold the connection-state lock. */
+-#define FRL_RECOVERY_LIMIT 16
+-
+-struct frl_failed_candidate {
+-	struct drm_display_mode mode;
+-	u8 format;
+-	u8 bpc;
+-	u8 flags;
+-};
+-
+-struct frl_failure_cache {
+-	struct frl_failed_candidate candidates[FRL_RECOVERY_LIMIT];
+-	u8 count;
+-};
+-
+-static u16 frl_failure_bit(u8 format, u8 bpc)
+-{
+-	if (format > PS5_HDMI_420 || (bpc != 8 && bpc != 10 && bpc != 12))
+-		return 0;
+-	return BIT(format * 3 + (bpc - 8) / 2);
+-}
+-
+-static bool frl_recovery_same_mode(const struct drm_display_mode *a,
+-				  const struct drm_display_mode *b)
+-{
+-	return a->clock == b->clock && a->hdisplay == b->hdisplay &&
+-	       a->hsync_start == b->hsync_start && a->hsync_end == b->hsync_end &&
+-	       a->htotal == b->htotal && a->vdisplay == b->vdisplay &&
+-	       a->vsync_start == b->vsync_start && a->vsync_end == b->vsync_end &&
+-	       a->vtotal == b->vtotal && a->flags == b->flags &&
+-	       a->picture_aspect_ratio == b->picture_aspect_ratio;
+-}
+-
+-static u16 frl_failure_mask(const struct frl_failure_cache *cache,
+-			    const struct drm_display_mode *mode, bool hdr,
+-			    bool bt2020, bool rgb_limited)
+-{
+-	u16 mask = 0;
+-	unsigned int i;
+-
+-	for (i = 0; i < cache->count; i++) {
+-		const struct frl_failed_candidate *failed = &cache->candidates[i];
+-		u8 flags = hdr | bt2020 << 1 |
+-			   (failed->format == PS5_HDMI_RGB ? rgb_limited : true) << 2;
+-
+-		if (failed->flags == flags && frl_recovery_same_mode(mode, &failed->mode))
+-			mask |= frl_failure_bit(failed->format, failed->bpc);
+-	}
+-	return mask;
+-}
+-
+-static bool frl_failure_add(struct frl_failure_cache *cache,
+-			    const struct ps5_hdmi_plan *plan)
+-{
+-	u16 bit = frl_failure_bit(plan->config.format, plan->config.bpc);
+-	struct frl_failed_candidate *failed;
+-
+-	if (!bit)
+-		return false;
+-	if (frl_failure_mask(cache, &plan->mode, plan->hdr, plan->bt2020,
+-			     plan->config.limited) & bit)
+-		return true;
+-	if (cache->count == FRL_RECOVERY_LIMIT)
+-		return false;
+-	failed = &cache->candidates[cache->count++];
+-	failed->mode = plan->mode;
+-	failed->format = plan->config.format;
+-	failed->bpc = plan->config.bpc;
+-	failed->flags = plan->hdr | plan->bt2020 << 1 | plan->config.limited << 2;
+-	return true;
+-}
+-
+-/* Zero means no current rate report; a positive report must fit the plan. */
+-static bool frl_reported_rate_valid(u8 rate, u8 permitted)
+-{
+-	return !rate || (rate <= 4 && permitted & BIT(rate));
+-}
+diff --git a/drivers/ps5/svm.c b/drivers/ps5/svm.c
+index ff1e43f79266..fd2195e8b0de 100644
+--- a/drivers/ps5/svm.c
++++ b/drivers/ps5/svm.c
+@@ -8,7 +8,7 @@
+ #include <asm/io.h>
+ #include <asm/debugreg.h>
+ 
+-void svm_run_guest(u64 a0, u64 a1, u64 a2, u64 a3, u64 vmcb_phys);
++void ps5_svm_run_guest(u64 a0, u64 a1, u64 a2, u64 a3, u64 vmcb_phys);
+ 
+ static DEFINE_SPINLOCK(svm_execute_lock);
+ 
+@@ -112,7 +112,13 @@ static void svm_init_vmcb(struct vmcb *vmcb, void *guest_func, void *guest_stack
+ 	ctrl->tlb_ctl = TLB_CONTROL_FLUSH_ASID;
+ }
+ 
+-u64 svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3)
++/*
++ * Run guest_func(a0, a1, a2, a3) as an SVM guest that shares the host's
++ * page tables, segments and stack layout, and return its result (-1 if it
++ * exits for anything but VMMCALL). The display code runs the VBIOS
++ * TransmitterControl table this way on the PS5 (command_table2.c).
++ */
++u64 ps5_svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3)
+ {
+ 	unsigned long flags;
+ 	u64 efer, hsave_pa;
+@@ -144,7 +150,7 @@ u64 svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3)
+ 
+ 	svm_init_vmcb(vmcb, guest_func, guest_stack);
+ 
+-	svm_run_guest(a0, a1, a2, a3, virt_to_phys(vmcb));
++	ps5_svm_run_guest(a0, a1, a2, a3, virt_to_phys(vmcb));
+ 
+ 	exit_code = vmcb->control.exit_code;
+ 	if (exit_code == SVM_EXIT_VMMCALL) {
+@@ -168,4 +174,7 @@ u64 svm_execute_guest(void *guest_func, u64 a0, u64 a1, u64 a2, u64 a3)
+ 
+ 	return ret;
+ }
+-EXPORT_SYMBOL(svm_execute_guest);
++EXPORT_SYMBOL_GPL(ps5_svm_execute_guest);
++
++MODULE_DESCRIPTION("PlayStation 5 SVM guest call for the VBIOS");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/ps5/vmenter.S b/drivers/ps5/vmenter.S
+index e3fd6f3e59b6..0df7f5d5fa32 100644
+--- a/drivers/ps5/vmenter.S
++++ b/drivers/ps5/vmenter.S
+@@ -5,7 +5,7 @@
+ 
+ .section .noinstr.text, "ax"
+ 
+-SYM_FUNC_START(svm_run_guest)
++SYM_FUNC_START(ps5_svm_run_guest)
+ 	push %_ASM_BP
+ 	mov  %_ASM_SP, %_ASM_BP
+ 	push %r15
+@@ -29,4 +29,4 @@ SYM_FUNC_START(svm_run_guest)
+ 	pop %r15
+ 	pop %_ASM_BP
+ 	RET
+-SYM_FUNC_END(svm_run_guest)
++SYM_FUNC_END(ps5_svm_run_guest)
+diff --git a/scripts/setlocalversion b/scripts/setlocalversion
+index 44f516daa21d..28169d7e143b 100755
+--- a/scripts/setlocalversion
++++ b/scripts/setlocalversion
+@@ -61,9 +61,6 @@ scm_version()
+ 	local no_dirty=false
+ 	local tag
+ 
+-	# Do not add any suffix for ps5-linux.
+-	return
+-
+ 	while [ $# -gt 0 ];
+ 	do
+ 		case "$1" in

@@ -1,51 +1,99 @@
-From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
-Date: Fri, 23 Oct 2026 11:46:43 +0200
-Subject: [PATCH] PS5 Bluetooth: Pro, MediaTek and IW620 fixes, and the USB
- controller they sit on
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:43:16 +0100
+Subject: [PATCH] PS5: Bluetooth
 
-Since v3.4.6 the IW620 fixes are always on (ps5_iw620_le and ps5_iw620_linkkey are gone).
+The Bluetooth halves of the NXP and MediaTek modules: firmware, wake-up,
+listening for a controller, searching.
 
-From ps5-bluetooth.patch:
+Up to v3.5.25 these were separate patches, in this order. Their messages,
+with the reasons, measurements and sources, are in the history of this
+repository under kernel/patches/:
 
-PS5 Bluetooth: Pro, MediaTek and IW620 fixes, and the USB controller they sit on
+- ps5-bluetooth (VivaLaVent): Pro, MediaTek (#71) and IW620 (#75)
+  Bluetooth; Salina xHCI kept in D0 (#78) and not killed by a burst (#83)
+- ps5-iw620-lk-cleanup (hexadecimal-2048): IW620 link key work cleanup
+  (#83)
+- ps5-bluetooth-page-scan (hexadecimal-2048): the adapter always listens
+  for a controller, as GameOS does (ps5_page_scan=0 off)
+- ps5-bluetooth-start (hexadecimal-2048): an event that arrives while btusb
+  opens no longer ends reception: no more HCI Reset timeout at boot
+  (WP-BT-CORE stage 1)
+- ps5-bluetooth-firmware (hexadecimal-2048): ps5_bt_fw: the IW620's
+  Bluetooth half gets its firmware after a reset, from the console's own
+  copy; ps5_bt_fw.enable=0 off (WP-BT-CORE stage 6)
+- ps5-mediatek-page-scan (VivaLaVent): Slim: no permanent page scan on the
+  MediaTek Bluetooth module, it starves a connected controller (#265)
+- ps5-mediatek-search (VivaLaVent): Slim: searching for Bluetooth devices
+  no longer drops the connected controller (drukqsr, #265)
 
-- Pro (0e8d:3605; QuartConz, mfoster978 PR #30): HCI on interface 3 with the IF3 routing undone before setup
-  and shutdown (setup re-runs at every power on), the first HCI Reset retried after a cold boot, ACL on bulk
-  OUT 0x0d, no autosuspend. Replaces the early draft in rmux's tree.
-- MediaTek (0e8d:3603): no ISO interface setup (ps5-linux-patches #71). It times out, and the reset after it
-  leaves Bluetooth broken after a warm restart until a cold boot.
-- IW620 (1286:2059; ps5-linux-patches #75): the repeated Just Works link key request right after pairing gets
-  the key the controller just reported (ps5_iw620_linkkey=0 turns it off); LL privacy and the extended LE
-  features are hidden from the stack (ps5_iw620_le=0 turns it off).
-- Salina xHCI (ps5-linux-patches #78, Slip): it doesn't return from runtime D3, and the Bluetooth chip on it
-  was lost until a cold start; a runtime PM reference keeps it in D0 even when userspace sets power/control
-  to auto.
-
-From ps5-salina-xhci.patch:
-
-PS5: Salina xHCI: don't kill the controller after a burst of events; quiet poller
-
-From the official ps5-linux-patches, 1472828 (#83), "ps5: fix hangs, panics and error paths":
-
-  the salina xhci handler marked the host dying after 32 events in one pass, so a normal burst stopped every device
-  on 40:00.6 until reboot. stop the pass after one full event ring and leave the rest to the next poll. also return
-  -ENODEV instead of ENODEV from xhci_salina_init, drop a release of a region that was never requested and make the
-  poller lock busy message pr_debug.
-
-The console's own Bluetooth is on this controller, and a DualSense sends input reports all the time: when the poller
-falls behind, a burst of more than 32 events follows and Bluetooth is gone until a restart. The poller's "lock busy,
-rescheduling" was printed at KERN_INFO on every busy lock, which floods the console (seen on screen after gamescope
-aborted on a flip error), and printing to the console slows the poller further.
-
-The same lines as upstream's, in rmux's files (drivers/usb/host/xhci-ps5.c, xhci-ring.c); both compile without
-warnings in the configured tree. Not run on a console here.
-
+Co-developed-by: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Co-developed-by: leopoldo <66_haughty.hearers@icloud.com>
+---
+diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
+index 4e8c24d757e9..2bcf0854ca89 100644
+--- a/drivers/bluetooth/Kconfig
++++ b/drivers/bluetooth/Kconfig
+@@ -472,4 +472,21 @@ config BT_INTEL_PCIE
+ 
+ 	  Say Y here to compiler support for Intel Bluetooth PCIe device into
+ 	  the kernel or say M to compile it as module (btintel_pcie)
++
++config BT_PS5_FW
++	tristate "PS5 internal Bluetooth firmware loader"
++	depends on USB
++	depends on X86_PS5
++	select FW_LOADER
++	help
++	  After a reset, the NXP IW620 module of the original PS5 shows up as
++	  USB device 1286:2058 and waits for its Bluetooth firmware. This
++	  driver sends it ps5/iw620_bt.bin, which the PS5 Linux loader copies
++	  from the console, and the module comes back as the Bluetooth
++	  controller that btusb drives. It does nothing in a normal start,
++	  where the module still runs the firmware the PS5's system gave it.
++
++	  Say Y here to build it into the kernel or say M to compile it as
++	  module (ps5_bt_fw).
++
+ endmenu
+diff --git a/drivers/bluetooth/Makefile b/drivers/bluetooth/Makefile
+index 8b436c6de8b7..1e34980ec102 100644
+--- a/drivers/bluetooth/Makefile
++++ b/drivers/bluetooth/Makefile
+@@ -28,6 +28,7 @@ obj-$(CONFIG_BT_MTK)		+= btmtk.o
+ 
+ obj-$(CONFIG_BT_VIRTIO)		+= virtio_bt.o
+ obj-$(CONFIG_BT_NXPUART)	+= btnxpuart.o
++obj-$(CONFIG_BT_PS5_FW)		+= ps5_bt_fw.o
+ 
+ obj-$(CONFIG_BT_HCIUART_NOKIA)	+= hci_nokia.o
+ 
 diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
-index 36321e070..cb4569fd9 100644
+index 36321e070e2c..31c286f5f80b 100644
 --- a/drivers/bluetooth/btusb_main.c
 +++ b/drivers/bluetooth/btusb_main.c
-@@ -39,10 +39,61 @@ static bool enable_autosuspend = IS_ENABLED(CONFIG_BT_HCIBTUSB_AUTOSUSPEND);
- static int ps5_tx_ep = 0x02;
+@@ -9,6 +9,7 @@
+ #include <linux/cpufeature.h>
+ #include <linux/dmi.h>
+ #include <linux/module.h>
++#include <linux/pci.h>
+ #include <linux/usb.h>
+ #include <linux/usb/quirks.h>
+ #include <linux/firmware.h>
+@@ -26,6 +27,8 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/jiffies.h>
++#include <linux/ps5/bluetooth.h>
++#include <linux/ps5/ids.h>
+ #include "btintel.h"
+ #include "btbcm.h"
+ #include "btrtl.h"
+@@ -36,13 +39,89 @@
+ static bool disable_scofix;
+ static bool force_scofix;
+ static bool enable_autosuspend = IS_ENABLED(CONFIG_BT_HCIBTUSB_AUTOSUSPEND);
+-static int ps5_tx_ep = 0x02;
++static bool ps5_page_scan = true;
  static bool enable_poll_sync = IS_ENABLED(CONFIG_BT_HCIBTUSB_POLL_SYNC);
  static bool reset = true;
 -static bool ps5_ep_resync = false;
@@ -58,10 +106,11 @@ index 36321e070..cb4569fd9 100644
 + * 0x0b accepts one transfer and then NAKs forever. The base PS5 uses
 + * 0e8d:3603 and is not affected by any of the code below.
 + */
-+#define PS5_VIOLA_BT_VID	0x0e8d
-+#define PS5_VIOLA_BT_PID	0x3605
++#define PS5_VIOLA_BT_VID	PS5_BT_USB_VENDOR_MEDIATEK
++#define PS5_VIOLA_BT_PID	PS5_BT_USB_DEVICE_VIOLA
 +#define PS5_VIOLA_BT_IFNUM	3
 +#define PS5_VIOLA_BT_ACL_OUT_EP	0x0d
++#define PS5_MT7921_BT_ACL_OUT_EP	0x02
 +#define PS5_VIOLA_RESET_RETRIES	3
 +#define PS5_VIOLA_RESET_RETRY_MIN_US	20000
 +#define PS5_VIOLA_RESET_RETRY_MAX_US	25000
@@ -76,8 +125,32 @@ index 36321e070..cb4569fd9 100644
 +/* PS5 MT7921 (0e8d:3603): the ISO setup times out, and the reset after it breaks Bluetooth after a kexec (#71) */
 +static bool btusb_is_ps5_mt7921(struct usb_device *udev)
 +{
-+	return le16_to_cpu(udev->descriptor.idVendor) == 0x0e8d &&
-+	       le16_to_cpu(udev->descriptor.idProduct) == 0x3603;
++	return le16_to_cpu(udev->descriptor.idVendor) == PS5_BT_USB_VENDOR_MEDIATEK &&
++	       le16_to_cpu(udev->descriptor.idProduct) == PS5_BT_USB_DEVICE_MT7921;
++}
++
++/*
++ * Always listen for a paired controller, as GameOS does. A press of the PS
++ * button pages for about 8 s; with the default page scan (11.25 ms every
++ * 1.28 s) whole presses go unheard. Set here and not in BlueZ's main.conf:
++ * BlueZ powers the adapter on before it loads its page scan settings, so they
++ * miss the first power on. Only on the Marvell module: GameOS's values for the
++ * MediaTek ones listen for 209 ms at a stretch, which starves a connected
++ * controller. Call before hci_register_dev().
++ */
++static void btusb_ps5_set_page_scan(struct hci_dev *hdev,
++				    struct usb_device *udev)
++{
++	u16 vid = le16_to_cpu(udev->descriptor.idVendor);
++	u16 pid = le16_to_cpu(udev->descriptor.idProduct);
++
++	if (!ps5_page_scan || vid != PS5_BT_USB_VENDOR_MARVELL ||
++	    pid != PS5_BT_USB_DEVICE_IW620)
++		return;
++
++	hdev->def_page_scan_int = PS5_BT_PSCAN_IDLE_INTERVAL;
++	hdev->def_page_scan_window = PS5_BT_PSCAN_IDLE_WINDOW;
++	hdev->def_page_scan_type = PAGE_SCAN_TYPE_INTERLACED;
 +}
 +
 +static int btusb_ps5_viola_wait_ready(struct hci_dev *hdev)
@@ -107,7 +180,7 @@ index 36321e070..cb4569fd9 100644
  #define BTUSB_IGNORE			BIT(0)
  #define BTUSB_DIGIANSWER		BIT(1)
  #define BTUSB_CSR			BIT(2)
-@@ -81,10 +132,6 @@ static struct usb_driver btusb_driver;
+@@ -81,10 +160,6 @@ static struct usb_driver btusb_driver;
  #define BTUSB_HCI_IFACE_RECIPIENT   BIT(34)
  
  static const struct usb_device_id btusb_table[] = {
@@ -118,7 +191,7 @@ index 36321e070..cb4569fd9 100644
  	/*
  	 * NXP IW610 (0471:0215): the composite device reports Bluetooth
  	 * class at the whole-device level, so the generic entry below
-@@ -94,6 +141,14 @@ static const struct usb_device_id btusb_table[] = {
+@@ -94,6 +169,14 @@ static const struct usb_device_id btusb_table[] = {
  	{ USB_DEVICE_AND_INTERFACE_INFO(0x0471, 0x0215, 0xff, 0xff, 0xff),
  	  .driver_info = BTUSB_IGNORE },
  
@@ -133,7 +206,56 @@ index 36321e070..cb4569fd9 100644
  	/* Generic Bluetooth USB device */
  	{ USB_DEVICE_INFO(0xe0, 0x01, 0x01) },
  
-@@ -1039,6 +1094,7 @@ struct btusb_data {
+@@ -204,11 +287,15 @@ MODULE_DEVICE_TABLE(usb, btusb_table);
+ 
+ static const struct usb_device_id quirks_table[] = {
+ 
++	/* PS5 IW620 waiting for its firmware: ps5_bt_fw's, not a controller yet */
++	{ USB_DEVICE(PS5_BT_USB_VENDOR_MARVELL, PS5_BT_USB_DEVICE_IW620_LOADER),
++	  .driver_info = BTUSB_IGNORE },
++
+ 	/* PS5 IW620 Bluetooth (Marvell-lineage). The device reports the
+ 	 * generic Bluetooth class, so it matches btusb_table first and the
+ 	 * quirks only take effect from quirks_table.
+ 	 */
+-	{ USB_DEVICE(0x1286, 0x2059),
++	{ USB_DEVICE(PS5_BT_USB_VENDOR_MARVELL, PS5_BT_USB_DEVICE_IW620),
+ 	  .driver_info = BTUSB_MARVELL |
+ 			 BTUSB_IFNUM_0 |
+ 			 BTUSB_BROKEN_EXT_SCAN |
+@@ -1027,6 +1114,31 @@ struct btqca_data {
+ #define BTUSB_HW_SSR_ACTIVE	17
+ #define BTUSB_WAKEUP_BROKEN	18
+ #define BTUSB_RESET		19
++#define BTUSB_PS5_WAKE_INTR	20
++
++#if IS_ENABLED(CONFIG_X86_PS5) && IS_ENABLED(CONFIG_PCI)
++static bool btusb_on_ps5_salina(struct usb_device *udev)
++{
++	struct device *ctrl;
++	struct pci_dev *pdev;
++
++	if (!udev || !udev->bus || !udev->bus->controller)
++		return false;
++
++	ctrl = udev->bus->controller;
++	if (!dev_is_pci(ctrl))
++		return false;
++
++	pdev = to_pci_dev(ctrl);
++	return pdev->vendor == PCI_VENDOR_ID_SONY &&
++	       pdev->device == PCI_DEVICE_ID_SONY_PS5_XHCI;
++}
++#else
++static inline bool btusb_on_ps5_salina(struct usb_device *udev)
++{
++	return false;
++}
++#endif
+ 
+ struct btusb_data {
+ 	struct hci_dev       *hdev;
+@@ -1039,6 +1151,7 @@ struct btusb_data {
  	unsigned long flags;
  
  	bool poll_sync;
@@ -141,7 +263,7 @@ index 36321e070..cb4569fd9 100644
  	int intr_interval;
  	struct work_struct  work;
  	struct work_struct  waker;
-@@ -1083,6 +1139,12 @@ struct btusb_data {
+@@ -1083,6 +1196,12 @@ struct btusb_data {
  	const struct usb_device_id *match_id;
  
  	int (*recv_event)(struct hci_dev *hdev, struct sk_buff *skb);
@@ -154,7 +276,7 @@ index 36321e070..cb4569fd9 100644
  	int (*recv_acl)(struct hci_dev *hdev, struct sk_buff *skb);
  	int (*recv_bulk)(struct btusb_data *data, void *buffer, int count);
  
-@@ -1323,6 +1385,97 @@ static int btusb_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
+@@ -1323,6 +1442,99 @@ static int btusb_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
  	return err;
  }
  
@@ -177,8 +299,10 @@ index 36321e070..cb4569fd9 100644
 +	struct btusb_data *data = container_of(work, struct btusb_data,
 +					       ps5_lk_work);
 +
-+	if (hci_cmd_sync_submit(data->hdev, btusb_ps5_iw620_lk_sync, NULL, NULL))
++	if (hci_cmd_sync_submit(data->hdev, btusb_ps5_iw620_lk_sync, NULL, NULL)) {
++		memzero_explicit(data->ps5_lk.link_key, sizeof(data->ps5_lk.link_key));
 +		bt_dev_err(data->hdev, "PS5 IW620: could not queue link key reply");
++	}
 +}
 +
 +static int btusb_recv_event_ps5_iw620(struct hci_dev *hdev, struct sk_buff *skb)
@@ -252,7 +376,89 @@ index 36321e070..cb4569fd9 100644
  static int btusb_recv_intr(struct btusb_data *data, void *buffer, int count)
  {
  	struct sk_buff *skb;
-@@ -2222,12 +2375,11 @@ static struct urb *alloc_ctrl_urb(struct hci_dev *hdev, struct sk_buff *skb)
+@@ -1559,8 +1771,17 @@ static void btusb_intr_complete(struct urb *urb)
+ 	BT_DBG("%s urb %p status %d count %d", hdev->name, urb, urb->status,
+ 	       urb->actual_length);
+ 
+-	if (!test_bit(HCI_RUNNING, &hdev->flags))
+-		return;
++	if (!test_bit(HCI_RUNNING, &hdev->flags)) {
++		/* The core sets HCI_RUNNING only after btusb_open() has
++		 * returned. An event that is already waiting in the controller
++		 * can complete the URB before that. Drop the event, but keep
++		 * the URB going: without it no later event is received and
++		 * the first command, HCI Reset, times out.
++		 */
++		if (urb->status)
++			return;
++		goto resubmit;
++	}
+ 
+ 	if (urb->status == 0) {
+ 		hdev->stat.byte_rx += urb->actual_length;
+@@ -1575,6 +1796,13 @@ static void btusb_intr_complete(struct urb *urb)
+ 		return;
+ 	}
+ 
++	if (test_and_clear_bit(BTUSB_PS5_WAKE_INTR, &data->flags)) {
++		if (urb->status == 0)
++			pm_wakeup_dev_event(&data->udev->dev, 0, true);
++		return;
++	}
++
++resubmit:
+ 	if (!test_bit(BTUSB_INTR_RUNNING, &data->flags))
+ 		return;
+ 
+@@ -1683,8 +1911,12 @@ static void btusb_bulk_complete(struct urb *urb)
+ 	BT_DBG("%s urb %p status %d count %d", hdev->name, urb, urb->status,
+ 	       urb->actual_length);
+ 
+-	if (!test_bit(HCI_RUNNING, &hdev->flags))
+-		return;
++	if (!test_bit(HCI_RUNNING, &hdev->flags)) {
++		/* Still opening, see btusb_intr_complete() */
++		if (urb->status)
++			return;
++		goto resubmit;
++	}
+ 
+ 	if (urb->status == 0) {
+ 		hdev->stat.byte_rx += urb->actual_length;
+@@ -1699,6 +1931,7 @@ static void btusb_bulk_complete(struct urb *urb)
+ 		return;
+ 	}
+ 
++resubmit:
+ 	if (!test_bit(BTUSB_BULK_RUNNING, &data->flags))
+ 		return;
+ 
+@@ -2097,13 +2330,15 @@ static int btusb_open(struct hci_dev *hdev)
+ 	if (err < 0)
+ 		goto failed;
+ 
++	/* Set before submitting: the URB may complete at once */
++	set_bit(BTUSB_BULK_RUNNING, &data->flags);
+ 	err = btusb_submit_bulk_urb(hdev, GFP_KERNEL);
+ 	if (err < 0) {
++		clear_bit(BTUSB_BULK_RUNNING, &data->flags);
+ 		usb_kill_anchored_urbs(&data->intr_anchor);
+ 		goto failed;
+ 	}
+ 
+-	set_bit(BTUSB_BULK_RUNNING, &data->flags);
+ 	btusb_submit_bulk_urb(hdev, GFP_KERNEL);
+ 
+ 	if (data->diag) {
+@@ -2124,6 +2359,7 @@ static int btusb_open(struct hci_dev *hdev)
+ 
+ static void btusb_stop_traffic(struct btusb_data *data)
+ {
++	clear_bit(BTUSB_PS5_WAKE_INTR, &data->flags);
+ 	usb_kill_anchored_urbs(&data->intr_anchor);
+ 	usb_kill_anchored_urbs(&data->bulk_anchor);
+ 	usb_kill_anchored_urbs(&data->isoc_anchor);
+@@ -2222,12 +2458,11 @@ static struct urb *alloc_ctrl_urb(struct hci_dev *hdev, struct sk_buff *skb)
  	if (data->match_id->driver_info & BTUSB_HCI_IFACE_RECIPIENT)
  		dr->wIndex = __cpu_to_le16(
  			data->intf->cur_altsetting->desc.bInterfaceNumber);
@@ -269,7 +475,7 @@ index 36321e070..cb4569fd9 100644
  
  	dr->wValue       = 0;
  	dr->wLength      = __cpu_to_le16(skb->len);
-@@ -3065,9 +3217,8 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+@@ -3065,9 +3300,8 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
  {
  	struct btusb_data *data = hci_get_drvdata(hdev);
  	struct btmtk_data *btmtk_data = hci_get_priv(hdev);
@@ -280,7 +486,7 @@ index 36321e070..cb4569fd9 100644
  
  	/* MediaTek WMT vendor cmd requiring below USB resources to
  	 * complete the handshake.
-@@ -3078,8 +3229,18 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+@@ -3078,8 +3312,18 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
  	btmtk_data->ctrl_anchor = &data->ctrl_anchor;
  	btmtk_data->reset_sync = btusb_mtk_reset;
  
@@ -300,7 +506,7 @@ index 36321e070..cb4569fd9 100644
  		btmtk_data->isopkt_intf = usb_ifnum_to_if(data->udev, MTK_ISO_IFNUM);
  		btusb_mtk_claim_iso_intf(data);
  	}
-@@ -3088,93 +3249,42 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+@@ -3088,93 +3332,42 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
  	if (err)
  		return err;
  
@@ -427,7 +633,7 @@ index 36321e070..cb4569fd9 100644
  	}
  
  	switch (btmtk_data->dev_id) {
-@@ -3211,8 +3321,16 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+@@ -3211,8 +3404,16 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
  
  static int btusb_mtk_shutdown(struct hci_dev *hdev)
  {
@@ -444,7 +650,7 @@ index 36321e070..cb4569fd9 100644
  	ret = btmtk_usb_shutdown(hdev);
  
  	/* Release MediaTek iso interface after shutdown */
-@@ -4327,9 +4445,9 @@ static int btusb_probe(struct usb_interface *intf,
+@@ -4327,9 +4528,9 @@ static int btusb_probe(struct usb_interface *intf,
  
  	BT_DBG("intf %p id %p", intf, id);
  
@@ -457,7 +663,7 @@ index 36321e070..cb4569fd9 100644
  		return -ENODEV;
  
  	if ((id->driver_info & BTUSB_IFNUM_2) &&
-@@ -4380,9 +4498,35 @@ static int btusb_probe(struct usb_interface *intf,
+@@ -4380,12 +4581,40 @@ static int btusb_probe(struct usb_interface *intf,
  	if (err)
  		goto err_free_data;
  
@@ -492,9 +698,26 @@ index 36321e070..cb4569fd9 100644
 -	 * (WizGery/ps5-mediatek-fixes 0003, ported to the 7.3 probe code.)
 +	 * (from ps5-mediatek-fixes 0003, ported to the 7.3 probe code.)
  	 */
- 	if (le16_to_cpu(interface_to_usbdev(intf)->descriptor.idVendor) == 0x0e8d &&
- 	    le16_to_cpu(interface_to_usbdev(intf)->descriptor.idProduct) == 0x3603 && ps5_tx_ep) {
-@@ -4401,40 +4545,6 @@ static int btusb_probe(struct usb_interface *intf,
+-	if (le16_to_cpu(interface_to_usbdev(intf)->descriptor.idVendor) == 0x0e8d &&
+-	    le16_to_cpu(interface_to_usbdev(intf)->descriptor.idProduct) == 0x3603 && ps5_tx_ep) {
++	if (le16_to_cpu(interface_to_usbdev(intf)->descriptor.idVendor) ==
++	    PS5_BT_USB_VENDOR_MEDIATEK &&
++	    le16_to_cpu(interface_to_usbdev(intf)->descriptor.idProduct) ==
++	    PS5_BT_USB_DEVICE_MT7921) {
+ 		struct usb_host_interface *alt = intf->cur_altsetting;
+ 		int i;
+ 
+@@ -4393,48 +4622,14 @@ static int btusb_probe(struct usb_interface *intf,
+ 			struct usb_endpoint_descriptor *ep = &alt->endpoint[i].desc;
+ 
+ 			if (usb_endpoint_is_bulk_out(ep) &&
+-			    ep->bEndpointAddress == ps5_tx_ep) {
++			    ep->bEndpointAddress == PS5_MT7921_BT_ACL_OUT_EP) {
+ 				data->bulk_tx_ep = ep;
+ 				dev_info(&intf->dev, "PS5: using bulk OUT 0x%02x for ACL\n",
+-					 ps5_tx_ep);
++					 PS5_MT7921_BT_ACL_OUT_EP);
+ 			}
  		}
  	}
  
@@ -535,13 +758,13 @@ index 36321e070..cb4569fd9 100644
  	if (id->driver_info & BTUSB_AMP) {
  		data->cmdreq_type = USB_TYPE_CLASS | 0x01;
  		data->cmdreq = 0x2b;
-@@ -4709,6 +4819,13 @@ static int btusb_probe(struct usb_interface *intf,
+@@ -4709,6 +4904,13 @@ static int btusb_probe(struct usb_interface *intf,
  		dev_info(&intf->dev, "PS5 btusb: legacy LE command family quirks set\n");
  	}
  
 +	INIT_WORK(&data->ps5_lk_work, btusb_ps5_iw620_lk_work);
-+	if (le16_to_cpu(data->udev->descriptor.idVendor) == 0x1286 &&
-+	    le16_to_cpu(data->udev->descriptor.idProduct) == 0x2059) {
++	if (le16_to_cpu(data->udev->descriptor.idVendor) == PS5_BT_USB_VENDOR_MARVELL &&
++	    le16_to_cpu(data->udev->descriptor.idProduct) == PS5_BT_USB_DEVICE_IW620) {
 +		data->recv_event = btusb_recv_event_ps5_iw620;
 +		dev_info(&intf->dev, "PS5 IW620: legacy LE, host address resolution; link key re-request\n");
 +	}
@@ -549,15 +772,92 @@ index 36321e070..cb4569fd9 100644
  	if (id->driver_info & BTUSB_DIGIANSWER) {
  		data->cmdreq_type = USB_TYPE_VENDOR;
  		hci_set_quirk(hdev, HCI_QUIRK_RESET_ON_CLOSE);
-@@ -4834,6 +4951,7 @@ static void btusb_disconnect(struct usb_interface *intf)
+@@ -4768,8 +4970,13 @@ static int btusb_probe(struct usb_interface *intf,
+ 	if (enable_autosuspend && !(id->driver_info & BTUSB_NO_AUTOSUSPEND))
+ 		usb_enable_autosuspend(data->udev);
+ 
++	if (btusb_on_ps5_salina(data->udev))
++		device_init_wakeup(&data->udev->dev, true);
++
+ 	data->poll_sync = enable_poll_sync;
+ 
++	btusb_ps5_set_page_scan(hdev, data->udev);
++
+ 	err = hci_register_dev(hdev);
+ 	if (err < 0)
+ 		goto err_release_siblings;
+@@ -4834,7 +5041,10 @@ static void btusb_disconnect(struct usb_interface *intf)
  	if (data->disconnect)
  		data->disconnect(hdev);
  
 +	cancel_work_sync(&data->ps5_lk_work);
  	hci_unregister_dev(hdev);
++	/* An event before the unregister can queue it again. */
++	cancel_work_sync(&data->ps5_lk_work);
  
  	if (data->oob_wake_irq) {
-@@ -5081,9 +5199,6 @@ MODULE_PARM_DESC(ps5_tx_ep, "PS5 MediaTek BT: bulk OUT endpoint for ACL (0 = def
+ 		device_init_wakeup(&data->udev->dev, false);
+@@ -4912,7 +5122,24 @@ static int btusb_suspend(struct usb_interface *intf, pm_message_t message)
+ 	if (data->suspend)
+ 		data->suspend(data->hdev);
+ 
+-	btusb_stop_traffic(data);
++	if (!PMSG_IS_AUTO(message) &&
++	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++	    device_may_wakeup(&data->udev->dev) &&
++	    btusb_on_ps5_salina(data->udev) &&
++	    test_bit(BTUSB_INTR_RUNNING, &data->flags)) {
++		/*
++		 * PS5 Salina xHCI leaves the Bluetooth port in U0 during s2idle
++		 * because U3 drops the chip until cold boot. Keep the interrupt
++		 * URB armed so an HCI wake event triggers a Salina xHCI MSI.
++		 */
++		set_bit(BTUSB_PS5_WAKE_INTR, &data->flags);
++		usb_kill_anchored_urbs(&data->bulk_anchor);
++		usb_kill_anchored_urbs(&data->isoc_anchor);
++		usb_kill_anchored_urbs(&data->diag_anchor);
++		usb_kill_anchored_urbs(&data->ctrl_anchor);
++	} else {
++		btusb_stop_traffic(data);
++	}
+ 	usb_kill_anchored_urbs(&data->tx_anchor);
+ 
+ 	if (data->oob_wake_irq && device_may_wakeup(&data->udev->dev)) {
+@@ -4974,6 +5201,7 @@ static int btusb_resume(struct usb_interface *intf)
+ {
+ 	struct btusb_data *data = usb_get_intfdata(intf);
+ 	struct hci_dev *hdev = data->hdev;
++	bool wake_intr_kept;
+ 	int err = 0;
+ 
+ 	BT_DBG("intf %p", intf);
+@@ -4987,10 +5215,15 @@ static int btusb_resume(struct usb_interface *intf)
+ 		disable_irq_wake(data->oob_wake_irq);
+ 	}
+ 
+-	if (!test_bit(HCI_RUNNING, &hdev->flags))
++	wake_intr_kept = test_and_clear_bit(BTUSB_PS5_WAKE_INTR, &data->flags);
++
++	if (!test_bit(HCI_RUNNING, &hdev->flags)) {
++		if (wake_intr_kept)
++			usb_kill_anchored_urbs(&data->intr_anchor);
+ 		goto done;
++	}
+ 
+-	if (test_bit(BTUSB_INTR_RUNNING, &data->flags)) {
++	if (test_bit(BTUSB_INTR_RUNNING, &data->flags) && !wake_intr_kept) {
+ 		err = btusb_submit_intr_urb(hdev, GFP_NOIO);
+ 		if (err < 0) {
+ 			clear_bit(BTUSB_INTR_RUNNING, &data->flags);
+@@ -5075,15 +5308,12 @@ MODULE_PARM_DESC(force_scofix, "Force fixup of wrong SCO buffers size");
+ module_param(enable_autosuspend, bool, 0644);
+ MODULE_PARM_DESC(enable_autosuspend, "Enable USB autosuspend by default");
+ 
+-module_param(ps5_tx_ep, int, 0644);
+-MODULE_PARM_DESC(ps5_tx_ep, "PS5 MediaTek BT: bulk OUT endpoint for ACL (0 = default)");
++module_param(ps5_page_scan, bool, 0444);
++MODULE_PARM_DESC(ps5_page_scan, "PS5: always listen for a controller, as GameOS does, on the Marvell module (default: Y)");
+ 
  module_param(reset, bool, 0644);
  MODULE_PARM_DESC(reset, "Send HCI reset command on initialization");
  
@@ -567,103 +867,498 @@ index 36321e070..cb4569fd9 100644
  MODULE_AUTHOR("Marcel Holtmann <marcel@holtmann.org>");
  MODULE_DESCRIPTION("Generic Bluetooth USB driver ver " VERSION);
  MODULE_VERSION(VERSION);
-diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
-index 5829029cb..7dd72be41 100644
---- a/drivers/usb/host/xhci-pci.c
-+++ b/drivers/usb/host/xhci-pci.c
-@@ -688,7 +688,9 @@ int xhci_pci_common_probe(struct pci_dev *dev, const struct pci_device_id *id)
- 	/* USB-2 and USB-3 roothubs initialized, allow runtime pm suspend */
- 	pm_runtime_put_noidle(&dev->dev);
- 
--	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0)
-+	/* The PS5 Salina controller does not return from runtime D3 */
-+	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0 ||
-+	    (xhci->quirks & XHCI_PS5_SALINA_PHY))
- 		pm_runtime_get(&dev->dev);
- 	else if (xhci->quirks & XHCI_DEFAULT_PM_RUNTIME_ALLOW)
- 		pm_runtime_allow(&dev->dev);
-@@ -755,7 +757,8 @@ void xhci_pci_remove(struct pci_dev *dev)
- 
- 	xhci->xhc_state |= XHCI_STATE_REMOVING;
- 
--	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0)
-+	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0 ||
-+	    (xhci->quirks & XHCI_PS5_SALINA_PHY))
- 		pm_runtime_put(&dev->dev);
- 	else if (xhci->quirks & XHCI_DEFAULT_PM_RUNTIME_ALLOW)
- 		pm_runtime_forbid(&dev->dev);
-diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
-index 1b95ed25f..e7be5ccf5 100644
---- a/drivers/usb/host/xhci-ps5.c
-+++ b/drivers/usb/host/xhci-ps5.c
-@@ -58,7 +58,6 @@ static int dev_ioremap_bar(struct pci_dev *dev, int bar_nr, resource_size_t min_
-     *bar = ioremap(start, min_size);
-     if (!*bar) {
-         pr_err("Could not ioremap memory\n");
--        release_mem_region(start, min_size);
-         return -ENOMEM;
-     }
- 
-@@ -333,7 +332,7 @@ int xhci_salina_init(struct pci_dev *pdev) {
-     salina_xhci.revision = spcie_get_chip_id();
-     if (salina_xhci.revision!=0x110000 && salina_xhci.revision!=0x120000) {
-         dev_warn(&pdev->dev, "PS5 Salina revision unknown %08x\n", salina_xhci.revision);
--        return ENODEV;
-+        return -ENODEV;
-     }
- 
-     ret = init_bar(pdev);
-@@ -457,7 +456,7 @@ static void salina_xhci_poll_fn(struct work_struct *w)
-         goto resched;
- 
-     if (!spin_trylock_irqsave(&xhci->lock, flags)) {
--        printk(KERN_INFO "Salina poller: lock busy, rescheduling\n");
-+        pr_debug("Salina poller: lock busy, rescheduling\n");
-         goto resched;
-     }
- 
-diff --git a/drivers/usb/host/xhci-ring.c b/drivers/usb/host/xhci-ring.c
-index 0cca706a9..ef5875ce2 100644
---- a/drivers/usb/host/xhci-ring.c
-+++ b/drivers/usb/host/xhci-ring.c
-@@ -3148,8 +3148,7 @@ int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir,
- 	int event_loop = 0;
- 	int err = 0;
- 	u64 temp;
--	int iters = 0;
--	const int max_iters = 32;
-+	unsigned int iters = 0;
- 
- 	xhci_clear_interrupt_pending(ir);
- 
-@@ -3193,26 +3192,15 @@ int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir,
- 		if (err)
- 			break;
- 
--		if (xhci->quirks & XHCI_PS5_SALINA_PHY) {
--			if (++iters > max_iters) {
--	            xhci_warn(xhci,
--	                  "Salina: event ring appears stuck after %d TRBs\n",
--	                  iters);
--	            goto salina_stuck;
--	        }
--		}
-+		/* Salina: leave the rest of a long burst to the next poll. */
-+		if ((xhci->quirks & XHCI_PS5_SALINA_PHY) &&
-+		    ++iters >= ir->event_ring->num_segs * TRBS_PER_SEGMENT)
+diff --git a/drivers/bluetooth/ps5_bt_fw.c b/drivers/bluetooth/ps5_bt_fw.c
+new file mode 100644
+index 000000000000..e2fd1664dbdd
+--- /dev/null
++++ b/drivers/bluetooth/ps5_bt_fw.c
+@@ -0,0 +1,289 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Firmware loader for the Bluetooth half of the PS5's NXP IW620 module.
++ *
++ * After a reset the module is USB device 1286:2058 and waits for its firmware;
++ * with it, it comes back as the controller 1286:2059 for btusb. The PS5's own
++ * system does this before Linux starts, so this driver only has work when the
++ * module was reset under Linux. The image belongs to the console: the PS5 Linux
++ * loader copies it from there, it isn't part of linux-firmware.
++ *
++ * The protocol is described in <linux/ps5/bluetooth.h>.
++ */
++
++#include <linux/firmware.h>
++#include <linux/ktime.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++#include <linux/usb.h>
++#include <linux/workqueue.h>
++#include <linux/ps5/bluetooth.h>
++#include <linux/ps5/ids.h>
++
++#define PS5_BT_FW_NAME		"ps5/iw620_bt.bin"
++#define PS5_BT_FW_TRIES		3	/* per block, as NXP's driver */
++#define PS5_BT_FW_TIMEOUT_MS	500	/* per transfer; NXP's driver: 100 */
++#define PS5_BT_FW_PACKET_MAX	(sizeof(struct ps5_bt_iw620_fw_header) + \
++				 sizeof(__le32) + PS5_BT_IW620_FW_CHUNK_MAX + 1)
++
++static bool enable = true;
++module_param(enable, bool, 0644);
++MODULE_PARM_DESC(enable, "Send the module its firmware after a reset (default: Y)");
++
++struct ps5_bt_fw {
++	struct usb_interface *intf;
++	struct usb_device *udev;
++	unsigned int pipe_in;
++	unsigned int pipe_out;
++	struct work_struct work;
++	u8 *packet;
++	u8 *answer;
++};
++
++/* Size of the block that starts at @data, header included, or -EINVAL. */
++static int ps5_bt_fw_block_size(const u8 *data, size_t left)
++{
++	const struct ps5_bt_iw620_fw_header *hdr = (const void *)data;
++	u32 cmd, len;
++
++	if (left < sizeof(*hdr))
++		return -EINVAL;
++	cmd = le32_to_cpu(hdr->cmd);
++	len = le32_to_cpu(hdr->len);
++	if (cmd < BITS_PER_LONG && (PS5_BT_IW620_FW_CMD_NO_DATA & BIT(cmd)))
++		len = 0;
++	if (len > PS5_BT_IW620_FW_CHUNK_MAX || len > left - sizeof(*hdr))
++		return -EINVAL;
++	return sizeof(*hdr) + len;
++}
++
++/*
++ * The number of blocks in the image, or -EINVAL unless the last-block command
++ * comes exactly at its end: a chip that got half an image is lost until the
++ * next reset, so nothing is sent before all of it has been checked.
++ */
++static int ps5_bt_fw_check(const u8 *data, size_t size)
++{
++	size_t at = 0;
++	int blocks = 0;
++
++	while (at < size) {
++		int len = ps5_bt_fw_block_size(data + at, size - at);
++
++		if (len < 0)
++			return len;
++		blocks++;
++		if (get_unaligned_le32(data + at) == PS5_BT_IW620_FW_CMD_LAST)
++			return at + len == size ? blocks : -EINVAL;
++		at += len;
++	}
++	return -EINVAL;
++}
++
++/* Lay out a checked block of @size bytes for the wire; returns the length. */
++static int ps5_bt_fw_packet(u8 *packet, const u8 *block, size_t size, u32 seq)
++{
++	const size_t hdr = sizeof(struct ps5_bt_iw620_fw_header);
++	size_t data = min(size - hdr, PS5_BT_IW620_FW_CHUNK_MAX);
++	size_t len = hdr + sizeof(__le32) + data;
++
++	memcpy(packet, block, hdr);
++	put_unaligned_le32(seq, packet + hdr);
++	memcpy(packet + hdr + sizeof(__le32), block + hdr, data);
++	if (len % PS5_BT_IW620_FW_USB_PACKET == 0)
++		packet[len++] = 0;
++	return len;
++}
++
++/* What the chip said to a block: 0, -EAGAIN to send it again, or -EIO. */
++static int ps5_bt_fw_verdict(const struct ps5_bt_iw620_fw_answer *answer)
++{
++	u32 status = le32_to_cpu(answer->status);
++
++	if (!answer->cmd)
++		return 0;
++	if (status & PS5_BT_IW620_FW_ERR_MIC)
++		return -EIO;
++	return status & PS5_BT_IW620_FW_ERR_CRC ? -EAGAIN : 0;
++}
++
++static bool ps5_bt_fw_revision_ok(const struct ps5_bt_iw620_fw_answer *answer)
++{
++	u8 rev = le32_to_cpu(answer->revision);
++
++	return le32_to_cpu(answer->magic) >> 16 == PS5_BT_IW620_FW_MAGIC &&
++	       rev >= PS5_BT_IW620_FW_REV_MIN && rev <= PS5_BT_IW620_FW_REV_MAX;
++}
++
++/* Send @len bytes of ->packet and wait for an answer of at least @min bytes. */
++static int ps5_bt_fw_transfer(struct ps5_bt_fw *fw, int len, int min)
++{
++	int ret, got;
++
++	ret = usb_bulk_msg(fw->udev, fw->pipe_out, fw->packet, len, &got,
++			   PS5_BT_FW_TIMEOUT_MS);
++	if (ret)
++		return ret;
++	ret = usb_bulk_msg(fw->udev, fw->pipe_in, fw->answer,
++			   PS5_BT_IW620_FW_ANSWER_MAX, &got, PS5_BT_FW_TIMEOUT_MS);
++	if (ret)
++		return ret;
++	return got < min ? -EPROTO : 0;
++}
++
++/* The device or the driver is going away: another try is pointless. */
++static bool ps5_bt_fw_gone(int err)
++{
++	return err == -ENODEV || err == -ESHUTDOWN || err == -ENOENT;
++}
++
++static int ps5_bt_fw_query(struct ps5_bt_fw *fw)
++{
++	const struct ps5_bt_iw620_fw_answer *answer = (const void *)fw->answer;
++	int ret, try;
++
++	memset(fw->packet, 0, sizeof(struct ps5_bt_iw620_fw_header));
++	for (try = 0; try < PS5_BT_FW_TRIES; try++) {
++		ret = ps5_bt_fw_transfer(fw, sizeof(struct ps5_bt_iw620_fw_header),
++					 offsetof(struct ps5_bt_iw620_fw_answer, status));
++		if (!ret || ps5_bt_fw_gone(ret))
 +			break;
- 	}
- 
- 	xhci_update_erst_dequeue(xhci, ir, true);
- 
- 	return 0;
--
--salina_stuck:
--    /* mark host dying so we don't deadlock future URBs */
--    xhci->xhc_state |= XHCI_STATE_DYING;
--
--    xhci_update_erst_dequeue(xhci, ir, true);
--    return -EIO;
++	}
++	if (ret) {
++		dev_err(&fw->intf->dev, "no answer to the revision query: %d\n", ret);
++		return ret;
++	}
++	if (!ps5_bt_fw_revision_ok(answer)) {
++		dev_err(&fw->intf->dev, "unknown chip: magic %08x, revision %08x\n",
++			le32_to_cpu(answer->magic), le32_to_cpu(answer->revision));
++		return -ENODEV;
++	}
++	return 0;
++}
++
++static int ps5_bt_fw_send_block(struct ps5_bt_fw *fw, const u8 *block, size_t size, u32 seq)
++{
++	const struct ps5_bt_iw620_fw_answer *answer = (const void *)fw->answer;
++	int len = ps5_bt_fw_packet(fw->packet, block, size, seq);
++	int ret, try;
++
++	for (try = 0; try < PS5_BT_FW_TRIES; try++) {
++		ret = ps5_bt_fw_transfer(fw, len, sizeof(*answer));
++		if (ps5_bt_fw_gone(ret))
++			break;
++		if (ret)
++			continue;
++		ret = ps5_bt_fw_verdict(answer);
++		if (ret != -EAGAIN)
++			break;
++	}
++	if (ret == -EIO || ret == -EAGAIN)
++		dev_err(&fw->intf->dev, "block %u refused: cmd %08x, status %08x\n", seq,
++			le32_to_cpu(answer->cmd), le32_to_cpu(answer->status));
++	else if (ret)
++		dev_err(&fw->intf->dev, "block %u not answered: %d\n", seq, ret);
++	return ret;
++}
++
++static void ps5_bt_fw_work(struct work_struct *work)
++{
++	struct ps5_bt_fw *fw = container_of(work, struct ps5_bt_fw, work);
++	struct device *dev = &fw->intf->dev;
++	const struct firmware *image;
++	ktime_t start = ktime_get();
++	int blocks, i, ret;
++	const u8 *block;
++
++	ret = request_firmware(&image, PS5_BT_FW_NAME, dev);
++	if (ret) {
++		dev_err(dev, "no " PS5_BT_FW_NAME " (%d): no Bluetooth until GameOS ran\n",
++			ret);
++		return;
++	}
++	blocks = ps5_bt_fw_check(image->data, image->size);
++	if (blocks < 0) {
++		dev_err(dev, PS5_BT_FW_NAME " is damaged (%zu bytes), nothing sent\n",
++			image->size);
++		goto out;
++	}
++	if (ps5_bt_fw_query(fw))
++		goto out;
++
++	block = image->data;
++	for (i = 0; i < blocks; i++) {
++		int size = ps5_bt_fw_block_size(block, image->data + image->size - block);
++
++		if (ps5_bt_fw_send_block(fw, block, size, i))
++			goto out;
++		block += size;
++	}
++	dev_info(dev, "firmware sent, %d blocks in %lld ms\n", blocks,
++		 ktime_ms_delta(ktime_get(), start));
++out:
++	release_firmware(image);
++}
++
++static int ps5_bt_fw_probe(struct usb_interface *intf, const struct usb_device_id *id)
++{
++	struct usb_endpoint_descriptor *in, *out;
++	struct device *dev = &intf->dev;
++	struct ps5_bt_fw *fw;
++
++	if (!enable)
++		return -ENODEV;
++	if (usb_find_common_endpoints(intf->cur_altsetting, &in, &out, NULL, NULL)) {
++		dev_err(dev, "no bulk endpoint pair\n");
++		return -ENODEV;
++	}
++
++	fw = devm_kzalloc(dev, sizeof(*fw), GFP_KERNEL);
++	if (!fw)
++		return -ENOMEM;
++	fw->packet = devm_kmalloc(dev, PS5_BT_FW_PACKET_MAX, GFP_KERNEL);
++	fw->answer = devm_kzalloc(dev, PS5_BT_IW620_FW_ANSWER_MAX, GFP_KERNEL);
++	if (!fw->packet || !fw->answer)
++		return -ENOMEM;
++	fw->intf = intf;
++	fw->udev = interface_to_usbdev(intf);
++	fw->pipe_in = usb_rcvbulkpipe(fw->udev, usb_endpoint_num(in));
++	fw->pipe_out = usb_sndbulkpipe(fw->udev, usb_endpoint_num(out));
++	INIT_WORK(&fw->work, ps5_bt_fw_work);
++	usb_set_intfdata(intf, fw);
++
++	/* the image may have to come from a disk: don't hold up the USB hub */
++	schedule_work(&fw->work);
++	return 0;
++}
++
++/* The USB core has disabled the endpoints by now, so a running download fails. */
++static void ps5_bt_fw_disconnect(struct usb_interface *intf)
++{
++	struct ps5_bt_fw *fw = usb_get_intfdata(intf);
++
++	cancel_work_sync(&fw->work);
++}
++
++static const struct usb_device_id ps5_bt_fw_table[] = {
++	{ USB_DEVICE_INTERFACE_NUMBER(PS5_BT_USB_VENDOR_MARVELL,
++				      PS5_BT_USB_DEVICE_IW620_LOADER, 0) },
++	{ }
++};
++MODULE_DEVICE_TABLE(usb, ps5_bt_fw_table);
++
++static struct usb_driver ps5_bt_fw_driver = {
++	.name = "ps5_bt_fw",
++	.probe = ps5_bt_fw_probe,
++	.disconnect = ps5_bt_fw_disconnect,
++	.id_table = ps5_bt_fw_table,
++	.disable_hub_initiated_lpm = 1,
++};
++module_usb_driver(ps5_bt_fw_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("PS5 IW620 Bluetooth firmware loader");
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "ps5_bt_fw_test.c"
++#endif
+diff --git a/drivers/bluetooth/ps5_bt_fw_test.c b/drivers/bluetooth/ps5_bt_fw_test.c
+new file mode 100644
+index 000000000000..5ea52c289eb9
+--- /dev/null
++++ b/drivers/bluetooth/ps5_bt_fw_test.c
+@@ -0,0 +1,122 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the PS5 Bluetooth firmware loader: which images are sent,
++ * how a block looks on the wire and what an answer means. The images are made
++ * up here, no real one is needed. Built into ps5_bt_fw.c for its static helpers.
++ */
++
++#include <kunit/test.h>
++
++/* Append a block; its data is a running byte count. */
++static size_t bt_fw_test_block(u8 *image, size_t at, u32 cmd, u32 len, u32 data)
++{
++	put_unaligned_le32(cmd, image + at);
++	put_unaligned_le32(0x1000, image + at + 4);
++	put_unaligned_le32(len, image + at + 8);
++	put_unaligned_le32(0x12345678, image + at + 12);
++	at += 16;
++	while (data--)
++		image[at++] = data;
++	return at;
++}
++
++static void bt_fw_test_check(struct kunit *test)
++{
++	u8 *image = kunit_kzalloc(test, 4096, GFP_KERNEL);
++	size_t mid, last, end;
++
++	KUNIT_ASSERT_NOT_NULL(test, image);
++	/* command 7 has no data whatever its length field says */
++	mid = bt_fw_test_block(image, 0, 7, 0xdead, 0);
++	mid = bt_fw_test_block(image, mid, 1, 0x200, 0x200);
++	last = bt_fw_test_block(image, mid, 1, 9, 9);
++	end = bt_fw_test_block(image, last, 4, 0, 0);
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_check(image, end), 4);
++
++	/* cut off anywhere, it is refused */
++	for (size_t size = 0; size < end; size++)
++		KUNIT_EXPECT_EQ(test, ps5_bt_fw_check(image, size), -EINVAL);
++	/* so is anything after the last block */
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_check(image, end + 1), -EINVAL);
++
++	/* a block longer than the chip takes, and a length that wraps */
++	put_unaligned_le32(0x201, image + 16 + 8);
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_check(image, end), -EINVAL);
++	put_unaligned_le32(U32_MAX, image + 16 + 8);
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_check(image, end), -EINVAL);
++	put_unaligned_le32(0x200, image + 16 + 8);
++	/* a command number past the bit mask is a block with data */
++	put_unaligned_le32(U32_MAX, image + 16);
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_check(image, end), 4);
++}
++
++static void bt_fw_test_packet(struct kunit *test)
++{
++	u8 *block = kunit_kzalloc(test, 1024, GFP_KERNEL);
++	u8 *packet = kunit_kzalloc(test, 1024, GFP_KERNEL);
++	size_t size;
++
++	KUNIT_ASSERT_NOT_NULL(test, block);
++	KUNIT_ASSERT_NOT_NULL(test, packet);
++
++	/* header, number, data */
++	size = bt_fw_test_block(block, 0, 1, 0x200, 0x200);
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_packet(packet, block, size, 0x01020304), 0x214);
++	KUNIT_EXPECT_MEMEQ(test, packet, block, 16);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(packet + 16), 0x01020304);
++	KUNIT_EXPECT_MEMEQ(test, packet + 20, block + 16, 0x200);
++
++	/* 512 bytes would end without a short packet: one zero more */
++	size = bt_fw_test_block(block, 0, 1, 492, 492);
++	memset(packet, 0xff, 1024);
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_packet(packet, block, size, 0), 513);
++	KUNIT_EXPECT_EQ(test, packet[512], 0);
++	KUNIT_EXPECT_EQ(test, packet[513], 0xff);
++
++	/* the last block has no data */
++	size = bt_fw_test_block(block, 0, 4, 0, 0);
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_packet(packet, block, size, 7), 20);
++}
++
++static void bt_fw_test_answers(struct kunit *test)
++{
++	struct ps5_bt_iw620_fw_answer a = { };
++
++	/* status only counts with a command in the answer */
++	a.status = cpu_to_le32(0xc1);
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_verdict(&a), 0);
++	a.cmd = cpu_to_le32(1);
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_verdict(&a), -EIO);
++	a.status = cpu_to_le32(0x01);
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_verdict(&a), -EAGAIN);
++	a.status = cpu_to_le32(0x40);
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_verdict(&a), -EIO);
++	a.status = 0;
++	KUNIT_EXPECT_EQ(test, ps5_bt_fw_verdict(&a), 0);
++
++	a.magic = cpu_to_le32(0xab950000);
++	KUNIT_EXPECT_FALSE(test, ps5_bt_fw_revision_ok(&a));
++	a.revision = cpu_to_le32(0xffffff01);
++	KUNIT_EXPECT_TRUE(test, ps5_bt_fw_revision_ok(&a));
++	a.revision = cpu_to_le32(2);
++	KUNIT_EXPECT_TRUE(test, ps5_bt_fw_revision_ok(&a));
++	a.revision = cpu_to_le32(3);
++	KUNIT_EXPECT_FALSE(test, ps5_bt_fw_revision_ok(&a));
++	a.revision = cpu_to_le32(1);
++	a.magic = cpu_to_le32(0x0000ab95);
++	KUNIT_EXPECT_FALSE(test, ps5_bt_fw_revision_ok(&a));
++}
++
++static struct kunit_case bt_fw_test_cases[] = {
++	KUNIT_CASE(bt_fw_test_check),
++	KUNIT_CASE(bt_fw_test_packet),
++	KUNIT_CASE(bt_fw_test_answers),
++	{ }
++};
++
++static struct kunit_suite bt_fw_test_suite = {
++	.name = "ps5-bt-fw",
++	.test_cases = bt_fw_test_cases,
++};
++
++kunit_test_suite(bt_fw_test_suite);
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+index 24534a104b3f..c6ba06aabe5c 100644
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -6723,6 +6723,19 @@ int hci_update_connectable_sync(struct hci_dev *hdev)
+ 	return hci_update_passive_scan_sync(hdev);
  }
  
- /*
++/*
++ * The PS5's MediaTek modules hardly serve a connected device while they search.
++ * A DualSense drops the link after 5 s without an answer, and an inquiry takes
++ * 5.12 s: end it earlier, and leave half of the LE scan to the connection.
++ */
++#define PS5_MTK_INQUIRY_LEN	0x03	/* 3.84 s */
++
++static bool ps5_mtk_connected(struct hci_dev *hdev)
++{
++	return IS_ENABLED(CONFIG_X86_PS5) && hdev->manufacturer == 70 &&
++	       hci_conn_num(hdev, ACL_LINK);
++}
++
+ int hci_inquiry_sync(struct hci_dev *hdev, u8 length, u8 num_rsp)
+ {
+ 	const u8 giac[3] = { 0x33, 0x8b, 0x9e };
+@@ -6745,7 +6758,7 @@ int hci_inquiry_sync(struct hci_dev *hdev, u8 length, u8 num_rsp)
+ 	else
+ 		memcpy(&cp.lap, giac, sizeof(cp.lap));
+ 
+-	cp.length = length;
++	cp.length = ps5_mtk_connected(hdev) ? min(length, PS5_MTK_INQUIRY_LEN) : length;
+ 	cp.num_rsp = num_rsp;
+ 
+ 	return __hci_cmd_sync_status(hdev, HCI_OP_INQUIRY,
+@@ -6875,7 +6888,8 @@ int hci_start_discovery_sync(struct hci_dev *hdev)
+ 		}
+ 
+ 		timeout = msecs_to_jiffies(hdev->discov_interleaved_timeout);
+-		err = hci_active_scan_sync(hdev, hdev->le_scan_int_discovery);
++		err = hci_active_scan_sync(hdev, hdev->le_scan_int_discovery *
++					   (ps5_mtk_connected(hdev) ? 2 : 1));
+ 		break;
+ 	case DISCOV_TYPE_LE:
+ 		timeout = msecs_to_jiffies(DISCOV_LE_TIMEOUT);
+diff --git a/net/bluetooth/hidp/core.c b/net/bluetooth/hidp/core.c
+index f7ce9c4e74fd..a78946857e24 100644
+--- a/net/bluetooth/hidp/core.c
++++ b/net/bluetooth/hidp/core.c
+@@ -639,8 +639,9 @@ static int hidp_send_frame(struct socket *sock, unsigned char *data, int len)
+ 		return 0;
+ 
+ 	memset(&msg, 0, sizeof(msg));
+-	/* Keep receiving input when the transmit socket is full. */
+-	msg.msg_flags = MSG_DONTWAIT;
++	/* PS5: keep receiving input when the transmit socket is full. */
++	if (IS_ENABLED(CONFIG_X86_PS5))
++		msg.msg_flags = MSG_DONTWAIT;
+ 
+ 	return kernel_sendmsg(sock, &msg, &iv, 1, len);
+ }
+diff --git a/net/bluetooth/l2cap_core.c b/net/bluetooth/l2cap_core.c
+index 115b78672f56..1c1a40a51bf1 100644
+--- a/net/bluetooth/l2cap_core.c
++++ b/net/bluetooth/l2cap_core.c
+@@ -4229,7 +4229,7 @@ static void l2cap_connect(struct l2cap_conn *conn, struct l2cap_cmd_hdr *cmd,
+ 	 * "pending" and let l2cap_security_cfm() finish (or block) the
+ 	 * channel once the link is actually encrypted.
+ 	 */
+-	if (psm != cpu_to_le16(L2CAP_PSM_SDP) &&
++	if (IS_ENABLED(CONFIG_X86_PS5) && psm != cpu_to_le16(L2CAP_PSM_SDP) &&
+ 	    !test_bit(HCI_CONN_ENCRYPT, conn->hcon->flags) &&
+ 	    conn->hcon->key_type != 0xff &&
+ 	    (conn->info_state & L2CAP_INFO_FEAT_MASK_REQ_DONE)) {

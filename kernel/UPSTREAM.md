@@ -7,6 +7,9 @@ not rebased onto `ps5-linux/ps5-linux-patches`: the two forked from the same com
 each upstream commit is reviewed and either ported here as a patch of our own (credited to it), held with a
 reason, or recorded as already covered.
 
+The patch names below are the ones up to v3.5.25. Since v3.6 there is one patch per part of the console, and its message
+lists the old ones it holds: `grep -l ps5-hpd-late kernel/patches/*/*.patch` finds where one went.
+
 `tools/audit-upstream.sh` lists upstream commits after `UPSTREAM_REVIEWED` (`upstream.env`) every week. Review
 them here, then move `UPSTREAM_REVIEWED` forward.
 
@@ -18,9 +21,9 @@ tree already does it), **n/a** (does not apply to our tree).
 | `fdc3eeb` #67 | HDMI FRL, 4:2:0 fallback, ALLM and bounded recovery on by default | hold | Our display stack is a different one; ALLM, 4:2:0 fallback and recovery policy are candidates for the display work |
 | `495ea3d` #68 | Name the PS5 Pro (Viola) CPU | have | `patches/20-platform/ps5-viola-cpu-name.patch` |
 | `f683ac4` #71 | MT7921 Bluetooth pairing and kexec; fan probe on all models | have | `ps5-bluetooth.patch`, `ps5-fan.patch` |
-| `3c4b1b2` #72 | Automatic USB-C DisplayPort | port / hold | Ported (#251): `extra_device` and the PD vendors it tries (`ps5-usbc-dp-devices.patch`), no RGBA8888 planes (`ps5-no-rgba8888.patch`). Hold: starting by itself, the vendor search and hiding the empty HDMI output while USB-C is active |
+| `3c4b1b2` #72 | Automatic USB-C DisplayPort | port / hold | Ported (#251): `extra_device` and the PD vendors it tries (`ps5-usbc-dp-devices.patch`), no RGBA8888 planes (`ps5-no-rgba8888.patch`, gone since v3.6: Linux 7.3.11 can show them). Hold: starting by itself, the vendor search and hiding the empty HDMI output while USB-C is active |
 | `5f6b5d3` #74 | VERDE HDMI limited to 8 bpc | have | `ps5-display.patch` keeps every PS5 connector at 8 bpc |
-| `c5f999d` #75 | Linux 7.3.1; IW620 Bluetooth fixes | have | `ps5-bluetooth.patch`; we are on 7.3.9 |
+| `c5f999d` #75 | Linux 7.3.1; IW620 Bluetooth fixes | have | `ps5-bluetooth.patch`; we are on 7.3.11 |
 | `7842e18` #77 | KFD TLB flush on GFX1013 | have | `ps5-gpu.patch`, `ps5-oberon-gpuvm-kfd-completion.patch` |
 | `1496086` #78 | GPU sensors; fan table hand-over; Salina xHCI runtime PM | have / hold | Runtime-PM hold and shutdown hand-over: have. Sensors: hold for the telemetry calibration work. kexec table restore: to check |
 | `b33e7c5` #81 | HDMI fixes, full-reset guard, RTC, VERDE switches, 7.3.3 | have / hold | Reset guard and read-only RTC: have. VERDE opt-ins: have (on our stack). HDMI plan fixes: hold with #67 |
@@ -38,9 +41,9 @@ tree already does it), **n/a** (does not apply to our tree).
 | `56904f0` #101 | GPU reset and recovery | hold | Runs after our own reset steps (#118), but our clock gating blocks itself when the GPU hangs, so the reset would stop halfway. Needs forced hangs on a console |
 | `88748eb` #102 | Unused hotplug sources at suspend | port | `ps5-hpd-suspend.patch` |
 | `ec8fd5c` #103 | Pro front USB ports | port | `ps5-pro-usb-hotplug.patch` |
-| `846e182` #104 | Flat picture at 4K on a cold start | port | `ps5-clock-switch-after-setup.patch`; our `ps5_dentist_kick` does the same write, but only once before the first divider change |
+| `846e182` #104 | Flat picture at 4K on a cold start | port | `ps5-clock-switch-after-setup.patch`; our own fix at the first divider change does the same write, but only once before the first divider change |
 | `3704b9d` #105 | Black screen after the screen saver, DPMS or a mode change | port | `ps5-keep-packet4.patch` |
-| `4532ab5` #106 | Linux 7.3.8; Wi-Fi power saving off by default (Pro, MT7925: stalls of 0.9 s every 15 s) | have | We are on 7.3.9; the image switches Wi-Fi power saving off in NetworkManager |
+| `4532ab5` #106 | Linux 7.3.8; Wi-Fi power saving off by default (Pro, MT7925: stalls of 0.9 s every 15 s) | have | We are on 7.3.11; the image switches Wi-Fi power saving off in NetworkManager |
 | `542db16` #107 | Kexec handover off by default | have | `config/ps5.config` |
 | `309a293` #108 | Clock on more system software versions | have | Our driver reads the correction on layouts it doesn't know, `ps5-rtc-two-years.patch` |
 | `082b888` #109 | kexec into Linux, or through rest mode on request | port / hold / have | Ported: a display the HDMI chip reports before the GPU sees it (`ps5-hpd-late.patch`). Hold with #95 for the S3 decision: kexec through rest mode, GPU and MP3 setup after it, Bluetooth wake on the Slim. Leaving the RLC on for the SMU: not needed so far, our SMU answers after a warm restart (`ps5-oberon-telemetry-kexec.patch`). HDMI events off before a warm restart: have (#311) |

@@ -1,0 +1,342 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:43:16 +0100
+Subject: [PATCH] PS5: DisplayPort over USB-C
+
+DisplayPort on the front USB-C port, off by default (usbc_dp.enable=1).
+
+Up to v3.5.25 these were separate patches, in this order. Their messages,
+with the reasons, measurements and sources, are in the history of this
+repository under kernel/patches/:
+
+- ps5-usbc-dp-devices (VivaLaVent): five more PD vendors and
+  usbc_dp.extra_device= for the USB-C display output (#251)
+
+Co-developed-by: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+---
+diff --git a/drivers/ps5/usbc_dp.c b/drivers/ps5/usbc_dp.c
+index 1c1b1770887f..6c39a5578692 100644
+--- a/drivers/ps5/usbc_dp.c
++++ b/drivers/ps5/usbc_dp.c
+@@ -3,6 +3,14 @@
+ 
+ #define pr_fmt(fmt) "ps5-usbc: " fmt
+ 
++#include <linux/moduleparam.h>
++#ifndef MODULE
++/* Built in, the parameters keep the names they had before the ps5_ module name: usbc_dp.<name>= */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "usbc_dp."
++#endif
++
++#include <linux/auxiliary_bus.h>
+ #include <linux/module.h>
+ #include <linux/delay.h>
+ #include <linux/notifier.h>
+@@ -11,13 +19,15 @@
+ #include <linux/unaligned.h>
+ #include <drm/display/drm_dp.h>
+ 
++/* The USB-C child's ICC handle once bound; display code calls in through exported functions. */
++static struct ps5_icc_client *usbc_icc;
++
+ #define PS5_USBC_PORT 0
+-#define USBC_GET_DEV_CONN_STATE 0x0c
+-#define USBC_SET_PDCON_OP_MODE 0x10
+-#define USBC_GET_PDCON_OP_MODE 0x11
+-#define USBC_NOTIFY_SOC_WORKING 0x15
+-#define USBC_SET_SUPPORTED_DEVICES 0x19
+ #define USBC_MODE_NORMAL 5
++#define USBC_DEVICE_SIZE 10
++#define USBC_SONY_DEVICES 3
++#define USBC_EXTRA_DEVICES 5
++#define USBC_MAX_DEVICES (USBC_SONY_DEVICES + USBC_EXTRA_DEVICES)
+ 
+ /* Prepare the FAT port before attachment can negotiate DP and assert HPD.
+  * AMDGPU calls this policy only after selecting a unique USB-C/HDMI route;
+@@ -33,14 +43,16 @@ static unsigned int dp_lanes = 4;
+ module_param(dp_lanes, uint, 0444);
+ MODULE_PARM_DESC(dp_lanes, "Maximum source lane budget: 4 (default), or 2; actual link is negotiated independently of controller mode");
+ 
+-static unsigned int pdcon_mode = USBC_MODE_NORMAL;
+-module_param(pdcon_mode, uint, 0444);
+-MODULE_PARM_DESC(pdcon_mode, "USB-C controller operating mode: 5=NORMAL, 3=DETECT_ONLY, 4=USB_CHARGING (default: 5)");
+-
+ static bool probe_without_hpd;
+ module_param(probe_without_hpd, bool, 0444);
+ MODULE_PARM_DESC(probe_without_hpd, "Probe native AUX with low HPD; connect only after a valid DPCD reply (default: off)");
+ 
++/* PD vendors of common adapters, docks and displays: VIA, Realtek, Cypress, TI, ITE */
++static char *extra_device =
++	"2109:0000-ffff,0bda:0000-ffff,04b4:0000-ffff,0451:0000-ffff,048d:0000-ffff";
++module_param(extra_device, charp, 0444);
++MODULE_PARM_DESC(extra_device, "DisplayPort partners added to Sony's table, from their USB-PD identity: up to 5 comma-separated VID:PID or VID:PIDMIN-PIDMAX in hex (default: VIA, Realtek, Cypress, TI and ITE; empty: none)");
++
+ static u8 saved_mode;
+ static bool saved_mode_valid;
+ 
+@@ -64,36 +76,28 @@ EXPORT_SYMBOL_GPL(ps5_usbc_dp_matches_link);
+ 
+ static BLOCKING_NOTIFIER_HEAD(ps5_usbc_notifiers);
+ 
+-static int check_reply(const struct icc_msg *msg, const struct icc_msg *request,
+-		       size_t reply_size)
++/* USB-C busy results (F-066, F-087): GameOS sends 0x120b again, up to 10 times. */
++static bool usbc_busy(u16 result)
+ {
+-	if (msg->magic != 0x42 || msg->unk_04 != 3 || msg->id != request->id ||
+-	    msg->service_id != request->service_id ||
+-	    msg->msg_type != (request->msg_type | 0x4000) ||
+-	    msg->length < sizeof(*msg) + 2 + reply_size ||
+-	    msg->length > ICC_MSG_MAX_SIZE)
+-		return -EPROTO;
+-	if (get_unaligned_le16(msg->data)) {
+-		pr_warn_ratelimited("service %#x command %#x failed: controller status %#x\n",
+-				    request->service_id, request->msg_type,
+-				    get_unaligned_le16(msg->data));
+-		return -EREMOTEIO;
+-	}
+-	return 0;
++	return result == ICC_USBC_RESULT_BUSY_0B;
+ }
+ 
+ static int checked_query_data(u8 service, u16 command, const u8 *data,
+ 			      size_t data_size, size_t reply_size, u8 *payload)
+ {
+-	/* The three supported-device records need 32 payload + 12 header bytes. */
+-	u8 query[44] = {};
++	/* The largest request: a full supported-device table. */
++	u8 query[sizeof(struct icc_msg) + 2 + USBC_MAX_DEVICES * USBC_DEVICE_SIZE] = {};
+ 	struct icc_msg *request = (struct icc_msg *)query;
+ 	u8 *buffer;
+ 	struct icc_msg *msg;
++	unsigned int attempt;
+ 	int ret;
+ 
+-	if (data_size > sizeof(query) - sizeof(*request))
++	if (data_size > sizeof(query) - sizeof(*request) ||
++	    reply_size > ICC_MSG_MAX_SIZE - sizeof(*msg) - 2)
+ 		return -EMSGSIZE;
++	if ((data_size && !data) || (reply_size && !payload))
++		return -EINVAL;
+ 	buffer = kzalloc(ICC_MSG_MAX_SIZE, GFP_KERNEL);
+ 	if (!buffer)
+ 		return -ENOMEM;
+@@ -102,14 +106,19 @@ static int checked_query_data(u8 service, u16 command, const u8 *data,
+ 	request->msg_type = command;
+ 	request->length = max_t(size_t, ICC_MSG_MIN_SIZE,
+ 				    sizeof(*request) + data_size);
+-	memcpy(request->data, data, data_size);
+-
+-	/* Separate storage preserves the transaction ID assigned by icc_send(). */
+-	ret = icc_query(query, buffer);
+-	if (!ret)
+-		ret = check_reply(msg, request, reply_size);
++	if (data_size)
++		memcpy(request->data, data, data_size);
++
++	/* The request keeps its own storage so a busy reply can be sent again. */
++	for (attempt = 1; ; attempt++) {
++		ret = ps5_icc_call(READ_ONCE(usbc_icc), query, sizeof(query), buffer, reply_size);
++		if (ret != -EREMOTEIO || !usbc_busy(icc_reply_result(msg)) ||
++		    attempt >= ICC_USBC_RETRIES)
++			break;
++		msleep(ICC_USBC_RETRY_MS);
++	}
+ 	if (!ret && reply_size)
+-		memcpy(payload, msg->data + 2, reply_size);
++		memcpy(payload, icc_reply_payload(msg), reply_size);
+ 	kfree(buffer);
+ 	return ret;
+ }
+@@ -123,6 +132,35 @@ static int checked_query(u8 service, u16 command, u8 first, u8 second,
+ 				  reply_size, payload);
+ }
+ 
++/* Fills records from extra_device; returns how many, or -EINVAL. */
++static int usbc_parse_extra_devices(const char *p, u8 *records)
++{
++	int count = 0;
++
++	while (p && *p) {
++		u8 *record = records + count * USBC_DEVICE_SIZE;
++		u16 vid, pid_min, pid_max;
++		int fields, end = 0;
++
++		if (count == USBC_EXTRA_DEVICES)
++			return -EINVAL;
++		fields = sscanf(p, "%hx:%hx%n-%hx%n", &vid, &pid_min, &end, &pid_max, &end);
++		if (fields == 2)
++			pid_max = pid_min;
++		if (fields < 2 || pid_min > pid_max || (p[end] && p[end] != ','))
++			return -EINVAL;
++		put_unaligned_le16(vid, record);
++		put_unaligned_le16(pid_min, record + 2);
++		put_unaligned_le16(pid_max, record + 4);
++		put_unaligned_le32(0, record + 6);
++		count++;
++		p += end;
++		if (*p == ',' && !*++p)
++			return -EINVAL;
++	}
++	return count;
++}
++
+ static int usbc_set_supported_devices(void)
+ {
+ 	/* ICC 0x19 replaces the RAM table, so retain both original firmware entries.
+@@ -133,17 +171,35 @@ static int usbc_set_supported_devices(void)
+ 	 * if PDCON already negotiated USB before this policy was installed.
+ 	 */
+ 	static const u8 devices[] = {
+-		PS5_USBC_PORT, 3,
++		PS5_USBC_PORT, USBC_SONY_DEVICES,
+ 		0x4c, 0x05, 0xde, 0x0c, 0xde, 0x0c, 0x02, 0, 0, 0,
+ 		0x4c, 0x05, 0x6b, 0x0d, 0x75, 0x0d, 0, 0, 0, 0,
+ 		0xe3, 0x05, 0, 0, 0xff, 0xff, 0, 0, 0, 0,
+ 	};
+-	int ret;
++	u8 table[2 + USBC_MAX_DEVICES * USBC_DEVICE_SIZE];
++	int extra, ret;
+ 
+ 	BUILD_BUG_ON(sizeof(struct icc_msg) != 12);
+-	BUILD_BUG_ON(sizeof(devices) != 32);
++	BUILD_BUG_ON(sizeof(devices) != 2 + USBC_SONY_DEVICES * USBC_DEVICE_SIZE);
++	extra = usbc_parse_extra_devices(extra_device, table + sizeof(devices));
++	if (extra < 0)
++		pr_warn("ignoring invalid extra_device \"%s\"\n", extra_device);
++	if (extra > 0) {
++		memcpy(table, devices, sizeof(devices));
++		table[1] += extra;
++		ret = checked_query_data(ICC_SERVICE_ID_USBC,
++					 ICC_CMD_USBC_SET_SUPPORTED_DEVICES, table,
++					 sizeof(devices) + extra * USBC_DEVICE_SIZE, 0, NULL);
++		if (!ret) {
++			pr_info("USB-C controller accepted Sony's devices and %s\n",
++				extra_device);
++			return 0;
++		}
++		pr_warn("table with extra_device refused (%d), using Sony's devices only\n",
++			ret);
++	}
+ 	ret = checked_query_data(ICC_SERVICE_ID_USBC,
+-				 USBC_SET_SUPPORTED_DEVICES, devices,
++				 ICC_CMD_USBC_SET_SUPPORTED_DEVICES, devices,
+ 				 sizeof(devices), 0, NULL);
+ 	if (!ret)
+ 		pr_info("USB-C controller accepted supported-device RAM policy\n");
+@@ -194,22 +250,22 @@ EXPORT_SYMBOL_GPL(ps5_usbc_dp_receiver_present);
+ 
+ int ps5_usbc_dp_get_mode(u8 *mode)
+ {
+-	return usbc_query(USBC_GET_PDCON_OP_MODE, 0, 1, mode);
++	return usbc_query(ICC_CMD_USBC_GET_PDCON_OP_MODE, 0, 1, mode);
+ }
+ EXPORT_SYMBOL_GPL(ps5_usbc_dp_get_mode);
+ 
+ int ps5_usbc_dp_enable(void)
+ {
+-	u8 expected = pdcon_mode;
++	u8 expected = USBC_MODE_NORMAL;
+ 	u8 observed;
+ 	unsigned int attempt;
+ 	int ret;
+ 
+ 	if (!enable)
+ 		return 0;
+-	if (!spcie_is_initialized())
++	if (!READ_ONCE(usbc_icc))
+ 		return -EPROBE_DEFER;
+-	if ((dp_lanes != 2 && dp_lanes != 4) || pdcon_mode > 255)
++	if (dp_lanes != 2 && dp_lanes != 4)
+ 		return -EINVAL;
+ 	/* Save the baseline before any setter, including a failed transition. */
+ 	if (!saved_mode_valid) {
+@@ -224,17 +280,18 @@ int ps5_usbc_dp_enable(void)
+ 	if (ret)
+ 		return ret;
+ 
+-	/* VBUS is device 2, as in the supplied controller bring-up sequence. */
+-	ret = checked_query(ICC_SERVICE_ID_DEVICE, 0, 2, 1, 0, NULL);
++	/* Power VBUS on, as in the supplied controller bring-up sequence. */
++	ret = checked_query(ICC_SERVICE_ID_DEVICE, ICC_CMD_DEVICE_POWER_SET,
++			    ICC_DEVICE_USBC_VBUS, 1, 0, NULL);
+ 	if (ret)
+ 		return ret;
+-	ret = usbc_query(USBC_NOTIFY_SOC_WORKING, 0, 0, NULL);
++	ret = usbc_query(ICC_CMD_USBC_NOTIFY_SOC_WORKING, 0, 0, NULL);
+ 	if (ret)
+ 		return ret;
+ 	/* Keep the supplied firmware sequence's SOC notification settling delay. */
+ 	msleep(200);
+ 
+-	ret = usbc_query(USBC_SET_PDCON_OP_MODE, expected, 0, NULL);
++	ret = usbc_query(ICC_CMD_USBC_SET_PDCON_OP_MODE, expected, 0, NULL);
+ 	if (ret)
+ 		return ret;
+ 	/* A successful setter reply does not mean the transition has completed. */
+@@ -257,9 +314,9 @@ void ps5_usbc_dp_disable(void)
+ {
+ 	int ret;
+ 
+-	if (!enable || !saved_mode_valid || !spcie_is_initialized())
++	if (!enable || !saved_mode_valid || !READ_ONCE(usbc_icc))
+ 		return;
+-	ret = usbc_query(USBC_SET_PDCON_OP_MODE, saved_mode, 0, NULL);
++	ret = usbc_query(ICC_CMD_USBC_SET_PDCON_OP_MODE, saved_mode, 0, NULL);
+ 	if (ret)
+ 		pr_warn("failed to restore USB-C controller mode %u: %d\n", saved_mode, ret);
+ 	else
+@@ -270,7 +327,7 @@ EXPORT_SYMBOL_GPL(ps5_usbc_dp_disable);
+ int ps5_usbc_dp_get_state(struct ps5_usbc_state *state)
+ {
+ 	/* The first two payload bytes are the controller result, not connection data. */
+-	return usbc_query(USBC_GET_DEV_CONN_STATE, 0, sizeof(*state), (u8 *)state);
++	return usbc_query(ICC_CMD_USBC_GET_DEV_CONN_STATE, 0, sizeof(*state), (u8 *)state);
+ }
+ EXPORT_SYMBOL_GPL(ps5_usbc_dp_get_state);
+ 
+@@ -293,11 +350,43 @@ void ps5_usbc_unregister_notifier(struct notifier_block *nb)
+ }
+ EXPORT_SYMBOL_GPL(ps5_usbc_unregister_notifier);
+ 
+-void ps5_usbc_notification_handler(struct icc_msg *msg)
++static void ps5_usbc_notify(void *priv, struct icc_msg *msg)
+ {
+ 	/* The notification layout is firmware-specific: re-query authoritative state. */
+ 	blocking_notifier_call_chain(&ps5_usbc_notifiers, 0, NULL);
+ }
+ 
++static int ps5_usbc_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
++{
++	struct ps5_icc_client *icc;
++
++	icc = devm_ps5_icc_client(adev, ps5_usbc_notify, NULL);
++	if (IS_ERR(icc))
++		return PTR_ERR(icc);
++	WRITE_ONCE(usbc_icc, icc);
++	return 0;
++}
++
++static const struct auxiliary_device_id ps5_usbc_ids[] = {
++	{ .name = "ps5_spcie.usbc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(auxiliary, ps5_usbc_ids);
++
++/* No remove: the display code holds no reference. */
++static struct auxiliary_driver ps5_usbc_driver = {
++	.name = "usbc",
++	.probe = ps5_usbc_probe,
++	.id_table = ps5_usbc_ids,
++	.driver.suppress_bind_attrs = true,
++};
++
++/* Built in, registered before SPCIE probes, so the child binds as SPCIE adds it. */
++static int __init ps5_usbc_dp_init(void)
++{
++	return auxiliary_driver_register(&ps5_usbc_driver);
++}
++subsys_initcall(ps5_usbc_dp_init);
++
+ MODULE_DESCRIPTION("PlayStation 5 USB-C DisplayPort policy");
+ MODULE_LICENSE("GPL");

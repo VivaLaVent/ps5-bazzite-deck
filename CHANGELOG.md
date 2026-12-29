@@ -2,10 +2,14 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.26] – unreleased
+## [v3.6] – unreleased
 - `image/mesa`: RADV from Mesa 26.3.3, the version Bazzite ships since 28 December. Our six patches apply unchanged. Mesa fixes among others random GPU hangs and depth clipping there. DirectMesh stays on its own tree
 - `image/mesa/directmesh/0002-eop-fence-in-me.patch`: the same fix for random GPU hangs in DirectMesh, the driver games use on the original PS5 and the Slim. It is built on Mesa 26.2.1, which has the bug. Neither has run on a console
 - `60-display/ps5-hdmi-frl-rate3.patch` (#238): 4K120 on displays with HDMI 2.1 at 24 Gbit/s (`hdmi.frl_yuv420=1`, FLAVA3) is no longer switched off after 7 seconds of black. The driver only accepted a link at 32 Gbit/s or more as running, so it took the slower one for a failed one, and with VRR on it kept the picture muted until then. Follows from the log of a Gigabyte M28U. Not run on a console
+- `kernel/build.sh`: Linux 7.3.11, two stable releases after 7.3.9. Three places in amdgpu needed a change by hand. `60-display/ps5-no-rgba8888.patch` is gone: 7.3.11 supports that format on this display engine itself. Not run on a console
+- `kernel/patches`: 29 patches instead of 162. rmux's six stay byte for byte as he published them; ours are one patch per part of the console (`60-display/ps5-hdmi.patch`, `30-salina/ps5-usb.patch`), and each names the old patches in it with their authors. The older entries below use the old names, which are in the history up to v3.5.25. The folded series gives exactly the source of the old one plus the changes below. 109 KUnit tests pass
+- `drivers/ps5/hdmi.c` was 4,482 lines and is now six files: the driver, `hdmi-flava3.c`, `hdmi-verde.c`, `hdmi-vrr.c`, `hdmi-bridge.c` and `hdmi-output.c`. Every function was compared before and after: only names changed. `dyndbg="file drivers/ps5/hdmi* +p"` now logs all of it
+- 19 switches for trying things out are gone, their default is what always runs: `hdmi.vrr_after_link`, `hdmi.vrr_step_ms`, `hdmi.verde_freesync`, `hdmi.range_clock`, `hdmi.verde_1440p_high`, `amdgpu.ps5_dentist_kick`, `amdgpu.ps5_underflow_recovery`, `amdgpu.ps5_gfx_coarse_trial`, `amdgpu.ps5_gfx_family_trial`, `amdgpu.ps5_gfx_clock_gating_extra_revisions`, `amdgpu.ps5_smu`, `mp1.hang_latch`, `mp1.mbox_budget`, `mp1.oberon_mbox_stats`, `spcie.icc_recovery`, `btusb.ps5_tx_ep`, `ps5.host_windows`, `ps5.ras`, `ps5_umc.enable`. They are taken out of `cmdline.txt` at the first start. `hdmi.verde_vrr`, `hdmi.verde_frl`, `hdmi.verde_hdcp` and `hdmi.flava3_hdcp` keep working
 
 ## [v3.5.25] – 2026-12-29
 Pre-release on top of v3.5.24, with a new loader. Shorter black moments on FLAVA3, better colours at 4K120. Delta's part ran on his original PS5 (FLAVA3, 1440p120 monitor), the 4K120 colours on VMCpp's Slim (FLAVA3, LG C1). The combination has not run on a console, and nothing of it on a Pro or with VERDE.
