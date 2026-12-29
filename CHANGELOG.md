@@ -2,6 +2,19 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.25] – unreleased
+Pre-release on top of v3.5.24. Shorter black moments on FLAVA3, better colours at 4K120. The loader is the same. Delta's part ran on his original PS5 (FLAVA3, 1440p120 monitor), the 4K120 colours on VMCpp's Slim (FLAVA3, LG C1). The combination has not run on a console, and nothing of it on a Pro or with VERDE.
+- `60-display/ps5-hdmi-wait.patch` (#336): a change of resolution waits as long as the display's state calls for, as the PS5's system does, and no longer than until the display reports the new signal. 4.0 s of black before, 2.2 s now with VRR on; 1.4 s without. `hdmi.short_setup=1` keeps the PS5 system's times alone, `0` the fixed ones of v3.5.24 (live)
+- `60-display/ps5-hdmi-vrr-live.patch` (#336): VRR goes on in the running picture in 0.6 s, without a new setup, and the steps for it take 20 ms each instead of 250. Off still takes a setup, and so does 4K120. `hdmi.vrr_live=0`, `hdmi.vrr_step_ms=250` (live)
+- `60-display/ps5-hdmi-hdr-live.patch` (#336, after VMCpp's #327): HDR goes on and off in the running picture, except at 1080p60 and 4K60, where the colour format changes. `amdgpu.ps5_live_hdr=0` (live)
+- `60-display/ps5-hdmi-hdr-no-hang.patch`: the kernel waits for an HDR packet, 100 ms at most, and no longer the HDMI chip itself. Without a display that wait never ended and could hang the console, for example with a TV that was switched off with HDR on before sleep. Found by VMCpp in a simulation, never seen on a console
+- `60-display/ps5-flava3-frl-yuv422.patch` (#329, VMCpp; #326): 4K100 and 4K120 go out as YCbCr 4:2:2 with 10 bits per colour instead of RGB with 6, with and without HDR. Thin coloured lines and coloured text lose some detail. `hdmi.frl_yuv422=0` brings RGB back (live, from the next change of mode)
+- `60-display/amdgpu-vrr-same-refresh.patch` (#332): 4K60 with VRR no longer goes black after 1080p60. Both are exactly 60 Hz, and amdgpu kept the frame limits of the mode before. All models
+- `60-display/ps5-hdmi-rules.patch`, `60-display/ps5-bpc-cap.patch` (#331): what is offered to a display and sent to it is decided in one table per chip. No change in behaviour: the same bytes in 144,768 simulated setups
+- `60-display/ps5-hdmi-settings.patch` (#331): **new names for four settings.** `hdmi.vrr`, `hdmi.frl_4k120` and `hdmi.hdcp` now work on both chips. `hdmi.verde_vrr`, `hdmi.verde_frl`, `hdmi.verde_hdcp` and `hdmi.flava3_hdcp` still work in this release and win over the new names. VRR on VERDE stays off by default
+- `40-mp1/ps5-cpu-energy.patch` (#333): CPU power in MangoHud and btop, on consoles that report it (the original so far). `mp1.cpu_energy=0` switches it off
+- 157 kernel patches
+
 ## [v3.5.24] – 2026-12-28
 Pre-release on top of v3.5.23, with a new loader. Delta's rework of the display code and his clean rest, and one setup instead of three for a new display (VMCpp). The clean rest was tested by Delta on an original PS5 with 13.60 only. The display code ran on his original and on VMCpp's Slim (both FLAVA3), not on a Pro or with VERDE.
 - `loader/patches/0006-Unmount-GameOS-s-drives-on-the-way-into-rest-mode.patch` (#320, #248): the loader unmounts the PS5 system's drives while the console goes to rest, once that system has frozen its own programs, newest mount first and never a USB drive. The PS5 system no longer repairs its storage after Linux. No addresses per firmware. If the freeze isn't seen within two minutes nothing is unmounted, as before. A dozen clean rests on his console, saves and M.2 drive intact. `tests/loader-gameos-drives.sh`
