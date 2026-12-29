@@ -177,9 +177,11 @@ grep -qx 'VARIANT_ID=ps5-bazzite-deck' /usr/lib/os-release && grep -qx "BUILD_ID
     { echo 'os-release: VARIANT_ID or BUILD_ID not set'; exit 1; }
 # Bazzite's rebase helper moves to ublue-os images, which have no PS5 kernel
 [ ! -f /usr/bin/bazzite-rollback-helper ] || printf '#!/bin/sh\necho "Not on the PS5: use sudo bootc rollback, or Steam\x27s OS Update Channel"\nexit 1\n' > /usr/bin/bazzite-rollback-helper
-# no OS updates from Steam (updates are sudo bootc upgrade): its check always finds none
+# Steam's update button is Bazzite's (uupd, which runs bootc upgrade). Without the boot partition it offers nothing: an
+# M.2 install that starts without its boot USB drive would keep starting the old kernel on the new system.
 O=/usr/libexec/ogc/os-update
-[ ! -f "$O" ] || { sed -i '/^if ! command -v uupd/i exit 7' "$O"; grep -qx 'exit 7' "$O"; }
+sed -i '/^if ! command -v uupd/i [ -e /dev/ps5-boot ] || exit 7' "$O"
+grep -qxF '[ -e /dev/ps5-boot ] || exit 7' "$O"
 
 # Plymouth's default theme (bgrt) draws around the firmware's logo, and the PS5 has none: a black screen until Game
 # Mode (dirtymisfit). spinner is the same animation with Bazzite's logo, without the firmware picture.
