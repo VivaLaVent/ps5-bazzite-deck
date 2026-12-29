@@ -1,0 +1,1586 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:43:16 +0100
+Subject: [PATCH] PS5: USB
+
+The southbridge's and the APU's USB controllers: PHY setup, interrupts,
+wake from sleep, link power management, the Pro's front ports.
+
+Up to v3.5.25 these were separate patches, in this order. Their messages,
+with the reasons, measurements and sources, are in the history of this
+repository under kernel/patches/:
+
+- ps5-s2idle-bt-wake (leopoldo): DualSense/Bluetooth PS-button wake from
+  s2idle on Salina xHCI (#119)
+- ps5-oberon-salina-lifecycle (hexadecimal-2048): Salina SATA and xHCI
+  lifecycle
+- ps5-oberon-ariel-lpm (hexadecimal-2048): Ariel USB3 link power management
+- ps5-salina-style (hexadecimal-2048): xHCI helper reformatted, SPCIE
+  whitespace, no code change
+- ps5-hardware-ids (hexadecimal-2048): PCI, GPU and Salina IDs in
+  <linux/ps5/ids.h>, no code change
+- ps5-salina-cleanup (hexadecimal-2048): rmux's xHCI PHY helper: static
+  helpers, named registers, same programming
+- ps5-usb-efuse-mask (hexadecimal-2048): USB eFuse trim masked to its 5-bit
+  PHY field (rmux default 0x98 set bit 26)
+- ps5-salina-poll-switch (hexadecimal-2048): Salina xHCI on its MSI alone
+  as under GameOS; xhci_hcd.salina_poll=1 brings the 1 ms poller back
+  (WP-P4A, F-064/F-065)
+- ps5-salina-usb-errors (hexadecimal-2048): Salina xHCI: SPCIE link before
+  the HCD, all-ones calibration rejected, whole event bursts without the
+  poller (WP-SAL)
+- ps5-pro-bluetooth (VivaLaVent): the Pro starts its Bluetooth module as in
+  v3.5.16: poller on, default page scan; an all-ones USB calibration is no
+  longer fatal
+- ps5-pro-usb-hotplug (Borchev): Pro: the front USB controllers stay awake,
+  a device in an empty front port is found (official #103)
+
+Co-developed-by: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Co-developed-by: leopoldo <66_haughty.hearers@icloud.com>
+Co-developed-by: Borchev <4501931+Borchev@users.noreply.github.com>
+---
+diff --git a/drivers/usb/core/driver.c b/drivers/usb/core/driver.c
+index 9af0184276c1..e18f409b30aa 100644
+--- a/drivers/usb/core/driver.c
++++ b/drivers/usb/core/driver.c
+@@ -1505,7 +1505,8 @@ static int usb_suspend_both(struct usb_device *udev, pm_message_t msg)
+ 		if (!offload_active) {
+ 			for (i = 0; i < 16; ++i) {
+ 				usb_hcd_flush_endpoint(udev, udev->ep_out[i]);
+-				usb_hcd_flush_endpoint(udev, udev->ep_in[i]);
++				if (!usb_ps5_salina_keep_intr(udev, msg, udev->ep_in[i]))
++					usb_hcd_flush_endpoint(udev, udev->ep_in[i]);
+ 			}
+ 		}
+ 	}
+diff --git a/drivers/usb/core/hcd-pci.c b/drivers/usb/core/hcd-pci.c
+index cd223475917e..46afea7e15c3 100644
+--- a/drivers/usb/core/hcd-pci.c
++++ b/drivers/usb/core/hcd-pci.c
+@@ -6,8 +6,10 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#include <linux/suspend.h>
+ #include <linux/usb.h>
+ #include <linux/usb/hcd.h>
++#include <linux/ps5/ids.h>
+ 
+ #include <asm/io.h>
+ #include <asm/irq.h>
+@@ -650,3 +652,24 @@ const struct dev_pm_ops usb_hcd_pci_pm_ops = {
+ EXPORT_SYMBOL_GPL(usb_hcd_pci_pm_ops);
+ 
+ #endif	/* CONFIG_PM */
++
++#if IS_ENABLED(CONFIG_X86_PS5) && IS_ENABLED(CONFIG_SUSPEND)
++bool usb_ps5_salina_keep_intr(struct usb_device *udev, pm_message_t msg,
++			      struct usb_host_endpoint *ep)
++{
++	struct device *ctrl;
++	struct pci_dev *pdev;
++
++	if (PMSG_IS_AUTO(msg) || pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
++	    !udev->do_remote_wakeup || !ep || !usb_endpoint_xfer_int(&ep->desc))
++		return false;
++
++	ctrl = udev->bus ? udev->bus->controller : NULL;
++	if (!ctrl || !dev_is_pci(ctrl))
++		return false;
++
++	pdev = to_pci_dev(ctrl);
++	return pdev->vendor == PCI_VENDOR_ID_SONY &&
++	       pdev->device == PCI_DEVICE_ID_SONY_PS5_XHCI;
++}
++#endif
+diff --git a/drivers/usb/core/usb.h b/drivers/usb/core/usb.h
+index a9b37aeb515b..3697b0e0f0cc 100644
+--- a/drivers/usb/core/usb.h
++++ b/drivers/usb/core/usb.h
+@@ -206,6 +206,18 @@ extern void usb_notify_remove_bus(struct usb_bus *ubus);
+ extern void usb_hub_adjust_deviceremovable(struct usb_device *hdev,
+ 		struct usb_hub_descriptor *desc);
+ 
++#if IS_ENABLED(CONFIG_X86_PS5) && IS_ENABLED(CONFIG_USB_PCI) && IS_ENABLED(CONFIG_SUSPEND)
++bool usb_ps5_salina_keep_intr(struct usb_device *udev, pm_message_t msg,
++			      struct usb_host_endpoint *ep);
++#else
++static inline bool usb_ps5_salina_keep_intr(struct usb_device *udev,
++					    pm_message_t msg,
++					    struct usb_host_endpoint *ep)
++{
++	return false;
++}
++#endif
++
+ #ifdef CONFIG_ACPI
+ extern int usb_acpi_register(void);
+ extern void usb_acpi_unregister(void);
+diff --git a/drivers/usb/host/Kconfig b/drivers/usb/host/Kconfig
+index 10cff12a3f31..3e00cbcedcba 100644
+--- a/drivers/usb/host/Kconfig
++++ b/drivers/usb/host/Kconfig
+@@ -20,6 +20,7 @@ config USB_C67X00_HCD
+ config USB_XHCI_HCD
+ 	tristate "xHCI HCD (USB 3.0) support"
+ 	depends on HAS_DMA && HAS_IOMEM
++	depends on PS5_SPCIE || !X86_PS5	# the Salina xHCI helper
+ 	help
+ 	  The eXtensible Host Controller Interface (xHCI) is standard for USB 3.0
+ 	  "SuperSpeed" host controller hardware.
+diff --git a/drivers/usb/host/Makefile b/drivers/usb/host/Makefile
+index 87d0ec62b3d1..7c93ee018c23 100644
+--- a/drivers/usb/host/Makefile
++++ b/drivers/usb/host/Makefile
+@@ -14,6 +14,7 @@ fhci-$(CONFIG_FHCI_DEBUG) += fhci-dbg.o
+ xhci-hcd-y := xhci.o xhci-mem.o xhci-ext-caps.o
+ xhci-hcd-y += xhci-ring.o xhci-hub.o xhci-dbg.o
+ xhci-hcd-y += xhci-trace.o
++xhci-hcd-y += xhci-ps5.o
+ 
+ ifneq ($(CONFIG_USB_XHCI_DBGCAP), )
+ 	xhci-hcd-y += xhci-dbgcap.o xhci-dbgtty.o
+@@ -71,7 +72,6 @@ obj-$(CONFIG_USB_UHCI_HCD)	+= uhci-hcd.o
+ obj-$(CONFIG_USB_FHCI_HCD)	+= fhci.o
+ obj-$(CONFIG_USB_XHCI_HCD)	+= xhci-hcd.o
+ obj-$(CONFIG_USB_XHCI_PCI)	+= xhci-pci.o
+-obj-$(CONFIG_USB_XHCI_PCI)	+= xhci-ps5.o
+ obj-$(CONFIG_USB_XHCI_PCI_PROM21)	+= xhci-pci-prom21.o
+ obj-$(CONFIG_USB_XHCI_PCI_RENESAS)	+= xhci-pci-renesas.o
+ obj-$(CONFIG_USB_XHCI_PLATFORM) += xhci-plat-hcd.o
+diff --git a/drivers/usb/host/xhci-hub.c b/drivers/usb/host/xhci-hub.c
+index 55430b673f1e..8a35fb417f36 100644
+--- a/drivers/usb/host/xhci-hub.c
++++ b/drivers/usb/host/xhci-hub.c
+@@ -1291,6 +1291,8 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
+ 		/* FIXME: What new port features do we need to support? */
+ 		switch (wValue) {
+ 		case USB_PORT_FEAT_SUSPEND:
++			if (xhci->quirks & XHCI_PS5_SALINA_PHY)
++				break;
+ 			portsc = xhci_portsc_readl(port);
+ 			if ((portsc & PORT_PLS_MASK) != XDEV_U0) {
+ 				/* Resume the port to U0 first */
+@@ -1762,9 +1764,11 @@ int xhci_bus_suspend(struct usb_hcd *hcd)
+ 			}
+ 			xhci_dbg(xhci, "port %d-%d not suspended\n",
+ 				 hcd->self.busnum, port_index + 1);
+-			t2 &= ~PORT_PLS_MASK;
+-			t2 |= PORT_LINK_STROBE | XDEV_U3;
+-			set_bit(port_index, &bus_state->bus_suspended);
++			if (!(xhci->quirks & XHCI_PS5_SALINA_PHY)) {
++				t2 &= ~PORT_PLS_MASK;
++				t2 |= PORT_LINK_STROBE | XDEV_U3;
++				set_bit(port_index, &bus_state->bus_suspended);
++			}
+ 		}
+ 		/* USB core sets remote wake mask for USB 3.0 hubs,
+ 		 * including the USB 3.0 roothub, but only if CONFIG_PM
+diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
+index f8ffaddd811d..66d57facff72 100644
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -15,6 +15,7 @@
+ #include <linux/reset.h>
+ #include <linux/suspend.h>
+ #include <linux/bitfield.h>
++#include <linux/ps5/ids.h>
+ 
+ #include "xhci.h"
+ #include "xhci-trace.h"
+@@ -96,13 +97,16 @@
+ #define PCI_DEVICE_ID_ASMEDIA_3042_XHCI			0x3042
+ #define PCI_DEVICE_ID_ASMEDIA_3242_XHCI			0x3242
+ 
+-#define PCI_VENDOR_ID_SONY						0x104d
+-#define PCI_DEVICE_ID_PS5_SALINA_XHCI			0x9108
+ 
+ static const char hcd_name[] = "xhci_hcd";
+ 
+ static struct hc_driver __read_mostly xhci_pci_hc_driver;
+ 
++/* Ariel USB3 LPM is enabled by default; allow a boot-time override. */
++static bool ps5_ariel_lpm = true;
++module_param(ps5_ariel_lpm, bool, 0444);
++MODULE_PARM_DESC(ps5_ariel_lpm, "Enable capability-gated PS5 Ariel USB3 LPM");
++
+ static int xhci_pci_setup(struct usb_hcd *hcd);
+ static int xhci_pci_run(struct usb_hcd *hcd);
+ static int xhci_pci_update_hub_device(struct usb_hcd *hcd, struct usb_device *hdev,
+@@ -257,6 +261,22 @@ static void xhci_pci_quirks(struct device *dev, struct xhci_hcd *xhci)
+ {
+ 	struct pci_dev                  *pdev = to_pci_dev(dev);
+ 
++	/* Ariel advertises exit latencies but needs the LPM support quirk.
++	 * Keep the USB core and xHCI endpoint, tier and latency checks intact.
++	 */
++	if (IS_ENABLED(CONFIG_X86_PS5) && pdev->vendor == PCI_VENDOR_ID_AMD &&
++	    (pdev->device == PCI_DEVICE_ID_AMD_ARIEL_TYPEA_XHCI ||
++	     pdev->device == PCI_DEVICE_ID_AMD_ARIEL_TYPEC_XHCI)) {
++		u32 u1 = FIELD_GET(HCS_U1_LATENCY, xhci->hcs_params3);
++		u32 u2 = FIELD_GET(HCS_U2_LATENCY, xhci->hcs_params3);
++
++		if (ps5_ariel_lpm && u1 && u1 <= 10 && u2 && u2 <= 2047)
++			xhci->quirks |= XHCI_LPM_SUPPORT;
++		dev_info(dev, "PS5 Ariel LPM: HCSPARAMS3=%#x U1=%u U2=%u enabled=%u\n",
++			 xhci->hcs_params3, u1, u2,
++			 !!(xhci->quirks & XHCI_LPM_SUPPORT));
++	}
++
+ 	/* Look for vendor-specific quirks */
+ 	if (pdev->vendor == PCI_VENDOR_ID_FRESCO_LOGIC &&
+ 			(pdev->device == PCI_DEVICE_ID_FRESCO_LOGIC_PDK ||
+@@ -518,12 +538,17 @@ static void xhci_pci_quirks(struct device *dev, struct xhci_hcd *xhci)
+ 		xhci->quirks |= XHCI_DEFAULT_PM_RUNTIME_ALLOW;
+ 
+ 	if (pdev->vendor == PCI_VENDOR_ID_SONY &&
+-	    pdev->device == PCI_DEVICE_ID_PS5_SALINA_XHCI) {
++	    pdev->device == PCI_DEVICE_ID_SONY_PS5_XHCI) {
+ 		xhci_dbg_trace(xhci, trace_xhci_dbg_init, "%s detected Salina USB PHY setting quirk", __func__);
+ 		xhci->quirks |= XHCI_PS5_SALINA_PHY;
+ 		xhci->quirks |= XHCI_WRITE_64_HI_LO;
+ 	}
+ 
++	/* The PS5 Pro's front ports: these controllers never come back from D3hot */
++	if (pdev->vendor == PCI_VENDOR_ID_AMD &&
++	    (pdev->device == PS5_APU_ID_XHCI_13DD || pdev->device == PS5_APU_ID_XHCI_13DE))
++		pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
++
+ 	if (xhci->quirks & XHCI_RESET_ON_RESUME)
+ 		xhci_dbg_trace(xhci, trace_xhci_dbg_quirks,
+ 				"QUIRK: Resetting on resume");
+@@ -588,8 +613,9 @@ static int xhci_pci_setup(struct usb_hcd *hcd)
+ 	/* imod_interval is the interrupt moderation value in nanoseconds. */
+ 	xhci->imod_interval = 40000;
+ 
+-	if (pdev->vendor == PCI_VENDOR_ID_SONY &&
+-		pdev->device == PCI_DEVICE_ID_PS5_SALINA_XHCI) {
++	if (usb_hcd_is_primary_hcd(hcd) &&
++	    pdev->vendor == PCI_VENDOR_ID_SONY &&
++	    pdev->device == PCI_DEVICE_ID_SONY_PS5_XHCI) {
+ 		retval = xhci_salina_init(pdev);
+ 		if (retval)
+ 			return retval;
+@@ -635,6 +661,13 @@ int xhci_pci_common_probe(struct pci_dev *dev, const struct pci_device_id *id)
+ 	struct usb_hcd *hcd, *usb3_hcd;
+ 	struct reset_control *reset;
+ 
++	if (dev->vendor == PCI_VENDOR_ID_SONY &&
++	    dev->device == PCI_DEVICE_ID_SONY_PS5_XHCI) {
++		retval = xhci_salina_link(dev);
++		if (retval)
++			return retval;
++	}
++
+ 	reset = devm_reset_control_get_optional_exclusive(&dev->dev, NULL);
+ 	if (IS_ERR(reset))
+ 		return PTR_ERR(reset);
+@@ -688,7 +721,9 @@ int xhci_pci_common_probe(struct pci_dev *dev, const struct pci_device_id *id)
+ 	/* USB-2 and USB-3 roothubs initialized, allow runtime pm suspend */
+ 	pm_runtime_put_noidle(&dev->dev);
+ 
+-	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0)
++	/* A controller kept out of D3 cannot wake from runtime suspend */
++	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0 ||
++	    (dev->dev_flags & PCI_DEV_FLAGS_NO_D3))
+ 		pm_runtime_get(&dev->dev);
+ 	else if (xhci->quirks & XHCI_DEFAULT_PM_RUNTIME_ALLOW)
+ 		pm_runtime_allow(&dev->dev);
+@@ -748,14 +783,13 @@ void xhci_pci_remove(struct pci_dev *dev)
+ 	xhci = hcd_to_xhci(pci_get_drvdata(dev));
+ 	set_power_d3 = xhci->quirks & XHCI_SPURIOUS_WAKEUP;
+ 
+-	if(xhci->quirks & XHCI_PS5_SALINA_PHY) {
+-		salina_stop_xhci_poller();
+-		xhci_salina_exit();
+-	}
++	if (xhci->quirks & XHCI_PS5_SALINA_PHY)
++		salina_stop_xhci_poller(xhci);
+ 
+ 	xhci->xhc_state |= XHCI_STATE_REMOVING;
+ 
+-	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0)
++	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0 ||
++	    (dev->dev_flags & PCI_DEV_FLAGS_NO_D3))
+ 		pm_runtime_put(&dev->dev);
+ 	else if (xhci->quirks & XHCI_DEFAULT_PM_RUNTIME_ALLOW)
+ 		pm_runtime_forbid(&dev->dev);
+@@ -843,6 +877,10 @@ static int xhci_pci_suspend(struct usb_hcd *hcd, bool do_wakeup)
+ 	struct pci_dev		*pdev = to_pci_dev(hcd->self.controller);
+ 	int			ret;
+ 
++	ret = xhci_salina_suspend(xhci, do_wakeup);
++	if (ret)
++		return ret < 0 ? ret : 0;
++
+ 	/*
+ 	 * Systems with the TI redriver that loses port status change events
+ 	 * need to have the registers polled during D3, so avoid D3cold.
+@@ -866,7 +904,13 @@ static int xhci_pci_suspend(struct usb_hcd *hcd, bool do_wakeup)
+ 	if (xhci->quirks & XHCI_DISABLE_SPARSE)
+ 		xhci_sparse_control_quirk(hcd);
+ 
++	if (xhci->quirks & XHCI_PS5_SALINA_PHY)
++		salina_stop_xhci_poller(xhci);
++
+ 	ret = xhci_suspend(xhci, do_wakeup);
++	if (ret && (xhci->quirks & XHCI_PS5_SALINA_PHY) &&
++	    HCD_HW_ACCESSIBLE(hcd))
++		salina_start_xhci_poller(xhci);
+ 
+ 	/* synchronize irq when using MSI-X */
+ 	xhci_msix_sync_irqs(xhci);
+@@ -883,6 +927,10 @@ static int xhci_pci_resume(struct usb_hcd *hcd, pm_message_t msg)
+ 	struct pci_dev *pdev = to_pci_dev(hcd->self.controller);
+ 	bool power_lost = msg.event == PM_EVENT_RESTORE;
+ 	bool is_auto_resume = msg.event == PM_EVENT_AUTO_RESUME;
++	int ret;
++
++	if (xhci_salina_resume(xhci))
++		return 0;
+ 
+ 	reset_control_reset(xhci->reset);
+ 
+@@ -913,7 +961,14 @@ static int xhci_pci_resume(struct usb_hcd *hcd, pm_message_t msg)
+ 	if (xhci->quirks & XHCI_PME_STUCK_QUIRK)
+ 		xhci_pme_quirk(hcd);
+ 
+-	return xhci_resume(xhci, power_lost, is_auto_resume);
++	ret = xhci_resume(xhci, power_lost, is_auto_resume);
++	if (xhci->quirks & XHCI_PS5_SALINA_PHY) {
++		if (!ret && HCD_HW_ACCESSIBLE(hcd))
++			salina_start_xhci_poller(xhci);
++		else
++			salina_stop_xhci_poller(xhci);
++	}
++	return ret;
+ }
+ 
+ static int xhci_pci_poweroff_late(struct usb_hcd *hcd, bool do_wakeup)
+@@ -985,7 +1040,7 @@ static const struct pci_device_id pci_ids[] = {
+ 	/* handle any USB 3.0 xHCI controller */
+ 	{ PCI_DEVICE_CLASS(PCI_CLASS_SERIAL_USB_XHCI, ~0),
+ 	},
+-	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_PS5_SALINA_XHCI) },
++	{ PCI_DEVICE(PCI_VENDOR_ID_SONY, PCI_DEVICE_ID_SONY_PS5_XHCI) },
+ 	{ /* end: all zeroes */ }
+ };
+ MODULE_DEVICE_TABLE(pci, pci_ids);
+diff --git a/drivers/usb/host/xhci-ps5.c b/drivers/usb/host/xhci-ps5.c
+index 56779ae10119..9554a3f717dc 100644
+--- a/drivers/usb/host/xhci-ps5.c
++++ b/drivers/usb/host/xhci-ps5.c
+@@ -1,360 +1,469 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+-* Playstation 5 Salina XHCI driver helper
+-* Author: https://github.com/c0w-ar
+-*/
++ * Playstation 5 Salina XHCI driver helper
++ * Author: https://github.com/c0w-ar
++ */
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <linux/interrupt.h>
++#include <linux/debugfs.h>
++#include <linux/device.h>
++#include <linux/moduleparam.h>
++#include <linux/seq_file.h>
+ #include <linux/pci.h>
+ #include <linux/types.h>
++#include <linux/bitfield.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/usb.h>
+ #include <linux/usb/hcd.h>
+ #include <linux/workqueue.h>
+-#include <asm/delay.h>
++#include <linux/suspend.h>
++#include <linux/delay.h>
+ #include "xhci-ps5.h"
+ #include "xhci.h"
+ #include "xhci-trace.h"
+ #include "xhci-ring.h"
+ 
+-/* External SPCIE driver functions */
+-extern bool spcie_is_initialized(void);
+-extern u32 spcie_get_chip_id(void);
+-extern u32 spcie_bar2_180000_read(u32 reg);
+-extern void spcie_bar2_180000_write(u32 reg, u32 val);
+-extern u32 spcie_pervasive0_4000_read(u32 reg);
++#include <linux/ps5.h>
++#include <linux/ps5/bootparam.h>
++#include <linux/ps5/model.h>
++#include <linux/ps5/salina.h>
+ 
+-#define SALINA_XHCI_BAR_SIZE            0x140000
+-#define SALINA_POLL_INTERVAL_MS         1
++#define SALINA_XHCI_BAR_SIZE 0x140000
++#define SALINA_POLL_INTERVAL_MS 1
+ 
+ struct salina_xhci_dev {
+ 	void __iomem *spcie_bar2;
+ 	void __iomem *spcie_pervasive0;
+-    void __iomem *xhci_bar;
+-    u32 revision;
++	void __iomem *xhci_bar;
++	u32 revision;
+ };
++
+ static struct salina_xhci_dev salina_xhci;
+ 
++/*
++ * The Salina xHCI's MSI carries every event, as under GameOS (F-064;
++ * p4a-r01: Bluetooth input, sleep and wake on the MSI alone, while the
++ * 1 ms poller found nothing in 28,000 idle polls a minute). The poller is
++ * kept as a fallback: salina_poll=1 runs it beside the MSI, and the
++ * controller's debugfs directory (usb/xhci/<bdf>/ps5_salina_poller) then
++ * counts how often a poll found events the interrupt had not handled yet.
++ *
++ * Bluetooth works on the MSI alone on an original PS5 and a Slim. On a Pro it
++ * was gone in the first release without the poller, so the Pro keeps it.
++ */
++static int salina_poll_mode = -1;
++module_param_named(salina_poll, salina_poll_mode, int, 0444);
++MODULE_PARM_DESC(salina_poll, "Also poll the PS5 Salina xHCI event ring every 1 ms (1 on, 0 off; default -1: on the Pro only)");
++
++static bool salina_poll_enabled(void)
++{
++	return salina_poll_mode < 0 ? ps5_is_pro() : salina_poll_mode;
++}
++
+ struct salina_xhci_poller {
+-    struct xhci_hcd *xhci;
+-    struct delayed_work work;
+-    bool running;
++	struct xhci_hcd *xhci;
++	struct delayed_work work;
++	bool running;
++	atomic64_t polls;	/* polls that read the event ring */
++	atomic64_t found;	/* of those, polls that found events */
+ };
++
+ static struct salina_xhci_poller salina_poll;
+ 
+-static int dev_ioremap_bar(struct pci_dev *dev, int bar_nr, resource_size_t min_size, void __iomem **bar) {
+-    resource_size_t start = pci_resource_start(dev, bar_nr);
+-    resource_size_t len = pci_resource_len(dev, bar_nr);
++static int dev_ioremap_bar(struct pci_dev *dev, int bar_nr,
++			   resource_size_t min_size, void __iomem **bar)
++{
++	resource_size_t start = pci_resource_start(dev, bar_nr);
++	resource_size_t len = pci_resource_len(dev, bar_nr);
+ 
+-    if (start == 0) {
+-        return -EINVAL;
+-    }
++	if (start == 0)
++		return -EINVAL;
+ 
+-    if (len < min_size) {
+-        return -ENODEV;
+-    }
++	if (len < min_size)
++		return -ENODEV;
+ 
+-    *bar = ioremap(start, min_size);
+-    if (!*bar) {
+-        pr_err("Could not ioremap memory\n");
+-        release_mem_region(start, min_size);
+-        return -ENOMEM;
+-    }
++	*bar = ioremap(start, min_size);
++	if (!*bar) {
++		pr_err("Could not ioremap memory\n");
++		return -ENOMEM;
++	}
+ 
+-    return 0;
++	return 0;
+ }
+ 
+-static void unmap_bar(void) {
+-    if(salina_xhci.xhci_bar) {
+-        iounmap(salina_xhci.xhci_bar);
+-        salina_xhci.xhci_bar = NULL;
+-    }
++static void unmap_bar(void *data)
++{
++	if (salina_xhci.xhci_bar) {
++		iounmap(salina_xhci.xhci_bar);
++		salina_xhci.xhci_bar = NULL;
++	}
+ }
+ 
+-static int init_bar(struct pci_dev *own_pdev) {
+-    int ret = dev_ioremap_bar(own_pdev, 0, SALINA_XHCI_BAR_SIZE, &salina_xhci.xhci_bar);
+-    if (ret)
+-        goto unmap;
+-    return 0;
++static int init_bar(struct pci_dev *own_pdev)
++{
++	int ret = dev_ioremap_bar(own_pdev, 0, SALINA_XHCI_BAR_SIZE,
++				  &salina_xhci.xhci_bar);
++	if (ret)
++		return ret;
+ 
+-unmap:
+-    unmap_bar();
+-    return ret;
++	/* Keep the private mapping until HCD teardown (including reset) ends. */
++	return devm_add_action_or_reset(&own_pdev->dev, unmap_bar, NULL);
+ }
+ 
+-static u32 phys_readl(u64 addr) {
+-    void __iomem *ptr = ioremap(addr, 4);
+-    if (!ptr) {
+-        pr_err("Could not ioremap memory\n");
+-        return 0;
+-    }
+-    u32 val = readl(ptr);
+-    iounmap(ptr);
+-    return val;
+-}
++static u32 phys_readl(u64 addr)
++{
++	void __iomem *ptr = ioremap(addr, 4);
+ 
+-static u8 usb_get_length(u8 usb_n) {
+-    return (u8)((phys_readl(0x9bf44) >> (usb_n*8))&0x1f);
+-}
++	if (!ptr) {
++		pr_err("Could not ioremap memory\n");
++		return 0;
++	}
++	u32 val = readl(ptr);
+ 
+-inline void spcie_phy_bit_set(u32 reg, u32 bit) {
+-    u32 val_old = spcie_bar2_180000_read(reg);
+-    spcie_bar2_180000_write(reg, val_old | BIT(bit));
++	iounmap(ptr);
++	return val;
+ }
+ 
+-inline void spcie_phy_bit_unset(u32 reg, u32 bit) {
+-    u32 val_old = spcie_bar2_180000_read(reg);
+-    spcie_bar2_180000_write(reg, val_old & ~BIT(bit));
++static u8 usb_get_length(u8 usb_n)
++{
++	return (u8)((phys_readl(PS5_BOOTPARAM_BASE + PS5_BOOTPARAM_USB_TRACE_LEN) >>
++		      (usb_n * 8)) & 0x1f);
+ }
+ 
+-inline u32 spcie_config_read(u32 reg) {
+-    return spcie_pervasive0_4000_read(reg);
++static int spcie_phy_bit_set(u32 reg, u32 bit)
++{
++	return spcie_bar2_180000_update_bits(reg, BIT(bit), BIT(bit));
+ }
+ 
+-inline u32 xhci_read(u64 offset, u32 reg) {
+-    if (salina_xhci.xhci_bar)
+-        return readl(salina_xhci.xhci_bar + offset + reg);
+-    else
+-        return -1;
++static int spcie_phy_bit_unset(u32 reg, u32 bit)
++{
++	return spcie_bar2_180000_update_bits(reg, BIT(bit), 0);
+ }
+ 
+-inline void xhci_write(u64 offset, u32 reg, u32 val) {
+-    if (salina_xhci.xhci_bar)
+-        writel(val, salina_xhci.xhci_bar + offset + reg);
++static u32 salina_rd(u64 offset, u32 reg)
++{
++	if (salina_xhci.xhci_bar)
++		return readl(salina_xhci.xhci_bar + offset + reg);
++	else
++		return -1;
+ }
+ 
+-inline void xhci_or(u64 offset, u32 reg, u32 val) {
+-    if (salina_xhci.xhci_bar) {
+-        u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+-        writel(val_old | val, salina_xhci.xhci_bar + offset + reg);
+-    }
++static void salina_wr(u64 offset, u32 reg, u32 val)
++{
++	if (salina_xhci.xhci_bar)
++		writel(val, salina_xhci.xhci_bar + offset + reg);
+ }
+ 
+-inline void xhci_and(u64 offset, u32 reg, u32 val) {
+-    if (salina_xhci.xhci_bar) {
+-        u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+-        writel(val_old & val, salina_xhci.xhci_bar + offset + reg);
+-    }
+-}
++static void salina_or(u64 offset, u32 reg, u32 val)
++{
++	if (salina_xhci.xhci_bar) {
++		u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+ 
+-inline void xhci_bit_set(u64 offset, u32 reg, u32 bit) {
+-    if (salina_xhci.xhci_bar) {
+-        u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+-        writel(val_old | BIT(bit), salina_xhci.xhci_bar + offset + reg);
+-    }
++		writel(val_old | val, salina_xhci.xhci_bar + offset + reg);
++	}
+ }
+ 
+-inline void xhci_bit_unset(u64 offset, u32 reg, u32 bit) {
+-    if (salina_xhci.xhci_bar) {
+-        u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+-        writel(val_old & ~BIT(bit), salina_xhci.xhci_bar + offset + reg);
+-    }
+-}
++static void salina_and(u64 offset, u32 reg, u32 val)
++{
++	if (salina_xhci.xhci_bar) {
++		u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+ 
+-inline void xhci_bit_toggle(u64 offset, u32 reg, u32 bit) {
+-    xhci_bit_set(offset, reg, bit);
+-    xhci_bit_unset(offset, reg, bit);
++		writel(val_old & val, salina_xhci.xhci_bar + offset + reg);
++	}
+ }
+ 
+-static inline u64 usb_phy_offset (u8 usb_n) {
+-    switch (usb_n) {
+-        case 0: return 0x120000;
+-        case 1: return 0x124000;
+-        case 2: return 0x128000;
+-        default: return 0x120000;
+-    }
+-}
++static void salina_bit_set(u64 offset, u32 reg, u32 bit)
++{
++	if (salina_xhci.xhci_bar) {
++		u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+ 
+-static inline u32 usb_trace_trim(u8 usb_n, u32 usb_length) {
+-    if (usb_length < 3)
+-        return 8;
+-    else if (usb_length < 6)
+-        return 7;
+-    else if (usb_length < 8)
+-        return 6;
+-    else if (usb_length < 10)
+-        return 5;
+-    else if (usb_length < 13)
+-        return 4;
+-    else {
+-        switch (usb_n) {
+-            case 0: return 4;
+-            case 1: return 6;
+-            case 2: return 7;
+-            default: return 4;
+-        }
+-    }
++		writel(val_old | BIT(bit), salina_xhci.xhci_bar + offset + reg);
++	}
+ }
+ 
+-static void salina_usb_phy_config_step_1(u8 usb_n) {
+-
+-    u64 offset = usb_phy_offset(usb_n);
+-    u32 val32;
+-    u32 usb_efuse;
+-    u32 usb_length;
+-
+-    val32 = spcie_config_read(0x6c);
+-    if ((val32 >> 0x19 & val32 >> 0x11 & 1) == 0) {
+-        printk("[USB%d] eFuse not blown for usb\n", usb_n);
+-        usb_efuse = 0x98;
+-    }
+-    else {
+-        usb_efuse = (spcie_config_read(0x44) >> (usb_n*5+0x10)) & 0x1f;
+-    }
+-
+-	xhci_write(offset, 0x800, 0x480a);
+-
+-    xhci_write(offset, 0x814, 0x10a01000);
+-
+-    xhci_bit_unset(offset, 0x818, 23);
+-
+-    xhci_bit_set(offset, 0x800, 5);
+-
+-    xhci_bit_unset(offset, 0x868, 18);
+-
+-    xhci_and(offset, 0x804, 0xff07ffff);
+-    xhci_or(offset, 0x804, usb_efuse << 0x13);
+-
+-    usb_length = usb_trace_trim(usb_n, usb_get_length(usb_n));
+-
+-    xhci_and(offset, 0x818, 0xffffff0f);
+-    xhci_or(offset, 0x818, 0xa0);
++static void salina_bit_unset(u64 offset, u32 reg, u32 bit)
++{
++	if (salina_xhci.xhci_bar) {
++		u32 val_old = readl(salina_xhci.xhci_bar + offset + reg);
+ 
+-    xhci_and(offset, 0x818, 0xfffffff0);
+-    xhci_or(offset, 0x818, usb_length);
++		writel(val_old & ~BIT(bit),
++		       salina_xhci.xhci_bar + offset + reg);
++	}
+ }
+ 
+-static int salina_usb_phy_config_step_2(u8 usb_n) {
+-
+-    u64 offset = usb_phy_offset(usb_n);
+-
+-    xhci_bit_set(offset, 0x814, 15);
+-
+-    udelay(2);
+-
+-    xhci_bit_set(offset, 0x110, 8);
++static void salina_bit_toggle(u64 offset, u32 reg, u32 bit)
++{
++	salina_bit_set(offset, reg, bit);
++	salina_bit_unset(offset, reg, bit);
++}
+ 
+-    xhci_and(offset, 0x100, 0xff000000);
+-    xhci_or(offset, 0x100, 0x400);
++static inline u64 usb_phy_offset(u8 usb_n)
++{
++	switch (usb_n) {
++	case 0:
++		return SALINA_XHCI_PHY0;
++	case 1:
++		return SALINA_XHCI_PHY1;
++	case 2:
++		return SALINA_XHCI_PHY2;
++	default:
++		return SALINA_XHCI_PHY0;
++	}
++}
+ 
+-    xhci_bit_set(offset, 0x100, 24);
++static inline u32 usb_trace_trim(u8 usb_n, u32 usb_length)
++{
++	if (usb_length < 3)
++		return 8;
++	else if (usb_length < 6)
++		return 7;
++	else if (usb_length < 8)
++		return 6;
++	else if (usb_length < 10)
++		return 5;
++	else if (usb_length < 13)
++		return 4;
++	else {
++		switch (usb_n) {
++		case 0:
++			return 4;
++		case 1:
++			return 6;
++		case 2:
++			return 7;
++		default:
++			return 4;
++		}
++	}
++}
+ 
+-    int attemps = 100;
+-    u32 measure;
+-    do {
+-        measure = xhci_read(offset, 0x10c);
+-        udelay(2);
+-        if (measure!=0) break;
+-        attemps--;
+-    } while(attemps!=0);
++static int salina_usb_phy_config_step_1(u8 usb_n)
++{
++	u64 offset = usb_phy_offset(usb_n);
++	u32 val32;
++	u32 usb_efuse;
++	u32 usb_length;
++	int ret;
+ 
+-    xhci_bit_unset(offset, 0x100, 24);
++	ret = spcie_pervasive0_4000_read(SALINA_EFUSE_VALID, &val32);
++	if (ret)
++		return ret;
++	if (((val32 >> SALINA_EFUSE_VALID_USB_B) &
++	     (val32 >> SALINA_EFUSE_VALID_USB_A) & 1) == 0) {
++		pr_warn("USB%u: no eFuse trim, using the default\n", usb_n);
++		usb_efuse = SALINA_EFUSE_USB_DEFAULT;
++	} else {
++		ret = spcie_pervasive0_4000_read(SALINA_EFUSE_USB_TRIM, &val32);
++		if (ret)
++			return ret;
++		usb_efuse = (val32 >> (usb_n * 5 + 0x10)) & 0x1f;
++	}
+ 
+-    xhci_bit_unset(offset, 0x110, 8);
++	salina_wr(offset, SALINA_USB2PHY_800, 0x480a);
++	salina_wr(offset, SALINA_USB2PHY_814, 0x10a01000);
++	salina_bit_unset(offset, SALINA_USB2PHY_818, 23);
++	salina_bit_set(offset, SALINA_USB2PHY_800, 5);
++	salina_bit_unset(offset, SALINA_USB2PHY_868, 18);
+ 
+-    if (!measure) {
+-        printk("Something went wrong while waiting for USB init\n");
+-        return -1;
+-    }
++	salina_and(offset, SALINA_USB2PHY_804, ~SALINA_USB2PHY_804_EFUSE);
++	/* The default is wider than the field; GameOS writes all of it. */
++	salina_or(offset, SALINA_USB2PHY_804,
++		  usb_efuse << __ffs(SALINA_USB2PHY_804_EFUSE));
+ 
+-    u32 calibration = (u32)((0xb9000 / (u64)measure) / 1000);
++	usb_length = usb_trace_trim(usb_n, usb_get_length(usb_n));
+ 
+-    xhci_and(offset, 0x814, 0xffff8fff);
+-    xhci_or(offset, 0x814, calibration<<12);
++	salina_and(offset, SALINA_USB2PHY_818, ~SALINA_USB2PHY_818_74);
++	salina_or(offset, SALINA_USB2PHY_818, 0xa << 4);
++	salina_and(offset, SALINA_USB2PHY_818, ~SALINA_USB2PHY_818_TRACE);
++	salina_or(offset, SALINA_USB2PHY_818, usb_length);
++	return 0;
++}
+ 
+-    xhci_bit_unset(offset, 0x814, 15);
++/*
++ * The calibration field for a reference count, or a negative errno: 0 means
++ * the count never finished (GameOS panics there). All ones, a register that
++ * does not answer, gives 0: the controller may work all the same.
++ */
++static int salina_usb_calibration(u32 measure)
++{
++	if (!measure)
++		return -ETIMEDOUT;
++	return 0xb9000 / measure / 1000;
++}
+ 
+-    return 0;
++/* Measure the port's reference count and set its calibration from it. */
++static int salina_usb_phy_config_step_2(u8 usb_n)
++{
++	u64 offset = usb_phy_offset(usb_n);
++	int calibration;
++	u32 measure;
++
++	salina_bit_set(offset, SALINA_USB2PHY_814, 15);
++	udelay(2);
++	salina_bit_set(offset, SALINA_USB2PHY_CAL_CLK, 8);
++	salina_and(offset, SALINA_USB2PHY_CAL_CTRL, ~SALINA_USB2PHY_CAL_TARGET);
++	salina_or(offset, SALINA_USB2PHY_CAL_CTRL, 0x400);
++	salina_bit_set(offset, SALINA_USB2PHY_CAL_CTRL, 24);
++
++	/* GameOS waits up to 1000 x 1 us for a nonzero count. */
++	read_poll_timeout_atomic(salina_rd, measure, measure, 2, 1000, false,
++				 offset, SALINA_USB2PHY_CAL_COUNT);
++
++	salina_bit_unset(offset, SALINA_USB2PHY_CAL_CTRL, 24);
++	salina_bit_unset(offset, SALINA_USB2PHY_CAL_CLK, 8);
++
++	calibration = salina_usb_calibration(measure);
++	if (calibration < 0) {
++		pr_err("USB%u: PHY calibration failed, count %#x\n", usb_n, measure);
++		return calibration;
++	}
++	if (measure == U32_MAX)
++		pr_warn("USB%u: PHY calibration count reads all ones\n", usb_n);
++
++	salina_and(offset, SALINA_USB2PHY_814, ~SALINA_USB2PHY_814_CAL);
++	salina_or(offset, SALINA_USB2PHY_814,
++		  FIELD_PREP(SALINA_USB2PHY_814_CAL, calibration));
++	salina_bit_unset(offset, SALINA_USB2PHY_814, 15);
++	return 0;
+ }
+ 
+-static void salina_usb_phy_config_step_3(u8 usb_n) {
+-    u32 offset = usb_phy_offset(usb_n);
+-    xhci_bit_set(offset, 0x800, 0);
+-    xhci_bit_unset(offset, 0x808, 17);
+-    xhci_bit_set(offset, 0x880, 0);
++static void salina_usb_phy_config_step_3(u8 usb_n)
++{
++	u64 offset = usb_phy_offset(usb_n);
++
++	salina_bit_set(offset, SALINA_USB2PHY_800, 0);
++	salina_bit_unset(offset, SALINA_USB2PHY_808, 17);
++	salina_bit_set(offset, SALINA_USB2PHY_880, 0);
+ }
+ 
+-static void salina_usb_phy_config_step_4(void) {
+-    xhci_and(0, 0xc100, 0xfffffff0);
+-    xhci_or(0, 0xc100, 0xe);
+-    xhci_write(0, 0xc12c, 0x7fc0c010);
+-    xhci_write(0, 0xc200, 0x1548);
+-    if (salina_xhci.revision == 0x110000) {
+-        xhci_write(0, 0xc204, 0x1548);
+-        xhci_write(0, 0xc208, 0x1548);
+-    }
++static void salina_usb_phy_config_step_4(void)
++{
++	salina_and(0, SALINA_XHCI_C100, ~GENMASK_U32(3, 0));
++	salina_or(0, SALINA_XHCI_C100, 0xe);
++	salina_wr(0, SALINA_XHCI_C12C, 0x7fc0c010);
++	salina_wr(0, SALINA_XHCI_PORT_C200, 0x1548);
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
++		salina_wr(0, SALINA_XHCI_PORT_C200 + 4, 0x1548);
++		salina_wr(0, SALINA_XHCI_PORT_C200 + 8, 0x1548);
++	}
+ }
+ 
+-static int xhci_salina_phy_init(void) {
++static int xhci_salina_phy_init(void)
++{
++	int ret;
+ 
+-    spcie_phy_bit_set(0x24, 1);
+-    spcie_phy_bit_set(0x24, 0);
+-    spcie_phy_bit_unset(0x24, 1);
++	ret = spcie_phy_bit_set(SALINA_PHY_USB, 1);
++	if (ret)
++		return ret;
++	ret = spcie_phy_bit_set(SALINA_PHY_USB, 0);
++	if (ret)
++		return ret;
++	ret = spcie_phy_bit_unset(SALINA_PHY_USB, 1);
++	if (ret)
++		return ret;
+ 
+-    salina_usb_phy_config_step_1(0);
+-    if (salina_xhci.revision == 0x110000) {
+-        salina_usb_phy_config_step_1(1);
+-        salina_usb_phy_config_step_1(2);
+-    }
++	ret = salina_usb_phy_config_step_1(0);
++	if (ret)
++		return ret;
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
++		ret = salina_usb_phy_config_step_1(1);
++		if (ret)
++			return ret;
++		ret = salina_usb_phy_config_step_1(2);
++		if (ret)
++			return ret;
++	}
+ 
+-    spcie_phy_bit_unset(0x24, 0);
++	ret = spcie_phy_bit_unset(SALINA_PHY_USB, 0);
++	if (ret)
++		return ret;
+ 
+-    udelay(2000);
++	mdelay(2);
+ 
+-    if(salina_usb_phy_config_step_2(0)) return -1;
+-    if (salina_xhci.revision == 0x110000) {
+-        if(salina_usb_phy_config_step_2(1)) return -1;
+-        if(salina_usb_phy_config_step_2(2)) return -1;
+-    }
++	ret = salina_usb_phy_config_step_2(0);
++	if (ret)
++		return ret;
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
++		ret = salina_usb_phy_config_step_2(1);
++		if (ret)
++			return ret;
++		ret = salina_usb_phy_config_step_2(2);
++		if (ret)
++			return ret;
++	}
+ 
+-    salina_usb_phy_config_step_3(0);
+-    if (salina_xhci.revision == 0x110000) {
+-        salina_usb_phy_config_step_3(1);
+-        salina_usb_phy_config_step_3(2);
+-    }
++	salina_usb_phy_config_step_3(0);
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
++		salina_usb_phy_config_step_3(1);
++		salina_usb_phy_config_step_3(2);
++	}
+ 
+-    xhci_bit_unset(0x100000, 0x4, 0);
++	salina_bit_unset(SALINA_XHCI_GLUE, SALINA_XHCI_GLUE_04, 0);
+ 
+-    salina_usb_phy_config_step_4();
++	salina_usb_phy_config_step_4();
+ 
+-    return 0;
++	return 0;
+ }
+ 
+-int xhci_salina_init(struct pci_dev *pdev) {
++/*
++ * Before the HCD exists: waiting for the SPCIE driver is normal at boot, and
++ * a deferral from inside the HCD setup is logged by the USB core as an error.
++ */
++int xhci_salina_link(struct pci_dev *pdev)
++{
++	int ret;
+ 
+-    int ret;
++	ret = spcie_link_consumer(&pdev->dev, &salina_xhci.revision);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "SPCIE supplier dependency unavailable\n");
++	return 0;
++}
+ 
+-	if (!spcie_is_initialized()) {
+-		dev_warn(&pdev->dev, "spcie not initialized, deferring\n");
+-		return -EPROBE_DEFER;
+-	}
++int xhci_salina_init(struct pci_dev *pdev)
++{
++	int ret;
+ 
+-    salina_xhci.revision = spcie_get_chip_id();
+-    if (salina_xhci.revision!=0x110000 && salina_xhci.revision!=0x120000) {
+-        dev_warn(&pdev->dev, "PS5 Salina revision unknown %08x\n", salina_xhci.revision);
+-        return ENODEV;
+-    }
++	if (salina_xhci.revision != PS5_SALINA_CHIP_SALINA &&
++	    salina_xhci.revision != PS5_SALINA_CHIP_SALINA2) {
++		dev_warn(&pdev->dev, "PS5 Salina revision unknown %08x\n",
++			 salina_xhci.revision);
++		return -ENODEV;
++	}
+ 
+-    ret = init_bar(pdev);
+-    if (ret) {
+-        pr_err("PS5 Salina could not map BAR\n");
+-        return ret;
+-    }
++	ret = init_bar(pdev);
++	if (ret) {
++		pr_err("PS5 Salina could not map BAR\n");
++		return ret;
++	}
+ 
+-    xhci_salina_phy_init();
++	ret = xhci_salina_phy_init();
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "PS5 Salina xHCI PHY initialization failed\n");
++	pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
+ 
+-    dev_info(&pdev->dev, "PS5 Salina xHCI PHY initialized\n");
+-    return 0;
++	dev_info(&pdev->dev, "PS5 Salina xHCI PHY initialized\n");
++	return 0;
+ }
++EXPORT_SYMBOL_GPL(xhci_salina_init);
+ 
+-int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us) {
++/* Is the fallback poller there to pick up what an event burst leaves over? */
++bool xhci_salina_polling(void)
++{
++	return READ_ONCE(salina_poll.running);
++}
+ 
++int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us)
++{
+ 	u32 state;
+ 	int ret;
+ 
+-    if (salina_xhci.revision == 0x110000) {
+-        xhci_bit_unset(0x100000, 0x0, 2);
+-    }
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA)
++		salina_bit_unset(SALINA_XHCI_GLUE, SALINA_XHCI_GLUE_CTRL, 2);
+ 
+ 	state = readl(&xhci->op_regs->status);
+ 
+@@ -365,58 +474,51 @@ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us) {
+ 	}
+ 
+ 	if ((state & STS_HALT) == 0) {
+-		xhci_warn(xhci, "Host controller not halted, aborting reset.\n");
++		xhci_warn(xhci,
++			  "Host controller not halted, aborting reset.\n");
+ 		return 0;
+ 	}
+ 
+-	xhci_info(xhci, "// Reset the HC on custom Salina Reset");
++	xhci_dbg(xhci, "Salina: resetting the controller\n");
+ 	writel(CMD_RESET, &xhci->op_regs->command);
+ 
+-    udelay(1000);
++	mdelay(1);
+ 
+-    ret = xhci_handshake(&xhci->op_regs->command, CMD_RESET, 0, timeout_us);
++	ret = xhci_handshake(&xhci->op_regs->command, CMD_RESET, 0, timeout_us);
+ 	if (ret)
+ 		return ret;
+ 
+-    ret = xhci_handshake(&xhci->op_regs->status, STS_CNR, 0, timeout_us);
++	ret = xhci_handshake(&xhci->op_regs->status, STS_CNR, 0, timeout_us);
+ 	if (ret)
+ 		return ret;
+ 
+-    if (salina_xhci.revision == 0x110000) {
+-        xhci_bit_toggle(0x100000, 0x0, 1);
+-        xhci_bit_toggle(0x100000, 0x0, 17);
+-        xhci_bit_toggle(0x100000, 0x0, 25);
+-        udelay(10000);
+-        udelay(10000);
+-        udelay(10000);
+-    }
+-
+-    xhci_bit_unset(0x100000, 0x0, 1);
+-    udelay(10000);
+-    udelay(10000);
+-
+-    if (salina_xhci.revision == 0x110000) {
+-        xhci_bit_set(0x100000, 0x0, 2);
+-        udelay(10000);
+-        udelay(10000);
+-    }
+-
+-    salina_usb_phy_config_step_4();
+-
+-    // Reset software state
+-    xhci->usb2_rhub.bus_state.port_c_suspend = 0;
++	/* xhci_reset() runs under xhci->lock with interrupts off: busy-wait. */
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
++		salina_bit_toggle(SALINA_XHCI_GLUE, SALINA_XHCI_GLUE_CTRL, 1);
++		salina_bit_toggle(SALINA_XHCI_GLUE, SALINA_XHCI_GLUE_CTRL, 17);
++		salina_bit_toggle(SALINA_XHCI_GLUE, SALINA_XHCI_GLUE_CTRL, 25);
++		mdelay(30);
++	}
++
++	salina_bit_unset(SALINA_XHCI_GLUE, SALINA_XHCI_GLUE_CTRL, 1);
++	mdelay(20);
++
++	if (salina_xhci.revision == PS5_SALINA_CHIP_SALINA) {
++		salina_bit_set(SALINA_XHCI_GLUE, SALINA_XHCI_GLUE_CTRL, 2);
++		mdelay(20);
++	}
++
++	salina_usb_phy_config_step_4();
++
++	// Reset software state
++	xhci->usb2_rhub.bus_state.port_c_suspend = 0;
+ 	xhci->usb2_rhub.bus_state.suspended_ports = 0;
+ 	xhci->usb2_rhub.bus_state.resuming_ports = 0;
+ 	xhci->usb3_rhub.bus_state.port_c_suspend = 0;
+ 	xhci->usb3_rhub.bus_state.suspended_ports = 0;
+ 	xhci->usb3_rhub.bus_state.resuming_ports = 0;
+ 
+-    return 0;
+-}
+-
+-void xhci_salina_exit(void)
+-{
+-    unmap_bar();
++	return 0;
+ }
+ 
+ static bool ring_has_event_pending(struct xhci_ring *ring)
+@@ -435,82 +537,209 @@ static bool ring_has_event_pending(struct xhci_ring *ring)
+ 	if (idx >= TRBS_PER_SEGMENT)
+ 		return false;
+ 
+-	u32 trb_cycle = le32_to_cpu(seg->trbs[idx].generic.field[3]) & TRB_CYCLE;
+-	return trb_cycle == ccs;
++	return (le32_to_cpu(seg->trbs[idx].generic.field[3]) & TRB_CYCLE) == ccs;
+ }
+ 
+ static void salina_xhci_poll_fn(struct work_struct *w)
+ {
+-    struct salina_xhci_poller *p =
+-        container_of(w, struct salina_xhci_poller, work.work);
+-    struct xhci_hcd *xhci = p->xhci;
+-    struct xhci_ring *er;
++	struct salina_xhci_poller *p =
++		container_of(w, struct salina_xhci_poller, work.work);
++	struct xhci_hcd *xhci = READ_ONCE(p->xhci);
++	struct xhci_ring *er;
+ 	unsigned long flags;
+ 
+-    if (!p->running || !xhci)
+-        return;
++	if (!READ_ONCE(p->running) || !xhci)
++		return;
++
++	if (!spin_trylock_irqsave(&xhci->lock, flags)) {
++		pr_debug("Salina poller: lock busy, rescheduling\n");
++		goto resched;
++	}
++
++	if (!HCD_HW_ACCESSIBLE(xhci_to_hcd(xhci)) || !xhci->interrupters ||
++	    !xhci->interrupters[0])
++		goto unlock;
+ 
+-    er = xhci->interrupters[0]->event_ring;
+-    if (!er)
+-        goto resched;
++	er = xhci->interrupters[0]->event_ring;
++	if (!er)
++		goto unlock;
+ 
+-    if (!spin_trylock_irqsave(&xhci->lock, flags)) {
+-        printk(KERN_INFO "Salina poller: lock busy, rescheduling\n");
+-        goto resched;
+-    }
++	u32 status = readl(&xhci->op_regs->status);
+ 
+-    u32 status = readl(&xhci->op_regs->status);
+-    if (status == ~(u32)0) {
+-        xhci_hc_died(xhci);
+-        goto unlock;
+-    }
++	if (status == ~(u32)0) {
++		xhci_hc_died(xhci);
++		goto unlock;
++	}
+ 
+-    if (status & STS_HCE) {
+-        xhci_warn(xhci, "WARNING: Host Controller Error\n");
+-        xhci_halt(xhci);
+-        goto unlock;
+-    }
++	if (status & STS_HCE) {
++		xhci_warn(xhci, "WARNING: Host Controller Error\n");
++		xhci_halt(xhci);
++		goto unlock;
++	}
+ 
+-    if (status & STS_FATAL) {
+-        xhci_warn(xhci, "WARNING: Host System Error\n");
+-        xhci_halt(xhci);
+-        goto unlock;
+-    }
++	if (status & STS_FATAL) {
++		xhci_warn(xhci, "WARNING: Host System Error\n");
++		xhci_halt(xhci);
++		goto unlock;
++	}
+ 
+-    if (ring_has_event_pending(er)) {
+-        xhci_handle_events(xhci, xhci->interrupters[0], false);
+-    }
++	atomic64_inc(&p->polls);
++	if (ring_has_event_pending(er)) {
++		atomic64_inc(&p->found);
++		xhci_handle_events(xhci, xhci->interrupters[0], false);
++	}
+ 
+ unlock:
+-    spin_unlock_irqrestore(&xhci->lock, flags);
++	spin_unlock_irqrestore(&xhci->lock, flags);
+ 
+ resched:
+-    schedule_delayed_work(&p->work,
+-        msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
++	if (READ_ONCE(p->running))
++		schedule_delayed_work(&p->work,
++				      msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
++}
++
++static int salina_poller_show(struct seq_file *m, void *unused)
++{
++	seq_printf(m, "enabled: %d\nrunning: %d\npolls: %lld\nfound: %lld\n",
++		   salina_poll_enabled(), READ_ONCE(salina_poll.running),
++		   atomic64_read(&salina_poll.polls),
++		   atomic64_read(&salina_poll.found));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(salina_poller);
++
++/* Removed with the controller's directory. */
++static void salina_poller_debugfs_init(struct xhci_hcd *xhci)
++{
++	struct dentry *d;
++
++	if (!xhci->debugfs_root)
++		return;
++	d = debugfs_lookup("ps5_salina_poller", xhci->debugfs_root);
++	if (d) {
++		dput(d);
++		return;
++	}
++	debugfs_create_file("ps5_salina_poller", 0444, xhci->debugfs_root, NULL,
++			    &salina_poller_fops);
+ }
+ 
+ void salina_start_xhci_poller(struct xhci_hcd *xhci)
+ {
+-    if (salina_poll.running)
++	salina_poller_debugfs_init(xhci);
++
++	if (!salina_poll_enabled())
+ 		return;
+ 
+-    memset(&salina_poll, 0, sizeof(salina_poll));
+-    salina_poll.xhci = xhci;
+-    salina_poll.running = true;
++	if (READ_ONCE(salina_poll.running))
++		return;
+ 
+-    INIT_DELAYED_WORK(&salina_poll.work, salina_xhci_poll_fn);
++	INIT_DELAYED_WORK(&salina_poll.work, salina_xhci_poll_fn);
++	WRITE_ONCE(salina_poll.xhci, xhci);
++	WRITE_ONCE(salina_poll.running, true);
+ 
+-    schedule_delayed_work(&salina_poll.work,
+-                  msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
++	schedule_delayed_work(&salina_poll.work,
++			      msecs_to_jiffies(SALINA_POLL_INTERVAL_MS));
+ 
+-    xhci_info(xhci, "Salina: software IRQ poller enabled\n");
++	xhci_info(xhci, "Salina: software IRQ poller enabled\n");
+ }
++EXPORT_SYMBOL_GPL(salina_start_xhci_poller);
+ 
+-void salina_stop_xhci_poller(void)
++void salina_stop_xhci_poller(struct xhci_hcd *xhci)
+ {
+-    if (!salina_poll.running)
++	if (READ_ONCE(salina_poll.xhci) != xhci)
+ 		return;
+-    cancel_delayed_work_sync(&salina_poll.work);
+-    salina_poll.running = false;
+-    salina_poll.xhci = NULL;
++
++	/* Start/stop are serialized by HCD probe, remove and device PM. */
++	WRITE_ONCE(salina_poll.running, false);
++	cancel_delayed_work_sync(&salina_poll.work);
++	WRITE_ONCE(salina_poll.xhci, NULL);
++}
++EXPORT_SYMBOL_GPL(salina_stop_xhci_poller);
++
++static bool salina_kept_running;
++static int salina_wake_irq = -1;
++
++static bool salina_has_wakeup_descendant(struct usb_hcd *hcd)
++{
++	if (hcd->self.root_hub &&
++	    usb_wakeup_enabled_descendants(hcd->self.root_hub) > 0)
++		return true;
++	if (hcd->shared_hcd && hcd->shared_hcd->self.root_hub &&
++	    usb_wakeup_enabled_descendants(hcd->shared_hcd->self.root_hub) > 0)
++		return true;
++	return false;
+ }
++
++int xhci_salina_suspend(struct xhci_hcd *xhci, bool do_wakeup)
++{
++	struct usb_hcd *hcd = xhci_to_hcd(xhci);
++	struct pci_dev *pdev = to_pci_dev(hcd->self.controller);
++	unsigned long flags;
++	int ret;
++
++	if (!(xhci->quirks & XHCI_PS5_SALINA_PHY) ||
++	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
++		return 0;
++
++	ret = pci_enable_device(pdev);
++	if (ret)
++		return ret;
++
++	salina_stop_xhci_poller(xhci);
++
++	/*
++	 * Drain already-queued event TRBs and clear stale interrupt status
++	 * while keeping IMAN_IE enabled so a downstream wake event (such as a
++	 * Bluetooth HCI event on an active interrupt URB) raises a clean MSI
++	 * to wake s2idle.
++	 */
++	spin_lock_irqsave(&xhci->lock, flags);
++	if (xhci->interrupters && xhci->interrupters[0]) {
++		struct xhci_interrupter *ir = xhci->interrupters[0];
++		u32 iman;
++
++		if (ring_has_event_pending(ir->event_ring))
++			xhci_handle_events(xhci, ir, false);
++		writel(STS_EINT, &xhci->op_regs->status);
++		iman = readl(&ir->ir_set->iman);
++		writel(iman | IMAN_IP | IMAN_IE, &ir->ir_set->iman);
++		readl(&ir->ir_set->iman);
++	}
++	spin_unlock_irqrestore(&xhci->lock, flags);
++
++	salina_wake_irq = -1;
++	if (do_wakeup && salina_has_wakeup_descendant(hcd)) {
++		int irq = hcd->irq > 0 ? hcd->irq : pci_irq_vector(pdev, 0);
++
++		if (irq > 0 && !enable_irq_wake(irq))
++			salina_wake_irq = irq;
++	}
++
++	salina_kept_running = true;
++	return 1;
++}
++EXPORT_SYMBOL_GPL(xhci_salina_suspend);
++
++bool xhci_salina_resume(struct xhci_hcd *xhci)
++{
++	struct pci_dev *pdev = to_pci_dev(xhci_to_hcd(xhci)->self.controller);
++
++	if (!(xhci->quirks & XHCI_PS5_SALINA_PHY) || !salina_kept_running)
++		return false;
++
++	if (salina_wake_irq > 0) {
++		disable_irq_wake(salina_wake_irq);
++		salina_wake_irq = -1;
++	}
++
++	pci_disable_device(pdev);
++	salina_kept_running = false;
++	salina_start_xhci_poller(xhci);
++	return true;
++}
++EXPORT_SYMBOL_GPL(xhci_salina_resume);
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "xhci-ps5_test.c"
++#endif
+diff --git a/drivers/usb/host/xhci-ps5.h b/drivers/usb/host/xhci-ps5.h
+old mode 100755
+new mode 100644
+index 90d41d3dc524..a37fbcbffc9f
+--- a/drivers/usb/host/xhci-ps5.h
++++ b/drivers/usb/host/xhci-ps5.h
+@@ -1,9 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _XHCI_PS5_H
++#define _XHCI_PS5_H
++
+ #include <linux/pci.h>
+ #include "xhci.h"
+ 
+ int xhci_salina_reset(struct xhci_hcd *xhci, u64 timeout_us);
++int xhci_salina_link(struct pci_dev *pdev);
+ int xhci_salina_init(struct pci_dev *pdev);
+-void xhci_salina_exit(void);
++bool xhci_salina_polling(void);
++int xhci_salina_suspend(struct xhci_hcd *xhci, bool do_wakeup);
++bool xhci_salina_resume(struct xhci_hcd *xhci);
+ 
+ void salina_start_xhci_poller(struct xhci_hcd *xhci);
+-void salina_stop_xhci_poller(void);
+\ No newline at end of file
++void salina_stop_xhci_poller(struct xhci_hcd *xhci);
++
++#endif /* _XHCI_PS5_H */
+diff --git a/drivers/usb/host/xhci-ps5_test.c b/drivers/usb/host/xhci-ps5_test.c
+new file mode 100644
+index 000000000000..72fe704ae1c8
+--- /dev/null
++++ b/drivers/usb/host/xhci-ps5_test.c
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the Salina USB2 PHY calibration value. Built into
++ * xhci-ps5.c for the static helper.
++ */
++
++#include <kunit/test.h>
++
++static void salina_usb_test_calibration(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, salina_usb_calibration(0), -ETIMEDOUT);
++	KUNIT_EXPECT_EQ(test, salina_usb_calibration(U32_MAX), 0);
++	/* 0xb9000 / count / 1000, the 3-bit field's range */
++	KUNIT_EXPECT_EQ(test, salina_usb_calibration(0xb9000 / 7000), 7);
++	KUNIT_EXPECT_EQ(test, salina_usb_calibration(0xb9000 / 4000), 4);
++	KUNIT_EXPECT_EQ(test, salina_usb_calibration(0xb9000), 0);
++}
++
++static struct kunit_case salina_usb_test_cases[] = {
++	KUNIT_CASE(salina_usb_test_calibration),
++	{}
++};
++
++static struct kunit_suite salina_usb_test_suite = {
++	.name = "ps5-usb",
++	.test_cases = salina_usb_test_cases,
++};
++
++kunit_test_suite(salina_usb_test_suite);
+diff --git a/drivers/usb/host/xhci-ring.c b/drivers/usb/host/xhci-ring.c
+index 2acfef5aae1b..bc4c177cec8c 100644
+--- a/drivers/usb/host/xhci-ring.c
++++ b/drivers/usb/host/xhci-ring.c
+@@ -3149,8 +3149,7 @@ int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir,
+ 	int event_loop = 0;
+ 	int err = 0;
+ 	u64 temp;
+-	int iters = 0;
+-	const int max_iters = 32;
++	unsigned int iters = 0;
+ 
+ 	xhci_clear_interrupt_pending(ir);
+ 
+@@ -3194,26 +3193,19 @@ int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir,
+ 		if (err)
+ 			break;
+ 
+-		if (xhci->quirks & XHCI_PS5_SALINA_PHY) {
+-			if (++iters > max_iters) {
+-	            xhci_warn(xhci,
+-	                  "Salina: event ring appears stuck after %d TRBs\n",
+-	                  iters);
+-	            goto salina_stuck;
+-	        }
+-		}
++		/*
++		 * Salina: leave the rest of a long burst to the next poll.
++		 * On the MSI alone there is none, so handle all of it.
++		 */
++		if ((xhci->quirks & XHCI_PS5_SALINA_PHY) &&
++		    xhci_salina_polling() &&
++		    ++iters >= ir->event_ring->num_segs * TRBS_PER_SEGMENT)
++			break;
+ 	}
+ 
+ 	xhci_update_erst_dequeue(xhci, ir, true);
+ 
+ 	return 0;
+-
+-salina_stuck:
+-    /* mark host dying so we don't deadlock future URBs */
+-    xhci->xhc_state |= XHCI_STATE_DYING;
+-
+-    xhci_update_erst_dequeue(xhci, ir, true);
+-    return -EIO;
+ }
+ 
+ /*
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index 74d176d24d81..4db7f3f6994a 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -644,7 +644,7 @@ int xhci_run(struct usb_hcd *hcd)
+ 	 */
+ 
+ 	hcd->uses_new_polling = 1;
+-	if (hcd->msi_enabled)
++	if (hcd->msi_enabled && !(xhci->quirks & XHCI_PS5_SALINA_PHY))
+ 		ir->ip_autoclear = true;
+ 
+ 	if (!usb_hcd_is_primary_hcd(hcd))
+@@ -702,6 +702,10 @@ void xhci_stop(struct usb_hcd *hcd)
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+ 	struct xhci_interrupter *ir = xhci->interrupters[0];
+ 
++	/* Also covers usb_add_hcd() failure after starting the shared HCD. */
++	if (xhci->quirks & XHCI_PS5_SALINA_PHY)
++		salina_stop_xhci_poller(xhci);
++
+ 	mutex_lock(&xhci->mutex);
+ 
+ 	/* Only halt host and free memory after both hcds are removed */
+@@ -760,6 +764,9 @@ void xhci_shutdown(struct usb_hcd *hcd)
+ {
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+ 
++	if (xhci->quirks & XHCI_PS5_SALINA_PHY)
++		salina_stop_xhci_poller(xhci);
++
+ 	if (xhci->quirks & XHCI_SPURIOUS_REBOOT)
+ 		usb_disable_xhci_ports(to_pci_dev(hcd->self.sysdev));
+ 

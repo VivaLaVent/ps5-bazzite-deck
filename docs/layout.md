@@ -12,7 +12,7 @@ kernel/
   config/ps5.config     our kernel options over rmux's config (a Kconfig fragment)
   base/                 rmux's config, the VCN firmware recipe, where his patch set came from (PROVENANCE.md)
   patches/series        every kernel patch, in apply order
-  patches/<NN-part>/    the patches, as git mails, grouped by part of the console:
+  patches/<NN-part>/    the patches, as git mails: rmux's base, then one patch per part of the console:
                           00-base  rmux's part of files the stable kernel changed under his patch
                           10-power  suspend, idle        20-platform  x86 platform, PCI, CPU, identity
                           30-salina  southbridge: ICC, SATA, xHCI, Ethernet, RTC, buzzer, LED
@@ -24,8 +24,13 @@ kernel/
 ```
 
 - **A kernel change** is a commit in the tree `scripts/tree.sh` makes, written back with `scripts/refresh.sh`, plus a
-  `series` line in the folder of the part it changes. `scripts/check.sh` (checkpatch on new lines, W=1) and
+  `series` line in the folder of the part it changes: a patch of its own at the end of the series. When the kernel moves
+  to a new Linux version, those patches are folded into the ones for their part, with the authors kept in the message.
+  `scripts/check.sh` (checkpatch on new lines, W=1) and
   `scripts/kunit.sh` (KUnit) must pass.
+- **The HDMI driver** is `drivers/ps5/hdmi.c` (the chip's programs, notifications, start and sleep), with `hdmi-flava3.c`
+  and `hdmi-verde.c` for what each chip gets, `hdmi-vrr.c`, `hdmi-bridge.c` (EDID, modes, the order of a mode set) and
+  `hdmi-output.c` (asking for a new setup). They share `hdmi.h`.
 - **PS5 code in amdgpu** goes in `amdgpu_ps5*.c`, `gfx_v10_0_ps5.c` and `display/amdgpu_dm/amdgpu_dm_ps5*.c`. AMD's own
   files call it through `amdgpu_ps5.h` and `amdgpu_dm_ps5.h`, which hold empty versions for other machines, so a call
   needs no `#ifdef`.

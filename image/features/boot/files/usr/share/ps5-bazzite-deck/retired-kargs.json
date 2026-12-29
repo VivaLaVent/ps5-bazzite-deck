@@ -2,7 +2,6 @@
   "tokens": [
     "idle=halt",
     "cpufreq.default_governor=oberon",
-    "amdgpu.ps5_gfx_coarse_trial=10",
     "amdgpu.ps5_cu_unlock=1",
     "amdgpu.ps5_cu_unlock=4"
   ],
@@ -19,6 +18,25 @@
     "mp1.oberon_c19_power_policy",
     "mp1.oberon_adaptive_power",
     "mp1.oberon_boost_target_c",
-    "usbc_dp.pdcon_mode"
+    "usbc_dp.pdcon_mode",
+    "hdmi.vrr_after_link",
+    "hdmi.vrr_step_ms",
+    "hdmi.verde_freesync",
+    "hdmi.range_clock",
+    "hdmi.verde_1440p_high",
+    "amdgpu.ps5_dentist_kick",
+    "amdgpu.ps5_underflow_recovery",
+    "amdgpu.ps5_gfx_coarse_trial",
+    "amdgpu.ps5_gfx_family_trial",
+    "amdgpu.ps5_gfx_clock_gating_extra_revisions",
+    "amdgpu.ps5_smu",
+    "mp1.hang_latch",
+    "mp1.mbox_budget",
+    "mp1.oberon_mbox_stats",
+    "spcie.icc_recovery",
+    "btusb.ps5_tx_ep",
+    "ps5.host_windows",
+    "ps5.ras",
+    "ps5_umc.enable"
   ]
 }

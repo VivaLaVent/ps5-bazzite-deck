@@ -4,8 +4,8 @@ Subject: [PATCH] PS5: rmux's base: display: DCN 2.0.1, HDMI chip (FLAVA3/VERDE),
 
 Part of rmux's PS5 patch set (ps5-linux-patches, branch shitshow, commit 8de2aff; see
 kernel/base/PROVENANCE.md), unchanged: these files' sections of its linux.patch, byte for byte.
-btusb.c, vcn_v2_0.c, amdgpu_dm.c, amdgpu_dm_connector.c and xhci-ring.c are not in the base
-patches: 00-base/ps5-rmux.patch carries his change to them, re-anchored for Linux 7.3.9.
+btusb.c, vcn_v2_0.c, amdgpu_dm.c, amdgpu_dm_connector.c, xhci-ring.c and amdgpu_ucode.c are not in the base
+patches: 00-base/ps5-rmux.patch carries his change to them, re-anchored for Linux 7.3.11.
 
 Added lines by author in that repository's history: rmux 4468, Slip 844, Andy Nguyen 271, Tertium 118, Borchev 67, c0w-ar 40.
 

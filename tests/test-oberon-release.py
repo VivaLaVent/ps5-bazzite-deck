@@ -51,9 +51,9 @@ policy = json.loads(POLICY_PATH.read_text())
 
 class Migration(unittest.TestCase):
     def test_duplicates_and_retired_keys(self):
-        args = 'root=UUID=x idle=halt idle=halt console=tty0 idle=poll mp1.oberon_c17_auto_policy=1 mp1.oberon_c17_auto_policy=0 ttm.pages_limit=123 cpufreq.default_governor=performance mp1.oberon_mbox_stats=1'
+        args = 'root=UUID=x idle=halt idle=halt console=tty0 idle=poll mp1.oberon_c17_auto_policy=1 mp1.oberon_c17_auto_policy=0 ttm.pages_limit=123 cpufreq.default_governor=performance mp1.oberon_graphics_max_mw=150000'
         actual = sync.merge_cmdline(args, '', args, policy).split()
-        self.assertEqual(actual, ['root=UUID=x','console=tty0','idle=poll','ttm.pages_limit=123','cpufreq.default_governor=performance','mp1.oberon_mbox_stats=1'])
+        self.assertEqual(actual, ['root=UUID=x','console=tty0','idle=poll','ttm.pages_limit=123','cpufreq.default_governor=performance','mp1.oberon_graphics_max_mw=150000'])
         self.assertEqual(restore['migration_flags'](args.split(),policy).count('--delete-if-present=idle=halt'),2)
         self.assertEqual(sync.merge_cmdline(' '.join(actual),' '.join(actual),' '.join(actual),policy),' '.join(actual))
 
@@ -62,9 +62,9 @@ class Migration(unittest.TestCase):
                 'amdgpu.ps5_gfx_coarse_trial=10 mp1.oberon_graphics_max_mw=173000')
         self.assertEqual(sync.merge_cmdline(args, '', args, policy),
                          'quiet mp1.oberon_graphics_max_mw=173000')
-        self.assertEqual(sync.merge_cmdline('quiet amdgpu.ps5_gfx_coarse_trial=0', '',
+        self.assertEqual(sync.merge_cmdline('quiet hdmi.vrr_after_link=0 hdmi.flava3_hdcp=2', '',
                                           'quiet', policy),
-                         'quiet amdgpu.ps5_gfx_coarse_trial=0')
+                         'quiet hdmi.flava3_hdcp=2')
 
     def test_usb_only_retired(self):
         self.assertEqual(sync.merge_cmdline('quiet idle=halt custom=1 idle=halt','quiet','quiet',policy),'quiet custom=1')
