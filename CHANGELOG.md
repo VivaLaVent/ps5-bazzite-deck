@@ -2,17 +2,13 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.5.26] – unreleased
-Pre-release on top of v3.5.25.
-- `60-display/ps5-hdmi-hdr-no-output.patch` (VMCpp): on FLAVA3, HDR that is switched while the TV is off or going off is kept and sent once the picture is back. v3.5.25 counted it as sent, and the TV could stay in the wrong HDR state. The kernel waits up to 500 ms for a packet instead of 100. Ten new tests run the driver against a simulated chip that hangs like the real one; two of them fail on v3.5.25, none hangs there. Not run on a console
-- 161 kernel patches
-
 ## [v3.5.25] – unreleased
 Pre-release on top of v3.5.24, with a new loader. Shorter black moments on FLAVA3, better colours at 4K120. Delta's part ran on his original PS5 (FLAVA3, 1440p120 monitor), the 4K120 colours on VMCpp's Slim (FLAVA3, LG C1). The combination has not run on a console, and nothing of it on a Pro or with VERDE.
 - `60-display/ps5-hdmi-wait.patch` (#336): a change of resolution waits as long as the display's state calls for, as the PS5's system does, and no longer than until the display reports the new signal. 4.0 s of black before, 2.2 s now with VRR on; 1.4 s without. `hdmi.short_setup=1` keeps the PS5 system's times alone, `0` the fixed ones of v3.5.24 (live)
 - `60-display/ps5-hdmi-vrr-live.patch` (#336): VRR goes on in the running picture in 0.6 s, without a new setup, and the steps for it take 20 ms each instead of 250. Off still takes a setup, and so does 4K120. `hdmi.vrr_live=0`, `hdmi.vrr_step_ms=250` (live)
 - `60-display/ps5-hdmi-hdr-live.patch` (#336, after VMCpp's #327): HDR goes on and off in the running picture, except at 1080p60 and 4K60, where the colour format changes. `amdgpu.ps5_live_hdr=0` (live)
 - `60-display/ps5-hdmi-hdr-no-hang.patch`: the kernel waits for an HDR packet, 100 ms at most, and no longer the HDMI chip itself. Without a display that wait never ended and could hang the console, for example with a TV that was switched off with HDR on before sleep. Found by VMCpp in a simulation, never seen on a console
+- `60-display/ps5-hdmi-hdr-no-output.patch` (#341, VMCpp): HDR that is switched while the TV is off or going off is kept and sent once the picture is back. Without it the TV could stay in the wrong HDR state. The kernel now waits up to 500 ms for each packet. Ten new tests run the driver against a simulated chip that hangs like the real one
 - `60-display/ps5-flava3-frl-yuv422.patch` (#329, VMCpp; #326): 4K100 and 4K120 go out as YCbCr 4:2:2 with 10 bits per colour instead of RGB with 6, with and without HDR. Thin coloured lines and coloured text lose some detail. `hdmi.frl_yuv422=0` brings RGB back (live, from the next change of mode)
 - `60-display/amdgpu-vrr-same-refresh.patch` (#332): 4K60 with VRR no longer goes black after 1080p60. Both are exactly 60 Hz, and amdgpu kept the frame limits of the mode before. All models
 - `60-display/ps5-hdmi-rules.patch`, `60-display/ps5-bpc-cap.patch` (#331): what is offered to a display and sent to it is decided in one table per chip. No change in behaviour: the same bytes in 144,768 simulated setups
@@ -23,8 +19,9 @@ Pre-release on top of v3.5.24, with a new loader. Shorter black moments on FLAVA
 - `30-salina/ps5-icc-allowlist.patch`: the kernel passes on only the 27 messages its own drivers send to the console's southbridge, and refuses any other with a line in the log. Some messages erase memory the console needs to start. None of the releases ever sent one: all 65 tags, the forks of this repository and the official patches were searched on 29 December
 - `mwifiex/ps5-iw620-leave-before-roam.patch` (#60, ziernaht): with the NXP chip (IW620), Wi-Fi could stop until a restart when the router moved the console to another access point, for example from 5 GHz to 2.4 GHz. The driver asked the chip to work on the new channel while it was still connected on the old one, and never got an answer. It now leaves the old access point first. Not run on a console. Networks with 802.11r keep the old way. `moal.ps5_leave_before_roam=0` switches it off (live)
 - `60-display/ps5-hpd-late.patch` (ps5-linux-patches 082b888, #109, Borchev): a display that the HDMI chip reports before the GPU sees it is looked for again, every 100 ms for up to 5 s. Until now the screen stayed black until the cable was replugged. Not run on a console here
+- `image/build_files/kwin-rules.sh`: a window rule in `/etc/xdg/kwinrulesrc` keeps KDE from switching VRR on and off for the screenshot tool. At 4K120 that was two black moments of about 4 seconds per screenshot. Found and confirmed by sargntpi (Pro, Sony TV). If you have window rules of your own, add this one there: window class `org.kde.spectacle`, adaptive sync, force, no
 - `ps5-report` shows when a command to the NXP Wi-Fi chip got no answer
-- 160 kernel patches
+- 161 kernel patches
 
 ## [v3.5.24] – 2026-12-28
 Pre-release on top of v3.5.23, with a new loader. Delta's rework of the display code and his clean rest, and one setup instead of three for a new display (VMCpp). The clean rest was tested by Delta on an original PS5 with 13.60 only. The display code ran on his original and on VMCpp's Slim (both FLAVA3), not on a Pro or with VERDE.
