@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VMCpp <30407192+VMCpp@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:20:00 +0000
+Subject: [PATCH] hdmi: FLAVA3: 2160p120 as YCbCr 4:2:2 at 10 bpc
+
+FLAVA3 gets 2160p120 with 6 bits per colour, with HDR too (#326):
+
+  setup: 3840x2160@120 1188000 kHz vic 118, 6 bpc RGB
+
+The DP link to the chip (HBR3 x4) carries 25.9 Gbit/s. That is RGB at
+6 bpc (21.4) or 4:2:2 at 10 bpc (23.8). amdgpu tries RGB at every depth
+before 4:2:2, so it takes RGB at 6 bpc and dithers. The rest of the driver
+expects 4:2:2: the mode is only offered when the EDID lists it. VERDE sends
+it, because 6 bpc is left out there, and rmux's kernel does on both chips.
+
+So leave only 4:2:2 at 10 bpc for 2160p100/120, with and without HDR: that
+way HDR doesn't change the format. The chip's depth value and BT.709 in the
+AVI InfoFrame are the ones rmux's kernel sends. A format that userspace asks
+for with the "color format" property stays.
+
+Tried on a Slim with an LG C1 at 2160p120, as an option that was on in every
+start of a day: the link came up each time, also with VRR and with HDR on and
+off. The TV's log says VIC 118 and Y422.
+
+Thin coloured lines lose detail with 4:2:2. hdmi.frl_yuv422=0 brings RGB at
+6 bpc back, live, from the next mode set.
+
+Whether a chip does this is a line in the table of hdmi-caps.c.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+index 202c9eb03..563e4dd12 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+@@ -730,6 +730,18 @@ bool amdgpu_dm_ps5_limit_encoding(struct drm_connector *connector,
+ 		*encoding_mask = BIT(PIXEL_ENCODING_YCBCR420);
+ 		*requested_bpc = 8;
+ 	}
++
++	/*
++	 * 2160p100/120 on FLAVA3 (hdmi.frl_yuv422): RGB only fits the DP link at 6 bpc, but would
++	 * be tried before 4:2:2. A format that userspace asks for is alone in the mask already.
++	 */
++	if (ps5_hdmi_get_caps().frl_422 && !ps5_hdmi_frl_420() &&
++	    dm_ps5_is_hdmi_connector(connector) &&
++	    (drm_match_cea_mode(drm_mode) == 118 || drm_match_cea_mode(drm_mode) == 117) &&
++	    *encoding_mask & BIT(PIXEL_ENCODING_YCBCR422)) {
++		*encoding_mask = BIT(PIXEL_ENCODING_YCBCR422);
++		*requested_bpc = 10;
++	}
+ 	return true;
+ }
+ 
+diff --git a/drivers/ps5/hdmi-caps.c b/drivers/ps5/hdmi-caps.c
+index 162d7b1a5..3573efae4 100644
+--- a/drivers/ps5/hdmi-caps.c
++++ b/drivers/ps5/hdmi-caps.c
+@@ -26,6 +26,7 @@ static const struct ps5_hdmi_caps hdmi_chips[] = {
+ 		.preset_1440p_khz = 340000,	/* its setup is the 60 Hz one */
+ 		.frl = true,
+ 		.frl_420 = true,
++		.frl_422 = true,
+ 		.vrr = true,
+ 		.vrr_default = true,
+ 		.vrr_follow = true,
+@@ -58,6 +59,7 @@ struct ps5_hdmi_caps hdmi_caps(u8 ic_type, const struct hdmi_settings *on)
+ 
+ 	caps.frl &= on->frl;
+ 	caps.frl_420 &= on->frl_420;
++	caps.frl_422 &= caps.frl && on->frl_422;
+ 	caps.stream_1440p &= on->stream_1440p;
+ 	caps.vrr &= on->vrr < 0 ? caps.vrr_default : on->vrr > 0;
+ 	caps.vrr_follow &= caps.vrr;
+diff --git a/drivers/ps5/hdmi-caps.h b/drivers/ps5/hdmi-caps.h
+index 6f5aa0879..44ad51518 100644
+--- a/drivers/ps5/hdmi-caps.h
++++ b/drivers/ps5/hdmi-caps.h
+@@ -8,6 +8,7 @@
+  * struct hdmi_settings - which of the chip's abilities the module parameters leave on
+  * @frl: 2160p100/120 over FRL
+  * @frl_420: ... as 4:2:0 on displays with FRL rate 3
++ * @frl_422: ... as 4:2:2 at 10 bpc
+  * @stream_1440p: the display's own 1440p timings
+  * @vrr: variable refresh, -1 for the chip's default
+  * @hdr: HDR InfoFrames
+@@ -16,6 +17,7 @@
+ struct hdmi_settings {
+ 	bool frl;
+ 	bool frl_420;
++	bool frl_422;
+ 	bool stream_1440p;
+ 	int vrr;
+ 	bool hdr;
+diff --git a/drivers/ps5/hdmi-caps_test.c b/drivers/ps5/hdmi-caps_test.c
+index 5635f0e59..dea2ab104 100644
+--- a/drivers/ps5/hdmi-caps_test.c
++++ b/drivers/ps5/hdmi-caps_test.c
+@@ -4,7 +4,7 @@
+ #include <kunit/test.h>
+ 
+ static const struct hdmi_settings hdmi_caps_all = {
+-	.frl = true, .vrr = 1, .hdr = true, .hdr_any_mode = true,
++	.frl = true, .frl_422 = true, .vrr = 1, .hdr = true, .hdr_any_mode = true,
+ };
+ 
+ static void hdmi_caps_test_flava3(struct kunit *test)
+@@ -13,7 +13,7 @@ static void hdmi_caps_test_flava3(struct kunit *test)
+ 	const struct hdmi_settings none = { };
+ 	struct ps5_hdmi_caps caps = hdmi_caps(HDMI_IC_TYPE_FLAVA3, &hdmi_caps_all);
+ 
+-	KUNIT_EXPECT_TRUE(test, caps.frl && caps.vrr && caps.hdr && caps.hdr_live);
++	KUNIT_EXPECT_TRUE(test, caps.frl && caps.frl_422 && caps.vrr && caps.hdr && caps.hdr_live);
+ 	KUNIT_EXPECT_FALSE(test, caps.vrr_ignores_msa || caps.hdr_any_mode || caps.no_6bpc);
+ 	KUNIT_EXPECT_EQ(test, caps.max_bpc, 8);
+ 	KUNIT_EXPECT_EQ(test, caps.dp_audio_n, 0x80000);
+@@ -22,7 +22,7 @@ static void hdmi_caps_test_flava3(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, hdmi_caps(HDMI_IC_TYPE_FLAVA3, &on).vrr);
+ 
+ 	caps = hdmi_caps(HDMI_IC_TYPE_FLAVA3, &none);
+-	KUNIT_EXPECT_FALSE(test, caps.frl || caps.vrr || caps.hdr);
++	KUNIT_EXPECT_FALSE(test, caps.frl || caps.frl_422 || caps.vrr || caps.hdr);
+ 	KUNIT_EXPECT_EQ(test, caps.dp_audio_n, 0x80000);
+ }
+ 
+@@ -32,7 +32,7 @@ static void hdmi_caps_test_verde(struct kunit *test)
+ 	struct ps5_hdmi_caps caps = hdmi_caps(HDMI_IC_TYPE_VERDE, &on);
+ 
+ 	KUNIT_EXPECT_TRUE(test, caps.vrr && caps.vrr_ignores_msa && caps.hdr_any_mode &&
+-			  caps.frl_hdr_10bpc && caps.no_6bpc);
++			  caps.frl_hdr_10bpc && caps.no_6bpc && !caps.frl_422);
+ 	KUNIT_EXPECT_EQ(test, caps.max_bpc, 8);
+ 	KUNIT_EXPECT_EQ(test, caps.dp_audio_n, 0);
+ 
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 5594172de..1515dd273 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -958,6 +958,14 @@ module_param(frl_yuv420, bool, 0444);
+ MODULE_PARM_DESC(frl_yuv420, "FLAVA3: try 2160p100/120 as YCbCr 4:2:0 on displays with FRL rate 3 (default off)");
+ static bool frl_420;	/* 2160p100/120 goes out as 4:2:0 on this display */
+ 
++/*
++ * The DP link (HBR3 x4) carries 2160p100/120 as RGB at 6 bpc or as 4:2:2 at 10. amdgpu tries every
++ * depth of RGB first, so on its own it sends 6 bpc.
++ */
++static bool frl_yuv422 = true;
++module_param(frl_yuv422, bool, 0644);
++MODULE_PARM_DESC(frl_yuv422, "FLAVA3: 2160p100/120 as YCbCr 4:2:2 at 10 bpc instead of RGB at 6 bpc (default on; live, from the next mode set)");
++
+ /*
+  * 4K120 only where it can work: EDID Max_FRL_Rate >= 4 with 4:2:2, the chip's own FRL report not
+  * 1-3, and 0x7019 bit 6 set after the setup; otherwise it's withheld for this display and amdgpu
+@@ -1360,6 +1368,8 @@ static void flava3_basic_video_config(const struct drm_display_mode *mode,
+ 
+ 		hdmi_prog_write_data(&p, 0x7227, (u8[]){idx, 0x00}, 2);
+ 		hdmi_prog_write_data(&p, 0x7070, (u8[]){idx, idx, 0x00, 0x00, 0x00, 0x00}, 6);
++		if (yuv422)	/* BT.709 */
++			hdmi_prog_write(&p, 0x7225, 0xa8);
+ 	}
+ 	hdmi_prog_write(&p, 0x70c0, yuv420 ? 0xc0 : 0xdc);
+ 	hdmi_prog_write(&p, 0x621b, yuv420 ? 0x01 : 0x00);
+@@ -1373,7 +1383,7 @@ static void flava3_basic_video_config(const struct drm_display_mode *mode,
+ 	hdmi_prog_write(&p, 0x70c2, yuv420 ? 0x03 : 0x00);
+ 	hdmi_prog_write(&p, 0x70fe, 0x02);
+ 	/* Set color depth */
+-	hdmi_prog_write(&p, 0x70c3, yuv422 && bpc == 12 ? 0x02 : 0x00);
++	hdmi_prog_write(&p, 0x70c3, yuv422 && bpc > 8 ? (bpc - 8) / 2 : 0x00);
+ 	hdmi_prog_write(&p, 0x7018, (tmds_polarity == 1) << 1);
+ 	if (tmds_ch_swap == 1) {
+ 		hdmi_prog_end_block(&p);
+@@ -1782,6 +1792,7 @@ struct ps5_hdmi_caps ps5_hdmi_get_caps(void)
+ 		.hdr = hdmi_ic_type != HDMI_IC_TYPE_VERDE || READ_ONCE(verde_infoframes),
+ 		.hdr_any_mode = verde_deep_colour,
+ 		.frl_420 = frl_yuv420,
++		.frl_422 = READ_ONCE(frl_yuv422),
+ 		.stream_1440p = READ_ONCE(verde_1440p_high),
+ 	};
+ 
+@@ -2128,7 +2139,7 @@ static void flava3_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt202
+ 	if (bt2020 || bt2020_enabled) {
+ 		/* Set colorimetry */
+ 		hdmi_prog_init(&p, 1);
+-		hdmi_prog_mask(&p, 0x7225, bt2020 ? 0xc0 : 0x00, 0xc0);
++		hdmi_prog_mask(&p, 0x7225, bt2020 ? 0xc0 : avi_rgb ? 0x00 : 0x80, 0xc0);
+ 		hdmi_prog_mask(&p, 0x7226, bt2020 ? 0x60 : 0x00, 0x70);
+ 		hdmi_prog_write(&p, 0x7204, 0x40);
+ 		hdmi_send(&p);
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 1e543196d..a45d6abe0 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -49,6 +49,7 @@ enum ps5_hdmi_format {
+  * @preset_1440p_khz: up to this pixel clock 1440p goes out with the chip's own setup
+  * @frl: 2160p100/120 over FRL
+  * @frl_420: ... as 4:2:0 on displays with FRL rate 3
++ * @frl_422: ... as 4:2:2 at 10 bpc, not RGB at 6
+  * @vrr: variable refresh
+  * @vrr_default: ... without hdmi.vrr
+  * @vrr_follow: VRR is switched on after the setup, in steps
+@@ -74,6 +75,7 @@ struct ps5_hdmi_caps {
+ 	int preset_1440p_khz;
+ 	bool frl;
+ 	bool frl_420;
++	bool frl_422;
+ 	bool vrr;
+ 	bool vrr_default;
+ 	bool vrr_follow;

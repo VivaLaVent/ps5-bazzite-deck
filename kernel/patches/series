@@ -157,3 +157,5 @@
 60-display/ps5-hdmi-wait.patch                          # FLAVA3: a mode change waits as long as the state of the display calls for, as GameOS does, and no longer than until it reports the new signal; hdmi.short_setup=1 without the last, 0 off (WP-HDMI-WAIT)
 60-display/ps5-hdmi-vrr-live.patch                      # FLAVA3: VRR on in the running picture, without setting the display up again (off keeps the setup), and 20 ms instead of 250 between its steps; hdmi.vrr_live=0 off, hdmi.vrr_step_ms=250 (WP-HDMI-WAIT)
 60-display/ps5-hdmi-hdr-live.patch                      # FLAVA3: HDR on and off in the running picture, without setting the display up again, except at 1080p60 and 4K60; amdgpu.ps5_live_hdr=0 off (WP-HDMI-WAIT)
+60-display/ps5-hdmi-hdr-no-hang.patch                   # FLAVA3: the kernel waits for an HDR packet, 100 ms at most, not the chip for ever: a TV switched off with HDR on could hang the console
+60-display/ps5-flava3-frl-yuv422.patch                  # FLAVA3: 4K120 as YCbCr 4:2:2 with 10 bits per colour instead of RGB with 6 (#326); hdmi.frl_yuv422=0: RGB
