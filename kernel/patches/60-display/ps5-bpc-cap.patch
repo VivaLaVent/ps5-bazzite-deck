@@ -1,0 +1,479 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:05:25 +0000
+Subject: [PATCH] drm/amd/display: PS5: the 8 bpc cap in the PS5's code, not in
+ every DRM driver's
+
+drm_atomic_connector_check() held every connector of every driver to 8 bpc,
+while the property on VERDE offered 12. The limit is now the HDMI chip's
+max_bpc, and 8 for USB-C, MST hubs included: the "max bpc" property offers
+no more, and amdgpu's search for a stream starts there.
+
+What goes out is the same. RGB was never deeper than 8 bpc, so the code
+that cut it down again after the fact goes. hdmi.verde_deep_colour never
+gave deep RGB; it decides in which modes VERDE has HDR, and says so now.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 8118b957f..c64c52f27 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -993,8 +993,7 @@ STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
+ 	if (is_hdmi_ep)
+ 		adjust_colour_depth_from_display_info(timing_out, info);
+ 
+-	amdgpu_dm_ps5_adjust_timing(timing_out, mode_in, connector, connector_state,
+-				    requested_bpc);
++	amdgpu_dm_ps5_set_hdr_timing(timing_out, mode_in, connector_state);
+ 
+ 	stream->output_color_space = amdgpu_dm_get_output_color_space(timing_out, connector_state,
+ 								      stream->signal);
+@@ -1998,9 +1997,6 @@ void amdgpu_dm_connector_funcs_reset(struct drm_connector *connector)
+ 	state->underscan_hborder = 0;
+ 	state->underscan_vborder = 0;
+ 	state->base.max_requested_bpc = 8;
+-	/* PS5 VERDE: the connector offers 8-12 bpc; nothing in userspace raises it. */
+-	if (amdgpu_dm_ps5_deep_colour(connector))
+-		state->base.max_requested_bpc = 12;
+ 	state->vcpi_slots = 0;
+ 	state->pbn = 0;
+ 
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_mst_types.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_mst_types.c
+index 7261317d4..a268ec19e 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_mst_types.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_mst_types.c
+@@ -705,7 +705,8 @@ dm_dp_add_mst_connector(struct drm_dp_mst_topology_mgr *mgr,
+ 
+ 	connector->max_bpc_property = master->base.max_bpc_property;
+ 	if (connector->max_bpc_property)
+-		drm_connector_attach_max_bpc_property(connector, 8, 16);
++		drm_connector_attach_max_bpc_property(connector, 8,
++						      amdgpu_dm_ps5_max_bpc(connector));
+ 
+ 	connector->vrr_capable_property = master->base.vrr_capable_property;
+ 	if (connector->vrr_capable_property)
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+index 76d692699..8bbac4995 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+@@ -549,7 +549,7 @@ static void dm_ps5_hdmi_failed(void *data, enum ps5_hdmi_failure what)
+  * HDR on FLAVA3 (ps5-linux-patches #49): HDR10 goes out as 12 bpc YCbCr 4:2:2,
+  * which needs the same TMDS clock as 8 bpc RGB, at 1080p60 and 2160p60.
+  */
+-static void dm_ps5_set_hdr_timing(struct dc_crtc_timing *timing,
++void amdgpu_dm_ps5_set_hdr_timing(struct dc_crtc_timing *timing,
+ 				  const struct drm_display_mode *mode,
+ 				  const struct drm_connector_state *state)
+ {
+@@ -560,7 +560,7 @@ static void dm_ps5_set_hdr_timing(struct dc_crtc_timing *timing,
+ 	if (!state || !state->connector)
+ 		return;
+ 	info = &state->connector->display_info;
+-	/* Independent of the requested depth: max bpc is 8 here (the bridges' RGB depth), HDR10 is 12 bpc 4:2:2. */
++	/* Independent of the requested depth, which is that of RGB. */
+ 	if (!dm_ps5_is_hdmi_connector(state->connector) ||
+ 	    !ps5_hdmi_get_caps().hdr || !state->hdr_output_metadata ||
+ 	    !(info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422)))
+@@ -569,12 +569,12 @@ static void dm_ps5_set_hdr_timing(struct dc_crtc_timing *timing,
+ 	    state->colorspace != DRM_MODE_COLORIMETRY_BT2020_YCC)
+ 		return;
+ 	/*
+-	 * VERDE over FRL (2160p100/120): the stream is already 4:2:2, at the 8 bpc every PS5
+-	 * connector is held to (drm_atomic.c). HDR10 goes out at 10 bpc, the most the HBR3 x4 link
+-	 * carries in 4:2:2 (12 does not fit).
++	 * VERDE over FRL (2160p100/120): the stream is already 4:2:2, at the connector's 8 bpc.
++	 * HDR10 goes out at 10 bpc, the most the HBR3 x4 link carries in 4:2:2 (12 does not fit).
+ 	 */
+-	if (ps5_hdmi_get_caps().max_bpc > 8 && timing->pixel_encoding == PIXEL_ENCODING_YCBCR422) {
+-		if ((vic == 117 || vic == 118) && timing->display_color_depth < COLOR_DEPTH_101010 &&
++	if (timing->pixel_encoding == PIXEL_ENCODING_YCBCR422) {
++		if (ps5_hdmi_get_caps().frl_hdr_10bpc && (vic == 117 || vic == 118) &&
++		    timing->display_color_depth < COLOR_DEPTH_101010 &&
+ 		    !drm_hdmi_infoframe_set_hdr_metadata(&frame, state) &&
+ 		    frame.eotf == HDMI_EOTF_SMPTE_ST2084)
+ 			timing->display_color_depth = COLOR_DEPTH_101010;
+@@ -582,18 +582,12 @@ static void dm_ps5_set_hdr_timing(struct dc_crtc_timing *timing,
+ 	}
+ 	if (timing->pixel_encoding != PIXEL_ENCODING_RGB)
+ 		return;
+-	/*
+-	 * VERDE with verde_deep_colour: HDR keeps RGB where the TMDS clock carries 10 bpc or more
+-	 * (the stream already got that depth), and goes out as 12 bpc 4:2:2 at any mode where it
+-	 * does not (1440p120, 2160p60 over TMDS), so HDR is never sent at 8 bpc. Without it,
+-	 * Bazzite's 1080p60/2160p60 rule.
+-	 */
+-	if (ps5_hdmi_get_caps().deep_rgb) {
+-		if (timing->display_color_depth >= COLOR_DEPTH_101010)
+-			return;
+-	} else if (vic != 16 && vic != 97) { /* 1080p60, 2160p60 */
++	/* RGB deep enough for HDR stays RGB */
++	if (timing->display_color_depth >= COLOR_DEPTH_101010)
++		return;
++	/* 1080p60 and 2160p60 */
++	if (!ps5_hdmi_get_caps().hdr_any_mode && vic != 16 && vic != 97)
+ 		return;
+-	}
+ 	if (drm_hdmi_infoframe_set_hdr_metadata(&frame, state) ||
+ 	    frame.eotf != HDMI_EOTF_SMPTE_ST2084)
+ 		return;
+@@ -602,39 +596,6 @@ static void dm_ps5_set_hdr_timing(struct dc_crtc_timing *timing,
+ 	timing->display_color_depth = COLOR_DEPTH_121212;
+ }
+ 
+-/* The depth, encoding and link the bridge can take, for a new stream. */
+-void amdgpu_dm_ps5_adjust_timing(struct dc_crtc_timing *timing_out,
+-				 const struct drm_display_mode *mode_in,
+-				 const struct drm_connector *connector,
+-				 const struct drm_connector_state *connector_state,
+-				 int requested_bpc)
+-{
+-	const struct drm_display_info *info = &connector->display_info;
+-	unsigned int bpc;
+-
+-	dm_ps5_set_hdr_timing(timing_out, mode_in, connector_state);
+-	if (timing_out->pixel_encoding != PIXEL_ENCODING_RGB ||
+-	    timing_out->display_color_depth <= COLOR_DEPTH_888)
+-		return;
+-	/*
+-	 * HDR is 4:2:2 at 12 bpc anyway. Where the chip takes deeper RGB, up to what the
+-	 * sink's TMDS clock carries.
+-	 */
+-	bpc = amdgpu_dm_convert_dc_color_depth_into_bpc(timing_out->display_color_depth);
+-	if (connector_state && amdgpu_dm_ps5_deep_colour(connector_state->connector))
+-		bpc = ps5_hdmi_bpc_limit(mode_in, info, bpc);
+-	else
+-		bpc = 8;
+-	if (bpc < 10)
+-		timing_out->display_color_depth = COLOR_DEPTH_888;
+-	else if (bpc < 12)
+-		timing_out->display_color_depth = min(timing_out->display_color_depth,
+-						      COLOR_DEPTH_101010);
+-	else
+-		timing_out->display_color_depth = min(timing_out->display_color_depth,
+-						      COLOR_DEPTH_121212);
+-}
+-
+ void amdgpu_dm_ps5_fixup_mode(struct amdgpu_dm_connector *aconnector,
+ 			      struct drm_display_mode *mode)
+ {
+@@ -659,13 +620,7 @@ void amdgpu_dm_ps5_fixup_mode(struct amdgpu_dm_connector *aconnector,
+ 	}
+ }
+ 
+-/* More than 8 bpc on this connector, within the limit of each mode. */
+-bool amdgpu_dm_ps5_deep_colour(struct drm_connector *connector)
+-{
+-	return ps5_hdmi_get_caps().max_bpc > 8 && dm_ps5_is_hdmi_connector(connector);
+-}
+-
+-/* The property offers nothing the HDMI chip does not take. USB-C is held to 8 bpc too. */
++/* The property offers nothing the output does not take. USB-C is held to 8 bpc too. */
+ int amdgpu_dm_ps5_max_bpc(struct drm_connector *connector)
+ {
+ 	return dm_ps5_is_hdmi_connector(connector) ? ps5_hdmi_get_caps().max_bpc : 8;
+@@ -679,8 +634,10 @@ bool amdgpu_dm_ps5_limit_encoding(struct drm_connector *connector,
+ 	const struct drm_display_info *info = &connector->display_info;
+ 
+ 	/* a depth the HDMI side cannot carry gives a black screen. */
+-	if (amdgpu_dm_ps5_deep_colour(connector))
++	if (dm_ps5_is_hdmi_connector(connector))
+ 		*requested_bpc = ps5_hdmi_bpc_limit(drm_mode, info, *requested_bpc);
++	else
++		*requested_bpc = min_not_zero(*requested_bpc, amdgpu_dm_ps5_max_bpc(connector));
+ 
+ 	/* 2160p100/120 on an FRL rate 3 display (hdmi.frl_yuv420): 4:2:0 at 8 bpc or not at all */
+ 	if (ps5_hdmi_frl_420() && dm_ps5_is_hdmi_connector(connector) &&
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h
+index 8290e5bdd..82bb3a359 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h
+@@ -32,11 +32,9 @@ void amdgpu_dm_ps5_check_underflow(struct amdgpu_display_manager *dm, bool enabl
+ void amdgpu_dm_ps5_limit_vrr(struct dm_crtc_state *dm_new_crtc_state,
+ 			     const struct amdgpu_dm_connector *aconnector);
+ void amdgpu_dm_ps5_set_hdr_config(const struct drm_connector_state *state);
+-void amdgpu_dm_ps5_adjust_timing(struct dc_crtc_timing *timing_out,
+-				 const struct drm_display_mode *mode_in,
+-				 const struct drm_connector *connector,
+-				 const struct drm_connector_state *connector_state,
+-				 int requested_bpc);
++void amdgpu_dm_ps5_set_hdr_timing(struct dc_crtc_timing *timing,
++				  const struct drm_display_mode *mode,
++				  const struct drm_connector_state *state);
+ void amdgpu_dm_ps5_fixup_mode(struct amdgpu_dm_connector *aconnector,
+ 			      struct drm_display_mode *mode);
+ void amdgpu_dm_ps5_freesync_caps(struct amdgpu_dm_connector *amdgpu_dm_connector,
+@@ -47,7 +45,6 @@ void amdgpu_dm_ps5_select_vrr_packet(const struct dm_crtc_state *new_crtc_state,
+ 				     struct dc_info_packet *vrr_infopacket);
+ bool amdgpu_dm_ps5_commit_enables_crtc(struct drm_atomic_commit *state);
+ void amdgpu_dm_ps5_find_hdmi_link(struct amdgpu_display_manager *dm, int link_cnt);
+-bool amdgpu_dm_ps5_deep_colour(struct drm_connector *connector);
+ int amdgpu_dm_ps5_max_bpc(struct drm_connector *connector);
+ bool amdgpu_dm_ps5_limit_encoding(struct drm_connector *connector,
+ 				  const struct drm_display_mode *drm_mode,
+@@ -109,11 +106,9 @@ static inline void amdgpu_dm_ps5_check_underflow(struct amdgpu_display_manager *
+ static inline void amdgpu_dm_ps5_limit_vrr(struct dm_crtc_state *dm_new_crtc_state,
+ 					   const struct amdgpu_dm_connector *aconnector) { }
+ static inline void amdgpu_dm_ps5_set_hdr_config(const struct drm_connector_state *state) { }
+-static inline void amdgpu_dm_ps5_adjust_timing(struct dc_crtc_timing *timing_out,
+-					       const struct drm_display_mode *mode_in,
+-					       const struct drm_connector *connector,
+-					       const struct drm_connector_state *connector_state,
+-					       int requested_bpc) { }
++static inline void amdgpu_dm_ps5_set_hdr_timing(struct dc_crtc_timing *timing,
++						const struct drm_display_mode *mode,
++						const struct drm_connector_state *state) { }
+ static inline void amdgpu_dm_ps5_fixup_mode(struct amdgpu_dm_connector *aconnector,
+ 					    struct drm_display_mode *mode) { }
+ static inline void amdgpu_dm_ps5_freesync_caps(struct amdgpu_dm_connector *amdgpu_dm_connector,
+@@ -131,11 +126,6 @@ static inline bool amdgpu_dm_ps5_commit_enables_crtc(struct drm_atomic_commit *s
+ static inline void amdgpu_dm_ps5_find_hdmi_link(struct amdgpu_display_manager *dm,
+ 						int link_cnt) { }
+ 
+-static inline bool amdgpu_dm_ps5_deep_colour(struct drm_connector *connector)
+-{
+-	return false;
+-}
+-
+ static inline int amdgpu_dm_ps5_max_bpc(struct drm_connector *connector)
+ {
+ 	return 16;
+diff --git a/drivers/gpu/drm/drm_atomic.c b/drivers/gpu/drm/drm_atomic.c
+index d68402636..e5c8ef06c 100644
+--- a/drivers/gpu/drm/drm_atomic.c
++++ b/drivers/gpu/drm/drm_atomic.c
+@@ -568,11 +568,6 @@ static int drm_atomic_connector_check(struct drm_connector *connector,
+ 	struct drm_writeback_job *writeback_job = state->writeback_job;
+ 	const struct drm_display_info *info = &connector->display_info;
+ 
+-#ifdef CONFIG_X86_PS5
+-	/* Deeper RGB comes out of the bridges as posterized contours; HDR is 4:2:2 at 12 bpc anyway. */
+-	if (state->max_requested_bpc > 8)
+-		state->max_requested_bpc = 8;
+-#endif
+ 	state->max_bpc = info->bpc ? info->bpc : 8;
+ 	if (connector->max_bpc_property)
+ 		state->max_bpc = min(state->max_bpc, state->max_requested_bpc);
+diff --git a/drivers/ps5/hdmi-caps.c b/drivers/ps5/hdmi-caps.c
+index 9cc4ca61a..4f992ab69 100644
+--- a/drivers/ps5/hdmi-caps.c
++++ b/drivers/ps5/hdmi-caps.c
+@@ -9,6 +9,10 @@
+ 
+ #include "hdmi-caps.h"
+ 
++/*
++ * RGB is held to 8 bpc: deeper comes out as posterized contours. That is not the
++ * chip's limit, GameOS sends 12 bpc at 1080p60 on FLAVA3.
++ */
+ static const struct ps5_hdmi_caps hdmi_chips[] = {
+ 	/* no configuration reply: nothing beyond a plain picture */
+ 	[0] = {
+@@ -18,7 +22,7 @@ static const struct ps5_hdmi_caps hdmi_chips[] = {
+ 		.frl = true,
+ 		.vrr = true,
+ 		.hdr = true,
+-		.max_bpc = 8,			/* deeper RGB comes out as posterized contours */
++		.max_bpc = 8,
+ 		.dp_audio_n = 0x80000,		/* choppy with the default, Maud is too coarse */
+ 		.vrr_setting = "hdmi.vrr",
+ 	},
+@@ -27,9 +31,10 @@ static const struct ps5_hdmi_caps hdmi_chips[] = {
+ 		.vrr = true,
+ 		.vrr_ignores_msa = true,	/* DPCD 0x0007 says so; FLAVA3 loses its input */
+ 		.hdr = true,
+-		.deep_rgb = true,
++		.frl_hdr_10bpc = true,
++		.hdr_any_mode = true,
+ 		.no_6bpc = true,
+-		.max_bpc = 12,
++		.max_bpc = 8,
+ 		.vrr_setting = "hdmi.verde_vrr",
+ 	},
+ };
+@@ -43,11 +48,8 @@ struct ps5_hdmi_caps hdmi_caps(u8 ic_type, const struct hdmi_settings *on)
+ 	caps.vrr &= on->vrr;
+ 	caps.vrr_ignores_msa &= caps.vrr;
+ 	caps.hdr &= on->hdr;
+-	caps.deep_rgb &= on->deep_rgb;
++	caps.hdr_any_mode &= on->hdr_any_mode;
+ 	caps.no_6bpc &= caps.frl;
+-	/* 2160p100/120 needs the range too: HDR over FRL is 10 bpc */
+-	if (!caps.deep_rgb && !caps.frl)
+-		caps.max_bpc = 8;
+ 	return caps;
+ }
+ 
+diff --git a/drivers/ps5/hdmi-caps.h b/drivers/ps5/hdmi-caps.h
+index a8b7b1110..7b6ca1251 100644
+--- a/drivers/ps5/hdmi-caps.h
++++ b/drivers/ps5/hdmi-caps.h
+@@ -9,13 +9,13 @@
+  * @frl: 2160p100/120 over FRL
+  * @vrr: variable refresh
+  * @hdr: HDR InfoFrames
+- * @deep_rgb: RGB deeper than 8 bpc
++ * @hdr_any_mode: HDR10 in modes other than 1080p60 and 2160p60
+  */
+ struct hdmi_settings {
+ 	bool frl;
+ 	bool vrr;
+ 	bool hdr;
+-	bool deep_rgb;
++	bool hdr_any_mode;
+ };
+ 
+ struct ps5_hdmi_caps hdmi_caps(u8 ic_type, const struct hdmi_settings *on);
+diff --git a/drivers/ps5/hdmi-caps_test.c b/drivers/ps5/hdmi-caps_test.c
+index 8e4caccc6..f6bec59e1 100644
+--- a/drivers/ps5/hdmi-caps_test.c
++++ b/drivers/ps5/hdmi-caps_test.c
+@@ -4,7 +4,7 @@
+ #include <kunit/test.h>
+ 
+ static const struct hdmi_settings hdmi_caps_all = {
+-	.frl = true, .vrr = true, .hdr = true, .deep_rgb = true,
++	.frl = true, .vrr = true, .hdr = true, .hdr_any_mode = true,
+ };
+ 
+ static void hdmi_caps_test_flava3(struct kunit *test)
+@@ -13,7 +13,7 @@ static void hdmi_caps_test_flava3(struct kunit *test)
+ 	struct ps5_hdmi_caps caps = hdmi_caps(HDMI_IC_TYPE_FLAVA3, &hdmi_caps_all);
+ 
+ 	KUNIT_EXPECT_TRUE(test, caps.frl && caps.vrr && caps.hdr);
+-	KUNIT_EXPECT_FALSE(test, caps.vrr_ignores_msa || caps.deep_rgb || caps.no_6bpc);
++	KUNIT_EXPECT_FALSE(test, caps.vrr_ignores_msa || caps.hdr_any_mode || caps.no_6bpc);
+ 	KUNIT_EXPECT_EQ(test, caps.max_bpc, 8);
+ 	KUNIT_EXPECT_EQ(test, caps.dp_audio_n, 0x80000);
+ 
+@@ -27,20 +27,19 @@ static void hdmi_caps_test_verde(struct kunit *test)
+ 	struct hdmi_settings on = hdmi_caps_all;
+ 	struct ps5_hdmi_caps caps = hdmi_caps(HDMI_IC_TYPE_VERDE, &on);
+ 
+-	KUNIT_EXPECT_TRUE(test, caps.vrr && caps.vrr_ignores_msa && caps.deep_rgb && caps.no_6bpc);
+-	KUNIT_EXPECT_EQ(test, caps.max_bpc, 12);
++	KUNIT_EXPECT_TRUE(test, caps.vrr && caps.vrr_ignores_msa && caps.hdr_any_mode &&
++			  caps.frl_hdr_10bpc && caps.no_6bpc);
++	KUNIT_EXPECT_EQ(test, caps.max_bpc, 8);
+ 	KUNIT_EXPECT_EQ(test, caps.dp_audio_n, 0);
+ 
+ 	on.vrr = false;
+-	on.deep_rgb = false;
++	on.hdr_any_mode = false;
+ 	caps = hdmi_caps(HDMI_IC_TYPE_VERDE, &on);
+-	KUNIT_EXPECT_FALSE(test, caps.vrr || caps.vrr_ignores_msa || caps.deep_rgb);
+-	KUNIT_EXPECT_EQ(test, caps.max_bpc, 12);	/* for FRL */
++	KUNIT_EXPECT_FALSE(test, caps.vrr || caps.vrr_ignores_msa || caps.hdr_any_mode);
+ 
+ 	on.frl = false;
+ 	caps = hdmi_caps(HDMI_IC_TYPE_VERDE, &on);
+ 	KUNIT_EXPECT_FALSE(test, caps.frl || caps.no_6bpc);
+-	KUNIT_EXPECT_EQ(test, caps.max_bpc, 8);
+ }
+ 
+ /* The chip never said what it is. */
+@@ -48,7 +47,7 @@ static void hdmi_caps_test_unknown(struct kunit *test)
+ {
+ 	struct ps5_hdmi_caps caps = hdmi_caps(0, &hdmi_caps_all);
+ 
+-	KUNIT_EXPECT_FALSE(test, caps.frl || caps.vrr || caps.hdr || caps.deep_rgb);
++	KUNIT_EXPECT_FALSE(test, caps.frl || caps.vrr || caps.hdr || caps.hdr_any_mode);
+ 	KUNIT_EXPECT_EQ(test, caps.max_bpc, 8);
+ }
+ 
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index bdabe72c2..e8cf25b00 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -865,19 +865,17 @@ static bool verde_infoframes = true;
+ module_param(verde_infoframes, bool, 0644);
+ MODULE_PARM_DESC(verde_infoframes, "VERDE: send AVI colour format/colorimetry/range and HDR (DRM) InfoFrames, and offer HDR (default on; live, HDR needs the TV to re-announce)");
+ /*
+- * VERDE deep colour: RGB at 10 or 12 bpc where the sink's TMDS clock allows it
+- * (ps5_hdmi_bpc_limit()), the depth goes to 0x3033 and the deep packet flag to 0x3000. Read when
+- * the module loads: it decides the connector's max bpc range in amdgpu. Off, the bridge always gets
+- * the 8 bpc setup.
++ * VERDE: HDR as 12 bpc YCbCr 4:2:2 in every TMDS mode. Off, only 1080p60 and 2160p60 have HDR. SDR
++ * is 8 bpc RGB either way (hdmi-caps.c); deeper RGB would put its depth in 0x3033 and the deep
++ * packet flag in 0x3000.
+  */
+ static bool verde_deep_colour = true;
+ module_param(verde_deep_colour, bool, 0444);
+-MODULE_PARM_DESC(verde_deep_colour, "VERDE: 10 and 12 bpc RGB where the TMDS clock allows, and HDR as RGB instead of 4:2:2 (default on)");
++MODULE_PARM_DESC(verde_deep_colour, "VERDE: HDR as 12 bpc YCbCr 4:2:2 in every TMDS mode, not in 1080p60 and 2160p60 alone; SDR stays 8 bpc RGB (default on)");
+ /*
+  * VERDE over FRL: 2160p100/120 (4:2:2) go out on the bridge's FRL setup, the sequences the PS5 OS
+  * uses (sequences 0x84 and 0x8a, then 5/3 02). Needs a sink with Max_FRL_Rate >= 4 and 4:2:2; the
+- * link is checked by the bridge's "picture up" notification. Read when the module loads: it decides
+- * the connector's max bpc range in amdgpu.
++ * link is checked by the bridge's "picture up" notification.
+  * 2160p60 never goes over FRL: when it did (v3.0 to v3.2), Game Mode at a TV's native 4K had no
+  * HDMI audio. It uses TMDS, where HDR goes out as 12-bit YCbCr 4:2:2.
+  */
+@@ -1532,7 +1530,7 @@ struct ps5_hdmi_caps ps5_hdmi_get_caps(void)
+ 		.frl = verde ? verde_frl : READ_ONCE(frl_4k120),
+ 		.vrr = verde ? verde_vrr : vrr,
+ 		.hdr = !verde || READ_ONCE(verde_infoframes),
+-		.deep_rgb = verde_deep_colour,
++		.hdr_any_mode = verde_deep_colour,
+ 	};
+ 
+ 	return hdmi_caps(hdmi_ic_type, &on);
+@@ -3222,24 +3220,20 @@ void ps5_hdmi_fixup_timing(struct drm_display_mode *m)
+ EXPORT_SYMBOL_GPL(ps5_hdmi_fixup_timing);
+ 
+ /*
+- * Highest bpc amdgpu may try for @mode; FLAVA3 keeps the requested value. On VERDE the HDMI side
+- * runs at the sink's TMDS clock: 8/10/12 bpc RGB need clock, clock * 1.25 and clock * 1.5, capped
+- * at 600 MHz, at 340 MHz without SCDC scrambling (a missing max TMDS clock: ps5_sink_tmds_khz()).
+- * Without verde_deep_colour it is 8, except over FRL, which keeps the request up to 12.
++ * Highest bpc amdgpu may try for @mode, at most the chip's (struct ps5_hdmi_caps). Deeper than 8
++ * bpc, the HDMI side runs at the sink's TMDS clock: 10 and 12 bpc RGB need clock * 1.25 and clock *
++ * 1.5, capped at 600 MHz, at 340 MHz without SCDC scrambling (a missing max TMDS clock:
++ * ps5_sink_tmds_khz()).
+  */
+ unsigned int ps5_hdmi_bpc_limit(const struct drm_display_mode *mode,
+ 				const struct drm_display_info *info, unsigned int requested)
+ {
+ 	unsigned int bpc, khz;
+ 
+-	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
++	requested = min_not_zero(requested, ps5_hdmi_get_caps().max_bpc);
++	/* 2160p100/120 over FRL: the DP link decides */
++	if (requested <= 8 || (ps5_mode_frl(drm_match_cea_mode(mode)) && frl_offer_ok()))
+ 		return requested;
+-	requested = requested ?: 16;
+-	/* 2160p100/120 over FRL: the DP link decides (12 bpc RGB does not fit, 10 bpc 4:2:2 does) */
+-	if (ps5_mode_frl(drm_match_cea_mode(mode)) && frl_offer_ok())
+-		return min(requested, 12U);
+-	if (!READ_ONCE(verde_deep_colour))
+-		return min(requested, 8U);
+ 	khz = min(ps5_sink_tmds_khz(info), 600000U);
+ 	if (!info->hdmi.scdc.supported || !info->hdmi.scdc.scrambling.supported)
+ 		khz = min(khz, 340000U);
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 189e0e573..c770549cd 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -48,10 +48,11 @@ enum ps5_hdmi_format {
+  * @vrr_ignores_msa: the chip may be told to ignore the MSA timing, and gets the VRR
+  *	packet whenever the mode has VRR, not only while it is on
+  * @hdr: HDR10
+- * @deep_rgb: RGB deeper than 8 bpc, HDR included
++ * @frl_hdr_10bpc: HDR10 over FRL at 10 bpc
++ * @hdr_any_mode: HDR10 as 12 bpc 4:2:2 in every mode, not in 1080p60 and 2160p60 alone
+  * @no_6bpc: a mode that only fits at 6 bpc is no RGB mode
+- * @max_bpc: the most bits per colour a stream may have; above 8, ps5_hdmi_bpc_limit() has
+- *	the limit of each mode
++ * @max_bpc: the most bits per colour RGB may have; above 8, ps5_hdmi_bpc_limit() has the
++ *	limit of each mode
+  * @dp_audio_n: Naud on the DP link, 0 for the default
+  * @vrr_setting: the parameter that switches VRR
+  */
+@@ -60,7 +61,8 @@ struct ps5_hdmi_caps {
+ 	bool vrr;
+ 	bool vrr_ignores_msa;
+ 	bool hdr;
+-	bool deep_rgb;
++	bool frl_hdr_10bpc;
++	bool hdr_any_mode;
+ 	bool no_6bpc;
+ 	unsigned int max_bpc;
+ 	u32 dp_audio_n;

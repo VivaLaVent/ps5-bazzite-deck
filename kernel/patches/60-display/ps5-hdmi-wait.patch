@@ -1,0 +1,1106 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 22:57:39 +0000
+Subject: [PATCH] PS5: HDMI: wait for the display only as long as its state
+ calls for
+
+Every mode change on FLAVA3 waited 500 ms after the old output stopped and
+700 ms before the new one started, the longest GameOS ever waits, and wrote
+the display's SCDC registers each time.
+
+GameOS reads the TMDS clock ratio from the display first. It waits 300 ms,
+or 500 if the display is still in the 1/40 ratio, writes the ratio only if
+the new mode needs the other one, and then waits 700 ms, else 500. All ten
+setups in the capture follow that. Do the same: a change between two modes
+up to 340 MHz has 400 ms less black, one between low and high or two high
+ones 200 ms.
+
+Some TVs show their HDMI 2.x EDID only after the Source Version, or fall
+back to HDMI 1.4 without a TMDS_Config, and GameOS writes neither there.
+They keep both: with the first setup after the display announced itself,
+after sleep and after 4K120, and every time if the EDID has no
+SCDC_Present. A display that does not answer gets the fixed waits. Two
+displays GameOS treats differently get what they get there: Samsung's from
+before 2015 the ratio every time, one Sony 900 ms.
+
+The second wait begins with the new signal on, muted, and an HDMI 2.0
+display reports in SCDC when it has it: clock, channels and scrambling.
+GameOS does not look at that. End the wait once the display says so three
+times in a row, and at the latest when GameOS would. A display that claims
+a lock while the signal is still off is not believed, and one that does
+not answer costs no more than the wait did. Reads do not wait for data,
+only for the end of the transfer: without an answer there is none.
+
+Along with it, from the same setups: the transmitter values of chip
+revisions other than 4 and 5, the source name in every mode, so that a
+FreeSync packet no longer stays behind when VRR is switched off, the last
+bytes of the AVI InfoFrame, and 10 ms instead of 2 between the steps that
+start the DP receiver.
+
+4K120 has only the first wait, and GameOS picks it the same way there. That
+is read in its code, the capture has no 4K120. The wait stays in full after
+the link training although the output is off by then: in the capture it had
+been off for 0.4 to 0.5 s each time, and GameOS did not count that.
+
+hdmi.short_setup=1 is GameOS's timing alone, 0 sends what was sent before.
+
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index c44bc2df4..90e423a7c 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -9,7 +9,7 @@ ps5_gpufreq-y := gpufreq.o
+ obj-$(CONFIG_PS5_UMC) += ps5_umc.o
+ ps5_umc-y := umc.o
+ obj-$(CONFIG_PS5_HDMI) += ps5_hdmi.o
+-ps5_hdmi-y := hdmi.o hdmi-caps.o hdmi-modes.o hdmi-prog.o hdmi-rearm.o hdmi-state.o
++ps5_hdmi-y := hdmi.o hdmi-caps.o hdmi-modes.o hdmi-prog.o hdmi-rearm.o hdmi-scdc.o hdmi-state.o
+ obj-$(CONFIG_PS5_USBC_DP) += ps5_usbc_dp.o
+ ps5_usbc_dp-y := usbc_dp.o
+ obj-$(CONFIG_PS5_SVM) += ps5_svm.o
+diff --git a/drivers/ps5/hdmi-prog.c b/drivers/ps5/hdmi-prog.c
+index ad266300d..760d9c338 100644
+--- a/drivers/ps5/hdmi-prog.c
++++ b/drivers/ps5/hdmi-prog.c
+@@ -298,6 +298,67 @@ int hdmi_prog_flava3_wait_power_on(struct hdmi_prog *p, u8 revision)
+ 	return hdmi_prog_to_sequence(p, HDMI_SEQ_WAIT_POWER_ON);
+ }
+ 
++/* GameOS's preparation for a transfer with the display, before a setup. */
++void hdmi_prog_flava3_ddc_open(struct hdmi_prog *p)
++{
++	hdmi_prog_init(p, 4);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write(p, 0x7419, 0x05);
++	hdmi_prog_write(p, 0x740a, 0xff);
++	hdmi_prog_end_block(p);
++	hdmi_prog_wait_clear(p, 0x740a, 0xff);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write(p, 0x7404, 0x00);
++	hdmi_prog_write(p, FLAVA3_REG_DDC_CLEAR, 0xff);
++	hdmi_prog_end_block(p);
++	hdmi_prog_wait_clear(p, FLAVA3_REG_DDC_STATUS, 0x01);
++	hdmi_prog_write(p, 0x7a8b, 0x05);
++	hdmi_prog_delay(p, 20);
++}
++
++/*
++ * One byte from the display; it is then in FLAVA3_REG_DDC_DATA. Two things are not
++ * from GameOS. The data register is set to 0xff first, so that what an earlier
++ * transfer left there is not taken for the answer. And it only waits for the end
++ * of the transfer, not for data: a display that does not answer has none, and the
++ * EMC might wait for it forever.
++ */
++void hdmi_prog_flava3_ddc_read(struct hdmi_prog *p, u8 addr, u8 offset)
++{
++	hdmi_prog_init(p, 4);
++	hdmi_prog_write(p, FLAVA3_REG_DDC_CLEAR, 0xff);
++	hdmi_prog_wait_clear(p, FLAVA3_REG_DDC_STATUS, 0x01);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write(p, FLAVA3_REG_DDC_DATA, 0xff);
++	hdmi_prog_write_data(p, FLAVA3_REG_DDC_TRANSFER,
++			     (u8[]){ addr | 1, offset, 0x00, FLAVA3_DDC_READ }, 4);
++	hdmi_prog_end_block(p);
++	hdmi_prog_wait_clear(p, FLAVA3_REG_DDC_STATUS, 0x01);
++}
++
++/*
++ * The whole Source Product Description InfoFrame, "SCEI" and "PS5", a game
++ * console. GameOS leaves its header alone, but AMD's FreeSync packet goes into the
++ * same place with one of its own.
++ */
++void hdmi_prog_flava3_spd(struct hdmi_prog *p)
++{
++	u8 spd[29] = { 0x83, 0x01, 0x19, 0, 'S', 'C', 'E', 'I', [12] = 'P', 'S', '5', [28] = 0x08 };
++	u8 sum = 0;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(spd); i++)
++		sum += spd[i];
++	spd[3] = -sum;
++
++	hdmi_prog_init(p, 1);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write_data(p, FLAVA3_REG_SPD, spd, sizeof(spd));
++	hdmi_prog_write(p, FLAVA3_REG_PACKET_SEND, FLAVA3_PACKET_SPD);
++	hdmi_prog_end_block(p);
++	hdmi_prog_wait_clear(p, FLAVA3_REG_PACKET_SEND, 0x80);
++}
++
+ #if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
+ #include "hdmi-prog_test.c"
+ #endif
+diff --git a/drivers/ps5/hdmi-prog.h b/drivers/ps5/hdmi-prog.h
+index 246deff8b..b8d483284 100644
+--- a/drivers/ps5/hdmi-prog.h
++++ b/drivers/ps5/hdmi-prog.h
+@@ -60,4 +60,8 @@ int hdmi_prog_flava3_unplugged_2(struct hdmi_prog *p);
+ int hdmi_prog_verde_unplugged(struct hdmi_prog *p);
+ int hdmi_prog_flava3_wait_power_on(struct hdmi_prog *p, u8 revision);
+ 
++void hdmi_prog_flava3_ddc_open(struct hdmi_prog *p);
++void hdmi_prog_flava3_ddc_read(struct hdmi_prog *p, u8 addr, u8 offset);
++void hdmi_prog_flava3_spd(struct hdmi_prog *p);
++
+ #endif /* _PS5_HDMI_PROG_H */
+diff --git a/drivers/ps5/hdmi-prog_test.c b/drivers/ps5/hdmi-prog_test.c
+index 160fe9dc2..255d4c49f 100644
+--- a/drivers/ps5/hdmi-prog_test.c
++++ b/drivers/ps5/hdmi-prog_test.c
+@@ -245,6 +245,50 @@ static void hdmi_prog_test_life_cycle(struct kunit *test)
+ 	hdmi_prog_expect(test, &p, verde_stop, sizeof(verde_stop));
+ }
+ 
++/* GameOS asking the display for its TMDS_Config, less its wait for data and with our 0xff */
++static void hdmi_prog_test_ddc_read(struct kunit *test)
++{
++	static const u8 open[] = {
++		0x04, 0x3c, 0x00, 0x06,
++		0x02, 0x0c, 0x02, 0x02, 0x01, 0x74, 0x19, 0x05, 0x01, 0x74, 0x0a, 0xff,
++		0x03, 0x08, 0x03, 0x01, 0x00, 0x74, 0x0a, 0xff,
++		0x02, 0x0c, 0x02, 0x02, 0x01, 0x74, 0x04, 0x00, 0x01, 0x7a, 0x88, 0xff,
++		0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01,
++		0x02, 0x08, 0x02, 0x01, 0x01, 0x7a, 0x8b, 0x05,
++		0x03, 0x08, 0x01, 0x01, 0x00, 0x14, 0x00, 0x00,
++	};
++	static const u8 read[] = {
++		0x04, 0x2b, 0x00, 0x04,
++		0x02, 0x08, 0x02, 0x01, 0x01, 0x7a, 0x88, 0xff,
++		0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01,
++		0x02, 0x0f, 0x02, 0x02, 0x01, 0x7c, 0x00, 0xff,
++		0x04, 0x7a, 0x80, 0xa9, 0x20, 0x00, 0x81,
++		0x03, 0x08, 0x03, 0x01, 0x00, 0x7a, 0x84, 0x01,
++	};
++	struct hdmi_prog p;
++
++	hdmi_prog_flava3_ddc_open(&p);
++	hdmi_prog_expect(test, &p, open, sizeof(open));
++	hdmi_prog_flava3_ddc_read(&p, HDMI_SCDC_ADDR, 0x20);
++	hdmi_prog_expect(test, &p, read, sizeof(read));
++}
++
++/* The InfoFrame's bytes add up to 0, and the names are where GameOS writes them */
++static void hdmi_prog_test_spd(struct kunit *test)
++{
++	struct hdmi_prog p;
++	u8 sum = 0;
++	int i;
++
++	hdmi_prog_flava3_spd(&p);
++	KUNIT_ASSERT_EQ(test, hdmi_prog_finish(&p), 0);
++	for (i = 0; i < 29; i++)
++		sum += p.buf[11 + i];
++	KUNIT_EXPECT_EQ(test, sum, 0);
++	KUNIT_EXPECT_MEMEQ(test, &p.buf[11 + 4], "SCEI\0\0\0\0PS5\0", 12);
++	KUNIT_EXPECT_EQ(test, p.buf[11 + 28], 0x08);
++}
++
+ static struct kunit_case hdmi_prog_test_cases[] = {
+ 	KUNIT_CASE(hdmi_prog_test_stop),
+ 	KUNIT_CASE(hdmi_prog_test_block),
+@@ -252,6 +296,8 @@ static struct kunit_case hdmi_prog_test_cases[] = {
+ 	KUNIT_CASE(hdmi_prog_test_sequence),
+ 	KUNIT_CASE(hdmi_prog_test_overflow),
+ 	KUNIT_CASE(hdmi_prog_test_life_cycle),
++	KUNIT_CASE(hdmi_prog_test_ddc_read),
++	KUNIT_CASE(hdmi_prog_test_spd),
+ 	{}
+ };
+ 
+diff --git a/drivers/ps5/hdmi-scdc.c b/drivers/ps5/hdmi-scdc.c
+new file mode 100644
+index 000000000..ec32a6885
+--- /dev/null
++++ b/drivers/ps5/hdmi-scdc.c
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The waits of a TMDS setup, by the display's clock ratio (<linux/ps5/hdmi.h>).
++ * GameOS reads the ratio from the display before each setup, waits only as long
++ * as that calls for and writes it only when it changes.
++ */
++
++#include <drm/display/drm_scdc.h>
++
++#include <linux/bits.h>
++#include <linux/ps5/hdmi.h>
++
++#include "hdmi-scdc.h"
++
++/* Bits 2 to 7 are reserved and read as 0: with one of them set it was no answer. */
++enum hdmi_ratio hdmi_scdc_ratio(u8 tmds_config)
++{
++	if (tmds_config & ~(SCDC_TMDS_BIT_CLOCK_RATIO_BY_40 | SCDC_SCRAMBLING_ENABLE))
++		return HDMI_RATIO_UNKNOWN;
++	return tmds_config & SCDC_TMDS_BIT_CLOCK_RATIO_BY_40 ? HDMI_RATIO_40 : HDMI_RATIO_10;
++}
++
++/* The clock and all three channels, and above 340 MHz the scrambling as well */
++bool hdmi_scdc_locked(u8 flags, u8 scrambler, enum hdmi_ratio ratio)
++{
++	const u8 all = SCDC_CLOCK_DETECT | SCDC_CH_LOCK_MASK;
++
++	if (flags == HDMI_SCDC_NO_ANSWER || (flags & all) != all)
++		return false;
++	return ratio != HDMI_RATIO_40 || scrambler == SCDC_SCRAMBLING_STATUS;
++}
++
++/* The longest waits and every write, whatever the display's state is. */
++void hdmi_scdc_plan_fixed(struct hdmi_scdc_plan *plan, enum hdmi_sink_scdc sink,
++			  enum hdmi_ratio last, enum hdmi_ratio next)
++{
++	plan->mode_wait = HDMI_MODE_WAIT_RATIO_40_MS;
++	plan->output_wait = HDMI_OUTPUT_WAIT_NEW_RATIO_MS;
++	plan->lock = false;
++	plan->source_version = sink != HDMI_SCDC_NONE;
++	plan->tmds_config = sink != HDMI_SCDC_NONE || last == HDMI_RATIO_40 ||
++			    next == HDMI_RATIO_40;
++}
++
++/* Samsung's displays from before 2015 get the ratio with every setup. */
++static bool hdmi_sink_wants_ratio(const u8 *id)
++{
++	return id[0] == 0x4c && id[1] == 0x2d && id[9] < 2015 - 1990;
++}
++
++static bool hdmi_sink_is_slow(const u8 *id)
++{
++	return id[0] == 0x4d && id[1] == 0xd9 && id[2] == 0x02 && id[3] == 0xd7;
++}
++
++/**
++ * hdmi_scdc_plan() - the waits and SCDC writes of a setup
++ * @plan: the result
++ * @sink: what the EDID says
++ * @edid_id: the EDID's bytes 8 to 17, manufacturer to year
++ * @now: the ratio read from the display
++ * @last: the ratio of the setup before
++ * @next: the ratio of the new mode
++ * @first: the first setup since the display announced itself or the console woke
++ *
++ * GameOS never writes without a new ratio. Some TVs show their HDMI 2.x EDID only
++ * after the Source Version, or fall back to HDMI 1.4 without a TMDS_Config: they
++ * still get both, once for each connection.
++ *
++ * The lock is not from GameOS either, which always waits in full. For the display
++ * that needs longer than that, it is no help.
++ */
++void hdmi_scdc_plan(struct hdmi_scdc_plan *plan, enum hdmi_sink_scdc sink, const u8 *edid_id,
++		    enum hdmi_ratio now, enum hdmi_ratio last, enum hdmi_ratio next, bool first)
++{
++	hdmi_scdc_plan_fixed(plan, sink, last, next);
++
++	if (sink == HDMI_SCDC_NONE) {
++		/* nothing to read; the ratio is only written for a mode that needs it */
++		now = last;
++	} else {
++		if (sink != HDMI_SCDC_PRESENT || now == HDMI_RATIO_UNKNOWN)
++			return;
++		plan->source_version = first;
++		plan->tmds_config = first || now != next || hdmi_sink_wants_ratio(edid_id);
++		plan->lock = !hdmi_sink_is_slow(edid_id);
++	}
++
++	if (now != HDMI_RATIO_40)
++		plan->mode_wait = HDMI_MODE_WAIT_MS;
++	if (hdmi_sink_is_slow(edid_id))
++		plan->output_wait = HDMI_OUTPUT_WAIT_SLOW_MS;
++	else if (!plan->tmds_config)
++		plan->output_wait = HDMI_OUTPUT_WAIT_MS;
++}
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "hdmi-scdc_test.c"
++#endif
+diff --git a/drivers/ps5/hdmi-scdc.h b/drivers/ps5/hdmi-scdc.h
+new file mode 100644
+index 000000000..2c9f7b335
+--- /dev/null
++++ b/drivers/ps5/hdmi-scdc.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * How long a TMDS setup of the FLAVA3 waits for the display, and what it writes
++ * into the display's SCDC registers. No access to the chip in here.
++ */
++#ifndef _PS5_HDMI_SCDC_H
++#define _PS5_HDMI_SCDC_H
++
++#include <linux/types.h>
++
++/**
++ * enum hdmi_sink_scdc - what the EDID says about SCDC
++ * @HDMI_SCDC_NONE: nothing
++ * @HDMI_SCDC_LIKELY: 4K or 4:2:0-only modes, but no SCDC_Present: an HDMI 2.x TV
++ *	that shows its HDMI 1.4 EDID looks like this
++ * @HDMI_SCDC_PRESENT: SCDC_Present, so it can be read
++ */
++enum hdmi_sink_scdc {
++	HDMI_SCDC_NONE,
++	HDMI_SCDC_LIKELY,
++	HDMI_SCDC_PRESENT,
++};
++
++/* The display's TMDS bit clock ratio */
++enum hdmi_ratio {
++	HDMI_RATIO_UNKNOWN = -1,
++	HDMI_RATIO_10,			/* up to 340 MHz */
++	HDMI_RATIO_40,			/* above, scrambled */
++};
++
++/**
++ * struct hdmi_scdc_plan - the display's part of one setup
++ * @mode_wait: ms from the old output's stop to the new mode
++ * @output_wait: ms from there to the output's start
++ * @source_version: write the Source Version
++ * @tmds_config: write the ratio and scrambling
++ * @lock: the display can say when it has the new signal, @output_wait is the most then
++ */
++struct hdmi_scdc_plan {
++	u16 mode_wait;
++	u16 output_wait;
++	bool source_version;
++	bool tmds_config;
++	bool lock;
++};
++
++#define HDMI_SCDC_NO_ANSWER	0xff	/* no status register reads as this */
++#define HDMI_LOCK_READS		3	/* in a row, for a steady lock */
++
++enum hdmi_ratio hdmi_scdc_ratio(u8 tmds_config);
++bool hdmi_scdc_locked(u8 flags, u8 scrambler, enum hdmi_ratio ratio);
++void hdmi_scdc_plan_fixed(struct hdmi_scdc_plan *plan, enum hdmi_sink_scdc sink,
++			  enum hdmi_ratio last, enum hdmi_ratio next);
++void hdmi_scdc_plan(struct hdmi_scdc_plan *plan, enum hdmi_sink_scdc sink, const u8 *edid_id,
++		    enum hdmi_ratio now, enum hdmi_ratio last, enum hdmi_ratio next, bool first);
++
++#endif /* _PS5_HDMI_SCDC_H */
+diff --git a/drivers/ps5/hdmi-scdc_test.c b/drivers/ps5/hdmi-scdc_test.c
+new file mode 100644
+index 000000000..7d917b4ff
+--- /dev/null
++++ b/drivers/ps5/hdmi-scdc_test.c
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the waits and SCDC writes of a FLAVA3 setup: what GameOS did in
++ * the same place (G-HDMI1), and what Linux keeps doing for other displays. Built
++ * into hdmi-scdc.c.
++ */
++
++#include <kunit/test.h>
++
++static const u8 id_lg[10] = { 0x1e, 0x6d, 0x01, 0x02, 1, 1, 1, 1, 1, 2022 - 1990 };
++static const u8 id_samsung_2014[10] = { 0x4c, 0x2d, 0x01, 0x02, 1, 1, 1, 1, 1, 2014 - 1990 };
++static const u8 id_samsung_2015[10] = { 0x4c, 0x2d, 0x01, 0x02, 1, 1, 1, 1, 1, 2015 - 1990 };
++static const u8 id_sony_slow[10] = { 0x4d, 0xd9, 0x02, 0xd7, 1, 1, 1, 1, 1, 2022 - 1990 };
++
++static void hdmi_scdc_expect(struct kunit *test, const struct hdmi_scdc_plan *plan,
++			     u16 mode_wait, u16 output_wait, bool version, bool config)
++{
++	KUNIT_EXPECT_EQ(test, plan->mode_wait, mode_wait);
++	KUNIT_EXPECT_EQ(test, plan->output_wait, output_wait);
++	KUNIT_EXPECT_EQ(test, plan->source_version, version);
++	KUNIT_EXPECT_EQ(test, plan->tmds_config, config);
++}
++
++static void hdmi_scdc_test_ratio(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, hdmi_scdc_ratio(0x00), HDMI_RATIO_10);
++	KUNIT_EXPECT_EQ(test, hdmi_scdc_ratio(0x01), HDMI_RATIO_10);
++	KUNIT_EXPECT_EQ(test, hdmi_scdc_ratio(0x03), HDMI_RATIO_40);
++	KUNIT_EXPECT_EQ(test, hdmi_scdc_ratio(0xff), HDMI_RATIO_UNKNOWN);
++	KUNIT_EXPECT_EQ(test, hdmi_scdc_ratio(0x04), HDMI_RATIO_UNKNOWN);
++}
++
++static void hdmi_scdc_test_locked(struct kunit *test)
++{
++	KUNIT_EXPECT_TRUE(test, hdmi_scdc_locked(0x0f, 0x00, HDMI_RATIO_10));
++	KUNIT_EXPECT_TRUE(test, hdmi_scdc_locked(0x0f, 0x01, HDMI_RATIO_40));
++	/* the bits above are HDMI 2.1's */
++	KUNIT_EXPECT_TRUE(test, hdmi_scdc_locked(0x4f, 0x01, HDMI_RATIO_40));
++	KUNIT_EXPECT_FALSE(test, hdmi_scdc_locked(0x0f, 0x00, HDMI_RATIO_40));
++	KUNIT_EXPECT_FALSE(test, hdmi_scdc_locked(0x0f, 0xff, HDMI_RATIO_40));
++	KUNIT_EXPECT_FALSE(test, hdmi_scdc_locked(0x0e, 0x01, HDMI_RATIO_10));
++	KUNIT_EXPECT_FALSE(test, hdmi_scdc_locked(0x07, 0x01, HDMI_RATIO_10));
++	KUNIT_EXPECT_FALSE(test, hdmi_scdc_locked(0x00, 0x00, HDMI_RATIO_10));
++	KUNIT_EXPECT_FALSE(test, hdmi_scdc_locked(0xff, 0x00, HDMI_RATIO_10));
++}
++
++/* The four changes, as captured */
++static void hdmi_scdc_test_gameos(struct kunit *test)
++{
++	static const struct {
++		enum hdmi_ratio now, next;
++		u16 mode_wait, output_wait;
++		bool config;
++	} c[] = {
++		{ HDMI_RATIO_10, HDMI_RATIO_10, 300, 500, false },
++		{ HDMI_RATIO_10, HDMI_RATIO_40, 300, 700, true },
++		{ HDMI_RATIO_40, HDMI_RATIO_10, 500, 700, true },
++		{ HDMI_RATIO_40, HDMI_RATIO_40, 500, 500, false },
++	};
++	struct hdmi_scdc_plan plan;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(c); i++) {
++		/* what the display says counts, not the setup before */
++		hdmi_scdc_plan(&plan, HDMI_SCDC_PRESENT, id_lg, c[i].now, !c[i].now, c[i].next,
++			       false);
++		hdmi_scdc_expect(test, &plan, c[i].mode_wait, c[i].output_wait, false,
++				 c[i].config);
++		KUNIT_EXPECT_TRUE(test, plan.lock);
++	}
++}
++
++/* A new connection gets both writes, and the longer wait after them */
++static void hdmi_scdc_test_first(struct kunit *test)
++{
++	struct hdmi_scdc_plan plan;
++
++	hdmi_scdc_plan(&plan, HDMI_SCDC_PRESENT, id_lg, HDMI_RATIO_10, HDMI_RATIO_10,
++		       HDMI_RATIO_10, true);
++	hdmi_scdc_expect(test, &plan, 300, 700, true, true);
++}
++
++/* No answer, or an EDID without SCDC_Present: as without the reading */
++static void hdmi_scdc_test_unknown(struct kunit *test)
++{
++	struct hdmi_scdc_plan plan;
++
++	hdmi_scdc_plan(&plan, HDMI_SCDC_PRESENT, id_lg, HDMI_RATIO_UNKNOWN, HDMI_RATIO_10,
++		       HDMI_RATIO_10, false);
++	hdmi_scdc_expect(test, &plan, 500, 700, true, true);
++	KUNIT_EXPECT_FALSE(test, plan.lock);
++	hdmi_scdc_plan(&plan, HDMI_SCDC_LIKELY, id_sony_slow, HDMI_RATIO_UNKNOWN, HDMI_RATIO_10,
++		       HDMI_RATIO_10, false);
++	hdmi_scdc_expect(test, &plan, 500, 700, true, true);
++}
++
++static void hdmi_scdc_test_none(struct kunit *test)
++{
++	struct hdmi_scdc_plan plan;
++
++	hdmi_scdc_plan(&plan, HDMI_SCDC_NONE, id_lg, HDMI_RATIO_UNKNOWN, HDMI_RATIO_10,
++		       HDMI_RATIO_10, true);
++	hdmi_scdc_expect(test, &plan, 300, 500, false, false);
++	hdmi_scdc_plan(&plan, HDMI_SCDC_NONE, id_lg, HDMI_RATIO_UNKNOWN, HDMI_RATIO_10,
++		       HDMI_RATIO_40, false);
++	hdmi_scdc_expect(test, &plan, 300, 700, false, true);
++	hdmi_scdc_plan(&plan, HDMI_SCDC_NONE, id_lg, HDMI_RATIO_UNKNOWN, HDMI_RATIO_40,
++		       HDMI_RATIO_10, false);
++	hdmi_scdc_expect(test, &plan, 500, 700, false, true);
++}
++
++static void hdmi_scdc_test_displays(struct kunit *test)
++{
++	struct hdmi_scdc_plan plan;
++
++	hdmi_scdc_plan(&plan, HDMI_SCDC_PRESENT, id_samsung_2014, HDMI_RATIO_10, HDMI_RATIO_10,
++		       HDMI_RATIO_10, false);
++	hdmi_scdc_expect(test, &plan, 300, 700, false, true);
++	hdmi_scdc_plan(&plan, HDMI_SCDC_PRESENT, id_samsung_2015, HDMI_RATIO_10, HDMI_RATIO_10,
++		       HDMI_RATIO_10, false);
++	hdmi_scdc_expect(test, &plan, 300, 500, false, false);
++	hdmi_scdc_plan(&plan, HDMI_SCDC_PRESENT, id_sony_slow, HDMI_RATIO_10, HDMI_RATIO_10,
++		       HDMI_RATIO_10, false);
++	hdmi_scdc_expect(test, &plan, 300, 900, false, false);
++	KUNIT_EXPECT_FALSE(test, plan.lock);
++}
++
++/* The switch off: up to v3.5.24 */
++static void hdmi_scdc_test_fixed(struct kunit *test)
++{
++	struct hdmi_scdc_plan plan;
++
++	hdmi_scdc_plan_fixed(&plan, HDMI_SCDC_PRESENT, HDMI_RATIO_10, HDMI_RATIO_10);
++	hdmi_scdc_expect(test, &plan, 500, 700, true, true);
++	hdmi_scdc_plan_fixed(&plan, HDMI_SCDC_NONE, HDMI_RATIO_10, HDMI_RATIO_10);
++	hdmi_scdc_expect(test, &plan, 500, 700, false, false);
++	hdmi_scdc_plan_fixed(&plan, HDMI_SCDC_NONE, HDMI_RATIO_40, HDMI_RATIO_10);
++	hdmi_scdc_expect(test, &plan, 500, 700, false, true);
++}
++
++static struct kunit_case hdmi_scdc_test_cases[] = {
++	KUNIT_CASE(hdmi_scdc_test_ratio),
++	KUNIT_CASE(hdmi_scdc_test_locked),
++	KUNIT_CASE(hdmi_scdc_test_gameos),
++	KUNIT_CASE(hdmi_scdc_test_first),
++	KUNIT_CASE(hdmi_scdc_test_unknown),
++	KUNIT_CASE(hdmi_scdc_test_none),
++	KUNIT_CASE(hdmi_scdc_test_displays),
++	KUNIT_CASE(hdmi_scdc_test_fixed),
++	{}
++};
++
++static struct kunit_suite hdmi_scdc_test_suite = {
++	.name = "ps5_hdmi_scdc",
++	.test_cases = hdmi_scdc_test_cases,
++};
++
++kunit_test_suite(hdmi_scdc_test_suite);
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 21f0656ad..754552310 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -13,6 +13,7 @@
+ #include <drm/drm_connector.h>
+ #include <drm/drm_edid.h>
+ #include <drm/drm_modes.h>
++#include <drm/display/drm_scdc.h>
+ #include <linux/hdmi.h>
+ #include <linux/auxiliary_bus.h>
+ #include <linux/device.h>
+@@ -43,6 +44,7 @@
+ #include "hdmi-modes.h"
+ #include "hdmi-prog.h"
+ #include "hdmi-rearm.h"
++#include "hdmi-scdc.h"
+ #include "hdmi-state.h"
+ 
+ /* The HDMI child: its ICC handle, and the device consumers link to once the chip is set up. */
+@@ -57,7 +59,8 @@ static u8 tmds_ch_swap;
+ static u8 dp_polarity;
+ static u8 dp_ch_swap;
+ static bool scrambling;
+-static bool sink_scdc;		/* the sink's EDID has an HDMI Forum VSDB with SCDC */
++static enum hdmi_sink_scdc sink_scdc;	/* what the sink's EDID says about SCDC */
++static atomic_t sink_news = ATOMIC_INIT(1);	/* counts what may have reset the sink's SCDC */
+ static unsigned int sink_range_khz;	/* max pixel clock of the EDID's range limits descriptor, 0 without one */
+ static unsigned int sink_tmds_khz;	/* the sink's TMDS limit at the last probe (ps5_sink_tmds_khz()) */
+ 
+@@ -81,6 +84,16 @@ static bool one_setup = true;
+ module_param(one_setup, bool, 0644);
+ MODULE_PARM_DESC(one_setup, "FLAVA3: a new display is set up once, by the compositor, then only its sound again (default on; live)");
+ 
++/*
++ * 1, as GameOS does: the display says which clock ratio it is in, the waits follow from that, and
++ * SCDC is written for a new ratio only (hdmi-scdc.c). Also the transmitter values of the chip's
++ * revision, the console's name in every mode and longer DP receiver delays.
++ * 2: the wait before the output starts also ends when the display reports that it has the signal.
++ */
++static int short_setup = 2;
++module_param(short_setup, int, 0644);
++MODULE_PARM_DESC(short_setup, "FLAVA3: how long a mode change waits for the display. 2: until it reports the new signal, else as 1 (default); 1: as the PS5's system, by the display's state; 0: fixed waits as up to v3.5.24 (live)");
++
+ static bool hdmi_sm;			/* in use, set at probe */
+ static struct hdmi_state hdmi_state;
+ static DEFINE_SPINLOCK(hdmi_state_lock);
+@@ -141,15 +154,16 @@ static void hdmi_gen_next(atomic_t *count)
+ }
+ 
+ /*
+- * SCDC sink: an HF-VSDB with SCDC_Present, or 4K / 4:2:0-only modes (an HDMI 2.x TV
+- * showing its HDMI 1.4 EDID still lists those and needs the Source Version to come back).
++ * SCDC sink: an HF-VSDB with SCDC_Present, or likely one with 4K / 4:2:0-only modes (an HDMI 2.x
++ * TV showing its HDMI 1.4 EDID still lists those and needs the Source Version to come back).
+  */
+-static bool edid_has_scdc(const u8 *e, int len)
++static enum hdmi_sink_scdc edid_scdc(const u8 *e, int len)
+ {
++	enum hdmi_sink_scdc scdc = HDMI_SCDC_NONE;
+ 	int ext, i, j;
+ 
+ 	if (len < 256)
+-		return false;
++		return scdc;
+ 	for (ext = 1; ext <= edid_ext_blocks(e, len) && (ext + 1) * 128 <= len; ext++) {
+ 		const u8 *b = &e[ext * 128];
+ 		int d = b[2];
+@@ -164,16 +178,16 @@ static bool edid_has_scdc(const u8 *e, int len)
+ 				break;
+ 			if (tag == 3 && l >= 7 && p[0] == 0xd8 && p[1] == 0x5d && p[2] == 0xc4 &&
+ 			    (p[5] & 0x80))
+-				return true;				/* SCDC_Present */
++				return HDMI_SCDC_PRESENT;
+ 			if (tag == 2)
+ 				for (j = 0; j < l; j++)
+ 					if ((p[j] & 0x7f) >= 93)
+-						return true;			/* a 4K mode */
++						scdc = HDMI_SCDC_LIKELY;	/* a 4K mode */
+ 			if (tag == 7 && l >= 1 && p[0] == 14)
+-				return true;				/* 4:2:0-only modes */
++				scdc = HDMI_SCDC_LIKELY;		/* 4:2:0-only modes */
+ 		}
+ 	}
+-	return false;
++	return scdc;
+ }
+ 
+ /*
+@@ -549,18 +563,33 @@ static void hdmi_store_unplugged(void)
+ 		hdmi_send(&p);
+ }
+ 
+-static void flava3_store_wait_power_on(void)
++/* negative while it cannot be read */
++static int flava3_revision(void)
+ {
+ 	static int revision = -1;
+-	struct hdmi_prog p;
+ 	u8 val = 0;
+ 
+ 	if (revision < 0 && !hdmi_reg_read(FLAVA3_REG_REVISION, &val)) {
+ 		revision = val;
+ 		pr_info("FLAVA3 revision %d\n", revision);
+ 	}
++	return revision;
++}
++
++/* The revision to pick transmitter values by: unknown, those every chip got so far. */
++static u8 flava3_tx_revision(void)
++{
++	int revision = READ_ONCE(short_setup) ? flava3_revision() : -1;
++
++	return revision < 0 ? 5 : revision;
++}
++
++static void flava3_store_wait_power_on(void)
++{
++	struct hdmi_prog p;
++
+ 	/* unknown: the longer program, as GameOS */
+-	if (!hdmi_prog_flava3_wait_power_on(&p, max(revision, 0)))
++	if (!hdmi_prog_flava3_wait_power_on(&p, max(flava3_revision(), 0)))
+ 		hdmi_send(&p);
+ }
+ 
+@@ -637,6 +666,7 @@ static void initIsrForFlava3(void)
+ 
+ static void initDpForFlava3(void)
+ {
++	u16 settle = READ_ONCE(short_setup) ? 10 : 2;
+ 	struct hdmi_prog p;
+ 
+ 	hdmi_prog_init(&p, 0);
+@@ -665,9 +695,9 @@ static void initDpForFlava3(void)
+ 	hdmi_prog_write(&p, 0x603c, 0x04);
+ 	hdmi_prog_write(&p, 0x100e, 0x10);
+ 	hdmi_prog_end_block(&p);
+-	hdmi_prog_delay(&p, 2);
++	hdmi_prog_delay(&p, settle);
+ 	hdmi_prog_write(&p, 0x6005, 0x01);
+-	hdmi_prog_delay(&p, 2);
++	hdmi_prog_delay(&p, settle);
+ 	hdmi_prog_write(&p, 0x6008, 0x00);
+ 	hdmi_send(&p);
+ }
+@@ -731,21 +761,22 @@ static void configLinkTrainingFlava3(void)
+ 
+ static void initHdmiPhyForFlava3_1st(void)
+ {
++	const u8 drive = FLAVA3_TX_DRIVE(flava3_tx_revision());
+ 	struct hdmi_prog p;
+ 
+ 	hdmi_prog_init(&p, 0);
+ 	hdmi_prog_begin_block(&p);
+ 	hdmi_prog_write(&p, 0x7022, 0x03);
+ 	hdmi_prog_write(&p, 0x7030, 0x40);
+-	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x54}, 2);
++	hdmi_prog_write_data(&p, FLAVA3_REG_TX_DRIVE, (u8[]){drive, 0x54}, 2);
+ 	hdmi_prog_write(&p, 0x7030, 0x41);
+-	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x54}, 2);
++	hdmi_prog_write_data(&p, FLAVA3_REG_TX_DRIVE, (u8[]){drive, 0x54}, 2);
+ 	hdmi_prog_write(&p, 0x7030, 0x42);
+-	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x34}, 2);
++	hdmi_prog_write_data(&p, FLAVA3_REG_TX_DRIVE, (u8[]){drive, 0x34}, 2);
+ 	hdmi_prog_write(&p, 0x7030, 0x43);
+-	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x34}, 2);
++	hdmi_prog_write_data(&p, FLAVA3_REG_TX_DRIVE, (u8[]){drive, 0x34}, 2);
+ 	hdmi_prog_write(&p, 0x7030, 0x04);
+-	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x71}, 2);
++	hdmi_prog_write_data(&p, FLAVA3_REG_TX_DRIVE, (u8[]){drive, 0x71}, 2);
+ 	hdmi_prog_write(&p, 0x7030, 0x14);
+ 	hdmi_prog_write(&p, 0x7025, 0x71);
+ 	hdmi_prog_write(&p, 0x7030, 0x24);
+@@ -753,7 +784,7 @@ static void initHdmiPhyForFlava3_1st(void)
+ 	hdmi_prog_write(&p, 0x7030, 0x34);
+ 	hdmi_prog_write(&p, 0x7025, 0x77);
+ 	hdmi_prog_write(&p, 0x7030, 0x05);
+-	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x71}, 2);
++	hdmi_prog_write_data(&p, FLAVA3_REG_TX_DRIVE, (u8[]){drive, 0x71}, 2);
+ 	hdmi_prog_write(&p, 0x7030, 0x15);
+ 	hdmi_prog_write(&p, 0x7025, 0x71);
+ 	hdmi_prog_write(&p, 0x7030, 0x25);
+@@ -761,7 +792,7 @@ static void initHdmiPhyForFlava3_1st(void)
+ 	hdmi_prog_write(&p, 0x7030, 0x35);
+ 	hdmi_prog_write(&p, 0x7025, 0x77);
+ 	hdmi_prog_write(&p, 0x7030, 0x06);
+-	hdmi_prog_write_data(&p, 0x7024, (u8[]){0x04, 0x71}, 2);
++	hdmi_prog_write_data(&p, FLAVA3_REG_TX_DRIVE, (u8[]){drive, 0x71}, 2);
+ 	hdmi_prog_write(&p, 0x7030, 0x16);
+ 	hdmi_prog_write(&p, 0x7025, 0x70);
+ 	hdmi_prog_write(&p, 0x7030, 0x26);
+@@ -802,26 +833,28 @@ static void initHdmiPhyForFlava3_1st(void)
+ 
+ static void initHdmiPhyForFlava3_2nd(void)
+ {
++	const u8 revision = flava3_tx_revision();
++	const u8 drive = FLAVA3_TX_DRIVE(revision), drive_clock = FLAVA3_TX_DRIVE_CLOCK(revision);
+ 	struct hdmi_prog p;
+ 
+ 	hdmi_prog_init(&p, 0);
+ 	hdmi_prog_begin_block(&p);
+ 	hdmi_prog_write(&p, 0x7030, 0x47);
+-	hdmi_prog_write(&p, 0x7024, 0x04);
++	hdmi_prog_write(&p, FLAVA3_REG_TX_DRIVE, drive);
+ 	hdmi_prog_write(&p, 0x7025, 0x37);
+ 	hdmi_prog_write(&p, 0x7027, 0x17);
+ 	hdmi_prog_write(&p, 0x7030, 0x37);
+ 	hdmi_prog_write(&p, 0x7025, 0x71);
+ 	hdmi_prog_write(&p, 0x7027, 0x14);
+ 	hdmi_prog_write(&p, 0x7030, 0x48);
+-	hdmi_prog_write(&p, 0x7024, 0x04);
++	hdmi_prog_write(&p, FLAVA3_REG_TX_DRIVE, drive);
+ 	hdmi_prog_write(&p, 0x7025, 0x37);
+ 	hdmi_prog_write(&p, 0x7027, 0x17);
+ 	hdmi_prog_write(&p, 0x7030, 0x38);
+ 	hdmi_prog_write(&p, 0x7025, 0x77);
+ 	hdmi_prog_write(&p, 0x7027, 0x14);
+ 	hdmi_prog_write(&p, 0x7030, 0x49);
+-	hdmi_prog_write(&p, 0x7024, 0x01);
++	hdmi_prog_write(&p, FLAVA3_REG_TX_DRIVE, drive_clock);
+ 	hdmi_prog_write(&p, 0x7030, 0x19);
+ 	hdmi_prog_write(&p, 0x7026, 0xcc);
+ 	hdmi_prog_write(&p, 0x7030, 0x29);
+@@ -829,7 +862,7 @@ static void initHdmiPhyForFlava3_2nd(void)
+ 	hdmi_prog_write(&p, 0x7030, 0x39);
+ 	hdmi_prog_write(&p, 0x7026, 0xef);
+ 	hdmi_prog_write(&p, 0x7030, 0x4a);
+-	hdmi_prog_write(&p, 0x7024, 0x01);
++	hdmi_prog_write(&p, FLAVA3_REG_TX_DRIVE, drive_clock);
+ 	hdmi_prog_write(&p, 0x7030, 0x1a);
+ 	hdmi_prog_write(&p, 0x7026, 0xcc);
+ 	hdmi_prog_write(&p, 0x7030, 0x2a);
+@@ -837,7 +870,7 @@ static void initHdmiPhyForFlava3_2nd(void)
+ 	hdmi_prog_write(&p, 0x7030, 0x3a);
+ 	hdmi_prog_write(&p, 0x7026, 0xef);
+ 	hdmi_prog_write(&p, 0x7030, 0x4b);
+-	hdmi_prog_write(&p, 0x7024, 0x01);
++	hdmi_prog_write(&p, FLAVA3_REG_TX_DRIVE, drive_clock);
+ 	hdmi_prog_write(&p, 0x7030, 0x1b);
+ 	hdmi_prog_write(&p, 0x7026, 0xcc);
+ 	hdmi_prog_write(&p, 0x7030, 0x2b);
+@@ -1200,6 +1233,15 @@ static void sendSpdFlava3(void)
+ 	hdmi_send(&p);
+ }
+ 
++/* The same in the other modes, once the output runs */
++static void flava3_send_spd(void)
++{
++	struct hdmi_prog p;
++
++	hdmi_prog_flava3_spd(&p);
++	hdmi_send(&p);
++}
++
+ /* event sequence 0x30, run by the chip once the FRL link is up: AVI with the VIC, IT content, game */
+ static void sceSetFrlLinkUpSequence(u8 vic)
+ {
+@@ -1221,7 +1263,7 @@ static void sceSetFrlLinkUpSequence(u8 vic)
+ 	hdmi_send(&p);
+ }
+ 
+-/* FRL replacement for setVideoAdditionalConfigFlava3: no TMDS scrambling/SCDC, start in FRL mode */
++/* FRL replacement for flava3_more_video_config: no TMDS scrambling/SCDC, start in FRL mode */
+ static void setVideoAdditionalConfigFrlFlava3(void)
+ {
+ 	struct hdmi_prog p;
+@@ -1267,8 +1309,8 @@ static void flava3_manual_timing(struct hdmi_prog *p, const struct drm_display_m
+ 	hdmi_prog_write_data(p, 0x7078, (u8[]){clock, 0x80 | ((clock >> 8) & 0x07)}, 2);
+ }
+ 
+-static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+-					  unsigned int bpc, bool yuv422)
++static void flava3_basic_video_config(const struct drm_display_mode *mode,
++				      unsigned int bpc, bool yuv422, u16 wait)
+ {
+ 	struct hdmi_prog p;
+ 	u8 vic = drm_match_cea_mode(mode);
+@@ -1278,7 +1320,7 @@ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+ 
+ 	hdmi_prog_init(&p, 1);
+ 	hdmi_prog_mask(&p, 0x7021, 0x00, 0xf0);
+-	hdmi_prog_delay(&p, 500);
++	hdmi_prog_delay(&p, wait);
+ 	hdmi_prog_begin_block(&p);
+ 	hdmi_prog_write(&p, 0x100c, 0x01);
+ 	hdmi_prog_write_data(&p, 0x68a0, (u8[]){0x96, 0x04}, 2);
+@@ -1357,10 +1399,100 @@ static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+ }
+ 
+ 
+-static void setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
++static bool flava3_mode_ratio_40(const struct drm_display_mode *mode)
++{
++	return drm_match_cea_mode(mode) == 97 || hdmi_mode_is_hi_rate(mode);
++}
++
++/* A status register of the display: one program for the transfer, one to get the byte. */
++static u8 flava3_scdc_read(u8 offset)
++{
++	struct hdmi_prog p;
++	u8 val;
++
++	hdmi_prog_flava3_ddc_read(&p, HDMI_SCDC_ADDR, offset);
++	if (hdmi_send_checked(&p) || hdmi_reg_read(FLAVA3_REG_DDC_DATA, &val))
++		return HDMI_SCDC_NO_ANSWER;
++	return val;
++}
++
++#define HDMI_LOCK_POLL_MS	10
++
++/*
++ * The new signal is on, muted: wait until the display has it, at most as long as GameOS always
++ * does. A display that says nothing useful costs no more than that.
++ */
++static void flava3_wait_lock(enum hdmi_ratio ratio, unsigned int most)
++{
++	ktime_t start = ktime_get();
++	int flags = -1, scrambler = -1, good = 0;
++	s64 ms;
++
++	while ((ms = ktime_ms_delta(ktime_get(), start)) < most && good < HDMI_LOCK_READS) {
++		u8 f = flava3_scdc_read(SCDC_STATUS_FLAGS_0);
++		u8 s = ratio == HDMI_RATIO_40 ? flava3_scdc_read(SCDC_SCRAMBLER_STATUS) : 0;
++
++		good = hdmi_scdc_locked(f, s, ratio) ? good + 1 : 0;
++		if (f != flags || s != scrambler)
++			pr_debug("setup: %lld ms: display's status %#04x, scrambling %#04x\n",
++				 ms, f, s);
++		flags = f;
++		scrambler = s;
++		fsleep(HDMI_LOCK_POLL_MS * USEC_PER_MSEC);
++	}
++	pr_debug("setup: %s after %lld ms\n", good < HDMI_LOCK_READS ? "no lock" : "locked",
++		 ktime_ms_delta(ktime_get(), start));
++}
++
++/*
++ * @frl: 4K120, which has only the first of the waits and writes nothing
++ * @after_frl: the setup before was a 4K120 one, so the display gets the writes again
++ */
++static void flava3_plan_scdc(struct hdmi_scdc_plan *plan, const struct drm_display_mode *mode,
++			     bool frl, bool after_frl)
++{
++	static int news_seen;
++	enum hdmi_sink_scdc sink = READ_ONCE(sink_scdc);
++	enum hdmi_ratio last = scrambling ? HDMI_RATIO_40 : HDMI_RATIO_10;
++	enum hdmi_ratio next = flava3_mode_ratio_40(mode) ? HDMI_RATIO_40 : HDMI_RATIO_10;
++	enum hdmi_ratio now = HDMI_RATIO_UNKNOWN;
++	int news = atomic_read(&sink_news);
++	u8 flags = HDMI_SCDC_NO_ANSWER;
++	struct hdmi_prog p;
++
++	if (!READ_ONCE(short_setup)) {
++		hdmi_scdc_plan_fixed(plan, sink, last, next);
++		return;
++	}
++	if (sink == HDMI_SCDC_PRESENT) {
++		hdmi_prog_flava3_ddc_open(&p);
++		if (!hdmi_send_checked(&p)) {
++			now = hdmi_scdc_ratio(flava3_scdc_read(SCDC_TMDS_CONFIG));
++			flags = flava3_scdc_read(SCDC_STATUS_FLAGS_0);
++		}
++	}
++	hdmi_scdc_plan(plan, sink, last_edid_id, now, last, next, after_frl || news != news_seen);
++	if (frl) {
++		pr_debug("setup: display's clock ratio %d, FRL, waits %u ms\n", now,
++			 plan->mode_wait);
++		return;
++	}
++	news_seen = news;
++	/* a display that has a lock now, with the signal off, does not know what it says */
++	plan->lock &= READ_ONCE(short_setup) >= 2 && flags != HDMI_SCDC_NO_ANSWER &&
++		      !hdmi_scdc_locked(flags, 0, HDMI_RATIO_10);
++	pr_debug("setup: display's clock ratio %d, new %d, status %#04x, waits %u and %s%u ms, SCDC%s%s\n",
++		 now, next, flags, plan->mode_wait, plan->lock ? "up to " : "", plan->output_wait,
++		 plan->source_version ? " version" : "", plan->tmds_config ? " ratio" : "");
++}
++
++static void flava3_more_video_config(const struct drm_display_mode *mode,
++				     const struct hdmi_scdc_plan *plan)
+ {
+ 	struct hdmi_prog p;
+ 	u8 vic = drm_match_cea_mode(mode);
++	bool ratio_40 = flava3_mode_ratio_40(mode);
++	u8 config = ratio_40 ? SCDC_TMDS_BIT_CLOCK_RATIO_BY_40 | SCDC_SCRAMBLING_ENABLE : 0;
+ 
+ 	hdmi_prog_init(&p, 1);
+ 	hdmi_prog_wait_set(&p, 0x10e7, 0x80);
+@@ -1368,6 +1500,11 @@ static void setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+ 		/* Set VIC */
+ 		hdmi_prog_mask(&p, 0x7227, vic, 0xff);
+ 	}
++	if (READ_ONCE(short_setup)) {
++		/* the AVI InfoFrame's bytes 14 and 15, which nothing else sets */
++		hdmi_prog_write_2_1(&p, 0x7231, 0x00);
++		hdmi_prog_write_2_1(&p, 0x7232, 0x00);
++	}
+ 	/* Enable IT content */
+ 	hdmi_prog_mask(&p, 0x7226, it_content << 7, 0x80);
+ 	/* Q1:Q0 for RGB output, CTA-861 codes 0 default, 1 limited, 2 full (the parameter order differs). */
+@@ -1383,11 +1520,7 @@ static void setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+ 	hdmi_prog_wait_clear(&p, 0x7204, 0x40);
+ 	hdmi_prog_delay(&p, 10);
+ 	hdmi_prog_begin_block(&p);
+-	if (vic == 97 || hdmi_mode_is_hi_rate(mode)) {
+-		hdmi_prog_write(&p, 0x7019, 0x01);
+-	} else {
+-		hdmi_prog_write(&p, 0x7019, 0x00);
+-	}
++	hdmi_prog_write(&p, 0x7019, ratio_40);
+ 	hdmi_prog_write(&p, 0x7419, 0x05);
+ 	hdmi_prog_write(&p, 0x740a, 0xff);
+ 	hdmi_prog_end_block(&p);
+@@ -1400,7 +1533,7 @@ static void setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+ 	hdmi_prog_begin_block(&p);
+ 	hdmi_prog_write(&p, 0x7a8b, 0x05);
+ 	hdmi_prog_end_block(&p);
+-	if (sink_scdc) {
++	if (plan->source_version) {
+ 		/*
+ 		 * Source Version 1, as HDMI 2.x sources write it: some TVs only show their HDMI 2.x
+ 		 * EDID then. 0x7a80 is the bridge's DDC write: SCDC address, register, length-1,
+@@ -1412,24 +1545,28 @@ static void setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode)
+ 		hdmi_prog_end_block(&p);
+ 		hdmi_prog_wait_clear(&p, 0x7a84, 0x01);
+ 	}
+-	/* TMDS_Config for every SCDC sink, 0x00 at low rates too, as a PC does: some TVs fall back to HDMI 1.4 otherwise. */
+-	hdmi_prog_begin_block(&p);
+-	if (vic == 97 || hdmi_mode_is_hi_rate(mode) || scrambling || sink_scdc) {
+-		hdmi_prog_write(&p, 0x7c00,
+-				(vic == 97 || hdmi_mode_is_hi_rate(mode)) ? 0x03 : 0x00);
+-		hdmi_prog_write_data(&p, 0x7a80, (u8[]){0xa8, 0x20, 0x00, 0x80}, 4);
+-	}
+-	hdmi_prog_end_block(&p);
+-	if (vic == 97 || hdmi_mode_is_hi_rate(mode) || scrambling || sink_scdc) {
+-		hdmi_prog_wait_clear(&p, 0x7a84, 0x01);
++	if (plan->tmds_config) {
++		hdmi_prog_begin_block(&p);
++		hdmi_prog_write(&p, FLAVA3_REG_DDC_DATA, config);
++		hdmi_prog_write_data(&p, FLAVA3_REG_DDC_TRANSFER,
++				     (u8[]){ HDMI_SCDC_ADDR, SCDC_TMDS_CONFIG, 0x00,
++					     FLAVA3_DDC_WRITE }, 4);
++		hdmi_prog_end_block(&p);
++		hdmi_prog_wait_clear(&p, FLAVA3_REG_DDC_STATUS, 0x01);
+ 	}
+-	scrambling = vic == 97 || hdmi_mode_is_hi_rate(mode);
++	scrambling = ratio_40;
+ 	hdmi_prog_begin_block(&p);
+ 	hdmi_prog_write(&p, 0x7021, 0xff);
+ 	hdmi_prog_write(&p, 0x700a, 0x02);
+ 	hdmi_prog_write(&p, 0x705f, 0x80);
+ 	hdmi_prog_end_block(&p);
+-	hdmi_prog_delay(&p, 700);
++	if (plan->lock) {
++		hdmi_send(&p);
++		flava3_wait_lock(ratio_40 ? HDMI_RATIO_40 : HDMI_RATIO_10, plan->output_wait);
++		hdmi_prog_init(&p, 1);
++	} else {
++		hdmi_prog_delay(&p, plan->output_wait);
++	}
+ 	hdmi_prog_write(&p, 0x7a8b, 0x00);
+ 	hdmi_prog_output(&p, 0x01);
+ 	hdmi_send(&p);
+@@ -1880,10 +2017,14 @@ static void vrr_follow_after_setup(const struct drm_display_mode *mode)
+ static void setHdmiVideoConfigFlava3(const struct drm_display_mode *mode,
+ 				     unsigned int bpc, bool yuv422)
+ {
++	struct hdmi_scdc_plan plan;
++	bool after_frl = setup_frl;
++
+ 	setup_frl = ps5_mode_frl(drm_match_cea_mode(mode));
++	flava3_plan_scdc(&plan, mode, setup_frl, after_frl);
+ 	configParamFlava3Pre();
+ 	configLinkTrainingFlava3();
+-	setHdmiBasicVideoConfigFlava3(mode, bpc, yuv422);
++	flava3_basic_video_config(mode, bpc, yuv422, plan.mode_wait);
+ 	initHdmiPhyForFlava3_1st();
+ 	initHdmiPhyForFlava3_2nd();
+ 	if (ps5_mode_frl(drm_match_cea_mode(mode))) {
+@@ -1899,7 +2040,10 @@ static void setHdmiVideoConfigFlava3(const struct drm_display_mode *mode,
+ 		pr_info("hdmi: %dx%d@%d over FRL\n", mode->hdisplay, mode->vdisplay, drm_mode_vrefresh(mode));
+ 		mod_delayed_work(system_dfl_wq, &frl_check_work, msecs_to_jiffies(1500));
+ 	} else {
+-		setVideoAdditionalConfigFlava3(mode);
++		flava3_more_video_config(mode, &plan);
++		/* with VRR, AMD's FreeSync packet follows in this one's place */
++		if (READ_ONCE(short_setup) && !READ_ONCE(vrr_follow))
++			flava3_send_spd();
+ 	}
+ 	vrr_follow_after_setup(mode);
+ }
+@@ -2941,7 +3085,7 @@ static bool hdmi_mode_valid(const struct drm_display_mode *mode)
+ 	const struct ps5_hdmi_caps caps = ps5_hdmi_get_caps();
+ 	const struct hdmi_sink sink = {
+ 		.tmds_khz = READ_ONCE(sink_tmds_khz),
+-		.scdc = READ_ONCE(sink_scdc),
++		.scdc = READ_ONCE(sink_scdc) != HDMI_SCDC_NONE,
+ 		.frl = frl_offer_ok(),
+ 	};
+ 
+@@ -3701,7 +3845,7 @@ static void hdmi_event(struct icc_msg *msg)
+ 				real_edid = edid;
+ 			}
+ 			drm_edid_free(old);
+-			sink_scdc = edid_has_scdc(&msg->data[4], length);
++			WRITE_ONCE(sink_scdc, edid_scdc(&msg->data[4], length));
+ 			WRITE_ONCE(sink_range_khz, edid_range_khz(&msg->data[4], length));
+ 			WRITE_ONCE(sink_hf_vrr, edid_hf_vrr(&msg->data[4], length));
+ 			ps5_vrr_save_edid(msg);
+@@ -3714,6 +3858,7 @@ static void hdmi_event(struct icc_msg *msg)
+ 			same_tv = have_edid_crc && length >= 18 && !memcmp(last_edid_id, &msg->data[4 + 8], 10);
+ 			if (length >= 18)
+ 				memcpy(last_edid_id, &msg->data[4 + 8], 10);
++			atomic_inc(&sink_news);
+ 			first = !have_edid_crc;
+ 			last_edid_crc = crc;
+ 			have_edid_crc = true;
+@@ -4042,6 +4187,7 @@ static int ps5_hdmi_resume(struct device *dev)
+ 		guard(spinlock_irqsave)(&hdmi_state_lock);
+ 		hdmi_state_wake(&hdmi_state, stopped_for_sleep);
+ 	}
++	atomic_inc(&sink_news);
+ 	if (!stopped_for_sleep)
+ 		return 0;
+ 	stopped_for_sleep = false;
+diff --git a/include/linux/ps5/hdmi.h b/include/linux/ps5/hdmi.h
+index 5bb620466..39639e9d6 100644
+--- a/include/linux/ps5/hdmi.h
++++ b/include/linux/ps5/hdmi.h
+@@ -30,6 +30,11 @@
+ #define FLAVA3_REG_REVISION		0x1000
+ #define FLAVA3_REVISION_IS_4_5(rev)	(((rev) & 0xfe) == 0x04)
+ 
++/* Transmitter drive, set for one lane register at a time (4 and 5 captured, else decoded) */
++#define FLAVA3_REG_TX_DRIVE		0x7024
++#define FLAVA3_TX_DRIVE(rev)		(FLAVA3_REVISION_IS_4_5(rev) ? 0x04 : 0x14)
++#define FLAVA3_TX_DRIVE_CLOCK(rev)	(FLAVA3_REVISION_IS_4_5(rev) ? 0x01 : 0x11)
++
+ /*
+  * A program is a class, a little-endian length and a command count, then the
+  * commands: group, length, operation, item count, items (captured).
+@@ -134,6 +139,24 @@
+ /* FLAVA3 DDC engine: an SCDC transfer at 0x7a80, its data at 0x7c00 (captured) */
+ #define FLAVA3_REG_DDC_TRANSFER		0x7a80
+ #define FLAVA3_REG_DDC_DATA		0x7c00
++#define HDMI_SCDC_ADDR			0xa8	/* the display's SCDC, for a write */
++#define FLAVA3_REG_DDC_STATUS		0x7a84	/* bit 0: busy; bits 5 and 7: data read */
++#define FLAVA3_REG_DDC_CLEAR		0x7a88	/* 0xff before a transfer (inferred) */
++#define FLAVA3_DDC_WRITE		0x80	/* the transfer's last byte */
++#define FLAVA3_DDC_READ			0x81
++
++/*
++ * The waits of a TMDS setup, in ms (captured, the slow one decoded). The first,
++ * after the old output's stop, is longer when the display still has the 1/40
++ * clock ratio; over FRL GameOS picks it the same way. The second, before the
++ * output starts, is longer after the ratio was written, and longest for one Sony
++ * display (EDID product bytes 02 d7).
++ */
++#define HDMI_MODE_WAIT_MS		300
++#define HDMI_MODE_WAIT_RATIO_40_MS	500
++#define HDMI_OUTPUT_WAIT_MS		500
++#define HDMI_OUTPUT_WAIT_NEW_RATIO_MS	700
++#define HDMI_OUTPUT_WAIT_SLOW_MS	900
+ 
+ /* FLAVA3 audio */
+ #define FLAVA3_REG_AUDIO_MUTE		0x70a8	/* bit 2 */
