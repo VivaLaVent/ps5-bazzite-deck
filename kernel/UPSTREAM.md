@@ -43,3 +43,4 @@ tree already does it), **n/a** (does not apply to our tree).
 | `4532ab5` #106 | Linux 7.3.8; Wi-Fi power saving off by default (Pro, MT7925: stalls of 0.9 s every 15 s) | have | We are on 7.3.9; the image switches Wi-Fi power saving off in NetworkManager |
 | `542db16` #107 | Kexec handover off by default | have | `config/ps5.config` |
 | `309a293` #108 | Clock on more system software versions | have | Our driver reads the correction on layouts it doesn't know, `ps5-rtc-two-years.patch` |
+| `082b888` #109 | kexec into Linux, or through rest mode on request | port / hold / have | Ported: a display the HDMI chip reports before the GPU sees it (`ps5-hpd-late.patch`). Hold with #95 for the S3 decision: kexec through rest mode, GPU and MP3 setup after it, Bluetooth wake on the Slim. Leaving the RLC on for the SMU: not needed so far, our SMU answers after a warm restart (`ps5-oberon-telemetry-kexec.patch`). HDMI events off before a warm restart: have (#311) |

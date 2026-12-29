@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:58:08 +0100
+Subject: [PATCH] PS5: display: look again when the HDMI chip's hotplug line
+ rises late
+
+The HDMI chip announces a display to the host over ICC, and its DisplayPort
+input tells the GPU by a hotplug line. The announcement can come first, for
+example while the setup after a wake trains the link. amdgpu then looked
+once, saw no display and never looked again, as the line has no interrupt
+and the chip reports nothing more: a black screen until the cable is
+replugged.
+
+As long as the chip reports a display that amdgpu doesn't see, read the
+line every 100 ms for up to 5 s, and detect again once it is high. The work
+is cancelled for sleep; dm_resume() detects by itself.
+
+From ps5-linux-patches 082b888 (#109, Borchev), fitted to our hotplug work.
+Not run on a console.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index 895c59132..e8722ba67 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -763,6 +763,7 @@ struct amdgpu_display_manager {
+ 	struct drm_bridge *ps5_hdmi_bridge;	/* the HDMI chip, once attached to its encoder */
+ 	struct delayed_work ps5_hotplug_work;
+ 	unsigned int ps5_hotplug_failures;
++	unsigned int ps5_hpd_polls;	/* display reported, not seen by the GPU */
+ 	/* the full-rate DP link was released after a failed training (amdgpu chooses the rate) */
+ 	bool ps5_link_lock_released;
+ 	bool ps5_compositor_first;	/* a new display is left to the compositor */
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+index 563e4dd12..45e01a9fa 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+@@ -34,6 +34,8 @@
+ #define PS5_SOUND_SETUP_DELAY_MS	500
+ 
+ #define PS5_HOTPLUG_RETRIES		3
++#define PS5_HPD_POLL_MS			100
++#define PS5_HPD_POLLS			50
+ 
+ /* The connector in front of the HDMI chip, by its link: also before the bridge is attached. */
+ bool dm_ps5_is_hdmi_connector(struct drm_connector *connector)
+@@ -378,26 +380,67 @@ static bool dm_ps5_old_request_setup(struct amdgpu_display_manager *dm, unsigned
+ 				  msecs_to_jiffies(delay));
+ }
+ 
++static bool dm_ps5_hpd_high(struct dc_link *link)
++{
++	struct amdgpu_dm_connector *aconnector = link->priv;
++	enum dc_connection_type type = dc_connection_none;
++
++	guard(mutex)(&aconnector->hpd_lock);
++	return dc_link_detect_connection_type(link, &type) && type != dc_connection_none;
++}
++
++/*
++ * The HDMI chip can report a display while its hotplug line to the GPU still reads low, for
++ * example during the setup after a wake. That line has no interrupt and the chip reports
++ * nothing more once it goes high, so look again until it does.
++ */
++static void dm_ps5_hpd_poll(struct amdgpu_display_manager *dm)
++{
++	unsigned int polls = READ_ONCE(dm->ps5_hpd_polls);
++
++	if (!ps5_hdmi_sink_present())
++		return;
++	if (polls >= PS5_HPD_POLLS) {
++		drm_warn(adev_to_drm(dm->adev),
++			 "PS5: the HDMI chip reports a display, but its hotplug line stayed low for %u ms\n",
++			 polls * PS5_HPD_POLL_MS);
++		return;
++	}
++	WRITE_ONCE(dm->ps5_hpd_polls, polls + 1);
++	queue_delayed_work(system_dfl_wq, &dm->ps5_hotplug_work,
++			   msecs_to_jiffies(PS5_HPD_POLL_MS));
++}
++
+ static void dm_ps5_hotplug_work_func(struct work_struct *work)
+ {
+ 	struct amdgpu_display_manager *dm =
+ 		container_of(to_delayed_work(work), struct amdgpu_display_manager,
+ 			     ps5_hotplug_work);
+ 	struct drm_device *dev = adev_to_drm(dm->adev);
+-	/* a link that is down is trained again right away */
+-	bool compositor_first = ps5_hdmi_one_setup() && !dm_ps5_link_failed(dev);
++	unsigned int polls = READ_ONCE(dm->ps5_hpd_polls);
+ 	struct drm_connector_list_iter iter;
+ 	struct drm_connector *connector;
+ 	unsigned int failures;
++	bool compositor_first;
++	bool missing = false;
++
++	if (polls && !dm_ps5_hpd_high(dm->ps5_hdmi_link)) {
++		dm_ps5_hpd_poll(dm);
++		return;
++	}
+ 
++	/* a link that is down is trained again right away */
++	compositor_first = ps5_hdmi_one_setup() && !dm_ps5_link_failed(dev);
+ 	dm_ps5_old_hotplug(dm);
+ 
+ 	WRITE_ONCE(dm->ps5_compositor_first, compositor_first);
+ 	drm_connector_list_iter_begin(dev, &iter);
+ 	drm_for_each_connector_iter(connector, &iter) {
+-		if (dm_ps5_is_hdmi_connector(connector))
+-			handle_hpd_irq_helper(to_amdgpu_dm_connector(connector),
+-					      DETECT_REASON_HPD);
++		if (!dm_ps5_is_hdmi_connector(connector))
++			continue;
++		handle_hpd_irq_helper(to_amdgpu_dm_connector(connector), DETECT_REASON_HPD);
++		if (!to_amdgpu_dm_connector(connector)->dc_sink)
++			missing = true;
+ 	}
+ 	drm_connector_list_iter_end(&iter);
+ 	WRITE_ONCE(dm->ps5_compositor_first, false);
+@@ -434,11 +477,22 @@ static void dm_ps5_hotplug_work_func(struct work_struct *work)
+ 	else if (!failures && dm->ps5_hotplug_failures >= PS5_HOTPLUG_RETRIES)
+ 		drm_info(dev, "PS5: DP link trained after HDMI hotplug\n");
+ 	WRITE_ONCE(dm->ps5_hotplug_failures, failures);
++
++	if (missing) {
++		dm_ps5_hpd_poll(dm);
++	} else if (polls) {
++		drm_info(dev, "PS5: display detected %u ms after the HDMI chip reported it\n",
++			 polls * PS5_HPD_POLL_MS);
++		WRITE_ONCE(dm->ps5_hpd_polls, 0);
++	}
+ }
+ 
+ static void dm_ps5_hotplug_handler(void *data, enum drm_connector_status status)
+ {
+ 	struct amdgpu_display_manager *dm = data;
++
++	/* also when a poll is queued: that one then detects at once */
++	WRITE_ONCE(dm->ps5_hpd_polls, 0);
+ 	queue_delayed_work(system_dfl_wq, &dm->ps5_hotplug_work,
+ 			   msecs_to_jiffies(dm_ps5_old_hotplug_delay(dm)));
+ }
+@@ -1105,7 +1159,8 @@ void amdgpu_dm_ps5_hw_fini(struct amdgpu_display_manager *dm)
+ void amdgpu_dm_ps5_suspend(struct amdgpu_display_manager *dm)
+ {
+ 	amdgpu_dm_ps5_usbc_stop(dm);
+-	/* before any modeset lock is taken here: the check takes them all */
++	/* before any modeset lock is taken here: both take them all; dm_resume() detects again */
++	cancel_delayed_work_sync(&dm->ps5_hotplug_work);
+ 	cancel_delayed_work_sync(&dm->ps5_underflow_work);
+ }
+ 
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 1515dd273..9fd8d0f1b 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -3771,6 +3771,13 @@ bool ps5_hdmi_one_setup(void)
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_one_setup);
+ 
++/* ps5_hdmi_sink_present() - no unplug since the display's last EDID */
++bool ps5_hdmi_sink_present(void)
++{
++	return !READ_ONCE(sink_gone);
++}
++EXPORT_SYMBOL_GPL(ps5_hdmi_sink_present);
++
+ /**
+  * ps5_hdmi_request_setup() - have the running output set up again
+  * @delay: in ms from now
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index a45d6abe0..23237b128 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -121,6 +121,7 @@ bool ps5_hdmi_get_vrr_mode(void);
+ bool ps5_hdmi_vrr_on(void);
+ bool ps5_hdmi_state_machine(void);
+ bool ps5_hdmi_one_setup(void);
++bool ps5_hdmi_sink_present(void);
+ bool ps5_hdmi_request_setup(unsigned int delay);
+ 
+ /* A picture that was set up and did not come up. It is not offered for this display again. */
