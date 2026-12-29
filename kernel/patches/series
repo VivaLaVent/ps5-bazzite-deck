@@ -140,6 +140,7 @@
 60-display/ps5-flava3-vrr-auto.patch                   # the HDMI VRR packet by itself for displays without FreeSync: AV receivers, Sony TVs (#278)
 50-gpu/ps5-viola-clock-gating.patch                     # Pro: GFX clock gating judged by the shader arrays, not by a selector readback that can be zero (WP-PROFIX, CG-01)
 40-mp1/ps5-umc-pro.patch                                # Pro: memory clock sensor, counter at 0xd04 of 8 single-channel controllers (WP-PROFIX, F-051)
+40-mp1/ps5-cpu-energy.patch                             # CPU power in MangoHud and btop: an energy counter from the CPU rail (powercap package-0), mp1.cpu_energy=0 off (WP-RAPL)
 50-gpu/ps5-pro-gpu-sensors.patch                        # Pro: one amdgpu hwmon with GPU clock, memory clock and temperature (WP-PROFIX, CLK-02)
 50-gpu/ps5-amdgpu-split.patch                           # amdgpu's PS5 code in amdgpu_ps5*.c and gfx_v10_0_ps5.c behind one header of hooks, no change in behaviour (WP-GPU-INT)
 60-display/ps5-amdgpu-dm-split.patch                    # the same for the display code: amdgpu_dm_ps5.c, amdgpu_dm_ps5_usbc.c and amdgpu_ps5_sensors.c (WP-GPU-INT)
