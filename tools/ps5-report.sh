@@ -483,7 +483,9 @@ case "$(cat "$FH/pwm1_enable" 2>/dev/null)" in
 esac
 ST=$(cat "$FH/temp1_input" 2>/dev/null); [ -n "$ST" ] && FAN="$FAN, SoC $((ST / 1000)) °C"
 P=/sys/module/hdmi/parameters; SW=
-for f in verde_infoframes verde_deep_colour verde_frl verde_vrr; do [ "$(cat $P/$f 2>/dev/null)" = Y ] && SW="$SW $f=on"; done
+# kernels before hdmi.hdcp had a VRR, FRL and HDCP setting for each chip
+if [ -e $P/hdcp ]; then HDMI_SET="frl_4k120 vrr"; else HDMI_SET="verde_frl verde_vrr"; fi
+for f in verde_infoframes verde_deep_colour $HDMI_SET; do case "$(cat $P/$f 2>/dev/null)" in Y|1) SW="$SW $f=on" ;; esac; done
 FIELDS=(
   "󱋩|Install|$INSTALL"  "󰏗|Release|${REL:-?}"  "|Kernel|$(uname -r)"
   "󰅐|Boot|$( [ "$WARM" -gt 0 ] && echo "warm reboot" || echo "cold start"), up $(uptime -p | sed 's/^up //')"  "-"
@@ -623,7 +625,7 @@ k | grep -E 'usb [0-9]+-[0-9.]+:' | grep -i -E 'error|reset|disconnect|-71|descr
 
 echo; echo "=== Display"
 P=/sys/module/hdmi/parameters
-[ -e $P/verde_infoframes ] && echo "  VERDE switches: verde_infoframes=$(cat $P/verde_infoframes) verde_deep_colour=$(cat $P/verde_deep_colour) verde_frl=$(cat $P/verde_frl) verde_vrr=$(cat $P/verde_vrr 2>/dev/null) rgb_range=$(cat $P/rgb_range)"
+[ -e $P/verde_infoframes ] && echo "  VERDE switches: verde_infoframes=$(cat $P/verde_infoframes) verde_deep_colour=$(cat $P/verde_deep_colour) $(for f in $HDMI_SET; do printf '%s=%s ' "$f" "$(cat $P/$f 2>/dev/null)"; done)rgb_range=$(cat $P/rgb_range)"
 for c in /sys/class/drm/card*-*; do [ -f "$c/status" ] && echo "  ${c##*/}: $(cat "$c/status")$( [ "$(cat "$c/status")" = connected ] && echo ", modes: $(sort "$c/modes" | uniq -c | awk '{printf "%s(%s) ", $2, $1}')")"; done
 k | grep -e 'hdmi' -e 'PS5 VRR' -e 'FRL' -e 'EDID' -e 'ALLM' | grep -v -e 'switched on' | last 25
 echo "  counts: EDID announcements $(k | grep -ciE 'got real (hdmi )?edid'), re-arms $(k | grep -c 're-arm #'), ignored EDIDs $(k | grep -c 'EDID announcement')"
@@ -735,7 +737,7 @@ grep -h '^PS5_SCANOUT' /sys/kernel/debug/dri/*/amdgpu_vram_mm 2>/dev/null | sed 
 echo "  Memory: $(grep -o '\[[a-z]*\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) huge pages, GTT $(($(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null || echo 0) / 262144)) GiB, swap $(swapon --show=NAME,SIZE --noheadings 2>/dev/null | tr -s ' ' | tr '\n' ',' | sed 's/,$//')"
 thp_sizes() { for d in /sys/kernel/mm/transparent_hugepage/hugepages-*kB; do [ -r "$d/$1" ] || continue; s=$(grep -o '\[[a-z_]*\]' "$d/$1"); [ "$s" = "[never]" ] || echo "${d##*hugepages-}$s"; done | sort -n | tr '\n' ' '; }
 echo "  Huge page sizes (mTHP): anon $(thp_sizes enabled)| shmem $(thp_sizes shmem_enabled)"
-echo "  HDMI: verde_hdcp=$(cat /sys/module/hdmi/parameters/verde_hdcp 2>/dev/null) flava3_hdcp=$(cat /sys/module/hdmi/parameters/flava3_hdcp 2>/dev/null) audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null) frl_yuv420=$(cat /sys/module/hdmi/parameters/frl_yuv420 2>/dev/null) vrr_after_link=$(cat /sys/module/hdmi/parameters/vrr_after_link 2>/dev/null)"
+echo "  HDMI: $(cd /sys/module/hdmi/parameters 2>/dev/null && { [ -e hdcp ] && set -- hdcp vrr frl_4k120 || set -- verde_hdcp flava3_hdcp; for f; do printf '%s=%s ' "$f" "$(cat "$f" 2>/dev/null)"; done; })audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null) frl_yuv420=$(cat /sys/module/hdmi/parameters/frl_yuv420 2>/dev/null) vrr_after_link=$(cat /sys/module/hdmi/parameters/vrr_after_link 2>/dev/null) short_setup=$(cat /sys/module/hdmi/parameters/short_setup 2>/dev/null) vrr_live=$(cat /sys/module/hdmi/parameters/vrr_live 2>/dev/null) vrr_step_ms=$(cat /sys/module/hdmi/parameters/vrr_step_ms 2>/dev/null) ps5_live_hdr=$(cat /sys/module/amdgpu/parameters/ps5_live_hdr 2>/dev/null)"
 k | grep -o -e 'HDCP mode [0-3] (SMU firmware.*' -e '4K120 as 4:2:0 refused.*' | sort -u | sed 's/^/  HDMI: /'
 # tsc=nowatchdog and the black screen at boot it brought (kernel/patches/60-display/ps5-black-screen-fix.patch)
 echo "  Timers: clocksource $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null), high resolution $(sudo grep -m1 'hres_active' /proc/timer_list 2>/dev/null | grep -q ': *1' && echo on || echo off)"

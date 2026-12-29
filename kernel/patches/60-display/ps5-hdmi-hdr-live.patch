@@ -1,0 +1,351 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:24:38 +0000
+Subject: [PATCH] PS5: HDMI: HDR on and off without setting the display up
+ again
+
+Going into and out of HDR sets the output up again: two seconds or more
+without a signal, and Steam does it at every start.
+
+amdgpu asks for that because HDR usually comes with another depth. On
+FLAVA3 it does so only at 1080p60 and 2160p60, where HDR10 goes out as
+12 bpc 4:2:2. In all other modes the stream and the link stay as they are,
+and HDR is two InfoFrames, which the chip is sent after a setup, with the
+output running. So send those in the running picture, and leave the setup
+to the two modes that need it. Out of HDR they come before the first SDR
+picture.
+
+The chip driver knows whether the InfoFrames can be sent, as each one is
+waited for. During a VRR switch they come at its end, before the picture is
+unmuted, and after an unplug once the picture is back. A change of the HDR
+metadata alone did not look at either before, and could hang the console.
+
+amdgpu.ps5_live_hdr=0 brings the setup back. VERDE has it as before.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index a6596f2d6..17e11cadf 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -5253,7 +5253,9 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 		scaling_changed = is_scaling_state_different(dm_new_con_state,
+ 							     dm_old_con_state);
+ 
+-		if (new_con_state->hdmi.broadcast_rgb != old_con_state->hdmi.broadcast_rgb &&
++		/* the colorspace changes without a modeset only with amdgpu_dm_ps5_hdr_live() */
++		if ((new_con_state->hdmi.broadcast_rgb != old_con_state->hdmi.broadcast_rgb ||
++		     new_con_state->colorspace != old_con_state->colorspace) &&
+ 		    dm_old_crtc_state->stream->output_color_space !=
+ 		    amdgpu_dm_get_output_color_space(&dm_new_crtc_state->stream->timing,
+ 						     new_con_state,
+@@ -5296,8 +5298,9 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 		if (hdr_changed) {
+ 			amdgpu_dm_fill_hdr_info_packet(new_con_state, &hdr_packet);
+ 			stream_update.hdr_static_metadata = &hdr_packet;
+-			amdgpu_dm_ps5_set_hdr_config(new_con_state);
+ 		}
++		if (hdr_changed || output_color_space_changed)
++			amdgpu_dm_ps5_set_hdr_config(new_con_state);
+ 
+ 		status = dc_stream_get_status(dm_new_crtc_state->stream);
+ 
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 1e6d7ca33..91723fc3f 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -2664,7 +2664,8 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
+ 		if (IS_ERR(new_crtc_state))
+ 			return PTR_ERR(new_crtc_state);
+ 
+-		new_crtc_state->mode_changed = true;
++		if (!amdgpu_dm_ps5_hdr_live(conn, &new_crtc_state->mode))
++			new_crtc_state->mode_changed = true;
+ 	}
+ 
+ 	if (new_con_state->content_type != old_con_state->content_type) {
+@@ -2697,9 +2698,10 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
+ 		 * set is permissible, however. So only force a
+ 		 * modeset if we're entering or exiting HDR.
+ 		 */
+-		new_crtc_state->mode_changed = new_crtc_state->mode_changed ||
+-			!old_con_state->hdr_output_metadata ||
+-			!new_con_state->hdr_output_metadata;
++		if (!amdgpu_dm_ps5_hdr_live(conn, &new_crtc_state->mode))
++			new_crtc_state->mode_changed = new_crtc_state->mode_changed ||
++				!old_con_state->hdr_output_metadata ||
++				!new_con_state->hdr_output_metadata;
+ 	}
+ 
+ 	return 0;
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+index a99bbb769..202c9eb03 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+@@ -598,6 +598,30 @@ static void dm_ps5_hdmi_failed(void *data, enum ps5_hdmi_failure what)
+ 	}
+ }
+ 
++/* HDR10 goes out as 12 bpc YCbCr 4:2:2 in this mode, not in the format of SDR. */
++static bool dm_ps5_hdr_deep(const struct drm_display_mode *mode)
++{
++	u8 vic = drm_match_cea_mode(mode);
++
++	/* 1080p60 and 2160p60 */
++	return ps5_hdmi_get_caps().hdr_any_mode || vic == 16 || vic == 97;
++}
++
++static bool ps5_live_hdr = true;
++module_param(ps5_live_hdr, bool, 0644);
++MODULE_PARM_DESC(ps5_live_hdr, "FLAVA3: switch HDR on and off without setting the display up again, except at 1080p60 and 2160p60 (default on, 0 = with a setup as up to v3.5.24; live)");
++
++/*
++ * Where HDR keeps the format, it is two InfoFrames for the display and the colour space of the
++ * stream, and the chip sends those in the running picture.
++ */
++bool amdgpu_dm_ps5_hdr_live(struct drm_connector *connector,
++			    const struct drm_display_mode *mode)
++{
++	return READ_ONCE(ps5_live_hdr) && dm_ps5_is_hdmi_connector(connector) &&
++	       ps5_hdmi_get_caps().hdr_live && ps5_hdmi_state_machine() && !dm_ps5_hdr_deep(mode);
++}
++
+ /*
+  * HDR on FLAVA3 (ps5-linux-patches #49): HDR10 goes out as 12 bpc YCbCr 4:2:2,
+  * which needs the same TMDS clock as 8 bpc RGB, at 1080p60 and 2160p60.
+@@ -638,8 +662,7 @@ void amdgpu_dm_ps5_set_hdr_timing(struct dc_crtc_timing *timing,
+ 	/* RGB deep enough for HDR stays RGB */
+ 	if (timing->display_color_depth >= COLOR_DEPTH_101010)
+ 		return;
+-	/* 1080p60 and 2160p60 */
+-	if (!ps5_hdmi_get_caps().hdr_any_mode && vic != 16 && vic != 97)
++	if (!dm_ps5_hdr_deep(mode))
+ 		return;
+ 	if (drm_hdmi_infoframe_set_hdr_metadata(&frame, state) ||
+ 	    frame.eotf != HDMI_EOTF_SMPTE_ST2084)
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h
+index fbaa75f3c..78486b881 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.h
+@@ -32,6 +32,8 @@ void amdgpu_dm_ps5_commit_vrr(struct amdgpu_display_manager *dm,
+ void amdgpu_dm_ps5_check_underflow(struct amdgpu_display_manager *dm, bool enables);
+ void amdgpu_dm_ps5_limit_vrr(struct dm_crtc_state *dm_new_crtc_state,
+ 			     const struct amdgpu_dm_connector *aconnector);
++bool amdgpu_dm_ps5_hdr_live(struct drm_connector *connector,
++			    const struct drm_display_mode *mode);
+ void amdgpu_dm_ps5_set_hdr_config(const struct drm_connector_state *state);
+ void amdgpu_dm_ps5_set_hdr_timing(struct dc_crtc_timing *timing,
+ 				  const struct drm_display_mode *mode,
+@@ -111,6 +113,13 @@ static inline void amdgpu_dm_ps5_check_underflow(struct amdgpu_display_manager *
+ 						 bool enables) { }
+ static inline void amdgpu_dm_ps5_limit_vrr(struct dm_crtc_state *dm_new_crtc_state,
+ 					   const struct amdgpu_dm_connector *aconnector) { }
++
++static inline bool amdgpu_dm_ps5_hdr_live(struct drm_connector *connector,
++					  const struct drm_display_mode *mode)
++{
++	return false;
++}
++
+ static inline void amdgpu_dm_ps5_set_hdr_config(const struct drm_connector_state *state) { }
+ static inline void amdgpu_dm_ps5_set_hdr_timing(struct dc_crtc_timing *timing,
+ 						const struct drm_display_mode *mode,
+diff --git a/drivers/ps5/hdmi-caps.c b/drivers/ps5/hdmi-caps.c
+index b57799fc3..162d7b1a5 100644
+--- a/drivers/ps5/hdmi-caps.c
++++ b/drivers/ps5/hdmi-caps.c
+@@ -31,6 +31,7 @@ static const struct ps5_hdmi_caps hdmi_chips[] = {
+ 		.vrr_follow = true,
+ 		.vrr_min_hz = 48,		/* the PS5 system's; lower, OLEDs flicker visibly */
+ 		.hdr = true,
++		.hdr_live = true,
+ 		.stream_channels = true,
+ 		.max_bpc = 8,
+ 		.dp_audio_n = 0x80000,		/* choppy with the default, Maud is too coarse */
+diff --git a/drivers/ps5/hdmi-caps_test.c b/drivers/ps5/hdmi-caps_test.c
+index a18acccd7..5635f0e59 100644
+--- a/drivers/ps5/hdmi-caps_test.c
++++ b/drivers/ps5/hdmi-caps_test.c
+@@ -13,7 +13,7 @@ static void hdmi_caps_test_flava3(struct kunit *test)
+ 	const struct hdmi_settings none = { };
+ 	struct ps5_hdmi_caps caps = hdmi_caps(HDMI_IC_TYPE_FLAVA3, &hdmi_caps_all);
+ 
+-	KUNIT_EXPECT_TRUE(test, caps.frl && caps.vrr && caps.hdr);
++	KUNIT_EXPECT_TRUE(test, caps.frl && caps.vrr && caps.hdr && caps.hdr_live);
+ 	KUNIT_EXPECT_FALSE(test, caps.vrr_ignores_msa || caps.hdr_any_mode || caps.no_6bpc);
+ 	KUNIT_EXPECT_EQ(test, caps.max_bpc, 8);
+ 	KUNIT_EXPECT_EQ(test, caps.dp_audio_n, 0x80000);
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 29665e94c..e5218a3c7 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -272,6 +272,14 @@ static void edid_list_bt2020_rgb(u8 *e, int len)
+ static bool hdr_enabled;
+ static bool bt2020_enabled;
+ 
++/* HDR for the running picture that came when the chip could not take it, under the chip lock */
++static struct {
++	bool due;
++	bool hdr;
++	bool bt2020;
++	struct hdmi_drm_infoframe frame;
++} late_hdr;
++
+ /*
+  * Every bridge notification and picture setup, for finding where a black screen starts:
+  * dyndbg="file drivers/ps5/hdmi.c +p" (boot) or via /sys/kernel/debug/dynamic_debug/control.
+@@ -1898,6 +1906,17 @@ static int hdmi_mask_reg(u8 class, u16 reg, u8 value, u8 mask)
+ 	return hdmi_send_checked(&p);
+ }
+ 
++/*
++ * Between the steps that switch VRR, which begin right after a setup without FRL. If one of them
++ * stops the output for a moment, a program that waits for the chip to send hangs the console.
++ */
++static bool vrr_follow_busy(void)
++{
++	return READ_ONCE(vrr_follow_pending) && !READ_ONCE(vrr_follow_waits);
++}
++
++static void hdr_catch_up(void);
++
+ /* the unmute the setup left to the follow block (same code as ps5_hdmi_set_video_mute) */
+ static void vrr_follow_unmute(void)
+ {
+@@ -1982,8 +2001,10 @@ static void vrr_follow_fn(struct work_struct *work)
+ 	msleep(VRR_FOLLOW_SETTLE_MS);
+ out:
+ 	scoped_guard(hdmi_chip) {
+-		if (!vrr_follow_over(gen))
++		if (!vrr_follow_over(gen)) {
++			hdr_catch_up();
+ 			vrr_follow_unmute();
++		}
+ 	}
+ }
+ 
+@@ -2066,7 +2087,7 @@ static void setHdmiVideoConfigFlava3(const struct drm_display_mode *mode,
+ 	vrr_follow_after_setup(mode);
+ }
+ 
+-static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt2020)
++static void flava3_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ {
+ 	struct hdmi_prog p;
+ 	struct hdmi_drm_infoframe sdr;
+@@ -2103,6 +2124,15 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
+ 	bt2020_enabled = bt2020;
+ }
+ 
++/* Once the chip can take it: the HDR ps5_hdmi_set_hdr_config() put off. */
++static void hdr_catch_up(void)
++{
++	if (!late_hdr.due)
++		return;
++	late_hdr.due = false;
++	flava3_hdr_config(late_hdr.hdr ? &late_hdr.frame : NULL, late_hdr.bt2020);
++}
++
+ static void setHdmiAudioConfigBasic(int channels)
+ {
+ 	struct hdmi_prog *p = &flava3_audio[0];
+@@ -2834,8 +2864,9 @@ static void ps5_hdmi_set_video_config(const struct drm_display_mode *mode, unsig
+ 
+ static void hdmi_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ {
++	late_hdr.due = false;
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+-		setHdrConfigFlava3(frame, bt2020);
++		flava3_hdr_config(frame, bt2020);
+ 		return;
+ 	}
+ 	guard(mutex)(&verde_if_lock);
+@@ -2846,11 +2877,37 @@ static void hdmi_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ 	verde_if_update();
+ }
+ 
+-/* For the running picture. */
++/* The chip sends InfoFrames now. Each one is waited for, and without an output that hangs. */
++static bool hdr_sendable(void)
++{
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || !hdmi_sm)
++		return true;
++	if (vrr_follow_busy())
++		return false;
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	return hdmi_state_up(&hdmi_state);
++}
++
++/**
++ * ps5_hdmi_set_hdr_config() - HDR and BT.2020 for the running picture
++ * @frame: the HDR InfoFrame, NULL without HDR
++ * @bt2020: BT.2020 colorimetry
++ *
++ * Sent at once. During a VRR switch, which is muted, it is sent before the picture comes back, and
++ * without a display once that is back, unless a setup brings its own.
++ */
+ void ps5_hdmi_set_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ {
+ 	guard(hdmi_chip)();
+-	hdmi_hdr_config(frame, bt2020);
++	if (hdr_sendable()) {
++		hdmi_hdr_config(frame, bt2020);
++		return;
++	}
++	late_hdr.due = true;
++	late_hdr.hdr = frame;
++	if (frame)
++		late_hdr.frame = *frame;
++	late_hdr.bt2020 = bt2020;
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_hdr_config);
+ 
+@@ -2940,15 +2997,10 @@ static int flava3_send_channels(void)
+ 
+ static int sink_channels = 2;	/* the most the display takes, from the last setup */
+ 
+-/*
+- * The sound's part of a setup can also be sent alone, in the running picture. Not between the
+- * steps that switch VRR on, which begin right after a setup without FRL: if one of them stops the
+- * output for a moment, the waits of the sound's part hang the console.
+- */
++/* The sound's part of a setup can also be sent alone, in the running picture. */
+ static bool flava3_sound_alone(void)
+ {
+-	return ps5_hdmi_one_setup() &&
+-	       (!READ_ONCE(vrr_follow_pending) || READ_ONCE(vrr_follow_waits));
++	return ps5_hdmi_one_setup() && !vrr_follow_busy();
+ }
+ 
+ static void flava3_sound_again(void)
+@@ -3784,9 +3836,12 @@ static void hdmi_finish_setup(void)
+ 		return;
+ 	if (setup_frl)
+ 		mod_delayed_work(system_dfl_wq, &frl_check_work, 0);
+-	if (READ_ONCE(vrr_follow_pending) && !READ_ONCE(vrr_follow_waits))
++	guard(hdmi_chip)();
++	if (vrr_follow_busy())
+ 		mod_delayed_work(system_dfl_wq, &vrr_follow_work,
+ 				 msecs_to_jiffies(VRR_FOLLOW_START_MS));
++	else
++		hdr_catch_up();
+ }
+ 
+ static void hdmi_state_event_edid(enum hdmi_display display)
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 08f5a5e40..1e543196d 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -58,6 +58,7 @@ enum ps5_hdmi_format {
+  * @vrr_ignores_msa: the chip may be told to ignore the MSA timing, and gets the VRR
+  *	packet whenever the mode has VRR, not only while it is on
+  * @hdr: HDR10
++ * @hdr_live: HDR and BT.2020 go on and off in the running picture
+  * @frl_hdr_10bpc: HDR10 over FRL at 10 bpc
+  * @hdr_any_mode: HDR10 as 12 bpc 4:2:2 in every mode, not in 1080p60 and 2160p60 alone
+  * @no_6bpc: a mode that only fits at 6 bpc is no RGB mode
+@@ -80,6 +81,7 @@ struct ps5_hdmi_caps {
+ 	int vrr_min_hz;
+ 	bool vrr_ignores_msa;
+ 	bool hdr;
++	bool hdr_live;
+ 	bool frl_hdr_10bpc;
+ 	bool hdr_any_mode;
+ 	bool no_6bpc;

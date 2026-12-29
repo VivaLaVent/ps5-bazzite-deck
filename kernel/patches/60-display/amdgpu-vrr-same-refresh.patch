@@ -1,0 +1,81 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:36:09 +0000
+Subject: [PATCH] drm/amd/display: new VRR limits for a new mode at the same
+ refresh rate
+
+With VRR on, a change from 1080p60 to 4K60 left the picture black: the
+pipe underflowed and three restarts of it did not help.
+
+mod_freesync_build_vrr_params() keeps what it has as long as the state and
+the refresh range are the same. The limits it keeps are in lines, though,
+and those belong to the mode. 1080p60 and 4K60 are both exactly 60 Hz, so
+4K60 with its 2250 lines ran with 1080p60's 1125 to 1407 and every frame
+was cut in half. The other way round, 1080p60 ran with 2250 to 2813 lines,
+which is 30 Hz at most.
+
+1440p60 is 59.95 Hz and 1440p120 has another range, so a change from those
+to 4K60 got new limits, and it looked as if it happened at random.
+
+Compare the timing as well.
+
+diff --git a/drivers/gpu/drm/amd/display/modules/freesync/freesync.c b/drivers/gpu/drm/amd/display/modules/freesync/freesync.c
+index 21165855c..6d9c326e9 100644
+--- a/drivers/gpu/drm/amd/display/modules/freesync/freesync.c
++++ b/drivers/gpu/drm/amd/display/modules/freesync/freesync.c
+@@ -550,6 +550,7 @@ static void determine_flip_interval_workaround_req(struct mod_vrr_params *in_vrr
+ }
+ 
+ static bool vrr_settings_require_update(struct core_freesync *core_freesync,
++		const struct dc_stream_state *stream,
+ 		struct mod_freesync_config *in_config,
+ 		unsigned int min_refresh_in_uhz,
+ 		unsigned int max_refresh_in_uhz,
+@@ -566,6 +567,11 @@ static bool vrr_settings_require_update(struct core_freesync *core_freesync,
+ 		return true;
+ 	} else if (in_vrr->max_refresh_in_uhz != max_refresh_in_uhz) {
+ 		return true;
++	} else if (in_vrr->pix_clk_100hz != stream->timing.pix_clk_100hz ||
++			in_vrr->h_total != stream->timing.h_total ||
++			in_vrr->v_total != stream->timing.v_total) {
++		/* Same rates, but the v_total limits are in lines of the old mode */
++		return true;
+ 	}
+ 
+ 	return false;
+@@ -1038,13 +1044,17 @@ void mod_freesync_build_vrr_params(struct mod_freesync *mod_freesync,
+ 		in_config->max_refresh_in_uhz == rounded_nominal_in_uhz)
+ 		min_refresh_in_uhz = div_u64(nominal_field_rate_in_uhz, 2);
+ 
+-	if (!vrr_settings_require_update(core_freesync,
+-			in_config, (unsigned int)min_refresh_in_uhz, (unsigned int)max_refresh_in_uhz,
+-			in_out_vrr))
++	if (!vrr_settings_require_update(core_freesync, stream, in_config,
++					 (unsigned int)min_refresh_in_uhz,
++					 (unsigned int)max_refresh_in_uhz,
++					 in_out_vrr))
+ 		return;
+ 
+ 	in_out_vrr->state = in_config->state;
+ 	in_out_vrr->send_info_frame = in_config->vsif_supported;
++	in_out_vrr->pix_clk_100hz = stream->timing.pix_clk_100hz;
++	in_out_vrr->h_total = stream->timing.h_total;
++	in_out_vrr->v_total = stream->timing.v_total;
+ 
+ 	if (in_config->state == VRR_STATE_UNSUPPORTED) {
+ 		in_out_vrr->state = VRR_STATE_UNSUPPORTED;
+diff --git a/drivers/gpu/drm/amd/display/modules/inc/mod_freesync.h b/drivers/gpu/drm/amd/display/modules/inc/mod_freesync.h
+index c042fb1bf..4be8f720d 100644
+--- a/drivers/gpu/drm/amd/display/modules/inc/mod_freesync.h
++++ b/drivers/gpu/drm/amd/display/modules/inc/mod_freesync.h
+@@ -101,6 +101,11 @@ struct mod_vrr_params {
+ 
+ 	uint32_t m_const;
+ 
++	/* The timing that adjust was calculated for */
++	unsigned int pix_clk_100hz;
++	unsigned int h_total;
++	unsigned int v_total;
++
+ 	struct dc_crtc_timing_adjust adjust;
+ 
+ 	struct mod_vrr_params_fixed_refresh fixed;

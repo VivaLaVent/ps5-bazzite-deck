@@ -149,3 +149,10 @@
 60-display/ps5-hdmi-cleanup.patch                       # one test for the HDMI connector, one table of what each chip can do, one callback when 4K120 or VRR fails; hdmi.state_machine=0 stays, in a file of its own (WP-HDMI-CORE stage 3c)
 60-display/ps5-dcn201-takeover.patch                    # the loader's pending display clock change is finished once, not before every change; triple buffer flags on DCN 2.0.1 only (WP-HDMI-CORE stage 3c)
 60-display/ps5-hdmi-one-setup.patch                     # FLAVA3: a new display is set up once, by the compositor, then only its sound again; hdmi.one_setup=0 off
+60-display/ps5-bpc-cap.patch                            # colour stays at 8 bpc by the chip table, no longer by a cap in every DRM driver; the PS5's timing and depth checks in one place each (WP-HDMI-CORE stage 4)
+60-display/ps5-hdmi-rules.patch                         # modes, timings, VRR ranges and sound channels are decided by the chip table, no change in what is offered or sent (WP-HDMI-CORE stage 4)
+60-display/ps5-hdmi-settings.patch                      # hdmi.vrr, hdmi.frl_4k120 and hdmi.hdcp for both chips; verde_vrr, verde_frl, verde_hdcp and flava3_hdcp work one release longer (WP-HDMI-CORE stage 4)
+60-display/amdgpu-vrr-same-refresh.patch                # 4K60 with VRR no longer goes black after 1080p60: a new mode at the same refresh rate gets its own frame limits (WP-D1V)
+60-display/ps5-hdmi-wait.patch                          # FLAVA3: a mode change waits as long as the state of the display calls for, as GameOS does, and no longer than until it reports the new signal; hdmi.short_setup=1 without the last, 0 off (WP-HDMI-WAIT)
+60-display/ps5-hdmi-vrr-live.patch                      # FLAVA3: VRR on in the running picture, without setting the display up again (off keeps the setup), and 20 ms instead of 250 between its steps; hdmi.vrr_live=0 off, hdmi.vrr_step_ms=250 (WP-HDMI-WAIT)
+60-display/ps5-hdmi-hdr-live.patch                      # FLAVA3: HDR on and off in the running picture, without setting the display up again, except at 1080p60 and 4K60; amdgpu.ps5_live_hdr=0 off (WP-HDMI-WAIT)
