@@ -3,7 +3,7 @@
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
 ## [v3.5.25] – unreleased
-Pre-release on top of v3.5.24. Shorter black moments on FLAVA3, better colours at 4K120. The loader is the same. Delta's part ran on his original PS5 (FLAVA3, 1440p120 monitor), the 4K120 colours on VMCpp's Slim (FLAVA3, LG C1). The combination has not run on a console, and nothing of it on a Pro or with VERDE.
+Pre-release on top of v3.5.24, with a new loader. Shorter black moments on FLAVA3, better colours at 4K120. Delta's part ran on his original PS5 (FLAVA3, 1440p120 monitor), the 4K120 colours on VMCpp's Slim (FLAVA3, LG C1). The combination has not run on a console, and nothing of it on a Pro or with VERDE.
 - `60-display/ps5-hdmi-wait.patch` (#336): a change of resolution waits as long as the display's state calls for, as the PS5's system does, and no longer than until the display reports the new signal. 4.0 s of black before, 2.2 s now with VRR on; 1.4 s without. `hdmi.short_setup=1` keeps the PS5 system's times alone, `0` the fixed ones of v3.5.24 (live)
 - `60-display/ps5-hdmi-vrr-live.patch` (#336): VRR goes on in the running picture in 0.6 s, without a new setup, and the steps for it take 20 ms each instead of 250. Off still takes a setup, and so does 4K120. `hdmi.vrr_live=0`, `hdmi.vrr_step_ms=250` (live)
 - `60-display/ps5-hdmi-hdr-live.patch` (#336, after VMCpp's #327): HDR goes on and off in the running picture, except at 1080p60 and 4K60, where the colour format changes. `amdgpu.ps5_live_hdr=0` (live)
@@ -13,7 +13,9 @@ Pre-release on top of v3.5.24. Shorter black moments on FLAVA3, better colours a
 - `60-display/ps5-hdmi-rules.patch`, `60-display/ps5-bpc-cap.patch` (#331): what is offered to a display and sent to it is decided in one table per chip. No change in behaviour: the same bytes in 144,768 simulated setups
 - `60-display/ps5-hdmi-settings.patch` (#331): **new names for four settings.** `hdmi.vrr`, `hdmi.frl_4k120` and `hdmi.hdcp` now work on both chips. `hdmi.verde_vrr`, `hdmi.verde_frl`, `hdmi.verde_hdcp` and `hdmi.flava3_hdcp` still work in this release and win over the new names. VRR on VERDE stays off by default
 - `40-mp1/ps5-cpu-energy.patch` (#333): CPU power in MangoHud and btop, on consoles that report it (the original so far). `mp1.cpu_energy=0` switches it off
-- 157 kernel patches
+- `image/features/session/files/usr/libexec/ps5/first-picture` (#330, VMCpp): Game Mode shows a black window until Steam has its own, so the TV switches to Game Mode's resolution while Steam is still starting. Steam's logo came 1.8 s sooner on his Slim with an LG C1 on v3.5.24. `PS5_FIRST_PICTURE=/usr/bin/true` in a file in `~/.config/environment.d/` switches it off
+- `loader/patches/0007-Dump-the-IW620-Bluetooth-firmware-too.patch`, `70-connectivity/ps5-bluetooth-firmware.patch` (#335, Delta): the loader copies the Bluetooth firmware of the NXP chip (IW620) from the PS5's system, and `ps5_bt_fw` sends it to the module after a reset. Groundwork: nothing in Linux resets the module yet, so the driver is idle. Found by its form, only mapped memory is read, and without a match there is no copy. Ran on Delta's original with 13.60 only; the download itself never ran against a real module. `ps5_bt_fw.enable=0` switches the driver off
+- 158 kernel patches
 
 ## [v3.5.24] – 2026-12-28
 Pre-release on top of v3.5.23, with a new loader. Delta's rework of the display code and his clean rest, and one setup instead of three for a new display (VMCpp). The clean rest was tested by Delta on an original PS5 with 13.60 only. The display code ran on his original and on VMCpp's Slim (both FLAVA3), not on a Pro or with VERDE.
