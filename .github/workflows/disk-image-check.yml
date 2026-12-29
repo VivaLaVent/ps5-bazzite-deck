@@ -6,22 +6,6 @@ permissions:
   contents: read
   packages: read
 jobs:
-  updater:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - name: Steam's updater in the published image
-        run: |
-          I=ghcr.io/vivalavent/ps5-bazzite-bootc:stable; sudo podman pull -q $I
-          sudo podman run --rm -i $I bash -s <<'S'
-          rpm -q uupd mesa-vulkan-drivers bootc selinux-policy-targeted; command -v uupd jq wget runcon
-          echo "=== timers"; systemctl is-enabled uupd.timer rpm-ostreed-automatic.timer bootc-fetch-apply-updates.timer 2>&1
-          echo "=== os-update"; grep -nE 'uupd|exit 7' /usr/libexec/ogc/os-update
-          echo "=== uupd config"; cat /etc/uupd/config.json 2>/dev/null; uupd --help 2>&1 | head -40
-          echo "=== polkit"; grep -rlE 'uupd|os-update|steamos-update' /usr/share/polkit-1 /etc/polkit-1 /usr/bin /usr/libexec 2>/dev/null | head -20
-          echo "=== signature policy"; jq '.transports.docker' /etc/containers/policy.json; cat /usr/share/ps5-bazzite-bootc/VERSION
-          S
   radv:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
