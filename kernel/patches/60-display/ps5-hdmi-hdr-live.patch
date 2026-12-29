@@ -173,7 +173,7 @@ index a18acccd7..5635f0e59 100644
  	KUNIT_EXPECT_EQ(test, caps.max_bpc, 8);
  	KUNIT_EXPECT_EQ(test, caps.dp_audio_n, 0x80000);
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 001cf8a5f..6e595aa2f 100755
+index 29665e94c..e5218a3c7 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -272,6 +272,14 @@ static void edid_list_bt2020_rgb(u8 *e, int len)
@@ -209,7 +209,7 @@ index 001cf8a5f..6e595aa2f 100755
  /* the unmute the setup left to the follow block (same code as ps5_hdmi_set_video_mute) */
  static void vrr_follow_unmute(void)
  {
-@@ -1979,8 +1998,10 @@ static void vrr_follow_fn(struct work_struct *work)
+@@ -1982,8 +2001,10 @@ static void vrr_follow_fn(struct work_struct *work)
  	msleep(VRR_FOLLOW_SETTLE_MS);
  out:
  	scoped_guard(hdmi_chip) {
@@ -221,7 +221,16 @@ index 001cf8a5f..6e595aa2f 100755
  	}
  }
  
-@@ -2100,6 +2121,15 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
+@@ -2066,7 +2087,7 @@ static void setHdmiVideoConfigFlava3(const struct drm_display_mode *mode,
+ 	vrr_follow_after_setup(mode);
+ }
+ 
+-static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt2020)
++static void flava3_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ {
+ 	struct hdmi_prog p;
+ 	struct hdmi_drm_infoframe sdr;
+@@ -2103,6 +2124,15 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
  	bt2020_enabled = bt2020;
  }
  
@@ -231,21 +240,24 @@ index 001cf8a5f..6e595aa2f 100755
 +	if (!late_hdr.due)
 +		return;
 +	late_hdr.due = false;
-+	setHdrConfigFlava3(late_hdr.hdr ? &late_hdr.frame : NULL, late_hdr.bt2020);
++	flava3_hdr_config(late_hdr.hdr ? &late_hdr.frame : NULL, late_hdr.bt2020);
 +}
 +
  static void setHdmiAudioConfigBasic(int channels)
  {
  	struct hdmi_prog *p = &flava3_audio[0];
-@@ -2831,6 +2861,7 @@ static void ps5_hdmi_set_video_config(const struct drm_display_mode *mode, unsig
+@@ -2834,8 +2864,9 @@ static void ps5_hdmi_set_video_config(const struct drm_display_mode *mode, unsig
  
  static void hdmi_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
  {
 +	late_hdr.due = false;
  	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
- 		setHdrConfigFlava3(frame, bt2020);
+-		setHdrConfigFlava3(frame, bt2020);
++		flava3_hdr_config(frame, bt2020);
  		return;
-@@ -2843,11 +2874,37 @@ static void hdmi_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ 	}
+ 	guard(mutex)(&verde_if_lock);
+@@ -2846,11 +2877,37 @@ static void hdmi_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
  	verde_if_update();
  }
  
@@ -285,7 +297,7 @@ index 001cf8a5f..6e595aa2f 100755
  }
  EXPORT_SYMBOL_GPL(ps5_hdmi_set_hdr_config);
  
-@@ -2937,15 +2994,10 @@ static int flava3_send_channels(void)
+@@ -2940,15 +2997,10 @@ static int flava3_send_channels(void)
  
  static int sink_channels = 2;	/* the most the display takes, from the last setup */
  
@@ -303,7 +315,7 @@ index 001cf8a5f..6e595aa2f 100755
  }
  
  static void flava3_sound_again(void)
-@@ -3781,9 +3833,12 @@ static void hdmi_finish_setup(void)
+@@ -3784,9 +3836,12 @@ static void hdmi_finish_setup(void)
  		return;
  	if (setup_frl)
  		mod_delayed_work(system_dfl_wq, &frl_check_work, 0);

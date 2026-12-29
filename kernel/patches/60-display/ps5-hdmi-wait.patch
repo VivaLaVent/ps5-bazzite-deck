@@ -538,7 +538,7 @@ index 000000000..7d917b4ff
 +
 +kunit_test_suite(hdmi_scdc_test_suite);
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 21f0656ad..684d3e1b4 100755
+index 21f0656ad..754552310 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -13,6 +13,7 @@
@@ -795,12 +795,23 @@ index 21f0656ad..684d3e1b4 100755
  /* event sequence 0x30, run by the chip once the FRL link is up: AVI with the VIC, IT content, game */
  static void sceSetFrlLinkUpSequence(u8 vic)
  {
-@@ -1268,7 +1310,7 @@ static void flava3_manual_timing(struct hdmi_prog *p, const struct drm_display_m
+@@ -1221,7 +1263,7 @@ static void sceSetFrlLinkUpSequence(u8 vic)
+ 	hdmi_send(&p);
  }
  
- static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
+-/* FRL replacement for setVideoAdditionalConfigFlava3: no TMDS scrambling/SCDC, start in FRL mode */
++/* FRL replacement for flava3_more_video_config: no TMDS scrambling/SCDC, start in FRL mode */
+ static void setVideoAdditionalConfigFrlFlava3(void)
+ {
+ 	struct hdmi_prog p;
+@@ -1267,8 +1309,8 @@ static void flava3_manual_timing(struct hdmi_prog *p, const struct drm_display_m
+ 	hdmi_prog_write_data(p, 0x7078, (u8[]){clock, 0x80 | ((clock >> 8) & 0x07)}, 2);
+ }
+ 
+-static void setHdmiBasicVideoConfigFlava3(const struct drm_display_mode *mode,
 -					  unsigned int bpc, bool yuv422)
-+					  unsigned int bpc, bool yuv422, u16 wait)
++static void flava3_basic_video_config(const struct drm_display_mode *mode,
++				      unsigned int bpc, bool yuv422, u16 wait)
  {
  	struct hdmi_prog p;
  	u8 vic = drm_match_cea_mode(mode);
@@ -905,8 +916,8 @@ index 21f0656ad..684d3e1b4 100755
 +		 plan->source_version ? " version" : "", plan->tmds_config ? " ratio" : "");
 +}
 +
-+static void setVideoAdditionalConfigFlava3(const struct drm_display_mode *mode,
-+					   const struct hdmi_scdc_plan *plan)
++static void flava3_more_video_config(const struct drm_display_mode *mode,
++				     const struct hdmi_scdc_plan *plan)
  {
  	struct hdmi_prog p;
  	u8 vic = drm_match_cea_mode(mode);
@@ -1002,7 +1013,7 @@ index 21f0656ad..684d3e1b4 100755
  	configParamFlava3Pre();
  	configLinkTrainingFlava3();
 -	setHdmiBasicVideoConfigFlava3(mode, bpc, yuv422);
-+	setHdmiBasicVideoConfigFlava3(mode, bpc, yuv422, plan.mode_wait);
++	flava3_basic_video_config(mode, bpc, yuv422, plan.mode_wait);
  	initHdmiPhyForFlava3_1st();
  	initHdmiPhyForFlava3_2nd();
  	if (ps5_mode_frl(drm_match_cea_mode(mode))) {
@@ -1011,7 +1022,7 @@ index 21f0656ad..684d3e1b4 100755
  		mod_delayed_work(system_dfl_wq, &frl_check_work, msecs_to_jiffies(1500));
  	} else {
 -		setVideoAdditionalConfigFlava3(mode);
-+		setVideoAdditionalConfigFlava3(mode, &plan);
++		flava3_more_video_config(mode, &plan);
 +		/* with VRR, AMD's FreeSync packet follows in this one's place */
 +		if (READ_ONCE(short_setup) && !READ_ONCE(vrr_follow))
 +			flava3_send_spd();
