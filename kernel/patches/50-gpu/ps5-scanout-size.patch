@@ -1,0 +1,21 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:10:00 +1100
+Subject: [PATCH] drm/amdgpu: PS5 scanout segment of any size that fits in VRAM
+
+A segment of more than half the visible VRAM was refused and the segment
+switched off, so 320 MiB did not work with 512 MiB of VRAM. The segment is
+shared: anything movable may use it, and leaves for system memory when a
+framebuffer needs the slot. There is no need to keep half the VRAM out of it.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ps5_scanout.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_ps5_scanout.c
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ps5_scanout.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ps5_scanout.c
+@@ -192,7 +192,7 @@
+ 	u64 s = 0;
+ 
+ 	vis_end = round_down(vis_end, PS5_SEG_ALIGN);
+-	if (!size || size > vis_end / 2) {
++	if (!size || size > vis_end) {
+ 		mgr->ps5_seg_failed = true;
+ 		dev_warn(adev->dev, "PS5 scanout segment: %llu MiB does not fit in %llu MiB of visible VRAM, disabled\n",
+ 			 size >> 20, vis_end >> 20);
