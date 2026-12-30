@@ -1,0 +1,309 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:44:12 +0000
+Subject: [PATCH] PS5: SATA: the first controller's registers are at 0x2000 too
+
+On the original PS5 the driver looked for 40:00.3's AHCI registers at the
+start of BAR 0, where the PHY's registers are. It took the PHY's setting at
+0xdc for the ready bit, and what it wrote to the port went to the PHY. So
+the "PHY not ready" on every boot and "no drive on this port" said nothing
+about the port.
+
+GameOS uses BAR 0 + 0x2000 for both controllers (13.60: attach at 0x4d5f0c,
+PHY setup at 0x80f210). So does this driver now.
+
+The port is always asked for a drive, and is attached only if there is one.
+The log says which it is: "no drive on this port" with a PHY that works, or
+a PHY that failed and cannot tell. The disc drive's controller (40:00.4)
+works as before.
+
+diff --git a/drivers/ata/ahci_salina.c b/drivers/ata/ahci_salina.c
+index 8d2a2a926..3fa5bc23e 100644
+--- a/drivers/ata/ahci_salina.c
++++ b/drivers/ata/ahci_salina.c
+@@ -79,8 +79,8 @@ static void salina_glue_unmap(void *data)
+ 	}
+ }
+ 
+-static int salina_pick_bar(u16 devid, u32 chip_id, unsigned int *abar,
+-			   u32 *port_off)
++/* 0: attach, 1: claim without attaching. */
++static int salina_check_function(u16 devid, u32 chip_id)
+ {
+ 	if (chip_id != PS5_SALINA_CHIP_SALINA && chip_id != PS5_SALINA_CHIP_SALINA2)
+ 		return -ENODEV;
+@@ -91,8 +91,6 @@ static int salina_pick_bar(u16 devid, u32 chip_id, unsigned int *abar,
+ 	if (devid == PCI_DEVICE_ID_SONY_PS5_AHCI_A && chip_id == PS5_SALINA_CHIP_SALINA2)
+ 		return 1;
+ 
+-	*abar = 0;
+-	*port_off = devid == PCI_DEVICE_ID_SONY_PS5_AHCI_B ? 0x2000 : 0;
+ 	return 0;
+ }
+ 
+@@ -112,35 +110,41 @@ static const struct scsi_host_template salina_ahci_sht = {
+ };
+ 
+ /*
+- * The PHY did not report ready: on the original PS5's first function because
+- * nothing is connected there, on the disc drive's function because there is
+- * no drive (digital consoles) or it is broken. The link tells which; attach
+- * only if it is up in spite of the PHY.
++ * Attach only if there is a drive. The disc drive's function is asked when its
++ * PHY did not report ready: no drive (digital consoles) or a broken one. The
++ * original PS5's first function is always asked. Its PHY says whether an
++ * answer of "nothing" means an empty port or a PHY that does not work.
+  */
+ static int salina_ahci_check_port(struct device *dev, struct salina_ahci *sa,
+-				  u16 devid)
++				  u16 devid, bool ready)
+ {
++	const char *phy = ready ? "PHY ready" : "PHY not ready";
+ 	enum salina_sata_link link;
+ 	u32 sstatus;
+ 
+ 	link = salina_sata_probe_link(&sa->phy, &sstatus);
+ 	switch (link) {
+ 	case SALINA_SATA_UP:
+-		dev_warn(dev, "Salina SATA PHY not ready, but the link is up (SStatus %#x)\n",
+-			 sstatus);
++		if (!ready)
++			dev_warn(dev, "Salina SATA PHY not ready, but the link is up (SStatus %#x)\n",
++				 sstatus);
+ 		return 0;
+ 	case SALINA_SATA_NO_DEVICE:
+ 		if (devid == PCI_DEVICE_ID_SONY_PS5_AHCI_B)
+ 			dev_notice(dev, "no disc drive answers (SStatus %#x): none fitted, or it has failed\n",
+ 				   sstatus);
++		else if (ready)
++			dev_info(dev, "no drive on this port (PHY ready, SStatus %#x)\n",
++				 sstatus);
+ 		else
+-			dev_info(dev, "no drive on this port\n");
++			dev_warn(dev, "Salina SATA PHY failed, cannot tell if a drive is there (SStatus %#x)\n",
++				 sstatus);
+ 		return -ENODEV;
+ 	default:
+-		dev_err(dev, "Salina SATA link failed: %s (SStatus %#x)\n",
++		dev_err(dev, "Salina SATA link failed: %s (%s, SStatus %#x)\n",
+ 			link == SALINA_SATA_NO_LINK ? "drive detected, no link" :
+ 			link == SALINA_SATA_OFFLINE ? "PHY offline" :
+-			"registers not accessible", sstatus);
++			"registers not accessible", phy, sstatus);
+ 		return -EIO;
+ 	}
+ }
+@@ -152,9 +156,9 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	struct ahci_host_priv *hpriv;
+ 	struct ata_host *host;
+ 	struct salina_ahci *sa;
+-	unsigned int abar, n_ports;
++	unsigned int n_ports;
+ 	struct ps5_icc_client *icc;
+-	u32 chip_id, port_off;
++	u32 chip_id;
+ 	u8 state;
+ 	int rc;
+ 
+@@ -162,7 +166,7 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	if (rc)
+ 		return dev_err_probe(dev, rc, "SPCIE supplier dependency unavailable\n");
+ 
+-	rc = salina_pick_bar(pdev->device, chip_id, &abar, &port_off);
++	rc = salina_check_function(pdev->device, chip_id);
+ 	if (rc < 0)
+ 		return dev_err_probe(dev, rc, "unsupported Salina SATA function (chip %#x, device %#x)\n",
+ 				     chip_id, pdev->device);
+@@ -186,8 +190,6 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	if (!sa)
+ 		return -ENOMEM;
+ 
+-	sa->phy.port_off = port_off;
+-
+ 	rc = salina_glue_map(sa);
+ 	if (rc)
+ 		return dev_err_probe(dev, rc, "glue (104d:9107) map failed\n");
+@@ -195,11 +197,11 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	if (rc)
+ 		return rc;
+ 
+-	rc = pcim_iomap_regions(pdev, BIT(abar), KBUILD_MODNAME);
++	rc = pcim_iomap_regions(pdev, BIT(SALINA_SATA_BAR), KBUILD_MODNAME);
+ 	if (rc)
+ 		return rc;
+ 
+-	sa->phy.ctrl		= pcim_iomap_table(pdev)[abar];
++	sa->phy.ctrl		= pcim_iomap_table(pdev)[SALINA_SATA_BAR];
+ 	sa->phy.chip_id		= chip_id;
+ 	sa->phy.devid		= (pdev->device << 16) | pdev->vendor;
+ 	sa->phy.is_bd		= true;
+@@ -219,8 +221,8 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	}
+ 
+ 	rc = salina_sata_phy_init(&sa->phy);
+-	if (rc == -ETIMEDOUT)
+-		rc = salina_ahci_check_port(dev, sa, pdev->device);
++	if (rc == -ETIMEDOUT || pdev->device == PCI_DEVICE_ID_SONY_PS5_AHCI_A)
++		rc = salina_ahci_check_port(dev, sa, pdev->device, !rc);
+ 	if (rc)
+ 		return rc;
+ 
+@@ -228,7 +230,7 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 	if (!hpriv)
+ 		return -ENOMEM;
+ 
+-	hpriv->mmio = sa->phy.ctrl + sa->phy.port_off;
++	hpriv->mmio = sa->phy.ctrl + SALINA_SATA_AHCI;
+ 	hpriv->plat_data = sa;
+ 	hpriv->flags = AHCI_HFLAG_NO_PMP;
+ 
+@@ -265,8 +267,8 @@ static int salina_ahci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 		return rc;
+ 
+ 	dev_info(dev,
+-		 "Salina SATA up (chip %#x, devid %#x, BAR%u, port_off %#x, %u ports)\n",
+-		 sa->phy.chip_id, sa->phy.devid, abar, sa->phy.port_off, n_ports);
++		 "Salina SATA up (chip %#x, devid %#x, %u ports)\n",
++		 sa->phy.chip_id, sa->phy.devid, n_ports);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/ata/ahci_salina_phy.c b/drivers/ata/ahci_salina_phy.c
+index d052f8f27..2ff42da64 100644
+--- a/drivers/ata/ahci_salina_phy.c
++++ b/drivers/ata/ahci_salina_phy.c
+@@ -24,12 +24,12 @@ static inline void phy_rmw(struct salina_sata_phy *p, u32 off, u32 keep, u32 set
+ 
+ static inline u32 port_rd(struct salina_sata_phy *p, u32 off)
+ {
+-	return readl(p->ctrl + p->port_off + off);
++	return readl(p->ctrl + SALINA_SATA_AHCI + off);
+ }
+ 
+ static inline void port_wr(struct salina_sata_phy *p, u32 off, u32 val)
+ {
+-	writel(val, p->ctrl + p->port_off + off);
++	writel(val, p->ctrl + SALINA_SATA_AHCI + off);
+ }
+ 
+ static inline void lane_sel(struct salina_sata_phy *p, u32 sel, u32 val)
+@@ -171,7 +171,7 @@ int salina_sata_phy_init(struct salina_sata_phy *p)
+ 
+ 	lane_sel(p, sel, 0);
+ 
+-	ret = readl_poll_timeout_atomic(p->ctrl + p->port_off + SALINA_PHY_RDY_REG,
++	ret = readl_poll_timeout_atomic(p->ctrl + SALINA_SATA_AHCI + SALINA_PHY_RDY_REG,
+ 					rdy, rdy & SALINA_PHY_RDY, 10, 1000);
+ 
+ 	port_wr(p, 0, port_rd(p, 0) & 0xe7ffffff);
+@@ -206,7 +206,7 @@ static enum salina_sata_link salina_sata_link_state(u32 sstatus, bool seen)
+ enum salina_sata_link salina_sata_probe_link(struct salina_sata_phy *p,
+ 					     u32 *sstatus)
+ {
+-	void __iomem *port = p->ctrl + p->port_off + 0x100;
++	void __iomem *port = p->ctrl + SALINA_SATA_AHCI + 0x100;
+ 	enum salina_sata_link link;
+ 	bool seen = false;
+ 	int i;
+diff --git a/drivers/ata/ahci_salina_phy.h b/drivers/ata/ahci_salina_phy.h
+index 43c41d303..439ec9d80 100644
+--- a/drivers/ata/ahci_salina_phy.h
++++ b/drivers/ata/ahci_salina_phy.h
+@@ -10,6 +10,14 @@
+ #define SALINA_DEVID_A		((u32)PCI_DEVICE_ID_SONY_PS5_AHCI_A << 16 | PCI_VENDOR_ID_SONY)
+ #define SALINA_DEVID_B		((u32)PCI_DEVICE_ID_SONY_PS5_AHCI_B << 16 | PCI_VENDOR_ID_SONY)
+ 
++/*
++ * BAR 0 of both functions: the PHY's registers, then the AHCI ones. GameOS
++ * uses the same offset for SATA0 and SATA1.
++ */
++#define SALINA_SATA_BAR		0
++#define SALINA_SATA_AHCI	0x2000
++
++/* Among the AHCI registers. The PHY has another register at 0xdc. */
+ #define SALINA_PHY_RDY		BIT(0)
+ #define SALINA_PHY_RDY_REG	0xdc
+ 
+@@ -17,7 +25,6 @@ struct salina_sata_phy {
+ 	void __iomem	*ctrl;
+ 	void __iomem	*glue_phy;
+ 	void __iomem	*glue_pcs;
+-	u32		port_off;
+ 	u32		chip_id;
+ 	u32		devid;
+ 	u32		rx_tracelen;
+@@ -25,7 +32,7 @@ struct salina_sata_phy {
+ 	bool		is_bd;
+ };
+ 
+-/* What a link reset found on a port whose PHY did not report ready. */
++/* What a link reset found. */
+ enum salina_sata_link {
+ 	SALINA_SATA_NO_DEVICE,	/* nothing answered */
+ 	SALINA_SATA_UP,		/* drive there, link running */
+diff --git a/drivers/ata/ahci_salina_test.c b/drivers/ata/ahci_salina_test.c
+index 1636a4444..1e035ff23 100644
+--- a/drivers/ata/ahci_salina_test.c
++++ b/drivers/ata/ahci_salina_test.c
+@@ -1,10 +1,12 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * KUnit tests for what the Salina SATA driver makes of SStatus when the PHY
+- * does not report ready. Built into ahci_salina_phy.c for the static helper.
++ * KUnit tests for what the Salina SATA driver makes of SStatus, and for where
++ * the PHY setup looks for its ready bit. Built into ahci_salina_phy.c for the
++ * static helper.
+  */
+ 
+ #include <kunit/test.h>
++#include <linux/sizes.h>
+ 
+ static void salina_sata_test_link(struct kunit *test)
+ {
+@@ -22,8 +24,47 @@ static void salina_sata_test_link(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, salina_sata_link_state(U32_MAX, true), SALINA_SATA_NO_ACCESS);
+ }
+ 
++#define SATA_TEST_PHY_DC	0xdc
++#define SATA_TEST_AHCI_CAP	0x2000
++#define SATA_TEST_AHCI_CMD	0x2118
++#define SATA_TEST_AHCI_READY	0x20dc
++
++/* Both functions: plain memory stands in for the registers. */
++static void salina_sata_test_ready(struct kunit *test)
++{
++	static const u32 devids[] = { SALINA_DEVID_A, SALINA_DEVID_B };
++	struct salina_sata_phy phy = { .rx_tracelen = 0xff, .tx_tracelen = 0xff };
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(devids); i++) {
++		u8 *ctrl = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
++		u8 *glue = kunit_kzalloc(test, SZ_2M, GFP_KERNEL);
++
++		KUNIT_ASSERT_NOT_NULL(test, ctrl);
++		KUNIT_ASSERT_NOT_NULL(test, glue);
++		phy.ctrl = (void __iomem *)ctrl;
++		phy.glue_phy = (void __iomem *)glue;
++		phy.glue_pcs = (void __iomem *)glue;
++		phy.devid = devids[i];
++
++		/* the PHY's own 0xdc is a setting, its bit 0 says nothing */
++		*(u32 *)(ctrl + SATA_TEST_PHY_DC) = 0x1;
++		KUNIT_EXPECT_EQ(test, salina_sata_phy_init(&phy), -ETIMEDOUT);
++
++		*(u32 *)(ctrl + SATA_TEST_PHY_DC) = 0;
++		*(u32 *)(ctrl + SATA_TEST_AHCI_READY) = SALINA_PHY_RDY;
++		*(u32 *)(ctrl + SATA_TEST_AHCI_CAP) = U32_MAX;
++		KUNIT_EXPECT_EQ(test, salina_sata_phy_init(&phy), 0);
++		KUNIT_EXPECT_EQ(test, *(u32 *)ctrl, 0U);
++		KUNIT_EXPECT_EQ(test, *(u32 *)(ctrl + 0x118), 0U);
++		KUNIT_EXPECT_EQ(test, *(u32 *)(ctrl + SATA_TEST_AHCI_CAP), 0xe7ffffffU);
++		KUNIT_EXPECT_EQ(test, *(u32 *)(ctrl + SATA_TEST_AHCI_CMD), 0x40000U);
++	}
++}
++
+ static struct kunit_case salina_sata_test_cases[] = {
+ 	KUNIT_CASE(salina_sata_test_link),
++	KUNIT_CASE(salina_sata_test_ready),
+ 	{}
+ };
+ 
