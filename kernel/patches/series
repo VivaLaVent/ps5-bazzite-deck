@@ -39,3 +39,4 @@
 60-display/ps5-hdmi-cycle-hdr.patch        # VRR off with HDR on no longer mutes 0.7 s before its setup
 20-platform/ps5-sleep-clock.patch          # the time asleep comes from the TSC, not from the clock chip's whole seconds (ps5.s2idle_tsc=0 off)
 30-salina/ps5-sata-registers.patch         # original: the empty SATA port's registers are at 0x2000 as well, the log says if the port is empty or the PHY failed
+70-connectivity/ps5-mediatek-search-short.patch  # MediaTek: with a controller connected, a Bluetooth search takes 1.28 s
