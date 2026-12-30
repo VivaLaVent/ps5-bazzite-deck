@@ -1,0 +1,240 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:10:00 +1100
+Subject: [PATCH] PS5: btusb: one flag per Bluetooth chip
+
+What only one of the PS5's modules needs was decided by comparing USB IDs
+in several places. The ID tables decide it now, with one flag per chip, as
+for every other quirk in this driver.
+
+What changes with it:
+
+- MT7921 (0e8d:3603): interfaces 3 and 4, a second controller that keeps
+  the first one from working, are no longer bound. A udev rule in the image
+  switches them off, but not before the driver can see them when the module
+  shows up again while btusb is loaded.
+- MT7921: no USB autosuspend, whatever btusb.enable_autosuspend says, as on
+  the other two modules. It drops off the bus when its port is suspended.
+- IW620 (1286:2059): the event filter no longer hides the extended scan and
+  connect commands. BTUSB_BROKEN_EXT_SCAN and BTUSB_BROKEN_EXT_CREATE_CONN
+  already keep them from being used.
+
+No change for the Pro's module (0e8d:3605) and other adapters.
+
+Checked in a virtual machine with simulated modules, before and after: the
+IW620 and an ordinary adapter get the same HCI commands in the same order,
+the Pro's module binds the same interface, the MT7921 has one adapter
+instead of two.
+---
+diff --git a/drivers/bluetooth/btusb_main.c b/drivers/bluetooth/btusb_main.c
+index 31c286f5f..f2c667dc8 100644
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
+@@ -51,8 +51,6 @@ static struct usb_driver btusb_driver;
+  * 0x0b accepts one transfer and then NAKs forever. The base PS5 uses
+  * 0e8d:3603 and is not affected by any of the code below.
+  */
+-#define PS5_VIOLA_BT_VID	PS5_BT_USB_VENDOR_MEDIATEK
+-#define PS5_VIOLA_BT_PID	PS5_BT_USB_DEVICE_VIOLA
+ #define PS5_VIOLA_BT_IFNUM	3
+ #define PS5_VIOLA_BT_ACL_OUT_EP	0x0d
+ #define PS5_MT7921_BT_ACL_OUT_EP	0x02
+@@ -61,19 +59,6 @@ static struct usb_driver btusb_driver;
+ #define PS5_VIOLA_RESET_RETRY_MAX_US	25000
+ #define PS5_VIOLA_RESET_TIMEOUT_MS	500
+ 
+-static bool btusb_is_ps5_viola(struct usb_device *udev)
+-{
+-	return le16_to_cpu(udev->descriptor.idVendor) == PS5_VIOLA_BT_VID &&
+-	       le16_to_cpu(udev->descriptor.idProduct) == PS5_VIOLA_BT_PID;
+-}
+-
+-/* PS5 MT7921 (0e8d:3603): the ISO setup times out, and the reset after it breaks Bluetooth after a kexec (#71) */
+-static bool btusb_is_ps5_mt7921(struct usb_device *udev)
+-{
+-	return le16_to_cpu(udev->descriptor.idVendor) == PS5_BT_USB_VENDOR_MEDIATEK &&
+-	       le16_to_cpu(udev->descriptor.idProduct) == PS5_BT_USB_DEVICE_MT7921;
+-}
+-
+ /*
+  * Always listen for a paired controller, as GameOS does. A press of the PS
+  * button pages for about 8 s; with the default page scan (11.25 ms every
+@@ -83,14 +68,9 @@ static bool btusb_is_ps5_mt7921(struct usb_device *udev)
+  * MediaTek ones listen for 209 ms at a stretch, which starves a connected
+  * controller. Call before hci_register_dev().
+  */
+-static void btusb_ps5_set_page_scan(struct hci_dev *hdev,
+-				    struct usb_device *udev)
++static void btusb_ps5_set_page_scan(struct hci_dev *hdev)
+ {
+-	u16 vid = le16_to_cpu(udev->descriptor.idVendor);
+-	u16 pid = le16_to_cpu(udev->descriptor.idProduct);
+-
+-	if (!ps5_page_scan || vid != PS5_BT_USB_VENDOR_MARVELL ||
+-	    pid != PS5_BT_USB_DEVICE_IW620)
++	if (!ps5_page_scan)
+ 		return;
+ 
+ 	hdev->def_page_scan_int = PS5_BT_PSCAN_IDLE_INTERVAL;
+@@ -158,6 +138,10 @@ static int btusb_ps5_viola_wait_ready(struct hci_dev *hdev)
+ #define BTUSB_NO_AUTOSUSPEND		BIT(33)
+ #define BTUSB_BROKEN_EXT_CREATE_CONN	BIT(35)
+ #define BTUSB_HCI_IFACE_RECIPIENT   BIT(34)
++/* The PS5's own modules, one flag each for what only that chip needs */
++#define BTUSB_PS5_IW620			BIT(36)
++#define BTUSB_PS5_MT7921		BIT(37)
++#define BTUSB_PS5_VIOLA			BIT(38)
+ 
+ static const struct usb_device_id btusb_table[] = {
+ 	/*
+@@ -174,8 +158,10 @@ static const struct usb_device_id btusb_table[] = {
+ 	 * Runtime autosuspend of this device kills the Salina xHCI
+ 	 * ("HC died"), so never enable it.
+ 	 */
+-	{ USB_DEVICE(PS5_VIOLA_BT_VID, PS5_VIOLA_BT_PID),
+-	  .driver_info = BTUSB_MEDIATEK | BTUSB_NO_AUTOSUSPEND },
++	{ USB_DEVICE(PS5_BT_USB_VENDOR_MEDIATEK, PS5_BT_USB_DEVICE_VIOLA),
++	  .driver_info = BTUSB_MEDIATEK |
++			 BTUSB_NO_AUTOSUSPEND |
++			 BTUSB_PS5_VIOLA },
+ 
+ 	/* Generic Bluetooth USB device */
+ 	{ USB_DEVICE_INFO(0xe0, 0x01, 0x01) },
+@@ -303,7 +289,21 @@ static const struct usb_device_id quirks_table[] = {
+ 			 BTUSB_BROKEN_LE_DEFAULT_PHY |
+ 			 BTUSB_BROKEN_READ_LOCAL_NAME |
+ 			 BTUSB_NO_AUTOSUSPEND |
+-			 BTUSB_HCI_IFACE_RECIPIENT },
++			 BTUSB_HCI_IFACE_RECIPIENT |
++			 BTUSB_PS5_IW620 },
++
++	/* PS5 MT7921: interfaces 3 and 4 are a second controller, which keeps
++	 * the first one from working. The chip drops off the bus when its port
++	 * is suspended.
++	 */
++	{ USB_DEVICE_AND_INTERFACE_INFO(PS5_BT_USB_VENDOR_MEDIATEK,
++					PS5_BT_USB_DEVICE_MT7921,
++					0xe0, 0x01, 0x01),
++	  .driver_info = BTUSB_MEDIATEK |
++			 BTUSB_WIDEBAND_SPEECH |
++			 BTUSB_IFNUM_0 |
++			 BTUSB_NO_AUTOSUSPEND |
++			 BTUSB_PS5_MT7921 },
+ 
+ 	/* CSR BlueCore devices */
+ 	{ USB_DEVICE(0x0a12, 0x0001), .driver_info = BTUSB_CSR },
+@@ -1483,7 +1483,10 @@ static int btusb_recv_event_ps5_iw620(struct hci_dev *hdev, struct sk_buff *skb)
+ 
+ 	switch (hdr->evt) {
+ 	case HCI_EV_CMD_COMPLETE:
+-		/* extended LE connects never complete and LL privacy hides bonded devices: legacy LE, host resolution */
++		/* LL privacy hides bonded devices: resolve addresses in the
++		 * host. Extended advertising can't be mixed with the legacy
++		 * scan and connect commands BTUSB_BROKEN_EXT_* select.
++		 */
+ 		if (plen < sizeof(*ev) + 1)
+ 			break;
+ 		ev = (void *)(skb->data + sizeof(*hdr));
+@@ -1497,11 +1500,6 @@ static int btusb_recv_event_ps5_iw620(struct hci_dev *hdev, struct sk_buff *skb)
+ 				rp[1 + 1] &= ~HCI_LE_EXT_ADV;
+ 			}
+ 			break;
+-		case HCI_OP_READ_LOCAL_COMMANDS:
+-			/* LE Set Extended Scan Parameters, LE Extended Create Connection */
+-			if (plen >= sizeof(*ev) + 1 + 38)
+-				rp[1 + 37] &= ~(0x20 | 0x80);
+-			break;
+ 		}
+ 		break;
+ 	case HCI_EV_LINK_KEY_NOTIFY:
+@@ -2458,7 +2456,7 @@ static struct urb *alloc_ctrl_urb(struct hci_dev *hdev, struct sk_buff *skb)
+ 	if (data->match_id->driver_info & BTUSB_HCI_IFACE_RECIPIENT)
+ 		dr->wIndex = __cpu_to_le16(
+ 			data->intf->cur_altsetting->desc.bInterfaceNumber);
+-	else if (btusb_is_ps5_viola(data->udev) &&
++	else if ((data->match_id->driver_info & BTUSB_PS5_VIOLA) &&
+ 		 data->cmdreq_type == (USB_TYPE_CLASS | USB_RECIP_INTERFACE))
+ 		dr->wIndex = __cpu_to_le16(PS5_VIOLA_BT_IFNUM);
+ 	else
+@@ -3300,7 +3298,7 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+ {
+ 	struct btusb_data *data = hci_get_drvdata(hdev);
+ 	struct btmtk_data *btmtk_data = hci_get_priv(hdev);
+-	bool viola = btusb_is_ps5_viola(data->udev);
++	bool viola = data->match_id->driver_info & BTUSB_PS5_VIOLA;
+ 	int err;
+ 
+ 	/* MediaTek WMT vendor cmd requiring below USB resources to
+@@ -3321,8 +3319,11 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
+ 	if (viola)
+ 		data->cmdreq_type = USB_TYPE_CLASS;
+ 
+-	/* Claim ISO data interface and endpoint */
+-	if (!viola && !btusb_is_ps5_mt7921(data->udev) &&
++	/* Claim ISO data interface and endpoint. Not on the PS5's MT7921: the
++	 * setup times out there, and the reset after it breaks Bluetooth after
++	 * a kexec.
++	 */
++	if (!viola && !(data->match_id->driver_info & BTUSB_PS5_MT7921) &&
+ 	    !test_bit(BTMTK_ISOPKT_OVER_INTR, &btmtk_data->flags)) {
+ 		btmtk_data->isopkt_intf = usb_ifnum_to_if(data->udev, MTK_ISO_IFNUM);
+ 		btusb_mtk_claim_iso_intf(data);
+@@ -3411,7 +3412,7 @@ static int btusb_mtk_shutdown(struct hci_dev *hdev)
+ 	 * PS5 Pro (Viola): the WMT function-off below belongs to wIndex 0
+ 	 * like the WMT handshake in setup; setup re-enables IF3 routing.
+ 	 */
+-	if (btusb_is_ps5_viola(data->udev))
++	if (data->match_id->driver_info & BTUSB_PS5_VIOLA)
+ 		data->cmdreq_type = USB_TYPE_CLASS;
+ 
+ 	ret = btmtk_usb_shutdown(hdev);
+@@ -4529,7 +4530,7 @@ static int btusb_probe(struct usb_interface *intf,
+ 	BT_DBG("intf %p id %p", intf, id);
+ 
+ 	/* PS5 Pro (Viola): only interface 3 carries the HCI controller */
+-	if (btusb_is_ps5_viola(interface_to_usbdev(intf)) &&
++	if ((id->driver_info & BTUSB_PS5_VIOLA) &&
+ 	    intf->cur_altsetting->desc.bInterfaceNumber != PS5_VIOLA_BT_IFNUM)
+ 		return -ENODEV;
+ 
+@@ -4582,7 +4583,7 @@ static int btusb_probe(struct usb_interface *intf,
+ 		goto err_free_data;
+ 
+ 	/* PS5 Pro (Viola): ACL data must use the second bulk OUT endpoint */
+-	if (btusb_is_ps5_viola(interface_to_usbdev(intf))) {
++	if (id->driver_info & BTUSB_PS5_VIOLA) {
+ 		struct usb_host_interface *alt = intf->cur_altsetting;
+ 		int i;
+ 
+@@ -4611,10 +4612,7 @@ static int btusb_probe(struct usb_interface *intf,
+ 	 * second bulk OUT endpoint (0x02), the one paired with bulk IN 0x82.
+ 	 * (from ps5-mediatek-fixes 0003, ported to the 7.3 probe code.)
+ 	 */
+-	if (le16_to_cpu(interface_to_usbdev(intf)->descriptor.idVendor) ==
+-	    PS5_BT_USB_VENDOR_MEDIATEK &&
+-	    le16_to_cpu(interface_to_usbdev(intf)->descriptor.idProduct) ==
+-	    PS5_BT_USB_DEVICE_MT7921) {
++	if (id->driver_info & BTUSB_PS5_MT7921) {
+ 		struct usb_host_interface *alt = intf->cur_altsetting;
+ 		int i;
+ 
+@@ -4905,9 +4903,9 @@ static int btusb_probe(struct usb_interface *intf,
+ 	}
+ 
+ 	INIT_WORK(&data->ps5_lk_work, btusb_ps5_iw620_lk_work);
+-	if (le16_to_cpu(data->udev->descriptor.idVendor) == PS5_BT_USB_VENDOR_MARVELL &&
+-	    le16_to_cpu(data->udev->descriptor.idProduct) == PS5_BT_USB_DEVICE_IW620) {
++	if (id->driver_info & BTUSB_PS5_IW620) {
+ 		data->recv_event = btusb_recv_event_ps5_iw620;
++		btusb_ps5_set_page_scan(hdev);
+ 		dev_info(&intf->dev, "PS5 IW620: legacy LE, host address resolution; link key re-request\n");
+ 	}
+ 
+@@ -4975,8 +4973,6 @@ static int btusb_probe(struct usb_interface *intf,
+ 
+ 	data->poll_sync = enable_poll_sync;
+ 
+-	btusb_ps5_set_page_scan(hdev, data->udev);
+-
+ 	err = hci_register_dev(hdev);
+ 	if (err < 0)
+ 		goto err_release_siblings;
