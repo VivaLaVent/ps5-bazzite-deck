@@ -25,6 +25,6 @@ kernel's `/sys/firmware/ps5` (the GPU's PCI ID on older kernels), through `/usr/
 | `graphics` | DirectMesh, the mesh-shader RADV, as the session's Vulkan driver | Oberon |
 | `session` | Game Mode session hooks (a first picture while Steam starts), autologin clock fix | all |
 | `bluetooth` | IW620, MediaTek and Pro Bluetooth: controller import, connectable mode, revive, a controller that is dead after a wake, the Pro's own address | all (Pro address only on the Pro) |
-| `wifi` | IW620 Wi-Fi driver options, NetworkManager settings, repair service, Bazzite's Wi-Fi migration only once | all |
+| `wifi` | IW620 Wi-Fi driver options, NetworkManager settings, Ethernet and Wi-Fi on one network, repair service, Bazzite's Wi-Fi migration only once | all |
 
 A new feature is a new folder with `files/` and, if it has units to enable, a `units` file: `build.sh` needs no change.
