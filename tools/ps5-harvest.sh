@@ -113,7 +113,7 @@ idle_sample() {
 }
 
 xhci_sample() {
-    # Salina xHCI (the internal Bluetooth link) interrupts with a controller connected: MSI only, no poller.
+    # Salina xHCI (the internal Bluetooth link) interrupts with a controller connected: MSI only, and a poller on the Pro.
     # A connected controller sends reports all the time, so nobody needs to press anything.
     if [ -z "$(bluetoothctl devices Connected 2>/dev/null)" ]; then
         echo "no Bluetooth device connected: sample skipped"
@@ -125,6 +125,8 @@ xhci_sample() {
     grep -E "xhci|40:00.6" /proc/interrupts | awk '{s=0; for (i=2;i<=NF;i++) if ($i ~ /^[0-9]+$/) s+=$i; else break; print $1, s, $NF}' > "$W/x1"
     join "$W/x0" "$W/x1" | awk '{printf "irq %s %s: %d in 20 s\n", $1, $3, $4-$2}'
     cat /sys/module/xhci_hcd/parameters/salina_poll 2>/dev/null | sed 's/^/salina_poll=/'
+    # On the Pro a poller runs beside the MSI: "found" counts the events it saw before the MSI had handled them.
+    cat /sys/kernel/debug/usb/xhci/*/ps5_salina_poller 2>/dev/null | sed 's/^/poller /'
 }
 
 gpu_sample() {
