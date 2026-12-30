@@ -1,0 +1,28 @@
+radv/directmesh: on for the PS5 and PS5 Slim
+
+Their GPU (Oberon) is in the BC-250's chip family, CHIP_GFX1013, which DirectMesh supports; only its PCI ids are
+missing from the list it turns itself on for. Consoles report 1002:13fb, 1002:13fc (a later original PS5, also named in
+the kernel's display code) or 1002:13db (a PS5 Slim with 13db confirmed DirectMesh working when forced, issue #62).
+---
+diff --git a/src/amd/vulkan/radv_bc250.c b/src/amd/vulkan/radv_bc250.c
+index c1cac29..5171700 100644
+--- a/src/amd/vulkan/radv_bc250.c
++++ b/src/amd/vulkan/radv_bc250.c
+@@ -7768,8 +7768,16 @@ radv_bc250_present(void)
+          continue;
+       ok = ok && fscanf(f, "%x", &device) == 1;
+       fclose(f);
+-      if (ok && vendor == 0x1002 && (device == 0x13fe || device == 0x143f))
++      if (!ok || vendor != 0x1002)
++         continue;
++      switch (device) {
++      case 0x13db: /* PS5 and PS5 Slim (Oberon), every GPU id seen */
++      case 0x13fb:
++      case 0x13fc:
++      case 0x13fe:
++      case 0x143f:
+          return true;
++      }
+    }
+    return false;
+ }

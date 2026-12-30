@@ -14,7 +14,7 @@ def version(tag):
 
 
 class GpuIds(unittest.TestCase):
-    """v3.0.2 (#78): DirectMesh's PCI list, the session generator and ps5-directmesh each knew different GPU ids."""
+    """v3.0.2 (#78): DirectMesh's PCI list and ps5-directmesh each knew different GPU ids."""
 
     def ids(self, path, pattern):
         text = read(path)
@@ -86,11 +86,10 @@ class GpuIds(unittest.TestCase):
         self.assertIn('grep -v "Serial Number"', text)
 
     def test_directmesh(self):
-        mesa = set(re.findall(r"^\+\s+case 0x(13[0-9a-f]{2}):", read("image/mesa/directmesh/0001-ps5-pci-id.patch"), re.M))
+        patch = read("image/mesa/patches/0008-radv-directmesh-ps5.patch")
+        mesa = set(re.findall(r"^\+\s+case 0x(13[0-9a-f]{2}):", patch, re.M)) - {"13fe"}  # the BC-250
         self.assertEqual(self.model_ids("original") | self.model_ids("revised"), mesa, "Oberon in model.sh")
-        for path in ("image/features/graphics/files/usr/lib/systemd/user-environment-generators/60-ps5-directmesh",
-                     "image/features/graphics/files/usr/bin/ps5-directmesh"):
-            self.assertIn("ps5_has directmesh", read(path), path)
+        self.assertIn("ps5_has directmesh", read("image/features/graphics/files/usr/bin/ps5-directmesh"))
 
     def test_pro(self):
         self.assertEqual(self.model_ids("pro"), {"13da", "13dc"}, "the Pro is 13da and 13dc")

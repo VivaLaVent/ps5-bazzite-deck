@@ -69,21 +69,13 @@ install -Dm755 "$CTX/build_files/ps5-bt-sync" /usr/bin/ps5-bt-sync
 for f in "$CTX"/build_files/bazzite-bootc-loader-*.elf; do [ -f "$f" ] && install -Dm644 "$f" "/usr/share/ps5-bazzite-deck/loader/${f##*/}"; done
 if ls /usr/share/ps5-bazzite-deck/loader/*.elf >/dev/null 2>&1; then echo "loader for ps5_autoloader: $(ls /usr/share/ps5-bazzite-deck/loader/)"; else echo "WARNING: no bazzite-bootc-loader-*.elf in the build context: this image has no ps5_autoloader loader"; fi
 sed -i -e 's#/usr/local/s\?bin/#/usr/bin/#g' -e 's#/usr/local/share/#/usr/share/#g' /usr/bin/ps5-report /usr/bin/ps5-m2-install /usr/bin/ps5-bt-sync
-# --- RADV with the PS5 Pro's int8 matrix instructions and compute queue (mesa/); other GPUs as Bazzite's
+# --- RADV with DirectMesh (Mesh shaders, original PS5 and Slim) and the Pro's int8 matrix instructions (mesa/)
 for d in lib64 lib; do
     [ -e "/usr/$d/libvulkan_radeon.so" ] || continue
     install -m755 "$CTX/radv/$d/libvulkan_radeon.so" "/usr/$d/libvulkan_radeon.so"
     ! ldd -r "/usr/$d/libvulkan_radeon.so" 2>&1 | grep -E "not found|undefined symbol" ||
         { echo "/usr/$d/libvulkan_radeon.so doesn't load against this image"; exit 1; }
 done
-# --- DirectMesh (mesa/): a second RADV with Mesh shaders, the session's Vulkan driver on the original PS5 and Slim
-# (user environment generator 60-ps5-directmesh; ps5-directmesh on|off|status)
-if [ -f "$CTX/radv/directmesh/libvulkan_radeon.so" ]; then
-    install -Dm755 "$CTX/radv/directmesh/libvulkan_radeon.so" /usr/lib64/directmesh/libvulkan_radeon.so
-    install -Dm644 "$CTX/radv/directmesh/radeon_icd.x86_64.json" /usr/share/directmesh/icd.d/radeon_icd.x86_64.json
-    ! ldd -r /usr/lib64/directmesh/libvulkan_radeon.so 2>&1 | grep -E "not found|undefined symbol" ||
-        { echo "the DirectMesh driver doesn't load against this image"; exit 1; }
-fi
 # --- MangoHud that shows the fan's duty (mangohud/), unless Bazzite has moved to a version we have no build of
 if [ -f "$CTX/mangohud/mangoapp" ]; then
     install -m755 "$CTX/mangohud/mangoapp" /usr/bin/mangoapp
@@ -149,7 +141,7 @@ kernel=$KVER
 deck=$DECK
 loader=$LOADER
 radv=$(cat "$CTX/radv/VERSION")
-directmesh=$(cat "$CTX/radv/directmesh/VERSION" 2>/dev/null || echo none)
+directmesh=$(cat "$CTX/radv/DIRECTMESH")
 kmods=$(sed -z 's/\n/, /g; s/, $//' "$CTX/kmods/VERSION" 2>/dev/null || echo none)
 EOF
 
