@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.6] – unreleased
+## [v3.6] – 2026-12-30
 Pre-release on top of v3.5.25, with the same loader. Linux 7.3.11, the kernel patches folded, one graphics driver, updates through Steam, and Bazzite's updates on Stable a week after Beta. Delta runs the kernel, his driver and his fixes on his original PS5 (13.60, FLAVA3). Nothing of it has run on a Slim or Pro, and the finished image on no console.
 - `image/mesa` (#353, Delta): **one graphics driver.** DirectMesh, which gives the original PS5 and the Slim Mesh shaders, was a second RADV on Mesa 26.2.1, for 64-bit programs only, so games there didn't get Mesa's newer fixes. It is now the BC-250 community's patch for Mesa 26.3 (v1.4, unchanged, compared with its source) in the system's RADV, which is on 26.3.3 as Bazzite's since 28 December, with a fix for random GPU hangs. 32-bit games and gamescope run on it too. Off on a Pro by itself; `ps5-directmesh off` and a restart, or `RADV_DIRECTMESH=0 %command%` for one game
 - `image/mesa/patches/0007-radv-wsi-image-resident.patch` (#352, Delta): the GPU page fault at the start of Game Mode (`Process gamescope-wl`, then a GPU reset or a dead session). gamescope's output images were on the buffer list of no GPU job, and the kernel could leave them unmapped while the VRAM was full. 1 in 10 starts with the old driver, none in 18 with the new one
