@@ -81,13 +81,14 @@ echo "$MESA_VERSION+$(cat "$M"/patches/*.patch | sha256sum | cut -c1-12)" > "$OU
 
 # DirectMesh: a second RADV beside the system one, from its own tested tree, the session's Vulkan driver on the
 # original PS5 and Slim (60-ps5-directmesh). It changes how every GFX1013 draw is submitted, so it does not replace the system driver.
-# Bazzite's three patches apply to it; 0004 is for the Pro, and DirectMesh opens the compute queue itself (0005).
+# Bazzite's three patches and 0007 apply to it; 0004 is for the Pro, and DirectMesh opens the compute queue itself (0005).
 # 64-bit only: 32-bit programs keep the system driver.
 # Optional: when its source is gone or its tag no longer names the pinned commit, the image is built without it
 # (ps5-directmesh then falls back to the system driver). A build failure of a source we have still stops the image.
 if git clone -q --depth 1 --branch "$DIRECTMESH_TAG" "https://github.com/$DIRECTMESH_REPO" "$W/dm" &&
    [ "$(git -C "$W/dm" rev-parse HEAD)" = "$DIRECTMESH_COMMIT" ]; then
-    for p in "$M"/patches/0001-*.patch "$M"/patches/0002-*.patch "$M"/patches/0003-*.patch "$M"/directmesh/*.patch; do
+    for p in "$M"/patches/0001-*.patch "$M"/patches/0002-*.patch "$M"/patches/0003-*.patch \
+             "$M"/patches/0007-*.patch "$M"/directmesh/*.patch; do
         patch -d "$W/dm" -p1 -s --no-backup-if-mismatch < "$p"
     done
     meson setup "$W/dm64" "$W/dm" "${opts[@]}"

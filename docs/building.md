@@ -67,8 +67,8 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
 ### Optimizations for games
 
 - **RADV** rebuilt from Bazzite's Mesa version with Bazzite's own patches (`image/mesa/patches/0001` to `0003`) and
-  three for the PS5's GPU: the Pro's int8 matrix instructions and compute queue, the compute queue on the original
-  PS5 and Slim, and GFX1013 tuning. Details: [image/mesa/patches/README.md](../image/mesa/patches/README.md).
+  four more: the Pro's int8 matrix instructions and compute queue, the compute queue on the original PS5 and Slim,
+  GFX1013 tuning, and a fix for GPU page faults at the start of Game Mode. Details: [image/mesa/patches/README.md](../image/mesa/patches/README.md).
 - **DirectMesh**, a second RADV with Mesh shaders, as the session's Vulkan driver on the original PS5 and Slim
   (`ps5-directmesh`, `60-ps5-directmesh`), and the Game Mode hook that keeps it off gamescope and restarts Game Mode
   after a gamescope crash.
