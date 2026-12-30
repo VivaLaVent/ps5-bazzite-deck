@@ -53,8 +53,7 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
   `cloud-utils-growpart`, the one package added.
 - **Wi-Fi and Bluetooth**: wpa_supplicant instead of iwd (the IW620 driver sees no networks with iwd), the IW620's
   NetworkManager and driver settings, `ps5-wifi-repair` and `ps5-bt-revive` after a warm reboot, the MediaTek chip's
-  phantom interfaces off, USB power and wake rules, the PS5 Pro's own Bluetooth address (`ps5-bt-address`),
-  `ps5-bt-connectable`.
+  phantom interfaces off, USB power and wake rules, the PS5 Pro's own Bluetooth address (`ps5-bt-address`).
 - **The controller**: pairings from the PS5 system (`ps5-bt-import` with upstream's `ps5-bt-sync`), BlueZ settings
   for the DualSense (`bt-mainconf.sh`), the Bluetooth HID module loaded at start, waking with the PS button.
 - **The kernel package's firmware staging**, without `ps5-stage-gpu-firmware` (it writes to `/usr`; the loader

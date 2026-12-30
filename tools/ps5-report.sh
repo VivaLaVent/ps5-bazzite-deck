@@ -22,6 +22,17 @@ if len(e) >= 128:
             e[i + 5:i + 18] = b"\n" + b" " * 12
     e[127] = -sum(e[:127]) & 0xff
 print(base64.b64encode(bytes(e)).decode())'; }
+# is hci0's page scan on: the adapter hears a paired controller's PS button (BlueZ and the kernel switch it)
+bt_listens() { python3 -I -c '
+import fcntl, socket, struct
+info = bytearray(128)
+try:
+    with socket.socket(31, socket.SOCK_RAW, 1) as s:
+        fcntl.ioctl(s, 0x800448d3, info)
+    print("yes" if struct.unpack_from("<I", info, 16)[0] & 8 else "no")
+except OSError:
+    print("no adapter")'
+}
 # the kernel options changed on this console. One kargs.d entry can hold several ("quiet rhgb", Bazzite's), and a
 # value changed on purpose counts as there, the way ps5-kargs-restore sees it
 kargs() { python3 - "$@" << 'PYEOF'
@@ -576,6 +587,7 @@ echo "  PCIe AER errors (correctable/nonfatal/fatal): ${AER:-none}"
 
 echo; echo "=== Bluetooth"
 btmgmt info 2>/dev/null | grep -m2 -e 'addr ' -e 'current settings' | sed 's/^\s*/  /'
+echo "  listening for paired controllers: $(bt_listens) ($(bluetoothctl devices Paired 2>/dev/null | grep -c '^Device') paired, $(bluetoothctl devices Connected 2>/dev/null | grep -c '^Device') connected; no is right when none is away)"
 for u in ps5-bt-pro-addr ps5-bt-import ps5-bt-revive; do
   s=$(systemctl is-active "$u" 2>/dev/null)
   if [ "$s" = inactive ]; then
