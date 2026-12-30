@@ -1,0 +1,294 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:43:58 +0000
+Subject: [PATCH] PS5: the time asleep comes from the TSC
+
+After a wake from suspend-to-idle the system time was up to a second off,
+and chrony ran the clock 8% fast or slow until it was right again.
+
+Linux stops its clocks in suspend-to-idle and adds the time asleep on
+wake. No clocksource was marked as running through it, so that time came
+from the console's clock chip, which counts whole seconds. On a CFI-10xx a
+15 s sleep moved the time about 0.4 s ahead.
+
+Suspend-to-idle on the PS5 leaves the CPU in ordinary idle states, and the
+TSC counts through those (CPUID 0x80000007 EDX bit 8), so it times the
+sleep. The clock chip is still only read, never written: GameOS uses it
+too.
+
+CLOCK_SOURCE_S2IDLE_ONLY keeps this away from S3, where the TSC stops and
+the clock chip stays the source. The x86 flag for this,
+X86_FEATURE_NONSTOP_TSC_S3, has no such limit.
+
+The kernel now logs "Nonstop clocksource tsc should not supply
+suspend/resume interfaces" once at boot, as it does on Intel CPUs with that
+flag. The TSC's resume function only checks TSC_ADJUST.
+
+ps5.s2idle_tsc=0 takes the time from the clock chip again.
+
+diff --git a/Documentation/ABI/testing/sysfs-module-ps5 b/Documentation/ABI/testing/sysfs-module-ps5
+index c66760108..c7423a177 100644
+--- a/Documentation/ABI/testing/sysfs-module-ps5
++++ b/Documentation/ABI/testing/sysfs-module-ps5
+@@ -20,6 +20,9 @@ Description:
+ 		  N gives the PCI root bus all address space again instead of
+ 		  the windows firmware programmed into the root ports.
+ 		  Default Y.
++		ps5.s2idle_tsc (early, no sysfs file)
++		  N takes the time spent in suspend-to-idle from the console's
++		  clock chip (whole seconds) instead of the TSC. Default Y.
+ 		processor.ps5_c2
+ 		  N registers the _CST C2 (core power-gating) state disabled.
+ 		ps5_cpufreq.core_rank
+diff --git a/arch/x86/kernel/tsc.c b/arch/x86/kernel/tsc.c
+index 723347e2c..61e561f1d 100644
+--- a/arch/x86/kernel/tsc.c
++++ b/arch/x86/kernel/tsc.c
+@@ -13,6 +13,7 @@
+ #include <linux/clocksource.h>
+ #include <linux/kvm_types.h>
+ #include <linux/percpu.h>
++#include <linux/ps5/model.h>
+ #include <linux/timex.h>
+ #include <linux/static_key.h>
+ #include <linux/static_call.h>
+@@ -1413,6 +1414,9 @@ static int __init init_tsc_clocksource(void)
+ 
+ 	if (boot_cpu_has(X86_FEATURE_NONSTOP_TSC_S3))
+ 		clocksource_tsc.flags |= CLOCK_SOURCE_SUSPEND_NONSTOP;
++	else if (ps5_tsc_times_s2idle())
++		clocksource_tsc.flags |= CLOCK_SOURCE_SUSPEND_NONSTOP |
++					 CLOCK_SOURCE_S2IDLE_ONLY;
+ 
+ 	/*
+ 	 * When TSC frequency is known (retrieved via MSR or CPUID), we skip
+diff --git a/arch/x86/platform/ps5/Makefile b/arch/x86/platform/ps5/Makefile
+index 8d22b6984..aa130ef06 100644
+--- a/arch/x86/platform/ps5/Makefile
++++ b/arch/x86/platform/ps5/Makefile
+@@ -1,4 +1,4 @@
+-obj-$(CONFIG_X86_PS5) += identity.o ps5.o tmr.o
++obj-$(CONFIG_X86_PS5) += identity.o ps5.o sleep-clock.o tmr.o
+ ifdef CONFIG_X86_MCE_AMD
+ obj-$(CONFIG_X86_PS5) += ras.o
+ endif
+diff --git a/arch/x86/platform/ps5/sleep-clock.c b/arch/x86/platform/ps5/sleep-clock.c
+new file mode 100644
+index 000000000..0ee683cc1
+--- /dev/null
++++ b/arch/x86/platform/ps5/sleep-clock.c
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * How long the console slept, from the TSC.
++ *
++ * Linux stops its clocks in suspend-to-idle and adds the time asleep on wake.
++ * Without a clocksource marked as running through it, that time comes from the
++ * console's clock chip, which counts whole seconds: the system time was up to
++ * a second off after a wake, and chrony then ran it 8% fast or slow until it
++ * was right again. Suspend-to-idle leaves the CPU in ordinary idle states, and
++ * the TSC counts through all of those (CPUID 0x80000007 EDX bit 8).
++ *
++ * Not for S3: the TSC does not survive that, the clock chip does.
++ *
++ * ps5.s2idle_tsc=0 takes the time from the clock chip again.
++ */
++
++#include <linux/init.h>
++#include <linux/kstrtox.h>
++#include <linux/printk.h>
++#include <linux/ps5/model.h>
++
++#include <asm/cpufeature.h>
++
++static bool ps5_s2idle_tsc __initdata = true;
++
++static int __init ps5_s2idle_tsc_setup(char *str)
++{
++	return kstrtobool(str, &ps5_s2idle_tsc);
++}
++early_param("ps5.s2idle_tsc", ps5_s2idle_tsc_setup);
++
++bool __init ps5_tsc_times_s2idle(void)
++{
++	if (!ps5_is_ps5() || !ps5_s2idle_tsc ||
++	    !boot_cpu_has(X86_FEATURE_NONSTOP_TSC))
++		return false;
++	pr_info("PS5: time asleep comes from the TSC\n");
++	return true;
++}
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST) && IS_ENABLED(CONFIG_SUSPEND)
++#include "sleep-clock_test.c"
++#endif
+diff --git a/arch/x86/platform/ps5/sleep-clock_test.c b/arch/x86/platform/ps5/sleep-clock_test.c
+new file mode 100644
+index 000000000..b0d13be2c
+--- /dev/null
++++ b/arch/x86/platform/ps5/sleep-clock_test.c
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for a clocksource that counts through suspend-to-idle only: it
++ * times that, and leaves S3 to the clock chip. Built into sleep-clock.c.
++ */
++
++#include <kunit/test.h>
++#include <linux/clocksource.h>
++#include <linux/suspend.h>
++
++#define SLEEP_TEST_KHZ	1600000
++
++static u64 sleep_test_read(struct clocksource *cs)
++{
++	return 0;
++}
++
++/* Rated below everything else, so it never becomes the system's clock. */
++static struct clocksource sleep_test_cs = {
++	.name	= "ps5-sleep-test",
++	.rating	= 1,
++	.read	= sleep_test_read,
++	.mask	= CLOCKSOURCE_MASK(64),
++	.flags	= CLOCK_SOURCE_IS_CONTINUOUS | CLOCK_SOURCE_SUSPEND_NONSTOP |
++		  CLOCK_SOURCE_S2IDLE_ONLY,
++};
++
++static u64 sleep_test_ns(suspend_state_t state, u64 start, u64 cycles)
++{
++	suspend_state_t old = pm_suspend_target_state;
++	u64 ns;
++
++	pm_suspend_target_state = state;
++	clocksource_start_suspend_timing(&sleep_test_cs, start);
++	ns = clocksource_stop_suspend_timing(&sleep_test_cs, start + cycles);
++	pm_suspend_target_state = old;
++	return ns;
++}
++
++static void sleep_clock_test_states(struct kunit *test)
++{
++	const u64 second = SLEEP_TEST_KHZ * 1000ULL;
++
++	/* 2.5 s and 10 h, to a microsecond and to 1 ppm */
++	KUNIT_EXPECT_LE(test, abs_diff(sleep_test_ns(PM_SUSPEND_TO_IDLE, 12345, second * 5 / 2),
++				       2500000000ULL), 1000ULL);
++	KUNIT_EXPECT_LE(test, abs_diff(sleep_test_ns(PM_SUSPEND_TO_IDLE, 12345, second * 36000),
++				       36000000000000ULL), 36000000ULL);
++	/* nothing, so that timekeeping asks the clock chip */
++	KUNIT_EXPECT_EQ(test, sleep_test_ns(PM_SUSPEND_MEM, 12345, second), 0ULL);
++	KUNIT_EXPECT_EQ(test, sleep_test_ns(PM_SUSPEND_ON, 12345, second), 0ULL);
++}
++
++static int sleep_clock_test_init(struct kunit *test)
++{
++	return clocksource_register_khz(&sleep_test_cs, SLEEP_TEST_KHZ);
++}
++
++static void sleep_clock_test_exit(struct kunit *test)
++{
++	clocksource_unregister(&sleep_test_cs);
++}
++
++static struct kunit_case sleep_clock_test_cases[] = {
++	KUNIT_CASE(sleep_clock_test_states),
++	{}
++};
++
++static struct kunit_suite sleep_clock_test_suite = {
++	.name = "ps5-sleep-clock",
++	.init = sleep_clock_test_init,
++	.exit = sleep_clock_test_exit,
++	.test_cases = sleep_clock_test_cases,
++};
++
++kunit_test_suite(sleep_clock_test_suite);
+diff --git a/drivers/ps5/.kunitconfig b/drivers/ps5/.kunitconfig
+index 0ed0394fe..c17f044ae 100644
+--- a/drivers/ps5/.kunitconfig
++++ b/drivers/ps5/.kunitconfig
+@@ -1,5 +1,6 @@
+ CONFIG_KUNIT=y
+ CONFIG_PCI=y
++CONFIG_SUSPEND=y
+ CONFIG_X86_EXTENDED_PLATFORM=y
+ CONFIG_X86_PS5=y
+ CONFIG_PS5_SPCIE=y
+diff --git a/include/linux/clocksource.h b/include/linux/clocksource.h
+index 283d7297a..6216c1c8e 100644
+--- a/include/linux/clocksource.h
++++ b/include/linux/clocksource.h
+@@ -172,6 +172,8 @@ struct clocksource {
+ 
+ #define CLOCK_SOURCE_WDTEST			0x800
+ #define CLOCK_SOURCE_WDTEST_PERCPU		0x1000
++/* With SUSPEND_NONSTOP: counts through suspend-to-idle only, not S3 */
++#define CLOCK_SOURCE_S2IDLE_ONLY		0x2000
+ 
+ /* simplify initialization of mask field */
+ #define CLOCKSOURCE_MASK(bits) GENMASK_ULL((bits) - 1, 0)
+diff --git a/include/linux/ps5/model.h b/include/linux/ps5/model.h
+index 0e33c5982..8c6ec65b2 100644
+--- a/include/linux/ps5/model.h
++++ b/include/linux/ps5/model.h
+@@ -40,6 +40,7 @@ const struct ps5_identity *ps5_identity(void);
+ void ps5_identity_set_salina(u32 chip_revision_id);
+ void ps5_identity_set_smu_version(u32 version);
+ const char *ps5_model_name(enum ps5_model model);
++bool __init ps5_tsc_times_s2idle(void);
+ #else
+ static inline void ps5_identity_init(void) { }
+ static inline const struct ps5_identity *ps5_identity(void)
+@@ -52,6 +53,7 @@ static inline const struct ps5_identity *ps5_identity(void)
+ static inline void ps5_identity_set_salina(u32 chip_revision_id) { }
+ static inline void ps5_identity_set_smu_version(u32 version) { }
+ static inline const char *ps5_model_name(enum ps5_model model) { return "unknown"; }
++static inline bool ps5_tsc_times_s2idle(void) { return false; }
+ #endif
+ 
+ static inline enum ps5_model ps5_model(void)
+diff --git a/kernel/time/clocksource.c b/kernel/time/clocksource.c
+index 58c0ca11c..57afce342 100644
+--- a/kernel/time/clocksource.c
++++ b/kernel/time/clocksource.c
+@@ -16,6 +16,7 @@
+ #include <linux/module.h>
+ #include <linux/prandom.h>
+ #include <linux/sched.h>
++#include <linux/suspend.h>
+ #include <linux/tick.h>
+ #include <linux/topology.h>
+ 
+@@ -837,6 +838,15 @@ static bool clocksource_is_suspend(struct clocksource *cs)
+ 	return cs == suspend_clocksource;
+ }
+ 
++/* Does the suspend clocksource count through the sleep state being entered? */
++static bool clocksource_suspend_usable(void)
++{
++	if (!suspend_clocksource)
++		return false;
++	return !(suspend_clocksource->flags & CLOCK_SOURCE_S2IDLE_ONLY) ||
++	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
++}
++
+ static void __clocksource_suspend_select(struct clocksource *cs)
+ {
+ 	/*
+@@ -896,7 +906,7 @@ static void clocksource_suspend_select(bool fallback)
+  */
+ void clocksource_start_suspend_timing(struct clocksource *cs, u64 start_cycles)
+ {
+-	if (!suspend_clocksource)
++	if (!clocksource_suspend_usable())
+ 		return;
+ 
+ 	/*
+@@ -936,7 +946,7 @@ u64 clocksource_stop_suspend_timing(struct clocksource *cs, u64 cycle_now)
+ {
+ 	u64 now, nsec = 0;
+ 
+-	if (!suspend_clocksource)
++	if (!clocksource_suspend_usable())
+ 		return 0;
+ 
+ 	/*
