@@ -17,7 +17,9 @@ for d in /sys/bus/pci/devices/*; do
 done
 [ -n "$D" ] || { echo "Wi-Fi PCI device not found"; exit 0; }
 echo "Wi-Fi failed after the warm reboot (firmware still running): reloading the driver with a reset of $(basename "$D")"
-modprobe -r moal || { echo "could not unload moal"; exit 0; }
+# rmmod, not modprobe -r: that also unloads cfg80211, which then comes back with another nl80211 ID than the one a running
+# wpa_supplicant knows ("Failed to initialize driver interface"), and Wi-Fi stays off
+rmmod moal || { echo "could not unload moal"; exit 0; }
 [ -w "$D/reset" ] && echo 1 > "$D/reset"
 sleep 2
 modprobe moal

@@ -33,4 +33,11 @@
 70-connectivity/ps5-mt7921.patch           # MT7921 firmware power saving off
 60-display/amdgpu-vrr-same-refresh.patch   # any amdgpu: a new mode at the same refresh rate gets its own VRR frame limits, 4K60 no longer goes black after 1080p60
 60-display/ps5-hdmi-frl-status.patch       # FLAVA3: 4K120 at FRL rate 3 falls back again; a failed link logs what the display says
+50-gpu/ps5-scanout-pin.patch               # framebuffers go to the scanout segment again (amdgpu.ps5_scanout_segment)
+50-gpu/ps5-scanout-size.patch              # the scanout segment may be larger than half the VRAM
+60-display/ps5-hdmi-stream-audio.patch     # HDMI sound set up for the stream's rate, channels and format, on VERDE too (hdmi.audio_channels=2 fixed)
+60-display/ps5-hdmi-cycle-hdr.patch        # VRR off with HDR on no longer mutes 0.7 s before its setup
+20-platform/ps5-sleep-clock.patch          # the time asleep comes from the TSC, not from the clock chip's whole seconds (ps5.s2idle_tsc=0 off)
+30-salina/ps5-sata-registers.patch         # original: the empty SATA port's registers are at 0x2000 as well, the log says if the port is empty or the PHY failed
+70-connectivity/ps5-mediatek-search-short.patch  # MediaTek: with a controller connected, a Bluetooth search takes 1.28 s
 70-connectivity/ps5-bluetooth-chip-flags.patch  # one flag per Bluetooth chip; the Slim's second adapter is never bound

@@ -1,0 +1,46 @@
+radv: gamescope's output images go on the BO list
+
+gamescope allocates its output images with Mesa's own wsi_memory_allocate_info, as a swapchain does, so that they
+can be scanned out. RADV then leaves them off the BO list and waits for the swapchain code to put them on it when the
+application acquires an image. gamescope has no swapchain: the images are on the list of no job.
+
+The kernel usually maps a buffer at once, so nobody notices. But while the page tables are evicted, because another
+program filled the VRAM, it leaves that to the next job that lists the buffer. There is none, and gamescope's first
+composite writes to an address without a mapping: "[gfxhub] page fault ... Process gamescope-wl ... TCP", seen on the
+PS5 at the start of Game Mode, followed by a GPU reset or a dead session.
+
+An image that is not listed can also be moved while a job still writes to it.
+
+Images are now resident from their allocation. The swapchain code takes them off the list at present and puts them
+back at acquire as before; making a buffer resident twice adds it only once.
+
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -247,7 +247,11 @@
+       radv_va_validation_update_page(device, radv_buffer_get_va(mem->bo), alloc_size, true);
+    }
+ 
+-   if (!wsi_info) {
++   /* A swapchain image belongs to the application until it is presented, then the WSI takes it off the
++    * global BO list. gamescope allocates its output images like the WSI but has no swapchain: without
++    * this they are on no list, and the kernel may never map them for the GPU.
++    */
++   if (!wsi_info || mem->image) {
+       result = device->ws->buffer_make_resident(device->ws, mem->bo, true);
+       if (result != VK_SUCCESS)
+          goto fail;
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -341,6 +341,12 @@
+ radv_amdgpu_global_bo_list_add(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo)
+ {
+    u_rwlock_wrlock(&ws->global_bo_list.lock);
++   /* The WSI makes an image resident again when the application acquires it. */
++   if (bo->base.use_global_list) {
++      u_rwlock_wrunlock(&ws->global_bo_list.lock);
++      return VK_SUCCESS;
++   }
++
+    if (ws->global_bo_list.count == ws->global_bo_list.capacity) {
+       unsigned capacity = MAX2(4, ws->global_bo_list.capacity * 2);
+       void *data = realloc(ws->global_bo_list.bos, capacity * sizeof(struct radv_amdgpu_winsys_bo *));

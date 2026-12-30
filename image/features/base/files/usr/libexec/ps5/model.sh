@@ -21,7 +21,7 @@ ps5_model() {
 ps5_is_oberon() { case "$(ps5_model)" in original|revised) return 0 ;; esac; return 1; }
 ps5_is_pro() { [ "$(ps5_model)" = pro ]; }
 # ps5_has NAME: this model has the feature, per models/<model>.conf next to this file
-#   directmesh          DirectMesh RADV as the session's Vulkan driver (Oberon GPU)
+#   directmesh          RADV's DirectMesh, Mesh shaders, covers this GPU (Oberon)
 #   oberon_power        the Oberon clock and power interface (ps5-perf, oberon-power-settings)
 #   firmware_cpu_boost  the CPU boost belongs to the console firmware, set through /dev/mp1 (Pro)
 #   linux_bt_address    a Linux-only Bluetooth address by default (Pro, #73)
