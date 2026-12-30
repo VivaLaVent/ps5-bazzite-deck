@@ -14,7 +14,7 @@ def version(tag):
 
 
 class GpuIds(unittest.TestCase):
-    """v3.0.2 (#78): DirectMesh's PCI list, the session generator and ps5-directmesh each knew different GPU ids."""
+    """v3.0.2 (#78): DirectMesh's PCI list and ps5-directmesh each knew different GPU ids."""
 
     def ids(self, path, pattern):
         text = read(path)
@@ -74,6 +74,13 @@ class GpuIds(unittest.TestCase):
         for unit in ("ps5-stage-firmware", "ps5-wifi-repair"):
             self.assertIn("ps5_has_iw620", read(f"image/features/wifi/files/etc/systemd/system/{unit}.service"), unit)
 
+    def test_moal_reload_keeps_cfg80211(self):
+        """modprobe -r moal takes cfg80211 along, and a running wpa_supplicant can't use Wi-Fi afterwards (btf-r04)."""
+        for script in ("ps5-stage-firmware", "ps5-wifi-repair"):
+            code = [line for line in read(f"image/features/wifi/files/usr/bin/{script}").splitlines()
+                    if not line.lstrip().startswith("#")]
+            self.assertNotIn("modprobe -r", "\n".join(code), script)
+
     def test_harvest(self):
         """ps5-harvest ships in the image and masks what it saves the way ps5-report does (#121)."""
         build = read("image/build_files/build.sh")
@@ -86,11 +93,10 @@ class GpuIds(unittest.TestCase):
         self.assertIn('grep -v "Serial Number"', text)
 
     def test_directmesh(self):
-        mesa = set(re.findall(r"^\+\s+case 0x(13[0-9a-f]{2}):", read("image/mesa/directmesh/0001-ps5-pci-id.patch"), re.M))
+        patch = read("image/mesa/patches/0008-radv-directmesh-ps5.patch")
+        mesa = set(re.findall(r"^\+\s+case 0x(13[0-9a-f]{2}):", patch, re.M)) - {"13fe"}  # the BC-250
         self.assertEqual(self.model_ids("original") | self.model_ids("revised"), mesa, "Oberon in model.sh")
-        for path in ("image/features/graphics/files/usr/lib/systemd/user-environment-generators/60-ps5-directmesh",
-                     "image/features/graphics/files/usr/bin/ps5-directmesh"):
-            self.assertIn("ps5_has directmesh", read(path), path)
+        self.assertIn("ps5_has directmesh", read("image/features/graphics/files/usr/bin/ps5-directmesh"))
 
     def test_pro(self):
         self.assertEqual(self.model_ids("pro"), {"13da", "13dc"}, "the Pro is 13da and 13dc")

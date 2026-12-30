@@ -1,0 +1,31 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:40:00 +1100
+Subject: [PATCH] drm/amd/display: PS5 framebuffers go to the scanout segment
+ again
+
+Nothing calls amdgpu_bo_pin_scanout() since the series was folded for
+Linux 7.3.11, so amdgpu.ps5_scanout_segment=256 has no effect: debugfs
+amdgpu_vram_mm says "selected=0 (chosen on the first framebuffer pin)"
+with framebuffers on screen. A game that fragments VRAM can again leave no
+room for a framebuffer ("Failed to pin framebuffer: -ENOMEM").
+
+The call was in amdgpu_dm_plane.c, which ps5-no-rgba8888.patch changed as
+well. That patch was dropped in the same step, because 7.3.11 has the
+format, and the file is plain Linux since then.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_plane.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_plane.c
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_plane.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_plane.c
+@@ -1242,7 +1242,11 @@
+ 		domain = AMDGPU_GEM_DOMAIN_VRAM;
+ 
+ 	rbo->flags |= AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS;
+-	r = amdgpu_bo_pin(rbo, domain);
++	/* PS5: framebuffers go to the scanout segment; small cursors stay out of it. */
++	if (plane->type != DRM_PLANE_TYPE_CURSOR)
++		r = amdgpu_bo_pin_scanout(rbo, domain);
++	else
++		r = amdgpu_bo_pin(rbo, domain);
+ 	if (unlikely(r != 0)) {
+ 		if (r != -ERESTARTSYS)
+ 			DRM_ERROR("Failed to pin framebuffer: %pe\n", ERR_PTR(r));

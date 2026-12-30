@@ -603,7 +603,7 @@ echo "  firmware: $(ls /etc/firmware/nxp/ /lib/firmware/nxp/pcieuartiw620_combo_
 echo "  Bluetooth firmware, for a module reset: $(f=$(ls /etc/firmware/ps5/iw620_bt.bin /lib/firmware/ps5/iw620_bt.bin 2>/dev/null | head -1); if [ -n "$f" ]; then echo "$(stat -c %s "$f") bytes, sha256 $(sha256sum "$f" | cut -c1-16)"; else echo 'not dumped by the loader'; fi)"
 echo "  from the loader via the initrd (/run/ps5): $(if [ -d /run/ps5 ]; then sudo find /run/ps5 -type f 2>/dev/null | sed 's#^/run/ps5/##' | tr '\n' ' '; echo; elif [ "$WARM" -gt 0 ]; then echo 'nothing: a warm reboot does not go through the loader'; else echo 'nothing: loader older than v2.13'; fi)"
 journalctl -b -u ps5-stage-firmware -u ps5-wifi-repair --no-pager -o cat 2>/dev/null | tail -4 | sed 's/^/  /'
-k | grep -i -e moal -e mlan -e wlan -e mt79 -e iw620 -e 'cmd id' -e adma -e 'firmware' | grep -i -e fail -e error -e timeout -e 'already running' | last 10
+k | grep -i -e moal -e mlan -e wlan -e mt79 -e iw620 -e 'cmd id' -e adma -e 'firmware' | grep -i -e fail -e error -e timeout -e 'already running' -e hung -e hang | last 10
 [ -n "$W" ] && journalctl -b --no-pager -o short _TRANSPORT=kernel + _SYSTEMD_UNIT=NetworkManager.service 2>/dev/null |
   grep -E "kernel: $W: (deauth|disassoc|disconnect|[Cc]onnection to AP|associated)|\($W\): state change|NetworkManager state is now" |
   sed -E 's/^[A-Z][a-z]{2} +[0-9]+ ([0-9:]+) [^ ]+ /  \1 /' | tail -12

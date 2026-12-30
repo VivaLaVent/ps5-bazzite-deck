@@ -1,0 +1,30 @@
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:33:19 +0100
+Subject: [PATCH] PS5: Bluetooth: shorter searches on the MediaTek modules with
+ a controller
+
+With the search cut to 3.84 s, two DualSense on a Slim still stop about
+5 s after the Bluetooth settings are opened, when the search that follows
+the LE scan starts, and the first one still disconnects (drukqsr, #265).
+Search for 1.28 s while something is connected, the shortest an inquiry
+can be. A device in pairing mode may take one or two searches more to
+show up.
+
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+index c6ba06aab..dafa2bb9c 100644
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -6726,9 +6726,11 @@ int hci_update_connectable_sync(struct hci_dev *hdev)
+ /*
+  * The PS5's MediaTek modules hardly serve a connected device while they search.
+  * A DualSense drops the link after 5 s without an answer, and an inquiry takes
+- * 5.12 s: end it earlier, and leave half of the LE scan to the connection.
++ * 5.12 s: do the shortest one there is, and leave half of the LE scan to the
++ * connection. The Bluetooth settings search again and again, so a device that is
++ * missed once is found by a later search.
+  */
+-#define PS5_MTK_INQUIRY_LEN	0x03	/* 3.84 s */
++#define PS5_MTK_INQUIRY_LEN	0x01	/* 1.28 s */
+ 
+ static bool ps5_mtk_connected(struct hci_dev *hdev)
+ {

@@ -67,11 +67,10 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
 ### Optimizations for games
 
 - **RADV** rebuilt from Bazzite's Mesa version with Bazzite's own patches (`image/mesa/patches/0001` to `0003`) and
-  three for the PS5's GPU: the Pro's int8 matrix instructions and compute queue, the compute queue on the original
-  PS5 and Slim, and GFX1013 tuning. Details: [image/mesa/patches/README.md](../image/mesa/patches/README.md).
-- **DirectMesh**, a second RADV with Mesh shaders, as the session's Vulkan driver on the original PS5 and Slim
-  (`ps5-directmesh`, `60-ps5-directmesh`), and the Game Mode hook that keeps it off gamescope and restarts Game Mode
-  after a gamescope crash.
+  five more: the Pro's int8 matrix instructions and compute queue, the compute queue on the original PS5 and Slim,
+  GFX1013 tuning, a fix for GPU page faults at the start of Game Mode, and DirectMesh on the PS5's GPU ids. Details: [image/mesa/patches/README.md](../image/mesa/patches/README.md).
+- **DirectMesh**, Mesh shaders in that same RADV on the original PS5 and Slim (`ps5-directmesh`, `60-ps5-directmesh`).
+- **Game Mode hook** that restarts Game Mode after a gamescope crash.
 - **Kernel options** (`kargs.d/10-ps5.toml`, each with its reason there), [**PS5 power management**](oberon-power-management.md)
   (`ps5-perf` and `ps5-clockgate-check`), **`ps5-fan`** for the fan, **`ps5-swapfile`** below zram, **warm reboot** (`ps5-kexec`, `ps5-warm-reboot`, the reboot units, and a
   `kexec` stand-in when kexec-tools isn't installed).
