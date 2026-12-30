@@ -49,7 +49,7 @@ image/
   Containerfile, build_files/build.sh   Bazzite Deck plus the kernel, drivers, Mesa and the files below
   features/<feature>/files/             laid over / ; features/<feature>/units: units to enable
   features/base/files/usr/libexec/ps5/model.sh   which console this is, for scripts
-  kmods/          out-of-tree modules built against the kernel     mesa/   RADV and DirectMesh
+  kmods/          out-of-tree modules built against the kernel     mesa/   RADV with DirectMesh
   mangohud/       Bazzite's MangoHud with the PS5's fan duty
   disk/           the disk image                                    pins.env   pinned kernel RPMs and tools
 ```

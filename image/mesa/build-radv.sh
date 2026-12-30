@@ -1,5 +1,5 @@
 #!/usr/bin/bash
-# RADV with patches/, 64- and 32-bit, and DirectMesh (64-bit), built in the base image against its own libraries.
+# RADV with directmesh/ and patches/, 64- and 32-bit, built in the base image against its own libraries.
 #   build-radv.sh <out dir>
 set -euxo pipefail
 M=$(cd "$(dirname "$0")" && pwd)
@@ -44,7 +44,10 @@ done
 W=$(mktemp -d)
 git clone -q --depth 1 --branch "mesa-$MESA_VERSION" "https://github.com/$MESA_REPO" "$W/mesa"
 [ "$(git -C "$W/mesa" rev-parse HEAD)" = "$MESA_COMMIT" ] || { echo "mesa-$MESA_VERSION is not $MESA_COMMIT"; exit 1; }
-for p in "$M"/patches/*.patch; do patch -d "$W/mesa" -p1 -s --no-backup-if-mismatch < "$p"; done
+# DirectMesh first: it is made for an unpatched Mesa. No fuzz: a patch that no longer fits has to stop the build.
+for p in "$M"/directmesh/*.patch "$M"/patches/*.patch; do
+    patch -d "$W/mesa" -p1 -s -F0 --no-backup-if-mismatch < "$p" || { echo "${p##*/} doesn't fit Mesa $MESA_VERSION"; exit 1; }
+done
 
 cat > "$W/i686.ini" <<'EOF'
 [binaries]
@@ -77,30 +80,6 @@ ninja -C "$W/b32" src/amd/vulkan/libvulkan_radeon.so
 mkdir -p "$OUT/lib64" "$OUT/lib"
 install -m755 -s "$W/b64/src/amd/vulkan/libvulkan_radeon.so" "$OUT/lib64/"
 install -m755 -s "$W/b32/src/amd/vulkan/libvulkan_radeon.so" "$OUT/lib/"
-echo "$MESA_VERSION+$(cat "$M"/patches/*.patch | sha256sum | cut -c1-12)" > "$OUT/VERSION"
-
-# DirectMesh: a second RADV beside the system one, from its own tested tree, the session's Vulkan driver on the
-# original PS5 and Slim (60-ps5-directmesh). It changes how every GFX1013 draw is submitted, so it does not replace the system driver.
-# Bazzite's three patches and 0007 apply to it; 0004 is for the Pro, and DirectMesh opens the compute queue itself (0005).
-# 64-bit only: 32-bit programs keep the system driver.
-# Optional: when its source is gone or its tag no longer names the pinned commit, the image is built without it
-# (ps5-directmesh then falls back to the system driver). A build failure of a source we have still stops the image.
-if git clone -q --depth 1 --branch "$DIRECTMESH_TAG" "https://github.com/$DIRECTMESH_REPO" "$W/dm" &&
-   [ "$(git -C "$W/dm" rev-parse HEAD)" = "$DIRECTMESH_COMMIT" ]; then
-    for p in "$M"/patches/0001-*.patch "$M"/patches/0002-*.patch "$M"/patches/0003-*.patch \
-             "$M"/patches/0007-*.patch "$M"/directmesh/*.patch; do
-        patch -d "$W/dm" -p1 -s --no-backup-if-mismatch < "$p"
-    done
-    meson setup "$W/dm64" "$W/dm" "${opts[@]}"
-    ninja -C "$W/dm64" src/amd/vulkan/libvulkan_radeon.so src/amd/vulkan/radeon_icd.x86_64.json
-    mkdir -p "$OUT/directmesh"
-    install -m755 -s "$W/dm64/src/amd/vulkan/libvulkan_radeon.so" "$OUT/directmesh/"
-    sed 's#"library_path": *"[^"]*"#"library_path": "/usr/lib64/directmesh/libvulkan_radeon.so"#' \
-        "$W/dm64/src/amd/vulkan/radeon_icd.x86_64.json" > "$OUT/directmesh/radeon_icd.x86_64.json"
-    grep -q '"library_path": "/usr/lib64/directmesh/libvulkan_radeon.so"' "$OUT/directmesh/radeon_icd.x86_64.json" ||
-        { echo "DirectMesh ICD manifest: library_path not set"; exit 1; }
-    echo "$DIRECTMESH_TAG+$(cat "$M"/directmesh/*.patch | sha256sum | cut -c1-12)" > "$OUT/directmesh/VERSION"
-else
-    echo "::warning::DirectMesh $DIRECTMESH_TAG ($DIRECTMESH_COMMIT) not available from $DIRECTMESH_REPO: image without it"
-fi
+echo "$MESA_VERSION+$(cat "$M"/directmesh/*.patch "$M"/patches/*.patch | sha256sum | cut -c1-12)" > "$OUT/VERSION"
+echo "$DIRECTMESH_VERSION" > "$OUT/DIRECTMESH"
 rm -rf "$W"
