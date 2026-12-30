@@ -54,10 +54,12 @@ adaptive wattage control or staged increase. The allowance is a firmware budget,
 not measured GPU rail or whole-console power. Unqualified power profiles keep
 the stock allowance.
 
-Linux retains its HOST thermal frequency limit and the temperature margin for
-fresh BOOST admission. Firmware handles clocks and thermal management while
-in BOOST; fan control is independent. The retired allowance temperature target
-has no effect. Electrical telemetry remains available for monitoring.
+Linux retains its HOST thermal frequency limit. A fresh BOOST admission needs a
+temperature reading and waits while that limit holds the GPU clock down; a warm
+console alone does not prevent it. Firmware handles clocks and thermal
+management while in BOOST; fan control is independent. The retired allowance
+temperature target has no effect. Electrical telemetry remains available for
+monitoring.
 
 ## GPU clock admission
 

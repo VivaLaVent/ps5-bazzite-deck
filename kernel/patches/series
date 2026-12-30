@@ -33,3 +33,4 @@
 70-connectivity/ps5-mt7921.patch           # MT7921 firmware power saving off
 60-display/amdgpu-vrr-same-refresh.patch   # any amdgpu: a new mode at the same refresh rate gets its own VRR frame limits, 4K60 no longer goes black after 1080p60
 60-display/ps5-hdmi-frl-status.patch       # FLAVA3: 4K120 at FRL rate 3 falls back again; a failed link logs what the display says
+40-mp1/ps5-boost-heat.patch                # boost starts on a warm console too: it is cooler than 3200 MHz with the GPU at 2230
