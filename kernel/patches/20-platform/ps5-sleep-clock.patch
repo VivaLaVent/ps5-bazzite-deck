@@ -73,10 +73,10 @@ index 8d22b6984..aa130ef06 100644
  endif
 diff --git a/arch/x86/platform/ps5/sleep-clock.c b/arch/x86/platform/ps5/sleep-clock.c
 new file mode 100644
-index 000000000..0ee683cc1
+index 000000000..19a30e6f7
 --- /dev/null
 +++ b/arch/x86/platform/ps5/sleep-clock.c
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,42 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * How long the console slept, from the TSC.
@@ -93,12 +93,11 @@ index 000000000..0ee683cc1
 + * ps5.s2idle_tsc=0 takes the time from the clock chip again.
 + */
 +
++#include <linux/cpufeature.h>
 +#include <linux/init.h>
 +#include <linux/kstrtox.h>
 +#include <linux/printk.h>
 +#include <linux/ps5/model.h>
-+
-+#include <asm/cpufeature.h>
 +
 +static bool ps5_s2idle_tsc __initdata = true;
 +
