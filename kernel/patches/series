@@ -35,3 +35,5 @@
 60-display/ps5-hdmi-frl-status.patch       # FLAVA3: 4K120 at FRL rate 3 falls back again; a failed link logs what the display says
 50-gpu/ps5-scanout-pin.patch               # framebuffers go to the scanout segment again (amdgpu.ps5_scanout_segment)
 50-gpu/ps5-scanout-size.patch              # the scanout segment may be larger than half the VRAM
+60-display/ps5-hdmi-stream-audio.patch     # HDMI sound set up for the stream's rate, channels and format, on VERDE too (hdmi.audio_channels=2 fixed)
+60-display/ps5-hdmi-cycle-hdr.patch        # VRR off with HDR on no longer mutes 0.7 s before its setup
