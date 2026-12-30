@@ -1,0 +1,155 @@
+IW620: restart the chip when its firmware hangs
+
+Applies to nxp-imx/mwifiex lf-6.18.2_1.0.0 with ps5-linux-mwifiex's patches (build.sh adds it after theirs).
+
+When a command gets no answer, moal reports a hang and does nothing more: Wi-Fi is gone until the console is
+restarted. NXP's auto_fw_reload is off here, and refuses to run without indrstcfg.
+
+The driver now removes the device and probes it again one second later, as it already does after rest mode. Probe
+resets the PCIe function (ps5-iw620-fresh-fw.patch) and downloads the firmware. Bluetooth, on the chip's USB side, is
+not reset. cfg80211 stays loaded, so wpa_supplicant and NetworkManager take the new interface by themselves.
+
+At most three restarts in ten minutes; after that Wi-Fi stays off, as before. moal.ps5_hang_recover=0 switches the
+patch off, also at runtime.
+
+---
+diff --git a/mlinux/moal_main.c b/mlinux/moal_main.c
+index c46dfd0..8ffdaee 100644
+--- a/mlinux/moal_main.c
++++ b/mlinux/moal_main.c
+@@ -1481,6 +1481,10 @@ static void woal_hang_work_queue(struct work_struct *work)
+ #endif
+ #endif
+ 	}
++#if defined(PCIE9097) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
++	if (IS_PCIE9097(reset_handle->card_type))
++		woal_pcie_hang_recover(reset_handle);
++#endif
+ 	reset_handle = NULL;
+ 	LEAVE();
+ }
+diff --git a/mlinux/moal_pcie.c b/mlinux/moal_pcie.c
+index f656024..9d55fa9 100644
+--- a/mlinux/moal_pcie.c
++++ b/mlinux/moal_pcie.c
+@@ -58,6 +58,10 @@ static int woal_pcie_resume(struct pci_dev *pdev);
+ #if defined(PCIE9097) && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 18, 0)
+ static void woal_pcie_rest_cancel(void);
+ #endif
++#if defined(PCIE9097) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
++static void woal_pcie_hang_work(struct work_struct *work);
++static DECLARE_DELAYED_WORK(ps5_hang, woal_pcie_hang_work);
++#endif
+ static void woal_pcie_reg_dbg(moal_handle *phandle);
+ static void woal_pcie_unregister_dev(moal_handle *handle);
+ static void woal_pcie_cleanup(pcie_service_card *card);
+@@ -696,6 +700,10 @@ static void woal_pcie_remove(struct pci_dev *dev)
+ 	cancel_work_sync(&card->reset_work);
+ #if defined(PCIE9097) && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 18, 0)
+ 	woal_pcie_rest_cancel();
++#endif
++#if defined(PCIE9097) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
++	/* No waiting: the work needs the device lock, held in remove */
++	cancel_delayed_work(&ps5_hang);
+ #endif
+ 	handle = card->handle;
+ 	if (!handle) {
+@@ -1761,10 +1769,84 @@ void woal_pcie_bus_unregister(void)
+ 
+ 	/* PCIE Driver Unregistration */
+ 	pci_unregister_driver(&wlan_pcie);
++#if defined(PCIE9097) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
++	cancel_delayed_work_sync(&ps5_hang);
++#endif
+ 
+ 	LEAVE();
+ }
+ 
++#if defined(PCIE9097) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
++static int ps5_hang_recover = 1;
++module_param(ps5_hang_recover, int, 0644);
++MODULE_PARM_DESC(ps5_hang_recover,
++		 "1: Restart the IW620 when its firmware hangs (default); 0: Leave Wi-Fi off");
++
++/** At most this many restarts in PS5_HANG_WINDOW */
++#define PS5_HANG_MAX 3
++#define PS5_HANG_WINDOW (10 * 60 * HZ)
++
++/**
++ *  @brief This function removes and probes the IW620 again. Probe resets
++ *  the function and downloads the firmware. cfg80211 stays loaded, so
++ *  wpa_supplicant and NetworkManager take the new interface.
++ *
++ *  @param work     A pointer to work_struct
++ *
++ *  @return         N/A
++ */
++static void woal_pcie_hang_work(struct work_struct *work)
++{
++	struct pci_dev *pdev =
++		pci_get_device(PCIE_VENDOR_ID_V2_MRVL, PCIE_DEVICE_ID_88W9097,
++			       NULL);
++
++	if (!pdev)
++		return;
++	if (pci_dev_driver(pdev) == &wlan_pcie) {
++		if (device_reprobe(&pdev->dev) ||
++		    pci_dev_driver(pdev) != &wlan_pcie)
++			PRINTM(MERROR,
++			       "wlan: IW620 did not come back, it needs a power-off\n");
++		else
++			PRINTM(MMSG, "wlan: IW620 restarted after a hang\n");
++	}
++	pci_dev_put(pdev);
++}
++
++/**
++ *  @brief This function schedules the restart of a hung IW620
++ *
++ *  @param handle   A pointer to moal_handle structure
++ *
++ *  @return         N/A
++ */
++void woal_pcie_hang_recover(moal_handle *handle)
++{
++	static unsigned long first;
++	static unsigned int count;
++
++	if (!ps5_hang_recover)
++		return;
++	if (count && time_after(jiffies, first + PS5_HANG_WINDOW))
++		count = 0;
++	if (count >= PS5_HANG_MAX) {
++		PRINTM(MERROR,
++		       "wlan: IW620 firmware hung again after %u restarts, Wi-Fi stays off\n",
++		       count);
++		return;
++	}
++	if (!count++)
++		first = jiffies;
++	PRINTM(MERROR, "wlan: IW620 firmware hung, restarting it (%u of %u)\n",
++	       count, PS5_HANG_MAX);
++	/* No second hang report for this handle, remove frees it */
++	handle->fw_reseting = MTRUE;
++	/* Not from the hang work: waits while the system is suspending */
++	queue_delayed_work(system_freezable_wq, &ps5_hang, HZ);
++}
++#endif
++
+ #if defined(PCIE9098) || defined(PCIE9097) || defined(PCIEAW693) ||            \
+ 	defined(PCIEIW624)
+ #define PCIE9098_DUMP_CTRL_REG 0x1C94
+diff --git a/mlinux/moal_pcie.h b/mlinux/moal_pcie.h
+index 4f62e58..20e3c0f 100644
+--- a/mlinux/moal_pcie.h
++++ b/mlinux/moal_pcie.h
+@@ -150,5 +150,9 @@ typedef struct _pcie_service_card {
+ mlan_status woal_pcie_bus_register(void);
+ /** Unregister from bus driver function */
+ void woal_pcie_bus_unregister(void);
++#if defined(PCIE9097) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
++/** Probe the device again after a firmware hang */
++void woal_pcie_hang_recover(moal_handle *handle);
++#endif
+ 
+ #endif /* _MOAL_PCIE_H_ */
