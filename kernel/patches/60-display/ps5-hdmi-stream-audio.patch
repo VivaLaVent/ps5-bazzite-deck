@@ -1,0 +1,1596 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:04:33 +0000
+Subject: [PATCH] PS5: HDMI: set the sound up for the stream that plays
+
+The HDMI chip was told the number of channels alone, and only FLAVA3:
+the rate was always 48 kHz, compressed sound was announced as PCM, and
+TrueHD and DTS-HD had no setup at all. VERDE was always set up for
+stereo; hdmi.audio_channels=6 there changed the InfoFrame, but not the
+channel layout, and started two channels only.
+
+Take rate, channels and format from the HDA driver when a stream is
+prepared, and send what the PS5's own system (13.60) builds for them:
+44.1 to 192 kHz, 2 to 8 channels, compressed sound, and that at the high
+bit rate. The programs for 48 kHz PCM on FLAVA3 and for stereo on VERDE
+stay the same, byte for byte.
+
+A stream that starts while the display is away or being set up is set up
+once the picture is there. On VERDE, the waits for a running picture are
+done by the kernel, with a limit: the chip's own have none and would
+hang the console if the display went away.
+
+hdmi.audio_channels=0 or 2 to 8 keeps a fixed setup at 48 kHz.
+
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index b556a8598..bb8cf512c 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -9,7 +9,7 @@ ps5_gpufreq-y := gpufreq.o
+ obj-$(CONFIG_PS5_UMC) += ps5_umc.o
+ ps5_umc-y := umc.o
+ obj-$(CONFIG_PS5_HDMI) += ps5_hdmi.o
+-ps5_hdmi-y := hdmi.o hdmi-bridge.o hdmi-caps.o hdmi-flava3.o hdmi-modes.o hdmi-output.o
++ps5_hdmi-y := hdmi.o hdmi-audio.o hdmi-bridge.o hdmi-caps.o hdmi-flava3.o hdmi-modes.o hdmi-output.o
+ ps5_hdmi-y += hdmi-prog.o hdmi-rearm.o hdmi-scdc.o hdmi-state.o hdmi-verde.o hdmi-vrr.o
+ obj-$(CONFIG_PS5_USBC_DP) += ps5_usbc_dp.o
+ ps5_usbc_dp-y := usbc_dp.o
+diff --git a/drivers/ps5/hdmi-audio.c b/drivers/ps5/hdmi-audio.c
+new file mode 100644
+index 000000000..43a639ebf
+--- /dev/null
++++ b/drivers/ps5/hdmi-audio.c
+@@ -0,0 +1,210 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The sound's part of the HDMI chips' setup, byte for byte what GameOS 13.60
++ * builds for the same format (decoded from its kernel). The bytes only: when they
++ * are sent is up to the callers.
++ */
++
++#include <linux/array_size.h>
++#include <linux/hdmi.h>
++#include <linux/kernel.h>
++#include <linux/ps5/hdmi.h>
++#include <sound/asoundef.h>
++
++#include "hdmi-audio.h"
++#include "hdmi-prog.h"
++
++const struct hdmi_audio hdmi_audio_stereo = {
++	.channels = 2,
++	.rate = IEC958_AES3_CON_FS_48000,
++};
++
++/* The rates GameOS sets the chips up for. */
++static const struct {
++	unsigned int hz;
++	u8 rate;
++} hdmi_audio_rates[] = {
++	{ 44100, IEC958_AES3_CON_FS_44100 },
++	{ 48000, IEC958_AES3_CON_FS_48000 },
++	{ 88200, IEC958_AES3_CON_FS_88200 },
++	{ 96000, IEC958_AES3_CON_FS_96000 },
++	{ 176400, IEC958_AES3_CON_FS_176400 },
++	{ 192000, IEC958_AES3_CON_FS_192000 },
++};
++
++/* False for a rate GameOS has no setup for (32 kHz): then it is the one for 48 kHz. */
++bool hdmi_audio_from_stream(struct hdmi_audio *a, unsigned int hz, unsigned int channels,
++			    bool non_pcm)
++{
++	unsigned int i;
++
++	*a = hdmi_audio_stereo;
++	a->channels = clamp(channels, 2U, 8U);
++	a->non_pcm = non_pcm;
++	a->hbr = non_pcm && channels == 8;
++	if (a->hbr) {
++		/* 192 kHz in eight channels are one stream of 768 kHz */
++		a->rate = IEC958_AES3_CON_FS_768000;
++		return true;
++	}
++	for (i = 0; i < ARRAY_SIZE(hdmi_audio_rates); i++) {
++		if (hdmi_audio_rates[i].hz != hz)
++			continue;
++		a->rate = hdmi_audio_rates[i].rate;
++		return true;
++	}
++	return false;
++}
++
++/* The same but for the number of channels. */
++bool hdmi_audio_only_count(const struct hdmi_audio *a, const struct hdmi_audio *b)
++{
++	return a->rate == b->rate && a->non_pcm == b->non_pcm && a->hbr == b->hbr;
++}
++
++bool hdmi_audio_same(const struct hdmi_audio *a, const struct hdmi_audio *b)
++{
++	return a->channels == b->channels && hdmi_audio_only_count(a, b);
++}
++
++/* CTA-861 channel allocation of the audio InfoFrame */
++u8 hdmi_channel_allocation(int channels)
++{
++	static const u8 ca[] = { 0x00, 0x00, 0x00, 0x02, 0x03, 0x09, 0x0b, 0x11, 0x13 };
++
++	return ca[channels];
++}
++
++/*
++ * Bytes 0 to 4 of the channel status. For compressed sound, 0 and 4 are from IEC 61937, not seen
++ * from GameOS.
++ */
++static void hdmi_audio_status(u8 status[5], const struct hdmi_audio *a)
++{
++	status[0] = a->non_pcm ? IEC958_AES0_NONAUDIO : 0;
++	status[1] = 0x79;
++	status[2] = 0;
++	status[3] = a->rate;
++	status[4] = a->non_pcm ? IEC958_AES4_CON_WORDLEN_20_16 :
++				 IEC958_AES4_CON_MAX_WORDLEN_24 | IEC958_AES4_CON_WORDLEN_24_20;
++}
++
++static u8 flava3_rate_1(const struct hdmi_audio *a)
++{
++	return 0x80 | (a->hbr ? IEC958_AES3_CON_FS_192000 : a->rate);
++}
++
++static u8 flava3_rate_class(const struct hdmi_audio *a)
++{
++	switch (a->rate) {
++	case IEC958_AES3_CON_FS_44100:
++	case IEC958_AES3_CON_FS_48000:
++		return FLAVA3_AUDIO_FORMAT_48K;
++	case IEC958_AES3_CON_FS_88200:
++	case IEC958_AES3_CON_FS_96000:
++		return FLAVA3_AUDIO_FORMAT_96K;
++	}
++	return FLAVA3_AUDIO_FORMAT_192K;
++}
++
++void hdmi_prog_flava3_audio_basic(struct hdmi_prog *p, const struct hdmi_audio *a)
++{
++	hdmi_prog_init(p, 2);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write(p, 0x62a0, 0x06);
++	hdmi_prog_write(p, 0x62a7, 0x13);
++	hdmi_prog_write(p, FLAVA3_REG_AUDIO_RATE_1, flava3_rate_1(a));
++	hdmi_prog_write(p, 0x62cb, 0x02);
++	hdmi_prog_write(p, 0x62cb, 0x03);
++	hdmi_prog_write(p, 0x62cb, 0x00);
++	hdmi_prog_write(p, 0x70ad, 0x00);
++	hdmi_prog_write(p, 0x70af, a->hbr ? 0x00 : 0x07);
++	hdmi_prog_write(p, 0x70a9, 0x5e);
++	hdmi_prog_end_block(p);
++	hdmi_prog_mask(p, 0x70af, 0x06, 0x06);
++	hdmi_prog_mask(p, FLAVA3_REG_AUDIO_RATE_2, a->rate, 0x0f);
++	hdmi_prog_mask(p, FLAVA3_REG_AUDIO_FORMAT, flava3_rate_class(a), FLAVA3_AUDIO_FORMAT_RATE);
++	hdmi_prog_mask(p, FLAVA3_REG_AUDIO_FORMAT, a->channels - 1, FLAVA3_AUDIO_FORMAT_CHANNELS);
++	hdmi_prog_mask(p, 0x70ac, 0x01, 0x21);
++	hdmi_prog_mask(p, 0x70ab, 0x81, 0x89);
++	hdmi_prog_mask(p, 0x70a9, 0x08, 0x08);
++}
++
++/* Ends with the sound on. @settle_ms: from the InfoFrame until then. */
++void hdmi_prog_flava3_audio_additional(struct hdmi_prog *p, const struct hdmi_audio *a,
++				       unsigned int settle_ms)
++{
++	u8 status[5];
++
++	hdmi_audio_status(status, a);
++	hdmi_prog_init(p, 2);
++	hdmi_prog_mask(p, FLAVA3_REG_AUDIO_STATUS, status[0], 0xff);
++	hdmi_prog_mask(p, FLAVA3_REG_AUDIO_STATUS + 1, status[1], 0xff);
++	hdmi_prog_mask(p, FLAVA3_REG_AUDIO_STATUS + 2, status[2], 0xff);
++	hdmi_prog_mask(p, FLAVA3_REG_AUDIO_STATUS + 3, status[3], 0xff);
++	hdmi_prog_mask(p, FLAVA3_REG_AUDIO_STATUS + 4, status[4], 0x0f);
++	hdmi_prog_mask(p, FLAVA3_REG_AUDIO_STATUS + 5, 0x00, 0xff);
++	hdmi_prog_mask(p, FLAVA3_REG_AUDIO_STATUS + 6, 0x00, 0xff);
++	hdmi_prog_begin_block(p);
++	if (a->hbr) {
++		hdmi_prog_write(p, 0x70ac, 0x21);
++		hdmi_prog_write(p, 0x70a9, 0x5e);
++		hdmi_prog_write_data(p, 0x7eac, (u8[]){ 0x02, 0x0f }, 2);
++		hdmi_prog_end_block(p);
++		hdmi_prog_mask(p, 0x70ab, 0x09, 0x09);
++		hdmi_prog_begin_block(p);
++	}
++	hdmi_prog_write(p, 0x10e7, 0xff);
++	hdmi_prog_write(p, 0x7011, 0xa2);
++	hdmi_prog_end_block(p);
++	hdmi_prog_wait_set(p, 0x10e7, 0xa2);
++	hdmi_prog_mask(p, FLAVA3_REG_AUDIO_ALLOCATION, hdmi_channel_allocation(a->channels), 0xff);
++	hdmi_prog_write(p, FLAVA3_REG_PACKET_SEND, FLAVA3_PACKET_AUDIO);
++	hdmi_prog_wait_clear(p, FLAVA3_REG_PACKET_SEND, FLAVA3_PACKET_AUDIO);
++	hdmi_prog_write(p, 0x10e7, 0xff);
++	hdmi_prog_mask(p, FLAVA3_REG_PACKET_ENABLE, FLAVA3_PACKET_AUDIO, FLAVA3_PACKET_AUDIO);
++	hdmi_prog_delay(p, settle_ms);
++	hdmi_prog_write(p, FLAVA3_REG_AUDIO_MUTE, 0xc0);
++}
++
++/* The channels VERDE is started for one by one: two for compressed sound in any number. */
++unsigned int hdmi_verde_audio_slots(const struct hdmi_audio *a)
++{
++	return a->hbr ? 2 : a->channels;
++}
++
++/* Rate and format, one command. */
++void hdmi_prog_verde_audio_format(struct hdmi_prog *p, const struct hdmi_audio *a)
++{
++	static const u8 layout[] = { 0x1a, 0x1a, 0x1a, 0x3b, 0x3b, 0x7b, 0x7b, 0xfb, 0xfb };
++	u8 status[7] = { };
++
++	hdmi_audio_status(status, a);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write(p, VERDE_REG_AUDIO_MODE, a->hbr ? VERDE_AUDIO_MODE_HBR : 0x00);
++	if (!a->non_pcm)
++		hdmi_prog_write(p, VERDE_REG_AUDIO_LAYOUT, layout[a->channels]);
++	hdmi_prog_write(p, 0x9831, 0x80);
++	hdmi_prog_write_data(p, VERDE_REG_AUDIO_STATUS, status, sizeof(status));
++	hdmi_prog_end_block(p);
++}
++
++/*
++ * Version, length, checksum, channel count, two unused, channel allocation. Count and allocation
++ * are 0 for compressed sound.
++ */
++void hdmi_prog_verde_audio_infoframe(struct hdmi_prog *p, const struct hdmi_audio *a)
++{
++	u8 frame[8] = { 0x01, 0x0a };
++
++	if (!a->non_pcm) {
++		frame[3] = a->channels - 1;
++		frame[6] = hdmi_channel_allocation(a->channels);
++	}
++	frame[2] = -(HDMI_INFOFRAME_TYPE_AUDIO + frame[0] + frame[1] + frame[3] + frame[6]);
++	hdmi_prog_write_data(p, VERDE_REG_AUDIO_INFOFRAME, frame, sizeof(frame));
++}
++
++#if IS_ENABLED(CONFIG_PS5_KUNIT_TEST)
++#include "hdmi-audio_test.c"
++#endif
+diff --git a/drivers/ps5/hdmi-audio.h b/drivers/ps5/hdmi-audio.h
+new file mode 100644
+index 000000000..096b35645
+--- /dev/null
++++ b/drivers/ps5/hdmi-audio.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * What the HDMI chips are told about the sound: the programs GameOS builds, from
++ * the format of the stream that plays.
++ */
++#ifndef _PS5_HDMI_AUDIO_H
++#define _PS5_HDMI_AUDIO_H
++
++#include <linux/types.h>
++
++struct hdmi_prog;
++
++/**
++ * struct hdmi_audio - the sound the chip is set up for
++ * @channels: 2 to 8
++ * @rate: the sample rate, as in byte 3 of the IEC 60958 channel status
++ * @non_pcm: compressed sound (IEC 61937), passed through to the display
++ * @hbr: that over all eight channels, for TrueHD and DTS-HD
++ */
++struct hdmi_audio {
++	u8 channels;
++	u8 rate;
++	bool non_pcm;
++	bool hbr;
++};
++
++extern const struct hdmi_audio hdmi_audio_stereo;
++
++bool hdmi_audio_from_stream(struct hdmi_audio *a, unsigned int hz, unsigned int channels,
++			    bool non_pcm);
++bool hdmi_audio_same(const struct hdmi_audio *a, const struct hdmi_audio *b);
++bool hdmi_audio_only_count(const struct hdmi_audio *a, const struct hdmi_audio *b);
++u8 hdmi_channel_allocation(int channels);
++
++void hdmi_prog_flava3_audio_basic(struct hdmi_prog *p, const struct hdmi_audio *a);
++void hdmi_prog_flava3_audio_additional(struct hdmi_prog *p, const struct hdmi_audio *a,
++				       unsigned int settle_ms);
++
++unsigned int hdmi_verde_audio_slots(const struct hdmi_audio *a);
++void hdmi_prog_verde_audio_format(struct hdmi_prog *p, const struct hdmi_audio *a);
++void hdmi_prog_verde_audio_infoframe(struct hdmi_prog *p, const struct hdmi_audio *a);
++
++#endif /* _PS5_HDMI_AUDIO_H */
+diff --git a/drivers/ps5/hdmi-audio_test.c b/drivers/ps5/hdmi-audio_test.c
+new file mode 100644
+index 000000000..34686bd37
+--- /dev/null
++++ b/drivers/ps5/hdmi-audio_test.c
+@@ -0,0 +1,217 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the sound's part of the HDMI setup: whole programs against the
++ * ones GameOS 13.60's kernel builds for the same format, and what a stream turns
++ * into. Built into hdmi-audio.c.
++ */
++
++#include <kunit/test.h>
++
++/* FLAVA3, 48 kHz stereo: format, then channel status and InfoFrame */
++static const u8 flava3_stereo_basic[] = {
++	0x02, 0x6b, 0x00, 0x08,
++	0x02, 0x28, 0x02, 0x09, 0x01, 0x62, 0xa0, 0x06, 0x01, 0x62, 0xa7, 0x13, 0x01, 0x62,
++	0xac, 0x82, 0x01, 0x62, 0xcb, 0x02, 0x01, 0x62, 0xcb, 0x03, 0x01, 0x62, 0xcb, 0x00,
++	0x01, 0x70, 0xad, 0x00, 0x01, 0x70, 0xaf, 0x07, 0x01, 0x70, 0xa9, 0x5e,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xaf, 0x06, 0x06,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb3, 0x02, 0x0f,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xae, 0x80, 0xe0,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xae, 0x01, 0x07,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xac, 0x01, 0x21,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xab, 0x81, 0x89,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xa9, 0x08, 0x08,
++};
++
++static const u8 flava3_stereo_additional[] = {
++	0x02, 0x91, 0x00, 0x10,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb0, 0x00, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb1, 0x79, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb2, 0x00, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb3, 0x02, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb4, 0x0b, 0x0f,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb5, 0x00, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb6, 0x00, 0xff,
++	0x02, 0x0c, 0x02, 0x02, 0x01, 0x10, 0xe7, 0xff, 0x01, 0x70, 0x11, 0xa2,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x10, 0xe7, 0xa2,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x72, 0x67, 0x00, 0xff,
++	0x02, 0x08, 0x02, 0x01, 0x01, 0x72, 0x04, 0x10,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x72, 0x04, 0x10,
++	0x02, 0x08, 0x02, 0x01, 0x01, 0x10, 0xe7, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x72, 0x03, 0x10, 0x10,
++	0x03, 0x08, 0x01, 0x01, 0x00, 0x1e, 0x00, 0x00,
++	0x02, 0x08, 0x02, 0x01, 0x01, 0x70, 0xa8, 0xc0,
++};
++
++/* FLAVA3, 96 kHz 7.1: format, then channel status and InfoFrame */
++static const u8 flava3_surround_basic[] = {
++	0x02, 0x6b, 0x00, 0x08,
++	0x02, 0x28, 0x02, 0x09, 0x01, 0x62, 0xa0, 0x06, 0x01, 0x62, 0xa7, 0x13, 0x01, 0x62,
++	0xac, 0x8a, 0x01, 0x62, 0xcb, 0x02, 0x01, 0x62, 0xcb, 0x03, 0x01, 0x62, 0xcb, 0x00,
++	0x01, 0x70, 0xad, 0x00, 0x01, 0x70, 0xaf, 0x07, 0x01, 0x70, 0xa9, 0x5e,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xaf, 0x06, 0x06,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb3, 0x0a, 0x0f,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xae, 0x40, 0xe0,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xae, 0x07, 0x07,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xac, 0x01, 0x21,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xab, 0x81, 0x89,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xa9, 0x08, 0x08,
++};
++
++static const u8 flava3_surround_additional[] = {
++	0x02, 0x91, 0x00, 0x10,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb0, 0x00, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb1, 0x79, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb2, 0x00, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb3, 0x0a, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb4, 0x0b, 0x0f,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb5, 0x00, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb6, 0x00, 0xff,
++	0x02, 0x0c, 0x02, 0x02, 0x01, 0x10, 0xe7, 0xff, 0x01, 0x70, 0x11, 0xa2,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x10, 0xe7, 0xa2,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x72, 0x67, 0x13, 0xff,
++	0x02, 0x08, 0x02, 0x01, 0x01, 0x72, 0x04, 0x10,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x72, 0x04, 0x10,
++	0x02, 0x08, 0x02, 0x01, 0x01, 0x10, 0xe7, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x72, 0x03, 0x10, 0x10,
++	0x03, 0x08, 0x01, 0x01, 0x00, 0x1e, 0x00, 0x00,
++	0x02, 0x08, 0x02, 0x01, 0x01, 0x70, 0xa8, 0xc0,
++};
++
++/* FLAVA3, TrueHD or DTS-HD: format, then channel status and InfoFrame */
++static const u8 flava3_hbr_basic[] = {
++	0x02, 0x6b, 0x00, 0x08,
++	0x02, 0x28, 0x02, 0x09, 0x01, 0x62, 0xa0, 0x06, 0x01, 0x62, 0xa7, 0x13, 0x01, 0x62,
++	0xac, 0x8e, 0x01, 0x62, 0xcb, 0x02, 0x01, 0x62, 0xcb, 0x03, 0x01, 0x62, 0xcb, 0x00,
++	0x01, 0x70, 0xad, 0x00, 0x01, 0x70, 0xaf, 0x00, 0x01, 0x70, 0xa9, 0x5e,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xaf, 0x06, 0x06,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb3, 0x09, 0x0f,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xae, 0x00, 0xe0,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xae, 0x07, 0x07,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xac, 0x01, 0x21,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xab, 0x81, 0x89,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xa9, 0x08, 0x08,
++};
++
++static const u8 flava3_hbr_additional[] = {
++	0x02, 0xab, 0x00, 0x12,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb0, 0x02, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb1, 0x79, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb2, 0x00, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb3, 0x09, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb4, 0x02, 0x0f,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb5, 0x00, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xb6, 0x00, 0xff,
++	0x02, 0x11, 0x02, 0x03, 0x01, 0x70, 0xac, 0x21, 0x01, 0x70, 0xa9, 0x5e, 0x02, 0x7e,
++	0xac, 0x02, 0x0f,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x70, 0xab, 0x09, 0x09,
++	0x02, 0x0c, 0x02, 0x02, 0x01, 0x10, 0xe7, 0xff, 0x01, 0x70, 0x11, 0xa2,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x10, 0xe7, 0xa2,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x72, 0x67, 0x13, 0xff,
++	0x02, 0x08, 0x02, 0x01, 0x01, 0x72, 0x04, 0x10,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x72, 0x04, 0x10,
++	0x02, 0x08, 0x02, 0x01, 0x01, 0x10, 0xe7, 0xff,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x72, 0x03, 0x10, 0x10,
++	0x03, 0x08, 0x01, 0x01, 0x00, 0x1e, 0x00, 0x00,
++	0x02, 0x08, 0x02, 0x01, 0x01, 0x70, 0xa8, 0xc0,
++};
++
++static void hdmi_audio_expect(struct kunit *test, struct hdmi_prog *p, const u8 *want, size_t len)
++{
++	KUNIT_ASSERT_EQ(test, hdmi_prog_finish(p), 0);
++	KUNIT_ASSERT_EQ(test, p->len, len);
++	KUNIT_EXPECT_MEMEQ(test, p->buf, want, len);
++}
++
++static void hdmi_audio_test_flava3(struct kunit *test)
++{
++	static const struct {
++		unsigned int hz, channels;
++		bool non_pcm;
++		const u8 *basic, *additional;
++		size_t basic_len, additional_len;
++	} t[] = {
++		{ 48000, 2, false, flava3_stereo_basic, flava3_stereo_additional,
++		  sizeof(flava3_stereo_basic), sizeof(flava3_stereo_additional) },
++		{ 96000, 8, false, flava3_surround_basic, flava3_surround_additional,
++		  sizeof(flava3_surround_basic), sizeof(flava3_surround_additional) },
++		{ 192000, 8, true, flava3_hbr_basic, flava3_hbr_additional,
++		  sizeof(flava3_hbr_basic), sizeof(flava3_hbr_additional) },
++	};
++	struct hdmi_audio a;
++	struct hdmi_prog p;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(t); i++) {
++		KUNIT_EXPECT_TRUE(test, hdmi_audio_from_stream(&a, t[i].hz, t[i].channels,
++							       t[i].non_pcm));
++		hdmi_prog_flava3_audio_basic(&p, &a);
++		hdmi_audio_expect(test, &p, t[i].basic, t[i].basic_len);
++		hdmi_prog_flava3_audio_additional(&p, &a, 30);
++		hdmi_audio_expect(test, &p, t[i].additional, t[i].additional_len);
++	}
++}
++
++/* The three places FLAVA3 has the rate in */
++static void hdmi_audio_test_rates(struct kunit *test)
++{
++	static const struct {
++		unsigned int hz;
++		u8 rate_1, rate, class;
++	} t[] = {
++		{ 44100, 0x80, 0x00, 0x80 },
++		{ 48000, 0x82, 0x02, 0x80 },
++		{ 88200, 0x88, 0x08, 0x40 },
++		{ 96000, 0x8a, 0x0a, 0x40 },
++		{ 176400, 0x8c, 0x0c, 0x00 },
++		{ 192000, 0x8e, 0x0e, 0x00 },
++	};
++	struct hdmi_audio a;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(t); i++) {
++		KUNIT_EXPECT_TRUE(test, hdmi_audio_from_stream(&a, t[i].hz, 2, false));
++		KUNIT_EXPECT_EQ(test, flava3_rate_1(&a), t[i].rate_1);
++		KUNIT_EXPECT_EQ(test, a.rate, t[i].rate);
++		KUNIT_EXPECT_EQ(test, flava3_rate_class(&a), t[i].class);
++	}
++}
++
++static void hdmi_audio_test_stream(struct kunit *test)
++{
++	struct hdmi_audio a, b;
++
++	/* no setup for 32 kHz: that for 48 kHz */
++	KUNIT_EXPECT_FALSE(test, hdmi_audio_from_stream(&a, 32000, 6, false));
++	KUNIT_EXPECT_EQ(test, a.rate, IEC958_AES3_CON_FS_48000);
++	KUNIT_EXPECT_EQ(test, a.channels, 6);
++	KUNIT_EXPECT_TRUE(test, hdmi_audio_only_count(&a, &hdmi_audio_stereo));
++	KUNIT_EXPECT_FALSE(test, hdmi_audio_same(&a, &hdmi_audio_stereo));
++
++	/* AC-3 is a stereo stream at the sound's rate, E-AC-3 one at four times that */
++	KUNIT_EXPECT_TRUE(test, hdmi_audio_from_stream(&a, 48000, 2, true));
++	KUNIT_EXPECT_FALSE(test, a.hbr);
++	KUNIT_EXPECT_FALSE(test, hdmi_audio_only_count(&a, &hdmi_audio_stereo));
++	KUNIT_EXPECT_TRUE(test, hdmi_audio_from_stream(&b, 192000, 2, true));
++	KUNIT_EXPECT_FALSE(test, b.hbr);
++	KUNIT_EXPECT_FALSE(test, hdmi_audio_same(&a, &b));
++
++	/* from no channels to too many */
++	hdmi_audio_from_stream(&a, 48000, 0, false);
++	KUNIT_EXPECT_TRUE(test, hdmi_audio_same(&a, &hdmi_audio_stereo));
++	hdmi_audio_from_stream(&a, 48000, 16, false);
++	KUNIT_EXPECT_EQ(test, a.channels, 8);
++}
++
++static struct kunit_case hdmi_audio_test_cases[] = {
++	KUNIT_CASE(hdmi_audio_test_flava3),
++	KUNIT_CASE(hdmi_audio_test_rates),
++	KUNIT_CASE(hdmi_audio_test_stream),
++	{}
++};
++
++static struct kunit_suite hdmi_audio_test_suite = {
++	.name = "ps5-hdmi-audio",
++	.test_cases = hdmi_audio_test_cases,
++};
++
++kunit_test_suite(hdmi_audio_test_suite);
+diff --git a/drivers/ps5/hdmi-caps.c b/drivers/ps5/hdmi-caps.c
+index 9a60fa18d..1c4c241f4 100644
+--- a/drivers/ps5/hdmi-caps.c
++++ b/drivers/ps5/hdmi-caps.c
+@@ -33,7 +33,6 @@ static const struct ps5_hdmi_caps hdmi_chips[] = {
+ 		.vrr_min_hz = 48,		/* the PS5 system's; lower, OLEDs flicker visibly */
+ 		.hdr = true,
+ 		.hdr_live = true,
+-		.stream_channels = true,
+ 		.max_bpc = 8,
+ 		.dp_audio_n = 0x80000,		/* choppy with the default, Maud is too coarse */
+ 	},
+diff --git a/drivers/ps5/hdmi-flava3.c b/drivers/ps5/hdmi-flava3.c
+index 808bac87e..8adc5e230 100644
+--- a/drivers/ps5/hdmi-flava3.c
++++ b/drivers/ps5/hdmi-flava3.c
+@@ -410,30 +410,18 @@ static void flava3_mask_7203(void)
+ 	hdmi_send(&p);
+ }
+ 
+-/*
+- * FLAVA3's last audio setup, as sent. Over FRL the link is up only seconds after it, and the chip
+- * latches an InfoFrame only with a running output, so 5.1 and 7.1 stayed stereo at 4K120: the check
+- * sends the same programs again once the link is up. Under flava3_audio_lock.
+- */
+-static struct hdmi_prog flava3_audio[2];
+-bool flava3_surround;
+-bool flava3_stereo_setup;	/* that setup was for two channels */
+-DEFINE_MUTEX(flava3_audio_lock);
+-
+-void flava3_audio_again(void)
++static int hdmi_mask_reg(u8 class, u16 reg, u8 value, u8 mask)
+ {
+-	int i, ret = 0;
++	struct hdmi_prog p;
+ 
+-	guard(mutex)(&flava3_audio_lock);
+-	if (!flava3_surround)
+-		return;
+-	for (i = 0; i < ARRAY_SIZE(flava3_audio) && !ret; i++)
+-		ret = hdmi_send_checked(&flava3_audio[i]);
+-	if (!ret)
+-		ret = flava3_send_channels();
+-	pr_info("hdmi: audio channels set again after the 4K120 link came up (%d)\n", ret);
++	hdmi_prog_init(&p, class);
++	hdmi_prog_mask(&p, reg, value, mask);
++	return hdmi_send_checked(&p);
+ }
+ 
++/* What FLAVA3's sound was last set up for */
++static struct hdmi_audio flava3_setup;
++
+ /* Source Product Description "SCEI" / "PS5", sent by the PS5 OS in FRL modes */
+ static void flava3_send_spd_frl(void)
+ {
+@@ -812,15 +800,6 @@ static void flava3_more_video_config(const struct drm_display_mode *mode,
+ }
+ 
+ /* a program that is one masked write */
+-static int hdmi_mask_reg(u8 class, u16 reg, u8 value, u8 mask)
+-{
+-	struct hdmi_prog p;
+-
+-	hdmi_prog_init(&p, class);
+-	hdmi_prog_mask(&p, reg, value, mask);
+-	return hdmi_send_checked(&p);
+-}
+-
+ void flava3_set_video_config(const struct drm_display_mode *mode, unsigned int bpc, bool yuv422)
+ {
+ 	struct hdmi_scdc_plan plan;
+@@ -914,84 +893,43 @@ int flava3_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020)
+ 	return ret;
+ }
+ 
+-static void flava3_set_audio_basic(int channels)
+-{
+-	struct hdmi_prog *p = &flava3_audio[0];
+-
+-	hdmi_prog_init(p, 2);
+-	hdmi_prog_begin_block(p);
+-	hdmi_prog_write(p, 0x62a0, 0x06);
+-	hdmi_prog_write(p, 0x62a7, 0x13);
+-	hdmi_prog_write(p, 0x62ac, 0x82);
+-	hdmi_prog_write(p, 0x62cb, 0x02);
+-	hdmi_prog_write(p, 0x62cb, 0x03);
+-	hdmi_prog_write(p, 0x62cb, 0x00);
+-	hdmi_prog_write(p, 0x70ad, 0x00);
+-	hdmi_prog_write(p, 0x70af, 0x07);
+-	hdmi_prog_write(p, 0x70a9, 0x5e);
+-	hdmi_prog_end_block(p);
+-	hdmi_prog_mask(p, 0x70af, 0x06, 0x06);
+-	hdmi_prog_mask(p, 0x70b3, 0x02, 0x0f);
+-	hdmi_prog_mask(p, 0x70ae, 0x80, 0xe0);
+-	hdmi_prog_mask(p, 0x70ae, max(1, channels - 1), 0x07);
+-	hdmi_prog_mask(p, 0x70ac, 0x01, 0x21);
+-	hdmi_prog_mask(p, 0x70ab, 0x81, 0x89);
+-	hdmi_prog_mask(p, 0x70a9, 0x08, 0x08);
+-	hdmi_send(p);
+-}
+-
+-/* CTA-861 channel allocation of the audio InfoFrame */
+-u8 hdmi_channel_allocation(int channels)
++static unsigned int flava3_audio_settle(void)
+ {
+-	static const u8 ca[] = { 0x00, 0x00, 0x00, 0x02, 0x03, 0x09, 0x0b, 0x11, 0x13 };
++	const u8 *id = hdmi_last_edid_id;
+ 
+-	return ca[channels];
++	return id[0] == 0x11 && id[1] == 0xee && id[9] < 2007 - 1990 ?
++	       FLAVA3_AUDIO_SETTLE_SLOW_MS : FLAVA3_AUDIO_SETTLE_MS;
+ }
+ 
+-static void flava3_set_audio_additional(int channels)
++void flava3_setup_audio(const struct hdmi_audio *a)
+ {
+-	struct hdmi_prog *p = &flava3_audio[1];
+-	u8 val = hdmi_channel_allocation(channels);
+-
+-	hdmi_prog_init(p, 2);
+-	hdmi_prog_mask(p, 0x70b0, 0x00, 0xff);
+-	hdmi_prog_mask(p, 0x70b1, 0x79, 0xff);
+-	hdmi_prog_mask(p, 0x70b2, 0x00, 0xff);
+-	hdmi_prog_mask(p, 0x70b3, 0x02, 0xff);
+-	hdmi_prog_mask(p, 0x70b4, 0x0b, 0x0f);
+-	hdmi_prog_mask(p, 0x70b5, 0x00, 0xff);
+-	hdmi_prog_mask(p, 0x70b6, 0x00, 0xff);
+-	hdmi_prog_begin_block(p);
+-	hdmi_prog_write(p, 0x10e7, 0xff);
+-	hdmi_prog_write(p, 0x7011, 0xa2);
+-	hdmi_prog_end_block(p);
+-	hdmi_prog_wait_set(p, 0x10e7, 0xa2);
+-	hdmi_prog_mask(p, 0x7267, val, 0xff);
+-	hdmi_prog_write(p, 0x7204, 0x10);
+-	hdmi_prog_wait_clear(p, 0x7204, 0x10);
+-	hdmi_prog_write(p, 0x10e7, 0xff);
+-	hdmi_prog_mask(p, 0x7203, 0x10, 0x10);
+-	hdmi_prog_delay(p, 30);
+-	hdmi_prog_write(p, 0x70a8, 0xc0);
+-	hdmi_send(p);
++	struct hdmi_prog p;
++
++	flava3_setup = *a;
++	hdmi_prog_flava3_audio_basic(&p, a);
++	hdmi_send(&p);
++	hdmi_prog_flava3_audio_additional(&p, a, flava3_audio_settle());
++	hdmi_send(&p);
+ }
+ 
+-void flava3_setup_audio(int channels)
++/*
++ * Another stream plays. Set up for two channels, the chip plays no more than those, and rate and
++ * format are in the setup only.
++ */
++bool flava3_audio_needs_setup(const struct hdmi_audio *a)
+ {
+-	flava3_surround = channels > 2;
+-	flava3_stereo_setup = channels == 2;
+-	flava3_set_audio_basic(channels);
+-	flava3_set_audio_additional(channels);
++	return !hdmi_audio_only_count(a, &flava3_setup) ||
++	       (a->channels > 2 && flava3_setup.channels == 2);
+ }
+ 
+-/* The count and allocation alone, for the running output. */
+-int flava3_send_channels(void)
++/* The count and allocation alone, also without a running output. */
++int flava3_send_channels(const struct hdmi_audio *a)
+ {
+-	if (hdmi_audio_channels >= 0)
+-		return 0;
+-	return hdmi_mask_reg(0x02, 0x70ae, hdmi_stream_channels - 1, 0x07) ?:
+-	       hdmi_mask_reg(0x02, 0x7267, hdmi_channel_allocation(hdmi_stream_channels), 0xff) ?:
+-	       hdmi_write_reg(0x02, 0x7204, (u8[]){ 0x10 }, 1);
++	return hdmi_mask_reg(0x02, FLAVA3_REG_AUDIO_FORMAT, a->channels - 1,
++			     FLAVA3_AUDIO_FORMAT_CHANNELS) ?:
++	       hdmi_mask_reg(0x02, FLAVA3_REG_AUDIO_ALLOCATION,
++			     hdmi_channel_allocation(a->channels), 0xff) ?:
++	       hdmi_write_reg(0x02, FLAVA3_REG_PACKET_SEND, (u8[]){ FLAVA3_PACKET_AUDIO }, 1);
+ }
+ 
+ /* The sound's part of a setup can also be sent alone, in the running picture. */
+diff --git a/drivers/ps5/hdmi-prog.c b/drivers/ps5/hdmi-prog.c
+index 760d9c338..c7bd977d6 100644
+--- a/drivers/ps5/hdmi-prog.c
++++ b/drivers/ps5/hdmi-prog.c
+@@ -72,6 +72,12 @@ void hdmi_prog_init(struct hdmi_prog *p, u8 class)
+ 	p->len = PROG_HDR_SIZE;
+ }
+ 
++/* No command yet. */
++bool hdmi_prog_empty(const struct hdmi_prog *p)
++{
++	return !p->buf[PROG_COUNT];
++}
++
+ /* Fill in the length. -E2BIG if the program is not whole. */
+ int hdmi_prog_finish(struct hdmi_prog *p)
+ {
+diff --git a/drivers/ps5/hdmi-prog.h b/drivers/ps5/hdmi-prog.h
+index b8d483284..3d0b04a01 100644
+--- a/drivers/ps5/hdmi-prog.h
++++ b/drivers/ps5/hdmi-prog.h
+@@ -9,7 +9,7 @@
+ 
+ #include <linux/types.h>
+ 
+-/* The longest program Linux sends is under half of this. */
++/* The longest programs Linux sends are the video setups and 7.1 sound on VERDE, under 300 bytes. */
+ #define HDMI_PROG_MAX	512
+ 
+ /**
+@@ -30,6 +30,7 @@ struct hdmi_prog {
+ 
+ void hdmi_prog_init(struct hdmi_prog *p, u8 class);
+ int hdmi_prog_finish(struct hdmi_prog *p);
++bool hdmi_prog_empty(const struct hdmi_prog *p);
+ int hdmi_prog_to_sequence(struct hdmi_prog *p, u8 id);
+ 
+ /* The writes between begin and end go out as one command. */
+diff --git a/drivers/ps5/hdmi-verde.c b/drivers/ps5/hdmi-verde.c
+index fc4056f34..5e4150d1b 100644
+--- a/drivers/ps5/hdmi-verde.c
++++ b/drivers/ps5/hdmi-verde.c
+@@ -7,7 +7,9 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/hdmi.h>
++#include <linux/iopoll.h>
+ #include <drm/drm_edid.h>
++#include <sound/asoundef.h>
+ 
+ #include "hdmi.h"
+ 
+@@ -188,33 +190,57 @@ static int verde_config_dp_link_training(bool vrr)
+ 	return hdmi_send(&p);
+ }
+ 
+-/* of the last audio setup; the video setups send the InfoFrame too */
+-static int verde_channels = 2;
++/* of the last audio setup; the video setups send it too */
++static struct hdmi_audio verde_audio = {
++	.channels = 2,
++	.rate = IEC958_AES3_CON_FS_48000,
++};
+ 
+-/* Audio InfoFrame: version, length, checksum, channel count, two unused, channel allocation */
+-static void verde_queue_audio_infoframe(struct hdmi_prog *p)
+-{
+-	u8 frame[8] = { 0x01, 0x0a, 0x00, verde_channels - 1, 0x00, 0x00,
+-			hdmi_channel_allocation(verde_channels), 0x00 };
++/* The EMC's waits have no limit. */
++#define VERDE_AUDIO_WAIT_MS	100
+ 
+-	frame[2] = -(HDMI_INFOFRAME_TYPE_AUDIO + frame[0] + frame[1] + frame[3] + frame[6]);
+-	hdmi_prog_write_data(p, 0x307a, frame, sizeof(frame));
++/*
++ * A wait within the sound's program. In a setup it is one of the program's own. With @running the
++ * program so far goes out and the wait is done here, with a limit: another stream can start at any
++ * time, also when the display is just going away.
++ */
++static int verde_audio_wait(struct hdmi_prog *p, bool running, u16 reg, u8 bits, bool set)
++{
++	const u8 want = set ? bits : 0;
++	u8 val = 0;
++	int ret, err;
++
++	if (!running) {
++		if (set)
++			hdmi_prog_wait_set(p, reg, bits);
++		else
++			hdmi_prog_wait_clear(p, reg, bits);
++		return 0;
++	}
++	if (!hdmi_prog_empty(p)) {
++		ret = hdmi_send_checked(p);
++		if (ret)
++			return ret;
++		hdmi_prog_init(p, 2);
++	}
++	ret = read_poll_timeout(hdmi_reg_read, err, err || (val & bits) == want, USEC_PER_MSEC,
++				VERDE_AUDIO_WAIT_MS * USEC_PER_MSEC, false, reg, &val);
++	return err ?: ret;
+ }
+ 
+-/* the audio clock block of the TMDS setup and of the FRL output sequence, queued into the running message */
+-static void verde_queue_audio(struct hdmi_prog *p)
++/* The rate and format, then the channels one by one. */
++static int verde_queue_audio(struct hdmi_prog *p, bool running)
+ {
+-	hdmi_prog_begin_block(p);
+-	hdmi_prog_write(p, 0x9800, 0x00);
+-	hdmi_prog_write(p, 0x33b3, 0x1a);
+-	hdmi_prog_write(p, 0x9831, 0x80);
+-	hdmi_prog_write_data(p, 0x9810, (u8[]){0x00, 0x79, 0x00, 0x02, 0x0b, 0x00, 0x00}, 7);
+-	hdmi_prog_end_block(p);
+-	hdmi_prog_wait_clear(p, 0x9830, 0x80);
+-	hdmi_prog_write_2_1(p, 0x9830, 0x80);
+-	hdmi_prog_wait_clear(p, 0x9830, 0x80);
+-	hdmi_prog_write_2_1(p, 0x9830, 0x81);
+-	hdmi_prog_wait_clear(p, 0x9830, 0x80);
++	unsigned int i;
++	int ret;
++
++	hdmi_prog_verde_audio_format(p, &verde_audio);
++	ret = verde_audio_wait(p, running, VERDE_REG_AUDIO_START, 0x80, false);
++	for (i = 0; i < hdmi_verde_audio_slots(&verde_audio) && !ret; i++) {
++		hdmi_prog_write_2_1(p, VERDE_REG_AUDIO_START, 0x80 | i);
++		ret = verde_audio_wait(p, running, VERDE_REG_AUDIO_START, 0x80, false);
++	}
++	return ret;
+ }
+ 
+ static int verde_set_tmds_config(bool vrr)
+@@ -223,7 +249,7 @@ static int verde_set_tmds_config(bool vrr)
+ 
+ 	hdmi_prog_init(&p, 0);
+ 	hdmi_prog_write_2_1(&p, 0x9200, vrr);
+-	verde_queue_audio(&p);
++	verde_queue_audio(&p, false);
+ 	hdmi_prog_wait_clear(&p, 0x108, 0x10);
+ 	hdmi_prog_mask(&p, 0x108, 0x11, 0x17);
+ 	hdmi_prog_wait_set(&p, 0x13, 0x40);
+@@ -428,7 +454,7 @@ static int verde_set_basic_video_config(const struct drm_display_mode *mode, uns
+ 	hdmi_prog_end_block(&p);
+ 	hdmi_prog_begin_block(&p);
+ 	hdmi_prog_write_data(&p, 0x3033, depth, sizeof(depth));
+-	verde_queue_audio_infoframe(&p);
++	hdmi_prog_verde_audio_infoframe(&p, &verde_audio);
+ 	if (vrr)
+ 		verde_queue_vrr(&p, min(drm_mode_vrefresh(mode), 255), false);
+ 	hdmi_prog_write_data(&p, 0x3000, packets, sizeof(packets));
+@@ -466,7 +492,7 @@ static int verde_frl_output_sequence(bool vrr)
+ 	hdmi_prog_init(&p, 0);
+ 	hdmi_prog_wait_set(&p, 0x102, 0x01);
+ 	hdmi_prog_write_2_1(&p, 0x13, 0x10);
+-	verde_queue_audio(&p);
++	verde_queue_audio(&p, false);
+ 	hdmi_prog_write_2_1(&p, 0x9200, vrr);
+ 	hdmi_prog_write_2_1(&p, 0x109, 0x04);
+ 	hdmi_prog_wait_clear(&p, 0x108, 0x10);
+@@ -503,7 +529,7 @@ static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 ran
+ 	hdmi_prog_end_block(&p);
+ 	hdmi_prog_begin_block(&p);
+ 	hdmi_prog_write_data(&p, 0x3033, depth, sizeof(depth));
+-	verde_queue_audio_infoframe(&p);
++	hdmi_prog_verde_audio_infoframe(&p, &verde_audio);
+ 	if (vrr)
+ 		verde_queue_vrr(&p, 0, true);
+ 	hdmi_prog_write_data(&p, 0x3000, packets, sizeof(packets));
+@@ -656,41 +682,47 @@ void verde_set_video_config(const struct drm_display_mode *mode, unsigned int bp
+ 	}
+ }
+ 
+-static void verde_send_audio_config(int channels)
++/*
++ * The sound, in GameOS's order. @running: for a picture that is up. The sound's part of the chip is
++ * then reset only if the chip says that it can be, as GameOS does; a setup always did it.
++ */
++int verde_set_audio_config(const struct hdmi_audio *a, bool running)
+ {
++	bool reset = true;
+ 	struct hdmi_prog p;
++	u8 status = 0;
++	int ret;
+ 
+-	verde_channels = channels;
++	verde_audio = *a;
++	if (running) {
++		ret = hdmi_reg_read(0xf3, &status);
++		if (ret)
++			return ret;
++		reset = status & BIT(0);
++	}
+ 	hdmi_prog_init(&p, 2);
+-	hdmi_prog_wait_clear(&p, 0x102, 0x80);
+-	hdmi_prog_write_2_1(&p, 0xf1, 0x01);
+-	hdmi_prog_wait_set(&p, 0xf2, 0x01);
+-	hdmi_prog_wait_set(&p, 0x16, 0x08);
+-	hdmi_prog_write_2_1(&p, 0x16, 0x08);
+-	hdmi_prog_begin_block(&p);
+-	hdmi_prog_write(&p, 0x9800, 0x00);
+-	hdmi_prog_write(&p, 0x33b3, 0x1a);
+-	hdmi_prog_write(&p, 0x9831, 0x80);
+-	hdmi_prog_write_data(&p, 0x9810, (u8[]){0x00, 0x79, 0x00, 0x02, 0x0b, 0x00, 0x00}, 7);
+-	hdmi_prog_end_block(&p);
+-	hdmi_prog_wait_clear(&p, 0x9830, 0x80);
+-	hdmi_prog_write_2_1(&p, 0x9830, 0x80);
+-	hdmi_prog_wait_clear(&p, 0x9830, 0x80);
+-	hdmi_prog_write_2_1(&p, 0x9830, 0x81);
+-	hdmi_prog_wait_clear(&p, 0x9830, 0x80);
+-	hdmi_prog_wait_clear(&p, 0x108, 0x10);
++	ret = verde_audio_wait(&p, running, 0x102, 0x80, false);
++	if (!ret && reset) {
++		hdmi_prog_write_2_1(&p, 0xf1, 0x01);
++		ret = verde_audio_wait(&p, running, 0xf2, 0x01, true) ?:
++		      verde_audio_wait(&p, running, 0x16, 0x08, true);
++		hdmi_prog_write_2_1(&p, 0x16, 0x08);
++	}
++	ret = ret ?: verde_queue_audio(&p, running) ?:
++		     verde_audio_wait(&p, running, 0x108, 0x10, false);
++	if (ret)
++		return ret;
+ 	hdmi_prog_mask(&p, 0x108, 0x10, 0x10);
+-	hdmi_prog_wait_clear(&p, 0x108, 0x10);
+-	verde_queue_audio_infoframe(&p);
++	ret = verde_audio_wait(&p, running, 0x108, 0x10, false);
++	if (ret)
++		return ret;
++	hdmi_prog_verde_audio_infoframe(&p, a);
+ 	hdmi_prog_mask(&p, 0x3000, 0x40, 0xc0);
+ 	hdmi_prog_mask(&p, 0x3005, 0x80, 0xc0);
+-	hdmi_prog_write_2_1(&p, 0x300a, 0x01);
+-	hdmi_prog_wait_set(&p, 0x13, 0x80);
++	hdmi_prog_write_2_1(&p, VERDE_REG_PACKET_TRIGGER, 0x01);
++	ret = verde_audio_wait(&p, running, 0x13, 0x80, true);
++	if (ret)
++		return ret;
+ 	hdmi_prog_write_2_1(&p, 0x13, 0x80);
+-	hdmi_send(&p);
+-}
+-
+-void verde_set_audio_config(int channels)
+-{
+-	verde_send_audio_config(channels);
++	return hdmi_send(&p);
+ }
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 72789f0b6..444ea313a 100644
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -13,6 +13,7 @@
+ #include <linux/unaligned.h>
+ #include <drm/drm_bridge.h>
+ #include <drm/drm_edid.h>
++#include <sound/asoundef.h>
+ 
+ #include "hdmi.h"
+ #include "hdmi-rearm.h"
+@@ -526,7 +527,7 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
+ 	WRITE_ONCE(frl_edid_ok, ok);
+ }
+ 
+-int hdmi_stream_channels = 2;		/* of the last PCM stream, ps5_hdmi_set_stream_channels() */
++static void hdmi_audio_link_up(void);
+ 
+ static void frl_check_fn(struct work_struct *work)
+ {
+@@ -539,7 +540,7 @@ static void frl_check_fn(struct work_struct *work)
+ 				return;		/* a new setup started, or the display is gone */
+ 			if (!hdmi_reg_read(0x7019, &v) && v >> 4 >= 4) {
+ 				pr_info("hdmi: 4K120 link up (0x7019=%02x)\n", v);
+-				flava3_audio_again();
++				hdmi_audio_link_up();
+ 				vrr_follow_after_link();
+ 				return;
+ 			}
+@@ -693,8 +694,8 @@ struct ps5_hdmi_caps ps5_hdmi_get_caps(void)
+ EXPORT_SYMBOL_GPL(ps5_hdmi_get_caps);
+ 
+ /*
+- * The channels the chip is set up for. -1: what is playing (FLAVA3), stereo on VERDE, where more
+- * has not been confirmed. 0, the most the sink advertises, gave silence in stereo on some.
++ * The channels the chip is set up for, at 48 kHz. -1: what is playing, with its rate and format.
++ * 0, the most the sink advertises, gave silence in stereo on some.
+  */
+ int hdmi_audio_channels = -1;
+ 
+@@ -835,19 +836,99 @@ void ps5_hdmi_set_video_mute(int mute)
+ 	hdmi_send(&p);
+ }
+ 
++static struct hdmi_audio hdmi_stream = {	/* what plays, or played last */
++	.channels = 2,
++	.rate = IEC958_AES3_CON_FS_48000,
++};
++
++static struct hdmi_audio hdmi_audio_set;	/* what the chip is set up for */
++static bool hdmi_audio_due;		/* another stream came when the chip could not take it */
++static DEFINE_MUTEX(hdmi_audio_lock);	/* for the three */
++
++/* The picture is up: only then are the waits in the sound's programs sure to end. */
++static bool hdmi_audio_ready(void)
++{
++	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
++		return flava3_running();
++	if (!hdmi_sm)
++		return false;
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	return hdmi_state_steady(&hdmi_state);
++}
++
++static struct hdmi_audio hdmi_audio_wanted(int sink_channels)
++{
++	struct hdmi_audio a = hdmi_audio_stereo;
++	int channels = READ_ONCE(hdmi_audio_channels);
++
++	if (channels < 0)
++		return hdmi_stream;
++	a.channels = clamp(channels >= 2 && channels <= 8 ? channels : sink_channels, 2, 8);
++	return a;
++}
++
++/* The sound's part of a setup: @channels are the most the display takes. */
+ void ps5_hdmi_set_audio_config(int channels)
+ {
+-	guard(mutex)(&flava3_audio_lock);
+-	if (hdmi_audio_channels < 0)
+-		channels = ps5_hdmi_get_caps().stream_channels ? hdmi_stream_channels : 2;
+-	else if (hdmi_audio_channels >= 2 && hdmi_audio_channels <= 8)
+-		channels = hdmi_audio_channels;
+-	channels = clamp(channels, 2, 8);
+-	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+-		flava3_setup_audio(channels);
++	guard(mutex)(&hdmi_audio_lock);
++	hdmi_audio_set = hdmi_audio_wanted(channels);
++	hdmi_audio_due = false;
++	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
++		flava3_setup_audio(&hdmi_audio_set);
++	else
++		verde_set_audio_config(&hdmi_audio_set, false);
++}
++
++/* Under both locks: the stream that plays, for a running output. */
++static void hdmi_audio_follow(void)
++{
++	const struct hdmi_audio *a = &hdmi_stream;
++	int ret = 0;
++
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 && hdmi_ic_type != HDMI_IC_TYPE_VERDE)
++		return;
++	if (hdmi_audio_channels >= 0)
++		return;
++	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 && !flava3_audio_needs_setup(a)) {
++		ret = flava3_send_channels(a);
++	} else if (!hdmi_audio_ready()) {
++		hdmi_audio_due = true;
++		return;
++	} else if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
++		flava3_setup_audio(a);
+ 	} else {
+-		verde_set_audio_config(channels);
++		ret = verde_set_audio_config(a, true);
+ 	}
++	hdmi_audio_set = *a;
++	hdmi_audio_due = false;
++	pr_info("hdmi: sound set up for %u channels, rate code %#x%s (%d)\n", a->channels, a->rate,
++		a->hbr ? ", compressed, high bit rate" : a->non_pcm ? ", compressed" : "", ret);
++}
++
++/* The picture is up: a stream that came during the setup. */
++static void hdmi_audio_catch_up(void)
++{
++	if (!READ_ONCE(hdmi_audio_due))
++		return;		/* most often: then don't wait for a setup that is running */
++	guard(hdmi_chip)();
++	guard(mutex)(&hdmi_audio_lock);
++	if (hdmi_audio_due)
++		hdmi_audio_follow();
++}
++
++/*
++ * The 4K120 link is up, seconds after the setup. The chip latches an InfoFrame only with a running
++ * output, so 5.1 and 7.1 stayed stereo: anything but the default is set up again.
++ */
++static void hdmi_audio_link_up(void)
++{
++	guard(mutex)(&hdmi_audio_lock);
++	if (!hdmi_audio_due && hdmi_audio_same(&hdmi_audio_set, &hdmi_audio_stereo))
++		return;
++	hdmi_audio_set = hdmi_audio_wanted(READ_ONCE(hdmi_sink_channels));
++	hdmi_audio_due = false;
++	flava3_setup_audio(&hdmi_audio_set);
++	pr_info("hdmi: sound set up again after the 4K120 link came up\n");
+ }
+ 
+ /* FLAVA3 with a running output: a write sets the audio up again, else the next setup does */
+@@ -871,38 +952,32 @@ static const struct kernel_param_ops audio_channels_ops = {
+ 	.get = param_get_int,
+ };
+ module_param_cb(audio_channels, &audio_channels_ops, &hdmi_audio_channels, 0644);
+-MODULE_PARM_DESC(audio_channels, "PS5: audio channels the HDMI chip is set up for (default -1: what is playing on FLAVA3, 2 on VERDE; 0 = the most the sink advertises; 2-8)");
++MODULE_PARM_DESC(audio_channels, "PS5: sound the HDMI chip is set up for (default -1: the channels, rate and format of what is playing; 0: as many channels as the display takes, 2-8: that many, both at 48 kHz)");
+ 
+ int hdmi_sink_channels = 2;	/* the most the display takes, from the last setup */
+ 
+-/* From the HDA driver when a stream is prepared. */
+-void ps5_hdmi_set_stream_channels(int channels)
++/**
++ * ps5_hdmi_set_stream() - the sound that is about to play
++ * @rate: in Hz
++ * @channels: the channels in use
++ * @non_pcm: compressed sound for the display to decode
++ *
++ * From the HDA driver when a stream is prepared.
++ */
++void ps5_hdmi_set_stream(unsigned int rate, unsigned int channels, bool non_pcm)
+ {
+-	int ret;
++	struct hdmi_audio a;
+ 
++	if (!hdmi_audio_from_stream(&a, rate, channels, non_pcm))
++		pr_info_ratelimited("hdmi: no setup for %u Hz, that for 48 kHz is used\n", rate);
+ 	guard(hdmi_chip)();
+-	guard(mutex)(&flava3_audio_lock);
+-	channels = clamp(channels, 2, 8);
+-	if (channels == hdmi_stream_channels)
++	guard(mutex)(&hdmi_audio_lock);
++	if (hdmi_audio_same(&a, &hdmi_stream))
+ 		return;
+-	hdmi_stream_channels = channels;
+-	if (!ps5_hdmi_get_caps().stream_channels || hdmi_audio_channels >= 0)
+-		return;
+-	/*
+-	 * Set up for two channels, the chip plays no more than those: the whole setup again.
+-	 * Only with a running output, its waits would hang the console; else the next video
+-	 * setup does it.
+-	 */
+-	if (channels > 2 && flava3_stereo_setup && flava3_running()) {
+-		flava3_setup_audio(channels);
+-		pr_info("hdmi: audio set up again for %d channels\n", channels);
+-		return;
+-	}
+-	flava3_surround = channels > 2;
+-	ret = flava3_send_channels();
+-	pr_info("hdmi: audio set up for %d channels (%d)\n", channels, ret);
++	hdmi_stream = a;
++	hdmi_audio_follow();
+ }
+-EXPORT_SYMBOL_GPL(ps5_hdmi_set_stream_channels);
++EXPORT_SYMBOL_GPL(ps5_hdmi_set_stream);
+ 
+ void ps5_hdmi_set_audio_mute(int mute)
+ {
+@@ -1100,6 +1175,8 @@ static void hdmi_state_event_picture(void)
+ 		hdmi_finish_setup();
+ 	else if (picture == HDMI_PICTURE_UP)
+ 		hdmi_finish_hdr();
++	if (picture != HDMI_PICTURE_STALE)
++		hdmi_audio_catch_up();
+ 	pr_info("picture %s, was %s\n",
+ 		picture == HDMI_PICTURE_STALE ? "of an earlier setup" : "up", was);
+ }
+diff --git a/drivers/ps5/hdmi.h b/drivers/ps5/hdmi.h
+index 6ec0a6aca..5066d88ce 100644
+--- a/drivers/ps5/hdmi.h
++++ b/drivers/ps5/hdmi.h
+@@ -17,6 +17,7 @@
+ #include <linux/workqueue.h>
+ #include <drm/drm_modes.h>
+ 
++#include "hdmi-audio.h"
+ #include "hdmi-caps.h"
+ #include "hdmi-modes.h"
+ #include "hdmi-prog.h"
+@@ -61,7 +62,6 @@ extern bool hdmi_frl_420;
+ extern bool hdmi_frl_failed;
+ extern u32 hdmi_frl_edid_crc;
+ extern atomic_t hdmi_frl_check_seq;
+-extern int hdmi_stream_channels;
+ extern struct delayed_work hdmi_frl_check_work;
+ extern int hdmi_vrr;
+ extern int hdmi_audio_channels;
+@@ -101,9 +101,6 @@ DEFINE_LOCK_GUARD_0(hdmi_chip, hdmi_chip_lock(), hdmi_chip_unlock())
+ extern bool flava3_scrambling;
+ extern bool flava3_one_setup;
+ extern bool flava3_setup_frl;
+-extern bool flava3_surround;
+-extern bool flava3_stereo_setup;
+-extern struct mutex flava3_audio_lock;
+ 
+ void flava3_send_hdcp_mode(void);
+ void flava3_set_ddc_table(void);
+@@ -114,13 +111,12 @@ void flava3_store_wait_power_on(void);
+ void flava3_init_isr(void);
+ void flava3_init_dp(void);
+ void flava3_config_vsync(void);
+-void flava3_audio_again(void);
+ void flava3_log_frl_sink(void);
+ void flava3_set_video_config(const struct drm_display_mode *mode, unsigned int bpc, bool yuv422);
+ int flava3_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020);
+-u8 hdmi_channel_allocation(int channels);
+-void flava3_setup_audio(int channels);
+-int flava3_send_channels(void);
++void flava3_setup_audio(const struct hdmi_audio *a);
++bool flava3_audio_needs_setup(const struct hdmi_audio *a);
++int flava3_send_channels(const struct hdmi_audio *a);
+ bool flava3_sound_alone(void);
+ void flava3_sound_again(void);
+ void flava3_hdcp_failed(void);
+@@ -154,7 +150,7 @@ bool verde_vrr_failed_now(void);
+ void verde_init(void);
+ void verde_if_update(void);
+ void verde_set_video_config(const struct drm_display_mode *mode, unsigned int bpc, bool yuv422);
+-void verde_set_audio_config(int channels);
++int verde_set_audio_config(const struct hdmi_audio *a, bool running);
+ 
+ /* hdmi-vrr.c */
+ #define VRR_FOLLOW_START_MS	250	/* after a setup, until the timing packet flows */
+diff --git a/drivers/ps5/hdmi_test.c b/drivers/ps5/hdmi_test.c
+index e8162d87f..ea938a456 100644
+--- a/drivers/ps5/hdmi_test.c
++++ b/drivers/ps5/hdmi_test.c
+@@ -18,6 +18,7 @@ struct hdmi_test_chip {
+ 	unsigned int sent;	/* packets */
+ 	u8 eotf;		/* what the display was told */
+ 	bool bt2020;
++	struct hdmi_prog last;
+ };
+ 
+ static void hdmi_test_send(struct hdmi_test_chip *c)
+@@ -57,6 +58,7 @@ static int hdmi_test_exchange(const struct hdmi_prog *p, u8 *reply, size_t paylo
+ 
+ 	if (c->hung)
+ 		return -ETIMEDOUT;
++	c->last = *p;
+ 	for (n = 0; n < p->buf[3]; n++, cmd += cmd[1]) {
+ 		u16 reg;
+ 
+@@ -77,6 +79,12 @@ static int hdmi_test_exchange(const struct hdmi_prog *p, u8 *reply, size_t paylo
+ 				return -ETIMEDOUT;
+ 			}
+ 			break;
++		case HDMI_OP_WAIT_SET:
++			if (!(c->reg[reg] & item[3])) {
++				c->hung = true;
++				return -ETIMEDOUT;
++			}
++			break;
+ 		case HDMI_OP_READ:
+ 			if (!c->due || !--c->due)
+ 				hdmi_test_send(c);
+@@ -270,6 +278,197 @@ static void hdmi_test_vrr_steps(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, vrr_follow_pending);
+ }
+ 
++/* The rate, channels and allocation the chip was told, and that it plays. */
++static void hdmi_test_sound(struct kunit *test, u8 rate, u8 channels, const char *when)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	KUNIT_EXPECT_FALSE_MSG(test, c->hung, "%s: the console hangs", when);
++	KUNIT_EXPECT_EQ_MSG(test, c->reg[FLAVA3_REG_AUDIO_STATUS + 3], rate, "%s", when);
++	KUNIT_EXPECT_EQ_MSG(test, c->reg[FLAVA3_REG_AUDIO_FORMAT] & FLAVA3_AUDIO_FORMAT_CHANNELS,
++			    channels - 1, "%s", when);
++	KUNIT_EXPECT_EQ_MSG(test, c->reg[FLAVA3_REG_AUDIO_ALLOCATION],
++			    hdmi_channel_allocation(channels), "%s", when);
++	KUNIT_EXPECT_EQ_MSG(test, c->reg[FLAVA3_REG_AUDIO_MUTE], 0xc0, "%s", when);
++}
++
++static void hdmi_test_sound_follows(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	ps5_hdmi_set_audio_config(8);
++	hdmi_test_sound(test, 2, 2, "setup");
++	ps5_hdmi_set_stream(44100, 2, false);
++	hdmi_test_sound(test, 0, 2, "44.1 kHz");
++	ps5_hdmi_set_stream(48000, 6, false);
++	hdmi_test_sound(test, 2, 6, "5.1");
++	ps5_hdmi_set_stream(48000, 2, false);
++	hdmi_test_sound(test, 2, 2, "stereo again");
++	ps5_hdmi_set_stream(48000, 2, true);
++	hdmi_test_sound(test, 2, 2, "AC-3");
++	KUNIT_EXPECT_EQ(test, c->reg[FLAVA3_REG_AUDIO_STATUS], 2);
++	/* the same again: nothing is sent */
++	c->sent = 0;
++	ps5_hdmi_set_stream(48000, 2, true);
++	KUNIT_EXPECT_EQ(test, c->sent, 0);
++}
++
++/* A stream that starts without a display is set up with the next picture. */
++static void hdmi_test_sound_away(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	ps5_hdmi_set_audio_config(2);
++	hdmi_test_unplug(c);
++	ps5_hdmi_set_stream(96000, 2, false);
++	hdmi_test_sound(test, 2, 2, "display away");
++	hdmi_test_picture(c);
++	hdmi_test_sound(test, 0x0a, 2, "back");
++}
++
++/* hdmi.audio_channels: as before streams were followed */
++static void hdmi_test_sound_fixed(struct kunit *test)
++{
++	hdmi_audio_channels = 6;
++	ps5_hdmi_set_audio_config(2);
++	ps5_hdmi_set_stream(96000, 2, false);
++	hdmi_test_sound(test, 2, 6, "six");
++	hdmi_audio_channels = 0;
++	ps5_hdmi_set_audio_config(8);
++	hdmi_test_sound(test, 2, 8, "the display's");
++}
++
++/* GameOS's program for VERDE, stereo */
++static const u8 verde_stereo[] = {
++	0x02, 0xc0, 0x00, 0x14,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x01, 0x02, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x00, 0xf1, 0x01,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x00, 0xf2, 0x01,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x00, 0x16, 0x08,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x00, 0x16, 0x08,
++	0x02, 0x1a, 0x02, 0x04, 0x01, 0x98, 0x00, 0x00, 0x01, 0x33, 0xb3, 0x1a, 0x01, 0x98,
++	0x31, 0x80, 0x07, 0x98, 0x10, 0x00, 0x79, 0x00, 0x02, 0x0b, 0x00, 0x00,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x80,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x81,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x01, 0x08, 0x10,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x01, 0x08, 0x10, 0x10,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x01, 0x08, 0x10,
++	0x02, 0x0f, 0x02, 0x01, 0x08, 0x30, 0x7a, 0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00,
++	0x00,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x30, 0x00, 0x40, 0xc0,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x30, 0x05, 0x80, 0xc0,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x30, 0x0a, 0x01,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x00, 0x13, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x00, 0x13, 0x80,
++};
++
++/* GameOS's program for VERDE, 7.1 */
++static const u8 verde_surround[] = {
++	0x02, 0x20, 0x01, 0x20,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x01, 0x02, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x00, 0xf1, 0x01,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x00, 0xf2, 0x01,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x00, 0x16, 0x08,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x00, 0x16, 0x08,
++	0x02, 0x1a, 0x02, 0x04, 0x01, 0x98, 0x00, 0x00, 0x01, 0x33, 0xb3, 0xfb, 0x01, 0x98,
++	0x31, 0x80, 0x07, 0x98, 0x10, 0x00, 0x79, 0x00, 0x02, 0x0b, 0x00, 0x00,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x80,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x81,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x82,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x83,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x84,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x85,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x86,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x87,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x01, 0x08, 0x10,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x01, 0x08, 0x10, 0x10,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x01, 0x08, 0x10,
++	0x02, 0x0f, 0x02, 0x01, 0x08, 0x30, 0x7a, 0x01, 0x0a, 0x57, 0x07, 0x00, 0x00, 0x13,
++	0x00,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x30, 0x00, 0x40, 0xc0,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x30, 0x05, 0x80, 0xc0,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x30, 0x0a, 0x01,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x00, 0x13, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x00, 0x13, 0x80,
++};
++
++/* GameOS's program for VERDE, TrueHD or DTS-HD */
++static const u8 verde_hbr[] = {
++	0x02, 0xbc, 0x00, 0x14,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x01, 0x02, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x00, 0xf1, 0x01,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x00, 0xf2, 0x01,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x00, 0x16, 0x08,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x00, 0x16, 0x08,
++	0x02, 0x16, 0x02, 0x03, 0x01, 0x98, 0x00, 0xc0, 0x01, 0x98, 0x31, 0x80, 0x07, 0x98,
++	0x10, 0x02, 0x79, 0x00, 0x09, 0x02, 0x00, 0x00,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x80,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x98, 0x30, 0x81,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x98, 0x30, 0x80,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x01, 0x08, 0x10,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x01, 0x08, 0x10, 0x10,
++	0x03, 0x08, 0x03, 0x01, 0x00, 0x01, 0x08, 0x10,
++	0x02, 0x0f, 0x02, 0x01, 0x08, 0x30, 0x7a, 0x01, 0x0a, 0x71, 0x00, 0x00, 0x00, 0x00,
++	0x00,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x30, 0x00, 0x40, 0xc0,
++	0x02, 0x09, 0x03, 0x01, 0x01, 0x30, 0x05, 0x80, 0xc0,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x30, 0x0a, 0x01,
++	0x03, 0x08, 0x02, 0x01, 0x00, 0x00, 0x13, 0x80,
++	0x02, 0x08, 0x01, 0x01, 0x01, 0x00, 0x13, 0x80,
++};
++
++static void hdmi_test_verde_sound(struct kunit *test)
++{
++	static const struct {
++		unsigned int channels;
++		bool non_pcm;
++		const u8 *want;
++		size_t len;
++	} t[] = {
++		{ 2, false, verde_stereo, sizeof(verde_stereo) },
++		{ 8, false, verde_surround, sizeof(verde_surround) },
++		{ 8, true, verde_hbr, sizeof(verde_hbr) },
++	};
++	struct hdmi_test_chip *c = test->priv;
++	struct hdmi_audio a;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(t); i++) {
++		c->hung = false;
++		hdmi_audio_from_stream(&a, t[i].non_pcm ? 192000 : 48000, t[i].channels,
++				       t[i].non_pcm);
++		verde_set_audio_config(&a, false);
++		KUNIT_ASSERT_EQ(test, c->last.len, t[i].len);
++		KUNIT_EXPECT_MEMEQ(test, c->last.buf, t[i].want, t[i].len);
++	}
++}
++
++/* The picture goes just as another stream starts: VERDE doesn't get as far as it wants to. */
++static void hdmi_test_verde_sound_gone(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	KUNIT_EXPECT_EQ(test, verde_set_audio_config(&hdmi_audio_stereo, true), -ETIMEDOUT);
++	KUNIT_EXPECT_FALSE(test, c->hung);
++	c->reg[0x13] = 0x80;
++	KUNIT_EXPECT_EQ(test, verde_set_audio_config(&hdmi_audio_stereo, true), -ETIMEDOUT);
++	KUNIT_EXPECT_FALSE(test, c->hung);
++}
++
+ static int hdmi_test_init(struct kunit *test)
+ {
+ 	struct hdmi_test_chip *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+@@ -285,6 +484,9 @@ static int hdmi_test_init(struct kunit *test)
+ 	hdmi_sm = true;
+ 	hdmi_hdr = false;
+ 	hdmi_bt2020 = false;
++	hdmi_audio_channels = -1;
++	hdmi_stream = hdmi_audio_stereo;
++	hdmi_audio_due = false;
+ 	WRITE_ONCE(vrr_follow_pending, false);
+ 	hdmi_state_init(&hdmi_state);
+ 	hdmi_test_setup(c, false);
+@@ -294,6 +496,8 @@ static int hdmi_test_init(struct kunit *test)
+ 
+ static void hdmi_test_exit(struct kunit *test)
+ {
++	hdmi_audio_channels = -1;
++	hdmi_stream = hdmi_audio_stereo;
+ 	hdmi_state_init(&hdmi_state);
+ 	hdmi_ic_type = 0;
+ 	hdmi_sm = false;
+@@ -311,6 +515,11 @@ static struct kunit_case hdmi_test_cases[] = {
+ 	KUNIT_CASE(hdmi_test_output_off),
+ 	KUNIT_CASE(hdmi_test_output_off_there),
+ 	KUNIT_CASE(hdmi_test_vrr_steps),
++	KUNIT_CASE(hdmi_test_sound_follows),
++	KUNIT_CASE(hdmi_test_sound_away),
++	KUNIT_CASE(hdmi_test_sound_fixed),
++	KUNIT_CASE(hdmi_test_verde_sound),
++	KUNIT_CASE(hdmi_test_verde_sound_gone),
+ 	{}
+ };
+ 
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 23237b128..da3f6e2f3 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -65,7 +65,6 @@ enum ps5_hdmi_format {
+  * @no_6bpc: a mode that only fits at 6 bpc is no RGB mode
+  * @max_bpc: the most bits per colour RGB may have; above 8, ps5_hdmi_bpc_limit() has the
+  *	limit of each mode
+- * @stream_channels: the sound is set up for the channels that play, else for two
+  * @dp_audio_n: Naud on the DP link, 0 for the default
+  */
+ struct ps5_hdmi_caps {
+@@ -88,7 +87,6 @@ struct ps5_hdmi_caps {
+ 	bool hdr_any_mode;
+ 	bool no_6bpc;
+ 	unsigned int max_bpc;
+-	bool stream_channels;
+ 	u32 dp_audio_n;
+ };
+ 
+diff --git a/include/linux/ps5/hdmi.h b/include/linux/ps5/hdmi.h
+index 39639e9d6..1fe8e40dd 100644
+--- a/include/linux/ps5/hdmi.h
++++ b/include/linux/ps5/hdmi.h
+@@ -160,10 +160,30 @@
+ 
+ /* FLAVA3 audio */
+ #define FLAVA3_REG_AUDIO_MUTE		0x70a8	/* bit 2 */
+-#define FLAVA3_REG_AUDIO_FORMAT		0x70ae	/* channels - 1; bit 7 at 48 kHz (inferred) */
++#define FLAVA3_REG_AUDIO_FORMAT		0x70ae
++#define FLAVA3_REG_AUDIO_STATUS		0x70b0	/* IEC 60958 channel status, 7 bytes */
+ #define FLAVA3_REG_AUDIO_ALLOCATION	0x7267	/* channel allocation of the audio InfoFrame */
+-#define FLAVA3_REG_AUDIO_RATE_1		0x62ac	/* 0x82 at 48 kHz */
+-#define FLAVA3_REG_AUDIO_RATE_2		0x70b3	/* 0x02 at 48 kHz */
++#define FLAVA3_REG_AUDIO_RATE_1		0x62ac	/* 0x80 and the channel status's rate */
++#define FLAVA3_REG_AUDIO_RATE_2		0x70b3	/* the channel status's rate */
++
++/* FLAVA3_REG_AUDIO_FORMAT (decoded) */
++#define FLAVA3_AUDIO_FORMAT_CHANNELS	0x07	/* channels - 1 */
++#define FLAVA3_AUDIO_FORMAT_RATE	0xe0
++#define FLAVA3_AUDIO_FORMAT_48K		0x80	/* 44.1 and 48 kHz */
++#define FLAVA3_AUDIO_FORMAT_96K		0x40	/* 88.2 and 96 kHz */
++#define FLAVA3_AUDIO_FORMAT_192K	0x00	/* 176.4 and 192 kHz, and high bit rate */
++
++/* From the audio InfoFrame until the sound is on; more for Denon from before 2007 (decoded) */
++#define FLAVA3_AUDIO_SETTLE_MS		30
++#define FLAVA3_AUDIO_SETTLE_SLOW_MS	60
++
++/* VERDE audio (decoded, not seen running) */
++#define VERDE_REG_AUDIO_MODE		0x9800
++#define VERDE_AUDIO_MODE_HBR		0xc0
++#define VERDE_REG_AUDIO_STATUS		0x9810	/* IEC 60958 channel status, 7 bytes */
++#define VERDE_REG_AUDIO_START		0x9830	/* 0x80 and the channel; clears when done */
++#define VERDE_REG_AUDIO_LAYOUT		0x33b3	/* by channels: 2 1a, 4 3b, 6 7b, 8 fb */
++#define VERDE_REG_AUDIO_INFOFRAME	0x307a
+ 
+ /* VERDE mute: bits 0-1 on for a picture, bit 2 mutes the sound (decoded, meaning inferred) */
+ #define VERDE_REG_MUTE			0x0105
+@@ -174,6 +194,6 @@
+ #define VERDE_REG_HF_VSIF		0x30e0
+ #define VERDE_REG_PACKET_TRIGGER	0x300a
+ 
+-void ps5_hdmi_set_stream_channels(int channels);
++void ps5_hdmi_set_stream(unsigned int rate, unsigned int channels, bool non_pcm);
+ 
+ #endif /* _LINUX_PS5_HDMI_H */
+diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
+index c9e11d896..a93aa8988 100644
+--- a/sound/hda/codecs/hdmi/hdmi.c
++++ b/sound/hda/codecs/hdmi/hdmi.c
+@@ -574,7 +574,7 @@ void snd_hda_hdmi_setup_audio_infoframe(struct hda_codec *codec,
+ 	spec->ops.pin_setup_infoframe(codec, pin_nid, dev_id,
+ 				      ca, active_channels, eld->info.conn_type);
+ #ifdef CONFIG_X86_PS5
+-	ps5_hdmi_set_stream_channels(non_pcm ? 2 : active_channels);
++	ps5_hdmi_set_stream(per_pin->rate, non_pcm ? channels : active_channels, non_pcm);
+ #endif
+ 
+ 	per_pin->non_pcm = non_pcm;
+@@ -1105,8 +1105,10 @@ static void hdmi_pcm_setup_pin(struct hdmi_spec *spec,
+ 	snd_hda_spdif_ctls_assign(codec, per_pin->pcm_idx, hinfo->nid);
+ 
+ 	non_pcm = check_non_pcm_per_cvt(codec, hinfo->nid);
+-	if (substream->runtime)
++	if (substream->runtime) {
+ 		per_pin->channels = substream->runtime->channels;
++		per_pin->rate = substream->runtime->rate;
++	}
+ 	per_pin->setup = true;
+ 	per_pin->mux_idx = mux_idx;
+ 
+@@ -1693,6 +1695,7 @@ int snd_hda_hdmi_generic_pcm_prepare(struct hda_pcm_stream *hinfo,
+ 	non_pcm = check_non_pcm_per_cvt(codec, cvt_nid);
+ 	scoped_guard(mutex, &per_pin->lock) {
+ 		per_pin->channels = substream->runtime->channels;
++		per_pin->rate = runtime->rate;
+ 		per_pin->setup = true;
+ 
+ 		if (spec->ops.prepare)
+diff --git a/sound/hda/codecs/hdmi/hdmi_local.h b/sound/hda/codecs/hdmi/hdmi_local.h
+index dce9a335c..dd2a6afb5 100644
+--- a/sound/hda/codecs/hdmi/hdmi_local.h
++++ b/sound/hda/codecs/hdmi/hdmi_local.h
+@@ -49,6 +49,7 @@ struct hdmi_spec_per_pin {
+ 	bool setup; /* the stream has been set up by prepare callback */
+ 	bool silent_stream;
+ 	int channels; /* current number of channels */
++	unsigned int rate; /* current sample rate */
+ 	bool non_pcm;
+ 	bool chmap_set;		/* channel-map override by ALSA API? */
+ 	unsigned char chmap[8]; /* ALSA API channel-map */
