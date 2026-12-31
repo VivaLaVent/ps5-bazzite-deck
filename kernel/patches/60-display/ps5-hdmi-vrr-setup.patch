@@ -1,0 +1,48 @@
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:45:00 +0100
+Subject: [PATCH] PS5: HDMI: VRR on with a setup again, as up to v3.5.24
+
+Since v3.5.25 VRR goes on in the running picture, with 20 ms between its
+steps instead of 250. Two displays don't take that:
+
+- A Samsung QE43QN90C showed no FreeSync any more. With hdmi.vrr_live=0,
+  live, it did (#358).
+- On a Gigabyte M28U the picture smeared as long as nothing moved, after a
+  start with v3.6. A change of resolution, which is a setup, ended it (#238).
+
+hdmi.vrr_live is off by default now, and without it the steps are 250 ms
+apart again too: the switch is the one of v3.5.24. It takes a few
+seconds of black instead of 0.6. hdmi.vrr_live=1 keeps the quick one.
+
+diff --git a/drivers/ps5/hdmi-vrr.c b/drivers/ps5/hdmi-vrr.c
+index 3e4fe48e9..07619e706 100644
+--- a/drivers/ps5/hdmi-vrr.c
++++ b/drivers/ps5/hdmi-vrr.c
+@@ -88,12 +88,14 @@ static bool vrr_hdmi_packet(void)
+  * A setup sends the same with VRR on and off, only the steps that follow it differ. So those are
+  * enough to switch VRR on in the running picture, muted, and the display keeps the signal. Not
+  * off: taken back in the running picture, they leave the display without a signal.
++ * Off by default: a Samsung TV ignores a VRR that starts this way and a Gigabyte monitor
++ * smears a still picture (#358, #238).
+  */
+-static bool vrr_live = true;
++static bool vrr_live;
+ module_param(vrr_live, bool, 0644);
+-MODULE_PARM_DESC(vrr_live, "FLAVA3: switch VRR on without setting the display up again, except at 4K120 (default on, 0 = with a setup as up to v3.5.24; live)");
++MODULE_PARM_DESC(vrr_live, "FLAVA3: switch VRR on without setting the display up again, except at 4K120: quicker, but some displays lose VRR or the picture (default off, live)");
+ #define VRR_FOLLOW_STEP_MS	20	/* between the steps that switch VRR on, picture muted */
+-#define VRR_FOLLOW_STEP_FRL_MS	250	/* the same at 4K120, where 20 is not tested */
++#define VRR_FOLLOW_STEP_SLOW_MS	250	/* the same without vrr_live and at 4K120 */
+ #define VRR_FOLLOW_SETTLE_MS	500	/* after the last step, before the picture comes back */
+ 
+ static bool vrr_requested;		/* VRR switched on, as last set up */
+@@ -256,7 +258,8 @@ static void vrr_follow_fn(struct work_struct *work)
+ 	struct hdmi_prog p;
+ 	int i, ret, sum = 0;
+ 	unsigned int gen = hdmi_gen(&vrr_follow_gen);
+-	unsigned int step = flava3_setup_frl ? VRR_FOLLOW_STEP_FRL_MS : VRR_FOLLOW_STEP_MS;
++	unsigned int step = flava3_setup_frl || !READ_ONCE(vrr_live) ? VRR_FOLLOW_STEP_SLOW_MS :
++								       VRR_FOLLOW_STEP_MS;
+ 
+ 	/* started a second time while it ran: the picture is back already */
+ 	if (!READ_ONCE(vrr_follow_pending))
