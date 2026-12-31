@@ -1,0 +1,140 @@
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:55:00 +0100
+Subject: [PATCH] PS5: HDMI: the sound waits for the end of a VRR switch
+
+Between the steps that switch VRR on, no program may wait for the chip to
+send: if one of the steps stops the output for a moment, that wait never
+ends and the console hangs. HDR keeps to that, the sound did not. Its
+setup waits for the chip, and it can come in the middle of the steps:
+
+- since v3.6, when another kind of stream starts;
+- 5.1 and 7.1 again with the picture, since the sound follows only a
+  stream that stays. That comes right after a setup, as the steps do.
+
+Both now come after the last step, with the picture. Stereo at 48 kHz was
+not affected. Nobody has reported such a hang; found by reading, and the
+test fails without the change.
+
+diff --git a/drivers/ps5/hdmi-vrr.c b/drivers/ps5/hdmi-vrr.c
+index 07619e706..84d4d396c 100644
+--- a/drivers/ps5/hdmi-vrr.c
++++ b/drivers/ps5/hdmi-vrr.c
+@@ -312,6 +312,7 @@ static void vrr_follow_fn(struct work_struct *work)
+ 			vrr_follow_unmute();
+ 		}
+ 	}
++	hdmi_audio_catch_up();
+ }
+ 
+ DECLARE_DELAYED_WORK(vrr_follow_work, vrr_follow_fn);
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index a76511472..6f5351dd0 100644
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -855,11 +855,14 @@ static bool hdmi_audio_due;		/* another stream came when the chip could not take
+ static bool hdmi_audio_early;		/* sent before the display had a picture */
+ static DEFINE_MUTEX(hdmi_audio_lock);	/* for all of these */
+ 
+-/* The picture is up: only then are the waits in the sound's programs sure to end. */
++/*
++ * The picture is up: only then are the waits in the sound's programs sure to end. Nor between the
++ * steps that switch VRR: vrr_follow_busy().
++ */
+ static bool hdmi_audio_ready(void)
+ {
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
+-		return flava3_running();
++		return flava3_running() && !vrr_follow_busy();
+ 	if (!hdmi_sm)
+ 		return false;
+ 	guard(spinlock_irqsave)(&hdmi_state_lock);
+@@ -937,9 +940,9 @@ static void hdmi_audio_follow(void)
+ /*
+  * The picture is up: a stream that came during the setup. FLAVA3's channel layout went out before
+  * the display had a picture, and some then play 5.1 on the wrong speakers: it is sent again. At
+- * 4K120, the link's check does that.
++ * 4K120, the link's check does that. During a VRR switch, all of it waits for the end of that.
+  */
+-static void hdmi_audio_catch_up(void)
++void hdmi_audio_catch_up(void)
+ {
+ 	if (!READ_ONCE(hdmi_audio_due) && !READ_ONCE(hdmi_audio_early))
+ 		return;		/* most often: then don't wait for a setup that is running */
+@@ -947,7 +950,7 @@ static void hdmi_audio_catch_up(void)
+ 	guard(mutex)(&hdmi_audio_lock);
+ 	if (hdmi_audio_due)
+ 		hdmi_audio_follow();
+-	if (!hdmi_audio_early || hdmi_audio_no_picture())
++	if (!hdmi_audio_early || hdmi_audio_no_picture() || vrr_follow_busy())
+ 		return;
+ 	hdmi_audio_early = false;
+ 	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || flava3_setup_frl || !flava3_running() ||
+diff --git a/drivers/ps5/hdmi.h b/drivers/ps5/hdmi.h
+index 17f32b682..86dde3de4 100644
+--- a/drivers/ps5/hdmi.h
++++ b/drivers/ps5/hdmi.h
+@@ -89,6 +89,7 @@ u8 hdmi_frl_index(u8 vic);
+ void ps5_hdmi_init_video_config(void);
+ void ps5_hdmi_set_video_config(const struct drm_display_mode *mode, unsigned int bpc, bool yuv422);
+ void hdmi_hdr_config(const struct hdmi_drm_infoframe *frame, bool bt2020);
++void hdmi_audio_catch_up(void);
+ void hdmi_hdr_catch_up(void);
+ bool flava3_running(void);
+ void ps5_hdmi_set_video_mute(int mute);
+diff --git a/drivers/ps5/hdmi_test.c b/drivers/ps5/hdmi_test.c
+index 1d297c4d6..d1265cb53 100644
+--- a/drivers/ps5/hdmi_test.c
++++ b/drivers/ps5/hdmi_test.c
+@@ -294,19 +294,6 @@ static void hdmi_test_output_cycle(struct kunit *test)
+ 	hdmi_test_told(test, false, "set up");
+ }
+ 
+-/* While the chip goes over to VRR, HDR waits for the end of that. */
+-static void hdmi_test_vrr_steps(struct kunit *test)
+-{
+-	struct hdmi_test_chip *c = test->priv;
+-
+-	WRITE_ONCE(vrr_follow_pending, true);
+-	hdmi_test_hdr(true);
+-	KUNIT_EXPECT_EQ(test, c->sent, 0);
+-	vrr_follow_work.work.func(&vrr_follow_work.work);
+-	hdmi_test_told(test, true, "VRR on");
+-	KUNIT_EXPECT_FALSE(test, vrr_follow_pending);
+-}
+-
+ /* The rate, channels and allocation the chip was told, and that it plays. */
+ static void hdmi_test_sound(struct kunit *test, u8 rate, u8 channels, const char *when)
+ {
+@@ -330,6 +317,32 @@ static void hdmi_test_stream(unsigned int rate, unsigned int channels, bool non_
+ 	hdmi_stream_fn(NULL);
+ }
+ 
++/* While the chip goes over to VRR, HDR and the sound wait for the end of that. */
++static void hdmi_test_vrr_steps(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	WRITE_ONCE(vrr_follow_pending, true);
++	hdmi_test_hdr(true);
++	hdmi_test_stream(48000, 6, false);
++	KUNIT_EXPECT_EQ(test, c->sent, 0);
++	vrr_follow_work.work.func(&vrr_follow_work.work);
++	hdmi_test_told(test, true, "VRR on");
++	KUNIT_EXPECT_FALSE(test, vrr_follow_pending);
++	hdmi_test_sound(test, 2, 6, "VRR on");
++
++	/* a setup with 5.1 and VRR: the picture comes during the steps */
++	hdmi_test_setup(c, false);
++	ps5_hdmi_set_audio_config(8);
++	WRITE_ONCE(vrr_follow_pending, true);
++	c->sounds = 0;
++	hdmi_test_picture(c);
++	KUNIT_EXPECT_EQ(test, c->sounds, 0);
++	vrr_follow_work.work.func(&vrr_follow_work.work);
++	KUNIT_EXPECT_EQ(test, c->sounds, 1);
++	hdmi_test_sound(test, 2, 6, "VRR on with a setup");
++}
++
+ static void hdmi_test_sound_follows(struct kunit *test)
+ {
+ 	struct hdmi_test_chip *c = test->priv;
