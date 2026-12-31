@@ -104,7 +104,6 @@ install -Dm755 "$V/share/vds-mango/setup-helper.sh" /usr/share/vds-mango/setup-h
 install -Dm644 "$V/share/wireplumber/wireplumber.conf.d/99-vds-dualsense-wireplumber.conf" /usr/share/wireplumber/wireplumber.conf.d/99-vds-dualsense-wireplumber.conf
 install -Dm644 "$V/lib/systemd/system/vdsd.service" /usr/lib/systemd/system/vdsd.service
 install -Dm644 "$V/lib/udev/rules.d/72-vds-dualsense-hide.rules" /usr/lib/udev/rules.d/72-vds-dualsense-hide.rules
-systemctl enable vdsd.service
 
 # --- the PS5 files, one folder per feature (features/README.md): each one's files/ is laid over /, and the
 #     units listed in its units file are enabled
