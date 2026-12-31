@@ -7,6 +7,11 @@ declare -F ps5_session_post_gamescope_start >/dev/null || ps5_session_post_games
 post_gamescope_start() {
 	# the TV switches to Game Mode's resolution while Steam is still starting
 	"${PS5_FIRST_PICTURE:-/usr/libexec/ps5/first-picture}" &
+	# ds-inhibit on in Game Mode (the DualSense touchpad isn't also a mouse); Desktop Mode turns it off
+	busctl --system --timeout=5 set-property com.steampowered.SteamOSManager1 \
+		/com/steampowered/SteamOSManager1 com.steampowered.SteamOSManager1.RootManager \
+		InhibitDs b true >/dev/null 2>&1 ||
+		echo "::warning::could not set InhibitDs=true" >&2
 	ps5_session_post_gamescope_start
 	[ -n "${gamescope_pid:-}" ] || return 0
 	(
