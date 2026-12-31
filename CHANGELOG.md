@@ -2,7 +2,7 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
-## [v3.6.1] – unreleased
+## [v3.6.1] – 2026-12-31
 Pre-release on top of v3.6, with the same loader. It fixes the sound that v3.6 took away on the VERDE chip. Delta ran his fixes on his original PS5 (13.60, FLAVA3, stereo); nothing of it has run on VERDE, a Slim or a Pro.
 - `60-display/ps5-hdmi-stream-stays.patch` (#362, Delta; #360): **sound on VERDE again.** Since v3.6 the HDMI chip is set up for the stream that plays. Game Mode opens the sound device with 2, 6 and 8 channels as it starts, only to see what it takes, and VERDE was silent after that until a change of resolution or a sleep. A stream now has to stay open for 200 ms, and nothing is sent when the chip is set up for it already. Another format in the running picture is muted, reset and unmuted as in a full setup; the unmute was missing. Reported by mihirishere6, wfelix6043 (both Slim) and ducktailgoat (original). That the missing unmute was the cause is the likely reading of their logs, not proven
 - Same patch: on FLAVA3, 5.1 is sent again once the picture is up. It came out of the wrong speakers after a start with a soundbar on eARC (dirtymisfit)
