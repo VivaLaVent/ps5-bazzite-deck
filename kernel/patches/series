@@ -42,3 +42,4 @@
 70-connectivity/ps5-mediatek-search-short.patch  # MediaTek: with a controller connected, a Bluetooth search takes 1.28 s
 60-display/ps5-hdmi-stream-stays.patch     # HDMI sound: only a stream that stays open sets the chip up (VERDE was silent after every try), 5.1 is sent again with the picture
 40-mp1/ps5-boost-heat.patch                # boost starts on a warm console too: it is cooler than 3200 MHz with the GPU at 2230
+70-connectivity/ps5-bluetooth-chip-flags.patch  # one flag per Bluetooth chip; the Slim's second adapter is never bound
