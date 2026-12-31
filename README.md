@@ -6,7 +6,7 @@ M.2 slot and starts in Game Mode, with the KDE desktop one click away. The PS5's
 
 Not affiliated with Bazzite, Universal Blue or Sony. Ask here or on Discord, not in Bazzite's channels.
 
-> **I currently don't have a PS5 to test on.** Every release is tested by the community before it reaches Stable. If PS5 Bazzite Deck is useful to you, a [donation on Ko-fi](https://ko-fi.com/vivalavent) would help me get a console again. Thank you!
+> Every release is tested by the community before it reaches Stable. If PS5 Bazzite Deck is useful to you, a [donation on Ko-fi](https://ko-fi.com/vivalavent) is welcome. Thank you!
 
 ## Install and use
 

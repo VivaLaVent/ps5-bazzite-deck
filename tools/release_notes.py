@@ -11,8 +11,8 @@ DISCORD = "https://discord.gg/RquF23vt7y"
 KOFI = "https://ko-fi.com/vivalavent"
 SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RELEASES = f"https://github.com/{REPO}/releases"
-NO_PS5 = (f"> **I currently don't have a PS5 to test on.** Every release is tested by the community before it reaches Stable. "
-          f"If PS5 Bazzite Deck is useful to you, a [donation on Ko-fi]({KOFI}) would help me get a console again. Thank you!\n")
+DONATE = (f"> Every release is tested by the community before it reaches Stable. "
+          f"If PS5 Bazzite Deck is useful to you, a [donation on Ko-fi]({KOFI}) is welcome. Thank you!\n")
 # the same on every page: written once here, not in each release's notes
 UPDATE = ("## Update\n`sudo bootc upgrade`, then start with the loader. From v3.6 on, Steam's own update button does the same "
           "(Settings → System). The loader isn't part of an update: change it when What's new says so.\n\n"
@@ -103,7 +103,7 @@ def render(tag, stable=None, pre=None, prerelease=None):
         # promoted: the notes were written for the pre-release, the page is a stable release's now
         new = re.sub(r"\APre-release on top of ", "On top of ", new)
     tests = section(per, "What to test") if testing else ""
-    parts = [status(tag, stable, pre, prerelease or {}) + NO_PS5, "## What's new\n" + new + "\n", known,
+    parts = [status(tag, stable, pre, prerelease or {}) + DONATE, "## What's new\n" + new + "\n", known,
              f"## What to test\n{tests}\n" if tests else "", install(tag), UPDATE, PROBLEMS, files_section(tag, assets)]
     return "\n".join(p for p in parts if p)
 
