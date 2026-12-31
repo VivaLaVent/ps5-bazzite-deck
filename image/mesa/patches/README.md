@@ -8,6 +8,7 @@ Applied in order on Mesa 26.3.3 (`pins.env`, the `mesa-26.3.3` tag of a GitHub m
 - `0006`: GFX1013 RADV tuning on system RADV (32B GDDR6 DCC min block size, 12-param NGG culling threshold), with DirectMesh on or off
 - `0007`: gamescope's output images are on the BO list of every job. Without it the kernel could leave them unmapped while VRAM was full: GPU page fault at the start of Game Mode
 - `0008`: DirectMesh switches itself on for the GPU ids of the original PS5 and Slim, not only the BC-250's
+- `0009`: with the unified heap (Red Dead Redemption 2), memory that the CPU can reach is cached system memory, never VRAM, which the CPU can't cache. Without it the game dropped to 38 fps with 2 GB of VRAM. `radv_unified_heap_cached_on_apu=false` off
 
 When Bazzite's Mesa moves to a new version, move `pins.env`, DirectMesh and these patches with it (steps at the end).
 
