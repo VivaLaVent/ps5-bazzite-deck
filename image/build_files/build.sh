@@ -92,6 +92,20 @@ bash "$CTX/build_files/bt-mainconf.sh" /etc/bluetooth/main.conf
 bash "$CTX/build_files/automount-skip-mounted.sh"
 bash "$CTX/build_files/kwin-rules.sh"
 
+# --- vDS Mango, built against this exact Bazzite base in the vdsmango Containerfile stage
+V=$CTX/vdsmango/usr
+install -Dm755 "$V/bin/vdsd" /usr/bin/vdsd
+install -Dm755 "$V/bin/vdsctl" /usr/bin/vdsctl
+install -Dm755 "$V/bin/vds-mango" /usr/bin/vds-mango
+install -Dm644 "$V/share/applications/vds-mango.desktop" /usr/share/applications/vds-mango.desktop
+install -Dm644 "$V/share/icons/hicolor/scalable/apps/vds-mango.svg" /usr/share/icons/hicolor/scalable/apps/vds-mango.svg
+install -Dm644 "$V/share/polkit-1/actions/io.github.m0n7y5.vds-mango.policy" /usr/share/polkit-1/actions/io.github.m0n7y5.vds-mango.policy
+install -Dm755 "$V/share/vds-mango/setup-helper.sh" /usr/share/vds-mango/setup-helper.sh
+install -Dm644 "$V/share/wireplumber/wireplumber.conf.d/99-vds-dualsense-wireplumber.conf" /usr/share/wireplumber/wireplumber.conf.d/99-vds-dualsense-wireplumber.conf
+install -Dm644 "$V/lib/systemd/system/vdsd.service" /usr/lib/systemd/system/vdsd.service
+install -Dm644 "$V/lib/udev/rules.d/72-vds-dualsense-hide.rules" /usr/lib/udev/rules.d/72-vds-dualsense-hide.rules
+systemctl enable vdsd.service
+
 # --- the PS5 files, one folder per feature (features/README.md): each one's files/ is laid over /, and the
 #     units listed in its units file are enabled
 for f in "$CTX"/features/*/; do
