@@ -1,0 +1,507 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:31:09 +0000
+Subject: [PATCH] PS5: HDMI: only a stream that stays sets the sound up
+
+Since the chip follows the stream, sound was gone on a console with
+VERDE: at boot, after a replug and after a mode change. It came back
+after sleep, when nothing followed the output's setup. A session opens
+the sound device with 2, 6 and 8 channels to see what it takes, and
+every try was sent to the chip in the running picture. On VERDE that
+left it silent.
+
+Send a stream's format once it has stayed open for 200 ms, and nothing
+if the chip is set up for it already. Stereo then never needs more than
+the output's own setup, as before. Compressed sound is still sent at
+once, it is not tried out and is noise until the chip knows.
+
+For the streams that do need another setup on VERDE, mute, reset and
+unmute the sound as an output's setup does. The reset depended on a
+status bit and the unmute was missing.
+
+On FLAVA3, 5.1 was on the wrong speakers after a boot with a soundbar
+on eARC. The layout had gone out three times within a second, 2 s before
+the display had a picture, and not again. Send anything but plain stereo
+once more when the picture is up, as is done for the 4K120 link.
+
+diff --git a/drivers/ps5/hdmi-verde.c b/drivers/ps5/hdmi-verde.c
+index 5e4150d1b..704128d89 100644
+--- a/drivers/ps5/hdmi-verde.c
++++ b/drivers/ps5/hdmi-verde.c
+@@ -683,12 +683,11 @@ void verde_set_video_config(const struct drm_display_mode *mode, unsigned int bp
+ }
+ 
+ /*
+- * The sound, in GameOS's order. @running: for a picture that is up. The sound's part of the chip is
+- * then reset only if the chip says that it can be, as GameOS does; a setup always did it.
++ * The sound, in GameOS's order. @running: for a picture that is up. GameOS resets the sound's part
++ * of the chip only if 0xf3 says that it can; every setup known to have sound did it always.
+  */
+ int verde_set_audio_config(const struct hdmi_audio *a, bool running)
+ {
+-	bool reset = true;
+ 	struct hdmi_prog p;
+ 	u8 status = 0;
+ 	int ret;
+@@ -698,11 +697,11 @@ int verde_set_audio_config(const struct hdmi_audio *a, bool running)
+ 		ret = hdmi_reg_read(0xf3, &status);
+ 		if (ret)
+ 			return ret;
+-		reset = status & BIT(0);
++		pr_info("hdmi: VERDE sound reset, status %#x\n", status);
+ 	}
+ 	hdmi_prog_init(&p, 2);
+ 	ret = verde_audio_wait(&p, running, 0x102, 0x80, false);
+-	if (!ret && reset) {
++	if (!ret) {
+ 		hdmi_prog_write_2_1(&p, 0xf1, 0x01);
+ 		ret = verde_audio_wait(&p, running, 0xf2, 0x01, true) ?:
+ 		      verde_audio_wait(&p, running, 0x16, 0x08, true);
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 444ea313a..a76511472 100644
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -841,9 +841,19 @@ static struct hdmi_audio hdmi_stream = {	/* what plays, or played last */
+ 	.rate = IEC958_AES3_CON_FS_48000,
+ };
+ 
++/*
++ * A session opens the sound device with every channel count to see what it takes, and closes it
++ * again within a few ms. None of that is for the chip: only a stream that stays open is.
++ */
++#define HDMI_STREAM_STAYS_MS	200
++
++static struct hdmi_audio hdmi_stream_next;	/* opened, not known to stay yet */
++static bool hdmi_stream_pending;	/* there is one */
++
+ static struct hdmi_audio hdmi_audio_set;	/* what the chip is set up for */
+ static bool hdmi_audio_due;		/* another stream came when the chip could not take it */
+-static DEFINE_MUTEX(hdmi_audio_lock);	/* for the three */
++static bool hdmi_audio_early;		/* sent before the display had a picture */
++static DEFINE_MUTEX(hdmi_audio_lock);	/* for all of these */
+ 
+ /* The picture is up: only then are the waits in the sound's programs sure to end. */
+ static bool hdmi_audio_ready(void)
+@@ -856,6 +866,15 @@ static bool hdmi_audio_ready(void)
+ 	return hdmi_state_steady(&hdmi_state);
+ }
+ 
++/* No picture has been reported since the setup, or the display is away. */
++static bool hdmi_audio_no_picture(void)
++{
++	if (!hdmi_sm)
++		return false;
++	guard(spinlock_irqsave)(&hdmi_state_lock);
++	return hdmi_state.output != HDMI_RUNNING || !hdmi_state_steady(&hdmi_state);
++}
++
+ static struct hdmi_audio hdmi_audio_wanted(int sink_channels)
+ {
+ 	struct hdmi_audio a = hdmi_audio_stereo;
+@@ -873,6 +892,7 @@ void ps5_hdmi_set_audio_config(int channels)
+ 	guard(mutex)(&hdmi_audio_lock);
+ 	hdmi_audio_set = hdmi_audio_wanted(channels);
+ 	hdmi_audio_due = false;
++	hdmi_audio_early = hdmi_audio_no_picture();
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
+ 		flava3_setup_audio(&hdmi_audio_set);
+ 	else
+@@ -889,6 +909,10 @@ static void hdmi_audio_follow(void)
+ 		return;
+ 	if (hdmi_audio_channels >= 0)
+ 		return;
++	if (hdmi_audio_same(a, &hdmi_audio_set)) {
++		hdmi_audio_due = false;
++		return;
++	}
+ 	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 && !flava3_audio_needs_setup(a)) {
+ 		ret = flava3_send_channels(a);
+ 	} else if (!hdmi_audio_ready()) {
+@@ -897,23 +921,41 @@ static void hdmi_audio_follow(void)
+ 	} else if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
+ 		flava3_setup_audio(a);
+ 	} else {
++		/* as in a setup: without the unmute at the end it stays silent */
++		ps5_hdmi_set_audio_mute(1);
+ 		ret = verde_set_audio_config(a, true);
++		ps5_hdmi_set_audio_mute(0);
+ 	}
+-	hdmi_audio_set = *a;
+-	hdmi_audio_due = false;
++	/* what failed is tried again with the next picture */
++	hdmi_audio_set = ret ? (struct hdmi_audio){} : *a;
++	hdmi_audio_due = ret;
++	hdmi_audio_early = !ret && hdmi_audio_no_picture();
+ 	pr_info("hdmi: sound set up for %u channels, rate code %#x%s (%d)\n", a->channels, a->rate,
+ 		a->hbr ? ", compressed, high bit rate" : a->non_pcm ? ", compressed" : "", ret);
+ }
+ 
+-/* The picture is up: a stream that came during the setup. */
++/*
++ * The picture is up: a stream that came during the setup. FLAVA3's channel layout went out before
++ * the display had a picture, and some then play 5.1 on the wrong speakers: it is sent again. At
++ * 4K120, the link's check does that.
++ */
+ static void hdmi_audio_catch_up(void)
+ {
+-	if (!READ_ONCE(hdmi_audio_due))
++	if (!READ_ONCE(hdmi_audio_due) && !READ_ONCE(hdmi_audio_early))
+ 		return;		/* most often: then don't wait for a setup that is running */
+ 	guard(hdmi_chip)();
+ 	guard(mutex)(&hdmi_audio_lock);
+ 	if (hdmi_audio_due)
+ 		hdmi_audio_follow();
++	if (!hdmi_audio_early || hdmi_audio_no_picture())
++		return;
++	hdmi_audio_early = false;
++	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || flava3_setup_frl || !flava3_running() ||
++	    hdmi_audio_same(&hdmi_audio_set, &hdmi_audio_stereo))
++		return;
++	flava3_setup_audio(&hdmi_audio_set);
++	pr_info("hdmi: sound for %u channels set up again with the picture\n",
++		hdmi_audio_set.channels);
+ }
+ 
+ /*
+@@ -956,13 +998,28 @@ MODULE_PARM_DESC(audio_channels, "PS5: sound the HDMI chip is set up for (defaul
+ 
+ int hdmi_sink_channels = 2;	/* the most the display takes, from the last setup */
+ 
++static void hdmi_stream_fn(struct work_struct *work)
++{
++	guard(hdmi_chip)();
++	guard(mutex)(&hdmi_audio_lock);
++	if (!hdmi_stream_pending)
++		return;
++	hdmi_stream_pending = false;
++	hdmi_stream = hdmi_stream_next;
++	hdmi_audio_follow();
++}
++
++static DECLARE_DELAYED_WORK(hdmi_stream_work, hdmi_stream_fn);
++
+ /**
+  * ps5_hdmi_set_stream() - the sound that is about to play
+  * @rate: in Hz
+  * @channels: the channels in use
+  * @non_pcm: compressed sound for the display to decode
+  *
+- * From the HDA driver when a stream is prepared.
++ * From the HDA driver when a stream is prepared. The chip is set up once the stream has stayed for
++ * HDMI_STREAM_STAYS_MS, for compressed sound at once: nothing tries that out, and it is noise on a
++ * chip set up for PCM.
+  */
+ void ps5_hdmi_set_stream(unsigned int rate, unsigned int channels, bool non_pcm)
+ {
+@@ -970,15 +1027,32 @@ void ps5_hdmi_set_stream(unsigned int rate, unsigned int channels, bool non_pcm)
+ 
+ 	if (!hdmi_audio_from_stream(&a, rate, channels, non_pcm))
+ 		pr_info_ratelimited("hdmi: no setup for %u Hz, that for 48 kHz is used\n", rate);
+-	guard(hdmi_chip)();
+-	guard(mutex)(&hdmi_audio_lock);
+-	if (hdmi_audio_same(&a, &hdmi_stream))
+-		return;
+-	hdmi_stream = a;
+-	hdmi_audio_follow();
++	scoped_guard(mutex, &hdmi_audio_lock) {
++		hdmi_stream_pending = !hdmi_audio_same(&a, &hdmi_stream);
++		if (!hdmi_stream_pending)
++			return;
++		hdmi_stream_next = a;
++	}
++	if (non_pcm)
++		hdmi_stream_fn(NULL);
++	else
++		mod_delayed_work(system_dfl_wq, &hdmi_stream_work,
++				 msecs_to_jiffies(HDMI_STREAM_STAYS_MS));
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_stream);
+ 
++/**
++ * ps5_hdmi_end_stream() - the stream was closed
++ *
++ * From the HDA driver. The chip stays set up for the last one that played.
++ */
++void ps5_hdmi_end_stream(void)
++{
++	guard(mutex)(&hdmi_audio_lock);
++	hdmi_stream_pending = false;
++}
++EXPORT_SYMBOL_GPL(ps5_hdmi_end_stream);
++
+ void ps5_hdmi_set_audio_mute(int mute)
+ {
+ 	struct hdmi_prog p;
+@@ -1386,6 +1460,7 @@ static void hdmi_chip_stop(void)
+ 	cancel_delayed_work_sync(&hdmi_frl_check_work);
+ 	cancel_delayed_work_sync(&verde_frl_check_work);
+ 	cancel_delayed_work_sync(&vrr_follow_work);
++	cancel_delayed_work_sync(&hdmi_stream_work);
+ 
+ 	guard(hdmi_chip)();
+ 	ps5_hdmi_set_audio_mute(1);
+diff --git a/drivers/ps5/hdmi_test.c b/drivers/ps5/hdmi_test.c
+index a6f93646e..1d297c4d6 100644
+--- a/drivers/ps5/hdmi_test.c
++++ b/drivers/ps5/hdmi_test.c
+@@ -18,6 +18,8 @@ struct hdmi_test_chip {
+ 	unsigned int sent;	/* packets */
+ 	u8 eotf;		/* what the display was told */
+ 	bool bt2020;
++	bool silent;		/* VERDE: the sound was reset and not unmuted since */
++	unsigned int sounds;	/* programs with a channel layout in them */
+ 	struct hdmi_prog last;
+ };
+ 
+@@ -43,7 +45,14 @@ static void hdmi_test_write(struct hdmi_test_chip *c, u16 reg, const u8 *data, u
+ 		if (reg == FLAVA3_REG_PACKET_SEND) {
+ 			c->reg[reg] |= data[i] & mask;
+ 			c->due = c->frames;
++			c->sounds += !!(data[i] & mask & FLAVA3_PACKET_AUDIO);
++		} else if (hdmi_ic_type == HDMI_IC_TYPE_VERDE && reg == VERDE_REG_AUDIO_START) {
++			c->sounds += data[i] == 0x80;	/* done at once */
++		} else if (hdmi_ic_type == HDMI_IC_TYPE_VERDE && reg == 0x108) {
++			;
+ 		} else {
++			if (hdmi_ic_type == HDMI_IC_TYPE_VERDE && reg == 0xf1)
++				c->silent = true;
+ 			c->reg[reg] = (c->reg[reg] & ~mask) | (data[i] & mask);
+ 		}
+ 	}
+@@ -65,6 +74,7 @@ static int hdmi_test_exchange(const struct hdmi_prog *p, u8 *reply, size_t paylo
+ 		item = cmd + 4;
+ 		reg = item[1] << 8 | item[2];
+ 		switch (HDMI_OP(cmd[0], cmd[2])) {
++		case HDMI_OP_WRITE_BLOCK:
+ 		case HDMI_OP_WRITE:
+ 			for (i = 0; i < cmd[3]; i++, item += 3 + item[0])
+ 				hdmi_test_write(c, item[1] << 8 | item[2], item + 3, item[0], 0xff);
+@@ -72,6 +82,9 @@ static int hdmi_test_exchange(const struct hdmi_prog *p, u8 *reply, size_t paylo
+ 		case HDMI_OP_MASK:
+ 			hdmi_test_write(c, reg, item + 3, 1, item[4]);
+ 			break;
++		case HDMI_OP_AUDIO_MUTE:
++			c->silent = item[0];
++			break;
+ 		case HDMI_OP_WAIT_CLEAR:
+ 			hdmi_test_send(c);
+ 			if (c->reg[reg] & item[3]) {
+@@ -308,27 +321,87 @@ static void hdmi_test_sound(struct kunit *test, u8 rate, u8 channels, const char
+ 	KUNIT_EXPECT_EQ_MSG(test, c->reg[FLAVA3_REG_AUDIO_MUTE], 0xc0, "%s", when);
+ }
+ 
++/* A stream that is opened and stays. */
++static void hdmi_test_stream(unsigned int rate, unsigned int channels, bool non_pcm)
++{
++	ps5_hdmi_set_stream(rate, channels, non_pcm);
++	/* here, because the test's chip is only this thread's */
++	cancel_delayed_work_sync(&hdmi_stream_work);
++	hdmi_stream_fn(NULL);
++}
++
+ static void hdmi_test_sound_follows(struct kunit *test)
+ {
+ 	struct hdmi_test_chip *c = test->priv;
+ 
+ 	ps5_hdmi_set_audio_config(8);
+ 	hdmi_test_sound(test, 2, 2, "setup");
+-	ps5_hdmi_set_stream(44100, 2, false);
++	hdmi_test_stream(44100, 2, false);
+ 	hdmi_test_sound(test, 0, 2, "44.1 kHz");
+-	ps5_hdmi_set_stream(48000, 6, false);
++	hdmi_test_stream(48000, 6, false);
+ 	hdmi_test_sound(test, 2, 6, "5.1");
+-	ps5_hdmi_set_stream(48000, 2, false);
++	hdmi_test_stream(48000, 2, false);
+ 	hdmi_test_sound(test, 2, 2, "stereo again");
+-	ps5_hdmi_set_stream(48000, 2, true);
++	hdmi_test_stream(48000, 2, true);
+ 	hdmi_test_sound(test, 2, 2, "AC-3");
+ 	KUNIT_EXPECT_EQ(test, c->reg[FLAVA3_REG_AUDIO_STATUS], 2);
+ 	/* the same again: nothing is sent */
+ 	c->sent = 0;
+-	ps5_hdmi_set_stream(48000, 2, true);
++	hdmi_test_stream(48000, 2, true);
+ 	KUNIT_EXPECT_EQ(test, c->sent, 0);
+ }
+ 
++/* What a session does as it starts: the chip hears of none of it. */
++static void hdmi_test_sound_tried(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++	static const u8 channels[] = { 2, 6, 8, 2, 6, 8 };
++	int i;
++
++	ps5_hdmi_set_audio_config(8);
++	hdmi_test_picture(c);
++	c->sounds = 0;
++	for (i = 0; i < ARRAY_SIZE(channels); i++) {
++		ps5_hdmi_set_stream(48000, channels[i], false);
++		ps5_hdmi_end_stream();
++	}
++	hdmi_test_stream(48000, 2, false);
++	KUNIT_EXPECT_EQ(test, c->sounds, 0);
++	hdmi_test_sound(test, 2, 2, "tried");
++	hdmi_test_stream(48000, 6, false);
++	KUNIT_EXPECT_EQ(test, c->sounds, 1);
++	hdmi_test_sound(test, 2, 6, "stays");
++}
++
++/* 5.1 from before the picture is sent once more with it, stereo is not. */
++static void hdmi_test_sound_early(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	ps5_hdmi_set_audio_config(8);
++	c->sounds = 0;
++	hdmi_test_picture(c);
++	KUNIT_EXPECT_EQ(test, c->sounds, 0);
++
++	hdmi_test_setup(c, false);
++	ps5_hdmi_set_audio_config(8);
++	hdmi_test_stream(48000, 6, false);
++	c->sounds = 0;
++	hdmi_test_picture(c);
++	KUNIT_EXPECT_EQ(test, c->sounds, 1);
++	hdmi_test_sound(test, 2, 6, "with the picture");
++	hdmi_test_picture(c);
++	KUNIT_EXPECT_EQ(test, c->sounds, 1);
++
++	/* the next setup has it from the start */
++	hdmi_test_setup(c, false);
++	ps5_hdmi_set_audio_config(8);
++	c->sounds = 0;
++	hdmi_test_picture(c);
++	KUNIT_EXPECT_EQ(test, c->sounds, 1);
++	hdmi_test_sound(test, 2, 6, "next setup");
++}
++
+ /* A stream that starts without a display is set up with the next picture. */
+ static void hdmi_test_sound_away(struct kunit *test)
+ {
+@@ -336,7 +409,7 @@ static void hdmi_test_sound_away(struct kunit *test)
+ 
+ 	ps5_hdmi_set_audio_config(2);
+ 	hdmi_test_unplug(c);
+-	ps5_hdmi_set_stream(96000, 2, false);
++	hdmi_test_stream(96000, 2, false);
+ 	hdmi_test_sound(test, 2, 2, "display away");
+ 	hdmi_test_picture(c);
+ 	hdmi_test_sound(test, 0x0a, 2, "back");
+@@ -347,7 +420,7 @@ static void hdmi_test_sound_fixed(struct kunit *test)
+ {
+ 	hdmi_audio_channels = 6;
+ 	ps5_hdmi_set_audio_config(2);
+-	ps5_hdmi_set_stream(96000, 2, false);
++	hdmi_test_stream(96000, 2, false);
+ 	hdmi_test_sound(test, 2, 6, "six");
+ 	hdmi_audio_channels = 0;
+ 	ps5_hdmi_set_audio_config(8);
+@@ -485,6 +558,44 @@ static void hdmi_test_verde_sound_gone(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, c->hung);
+ }
+ 
++/* Another stream in the running picture ends with sound, one that is only tried changes nothing. */
++static void hdmi_test_verde_sound_follows(struct kunit *test)
++{
++	struct hdmi_test_chip *c = test->priv;
++
++	hdmi_ic_type = HDMI_IC_TYPE_VERDE;
++	c->reg[0x13] = 0x80;
++	c->reg[0x16] = 0x08;
++	c->reg[0xf2] = 0x01;
++	ps5_hdmi_set_audio_config(8);
++	ps5_hdmi_set_audio_mute(0);
++	hdmi_test_picture(c);
++	c->sounds = 0;
++	ps5_hdmi_set_stream(48000, 8, false);
++	ps5_hdmi_end_stream();
++	hdmi_test_stream(48000, 2, false);
++	KUNIT_EXPECT_EQ(test, c->sounds, 0);
++	KUNIT_EXPECT_FALSE(test, c->silent);
++
++	hdmi_test_stream(48000, 8, false);
++	KUNIT_EXPECT_EQ(test, c->sounds, 1);
++	KUNIT_EXPECT_EQ(test, c->reg[VERDE_REG_AUDIO_LAYOUT], 0xfb);
++	KUNIT_EXPECT_FALSE(test, c->silent);
++	KUNIT_EXPECT_FALSE(test, hdmi_audio_due);
++
++	/* it does not get through: unmuted all the same, and tried again with the next picture */
++	c->reg[0xf2] = 0;
++	hdmi_test_stream(48000, 2, false);
++	KUNIT_EXPECT_FALSE(test, c->silent);
++	KUNIT_EXPECT_TRUE(test, hdmi_audio_due);
++	c->reg[0xf2] = 0x01;
++	hdmi_test_picture(c);
++	KUNIT_EXPECT_EQ(test, c->reg[VERDE_REG_AUDIO_LAYOUT], 0x1a);
++	KUNIT_EXPECT_FALSE(test, c->silent);
++	KUNIT_EXPECT_FALSE(test, hdmi_audio_due);
++	KUNIT_EXPECT_FALSE(test, c->hung);
++}
++
+ static int hdmi_test_init(struct kunit *test)
+ {
+ 	struct hdmi_test_chip *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+@@ -502,7 +613,11 @@ static int hdmi_test_init(struct kunit *test)
+ 	hdmi_bt2020 = false;
+ 	hdmi_audio_channels = -1;
+ 	hdmi_stream = hdmi_audio_stereo;
++	hdmi_audio_set = (struct hdmi_audio){};
+ 	hdmi_audio_due = false;
++	hdmi_audio_early = false;
++	hdmi_stream_pending = false;
++	flava3_setup_frl = false;
+ 	WRITE_ONCE(vrr_follow_pending, false);
+ 	hdmi_state_init(&hdmi_state);
+ 	hdmi_test_setup(c, false);
+@@ -512,8 +627,12 @@ static int hdmi_test_init(struct kunit *test)
+ 
+ static void hdmi_test_exit(struct kunit *test)
+ {
++	cancel_delayed_work_sync(&hdmi_stream_work);
+ 	hdmi_audio_channels = -1;
+ 	hdmi_stream = hdmi_audio_stereo;
++	hdmi_audio_set = (struct hdmi_audio){};
++	hdmi_audio_due = false;
++	hdmi_audio_early = false;
+ 	hdmi_state_init(&hdmi_state);
+ 	hdmi_ic_type = 0;
+ 	hdmi_sm = false;
+@@ -533,10 +652,13 @@ static struct kunit_case hdmi_test_cases[] = {
+ 	KUNIT_CASE(hdmi_test_output_cycle),
+ 	KUNIT_CASE(hdmi_test_vrr_steps),
+ 	KUNIT_CASE(hdmi_test_sound_follows),
++	KUNIT_CASE(hdmi_test_sound_tried),
++	KUNIT_CASE(hdmi_test_sound_early),
+ 	KUNIT_CASE(hdmi_test_sound_away),
+ 	KUNIT_CASE(hdmi_test_sound_fixed),
+ 	KUNIT_CASE(hdmi_test_verde_sound),
+ 	KUNIT_CASE(hdmi_test_verde_sound_gone),
++	KUNIT_CASE(hdmi_test_verde_sound_follows),
+ 	{}
+ };
+ 
+diff --git a/include/linux/ps5/hdmi.h b/include/linux/ps5/hdmi.h
+index 1fe8e40dd..25245f3d8 100644
+--- a/include/linux/ps5/hdmi.h
++++ b/include/linux/ps5/hdmi.h
+@@ -195,5 +195,6 @@
+ #define VERDE_REG_PACKET_TRIGGER	0x300a
+ 
+ void ps5_hdmi_set_stream(unsigned int rate, unsigned int channels, bool non_pcm);
++void ps5_hdmi_end_stream(void);
+ 
+ #endif /* _LINUX_PS5_HDMI_H */
+diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
+index a93aa8988..12b3deb6f 100644
+--- a/sound/hda/codecs/hdmi/hdmi.c
++++ b/sound/hda/codecs/hdmi/hdmi.c
+@@ -1732,6 +1732,9 @@ int snd_hda_hdmi_generic_pcm_cleanup(struct hda_pcm_stream *hinfo,
+ 				     struct snd_pcm_substream *substream)
+ {
+ 	snd_hda_codec_cleanup_stream(codec, hinfo->nid);
++#ifdef CONFIG_X86_PS5
++	ps5_hdmi_end_stream();
++#endif
+ 	return 0;
+ }
+ EXPORT_SYMBOL_NS_GPL(snd_hda_hdmi_generic_pcm_cleanup, "SND_HDA_CODEC_HDMI");

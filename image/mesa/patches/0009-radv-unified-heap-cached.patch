@@ -1,0 +1,67 @@
+radv: the unified heap's host-visible memory stays in cached system memory
+
+On an integrated GPU, the unified heap (Red Dead Redemption 2's profile) has one kind of host-visible memory and no
+HOST_CACHED type, so the game reads from it too. The kernel may place it in the VRAM carveout or in system memory.
+The CPU can't cache the carveout, so the same read is fast or very slow, depending on where the buffer landed.
+
+With the PS5's 2 GiB carveout, 30 of the game's 76 blocks of 32 MiB lay in VRAM, and one of its routines then spent
+most of a frame on such reads: 37 to 38 fps, with the GPU waiting, instead of 80 to 90. With 512 MiB, 1 of 84 did.
+
+Host-visible memory of the unified heap is now allocated in system memory, cached. The carveout is left to memory that
+the CPU doesn't access. radv_unified_heap_cached_on_apu=false (environment or drirc) brings the old placement back.
+
+--- a/src/amd/vulkan/radv_drirc_gen.py
++++ b/src/amd/vulkan/radv_drirc_gen.py
+@@ -111,6 +111,9 @@ def declare_options():
+         B("radv_enable_unified_heap_on_apu", False,
+           "Enable an unified heap with DEVICE_LOCAL on integrated GPUs",
+           c_name="enable_unified_heap_on_apu"),
++        B("radv_unified_heap_cached_on_apu", True,
++          "Keep host-visible memory of the unified heap in cached system memory on integrated GPUs",
++          c_name="unified_heap_cached_on_apu"),
+         B("radv_report_llvm9_version_string", False,
+           "Report LLVM 9.0.1 for games that apply shader workarounds if missing (for ACO only)",
+           c_name="report_llvm9_version_string"),
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -484,6 +484,7 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
+    uint64_t vram_size = radv_get_vram_size(pdev);
+    uint64_t gtt_size = (uint64_t)pdev->info.gart_size_kb * 1024;
+    int vram_index = -1, visible_vram_index = -1, gart_index = -1;
++   enum radeon_bo_domain visible_vram_domain = RADEON_DOMAIN_VRAM;
+ 
+    pdev->memory_properties.memoryHeapCount = 0;
+    pdev->heaps = 0;
+@@ -495,6 +496,14 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
+          /* Some applications seem better when the driver exposes only one heap of VRAM on APUs. */
+          visible_vram_size = total_size;
+          gtt_size = 0;
++
++         /* The unified heap has no HOST_CACHED type, so applications also read from its host-visible
++          * types. The CPU can't cache the carveout: such reads are slow when a buffer lands there and
++          * fast when it lands in GTT, depending on how full the carveout is. Always use GTT, and leave
++          * the carveout to memory that the CPU doesn't access.
++          */
++         if (pdev->drirc.performance.unified_heap_cached_on_apu)
++            visible_vram_domain = RADEON_DOMAIN_GTT;
+       } else {
+          /* On APUs, the carveout is usually too small for games that request a minimum VRAM size
+           * greater than it. To workaround this, we compute the total available memory size (GTT +
+@@ -570,7 +579,7 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
+       };
+    }
+    if (visible_vram_index >= 0) {
+-      pdev->memory_domains[type_count] = RADEON_DOMAIN_VRAM;
++      pdev->memory_domains[type_count] = visible_vram_domain;
+       pdev->memory_flags[type_count] = RADEON_FLAG_CPU_ACCESS;
+       pdev->memory_properties.memoryTypes[type_count++] = (VkMemoryType){
+          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+@@ -578,7 +587,7 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
+          .heapIndex = visible_vram_index,
+       };
+ 
+-      pdev->memory_domains[type_count] = RADEON_DOMAIN_VRAM;
++      pdev->memory_domains[type_count] = visible_vram_domain;
+       pdev->memory_flags[type_count] = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_32BIT;
+       pdev->memory_properties.memoryTypes[type_count++] = (VkMemoryType){
+          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |

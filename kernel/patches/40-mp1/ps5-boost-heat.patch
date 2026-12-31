@@ -1,0 +1,98 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 10:39:21 +0000
+Subject: [PATCH] PS5: enter boost on a warm console too
+
+A new boost was only allowed below 80 C, five degrees under the GPU's
+temperature limit. Outside boost the GPU may run at 2230 MHz, and that
+alone can hold the console above 80 C: then the governor never gets into
+the mode that would cool it.
+
+Measured in Big Walk on the original: 20 seconds at 3200 and 2230 MHz,
+81 to 84 C, 100 W on the GPU rail and 93 fps, although the GPU was busy
+enough for boost all the time. In boost the same scene took 78 W at 76 to
+79 C and ran at 97 fps. In another round boost came after 4.5 seconds,
+as the temperature reached 78 C.
+
+The margin protected nothing: the oberon governor keeps a running boost at
+any temperature, the firmware does the cooling there. With a fixed CPU
+governor the same margin ended a running boost and put the CPU at 1600 MHz;
+that is gone too.
+
+What stays: no new boost without a temperature reading, nor while the 85 C
+limit (ps5_gpufreq.temp_limit) holds the GPU's clock down.
+
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index c1851804a..034d1ebf5 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -348,13 +348,6 @@ static void demand_gpu_sample(struct ps5_gpufreq *gf)
+ 	ps5_mp1_demand_gpu_sample(pct, valid);
+ }
+ 
+-/* Preserve the fixed-policy HOST admission boundary; BOOST retention is
+- * independent of routine thermal allowance regulation. */
+-static int boost_admission_boundary(int target)
+-{
+-	return min(target, 85000);
+-}
+-
+ /* HOST integral control only; native firmware owns BOOST cooling. */
+ static void ps5_gpufreq_thermal(struct work_struct *work)
+ {
+@@ -365,8 +358,6 @@ static void ps5_gpufreq_thermal(struct work_struct *work)
+ 	unsigned int delay = PS5_THERMAL_MS;
+ 	int temp, limit, ret;
+ 	struct ps5_demand_snapshot s = {};
+-	bool power_policy = ps5_mp1_power_active();
+-	int admission_target = power_policy ? boost_admission_boundary(target) : target;
+ 
+ 	ret = ps5_soc_temp(&temp);
+ 	if (!ret && temp < target - 20000 && !ps5_mp1_demand_active())
+@@ -393,11 +384,13 @@ static void ps5_gpufreq_thermal(struct work_struct *work)
+ 		gf->limit = limit;
+ 	}
+ 	if (ps5_mp1_clock_active()) {
+-		/* No fresh HOST admission on a failed temperature read. Already
+-		 * acknowledged BOOST retains its GPU lease. Firmware faults
+-		 * remain checked. */
+-		gf->clock_ready_until = !ret && temp < admission_target - 5000 &&
+-			gf->limit == gf->max_mhz ? jiffies + msecs_to_jiffies(2000) : 0;
++		/*
++		 * A warm SoC is no reason to stay out of BOOST: in a game, HOST
++		 * with the GPU at its maximum draws more and runs hotter. Only a
++		 * failed temperature read, or a lowered limit, withholds it.
++		 */
++		gf->clock_ready_until = !ret && gf->limit == gf->max_mhz ?
++			jiffies + msecs_to_jiffies(2000) : 0;
+ 	}
+ 	/* Retry only from a valid demand/thermal lease after a lower clock ACK. */
+ 	gf->max_retry_permit = false;
+diff --git a/drivers/ps5/mp1/clock.c b/drivers/ps5/mp1/clock.c
+index 0f519a780..42e16b59f 100644
+--- a/drivers/ps5/mp1/clock.c
++++ b/drivers/ps5/mp1/clock.c
+@@ -499,8 +499,10 @@ int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
+ 	if (!ps5_mp1_clock_active())
+ 		return -EINVAL;
+ 	guard(mutex)(&mp1_state_mutex);
+-	/* Choose the retention lease under the ownership lock, never from
+-	 * a stale caller-side snapshot. Host admission keeps the 5C margin. */
++	/*
++	 * Choose the retention lease under the ownership lock, never from
++	 * a stale caller-side snapshot.
++	 */
+ 	/* Resume invalidates ownership until the CPU path confirms HOST.
+ 	 * Do not send clock requests, or publish readiness, in that interval. */
+ 	if (clock_suspended || clock_owner == CLOCK_OWNER_UNKNOWN) {
+@@ -512,7 +514,10 @@ int ps5_mp1_clock_gpu_apply(u32 mhz, unsigned long ready_until,
+ 	}
+ 	if (ps5_mp1_demand_active() && demand_governor_running && clock_owner == CLOCK_OWNER_BOOST)
+ 		ready_until = hold_until;
+-	/* Retention follows the GPU policy lease; HOST admission also uses temperature. */
++	/*
++	 * Retention follows the GPU policy lease; HOST admission also uses
++	 * the temperature limit.
++	 */
+ 	eligible = !clock_faulted && ((ps5_mp1_demand_active() && demand_governor_running) ||
+ 		    mhz == GPU_MHZ_MAX) && ready_until &&
+ 		time_before(jiffies, ready_until) && !clock_suspended;
