@@ -14,9 +14,12 @@ dnf5 clean all
 
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
-git clone -q --depth 1 --branch "$VDSMANGO_BRANCH" "https://github.com/$VDSMANGO_REPO" "$W/src"
+mkdir "$W/src"
+git -C "$W/src" init -q
+git -C "$W/src" fetch -q --depth 1 "https://github.com/$VDSMANGO_REPO" "$VDSMANGO_COMMIT"
+git -C "$W/src" checkout -q FETCH_HEAD
 [ "$(git -C "$W/src" rev-parse HEAD)" = "$VDSMANGO_COMMIT" ] ||
-    { echo "$VDSMANGO_REPO $VDSMANGO_BRANCH is not $VDSMANGO_COMMIT"; exit 1; }
+    { echo "$VDSMANGO_REPO is not $VDSMANGO_COMMIT"; exit 1; }
 
 cmake -S "$W/src" -B "$W/build" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr -DINSTALL_SERVICE=YES
