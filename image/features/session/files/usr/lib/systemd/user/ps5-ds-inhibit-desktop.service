@@ -1,0 +1,12 @@
+[Unit]
+Description=ds-inhibit off in Desktop Mode
+PartOf=plasma-workspace.target
+Before=plasma-workspace.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/busctl --system --timeout=5 set-property com.steampowered.SteamOSManager1 /com/steampowered/SteamOSManager1 com.steampowered.SteamOSManager1.RootManager InhibitDs b false
+
+[Install]
+WantedBy=plasma-workspace.target
