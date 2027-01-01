@@ -1,0 +1,44 @@
+From: VivaLaVent <62951130+VivaLaVent@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 11:50:00 +0100
+Subject: [PATCH] PS5: HDMI: a 4K120 link at FRL rate 3 counts as up
+
+After a 4K120 setup the driver waits for the link's rate in the high half
+of 0x7019 and withdraws the mode if it isn't at least 4. A display with
+24 Gbit/s (hdmi.frl_yuv420=1) runs at rate 3 and reads 0x33, so its mode
+was always taken back after seven seconds.
+
+On a Gigabyte M28U there is a picture in those seconds, with VRR off. The
+display says the same: FRL rate 3, all lanes locked, no training request.
+The earlier test that was black (#238) had VRR on: the switch to it ran
+before the link was up then, and since v3.6 the picture waits for this
+check.
+
+The rate that counts is now 3 for 4:2:0 and 4 for the rest. VRR goes on
+after the link, as at rate 4. That part has not run on a console.
+
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 6f5351dd0..bab493fdd 100644
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -386,9 +386,8 @@ MODULE_PARM_DESC(frl_yuv422, "FLAVA3: 2160p100/120 as YCbCr 4:2:2 at 10 bpc inst
+ 
+ /*
+  * 4K120 only where it can work: EDID Max_FRL_Rate >= 4 with 4:2:2, the chip's own FRL report not
+- * 1-3, and the link's rate in the high half of 0x7019 after the setup (0x43 at rate 4, 0x00
+- * without a link); otherwise it's withheld for this display and amdgpu falls back. Rate 3 (0x33)
+- * does not count: the one display that got there stayed black (Gigabyte M28U).
++ * 1-3, and the link's rate in the high half of 0x7019 after the setup (0x43 at rate 4, 0x33 at
++ * rate 3, 0x00 without a link); otherwise it's withheld for this display and amdgpu falls back.
+  */
+ static u8 frl_ic_rate;
+ static bool frl_edid_ok;
+@@ -538,7 +537,8 @@ static void frl_check_fn(struct work_struct *work)
+ 		scoped_guard(hdmi_chip) {
+ 			if (hdmi_gen_over(&hdmi_frl_check_seq, seq))
+ 				return;		/* a new setup started, or the display is gone */
+-			if (!hdmi_reg_read(0x7019, &v) && v >> 4 >= 4) {
++			if (!hdmi_reg_read(0x7019, &v) &&
++			    v >> 4 >= (READ_ONCE(hdmi_frl_420) ? 3 : 4)) {
+ 				pr_info("hdmi: 4K120 link up (0x7019=%02x)\n", v);
+ 				hdmi_audio_link_up();
+ 				vrr_follow_after_link();

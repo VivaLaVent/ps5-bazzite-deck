@@ -45,3 +45,5 @@
 70-connectivity/ps5-bluetooth-chip-flags.patch  # one flag per Bluetooth chip; the Slim's second adapter is never bound
 60-display/ps5-hdmi-vrr-setup.patch        # FLAVA3: VRR goes on with a setup again, as up to v3.5.24 (hdmi.vrr_live=1 for the quick switch)
 60-display/ps5-hdmi-sound-after-vrr.patch  # FLAVA3: the sound is not set up between the steps of a VRR switch, which could hang the console
+70-connectivity/ps5-mt7925-blockack.patch  # Pro: the Wi-Fi driver follows the firmware's BlockAck sessions, faster upload and no dropped frames
+60-display/ps5-hdmi-frl-rate3.patch        # FLAVA3: a 4K120 link at 24 Gbit/s (hdmi.frl_yuv420=1) is no longer taken for a failed one
