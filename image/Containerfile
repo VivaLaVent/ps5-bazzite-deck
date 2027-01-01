@@ -15,10 +15,15 @@ COPY image/kmods/ /kmods/
 COPY image/rpm/ /kernel/
 RUN --mount=type=tmpfs,dst=/tmp bash /kmods/build-kmods.sh /out
 
+FROM ${BASE_IMAGE}:${BASE_TAG} AS vdsmango
+COPY image/vdsmango/ /vdsmango/
+RUN --mount=type=tmpfs,dst=/tmp bash /vdsmango/build-vdsmango.sh /out
+
 FROM scratch AS ctx
 COPY --from=radv /out/ /radv/
 COPY --from=mangohud /out/ /mangohud/
 COPY --from=kmods /out/ /kmods/
+COPY --from=vdsmango /out/ /vdsmango/
 COPY image/build_files/ /build_files/
 COPY image/rpm/ /kernel/
 COPY image/features/ /features/
